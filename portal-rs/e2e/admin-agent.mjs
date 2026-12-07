@@ -18,6 +18,8 @@ import { staffDatabaseURL } from './local-database.mjs';
 
 export const agentId = 'staff-console-e2e';
 export const worldId = '019b0760-0000-7000-8000-000000000001';
+export const dailyWorldId = '01934f10-7c02-7001-805b-3b1122334401';
+export const dailyAuthority = 'oteryn:game:primary';
 export const nodeId = 'e2e-console-node';
 export const characterId = '019b0760-0000-7000-8000-000000000010';
 export const characterName = 'E2E Console Knight';
@@ -349,6 +351,10 @@ export async function prepareAdminAgent({ out, dirs, openssl, server, caKey, caF
       OTERYN_MAIL_FROM: 'portal@local.test', SSL_CERT_FILE: caFile,
       OTERYN_NOTIFY_UNSUBSCRIBE_KEY: randomBytes(32).toString('hex'),
       OTERYN_NOTIFY_UNSUBSCRIBE_URL: `${origin}/en/unsubscribe`,
+      PORTAL_PUBLIC_PROJECTIONS_ENABLED: 'true',
+      PORTAL_WORLD_DAILY_PUBLIC_ENABLED: 'true',
+      PORTAL_PUBLIC_PROJECTIONS_AUTHORITY: dailyAuthority,
+      PORTAL_WORLD_DAILY_WORLDS: dailyWorldId,
       PORTAL_ADMIN_CONTROL_ENABLED: 'true',
       PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE: signerFile,
       PORTAL_ADMIN_CONTROL_SIGNER_KEY_ID: 'platform-admin-signer-1',

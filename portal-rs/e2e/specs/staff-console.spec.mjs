@@ -1,4 +1,5 @@
 import { escapeRegex } from '../regex.mjs';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test as base, expect } from '../fixtures.mjs';
@@ -7,7 +8,7 @@ import { confirmStaffPassword, membership, queryWith } from '../staff-rbac-helpe
 import { fixtureDatabasePool } from '../local-database.mjs';
 import { trustHarnessCa } from '../trust.mjs';
 import {
-  adminAgent, agentId, characterId, characterName, ledgerId, nodeId, readStaffFixture, resultRevision, runStaffSeed,
+  adminAgent, agentId, characterId, characterName, dailyAuthority, dailyWorldId, ledgerId, nodeId, readStaffFixture, resultRevision, runStaffSeed,
   startStaffConsoleHarness, worldId,
 } from '../admin-agent.mjs';
 
@@ -392,4 +393,71 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
     await restricted.close();
     await manager.close();
   }
+});
+
+test('World operator sees qualified daily boosts, history and raids', async ({ page, staffHarness: setup }, info) => {
+  const lang = info.project.metadata.locale;
+  const operator = await seedAccount(setup, lang);
+  await queryWith(setup.connect,
+    "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_viewer'",
+    [operator.accountId]);
+  await staffLogin(page, lang, operator, setup.connect);
+
+  const route = url('/console/worlds/daily', { lang, world: dailyWorldId });
+  expect((await page.goto(route)).status()).toBe(503);
+
+  const contract = readFileSync(new URL('../../../docs/contracts/OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md',
+    import.meta.url), 'utf8');
+  const fixture = JSON.parse(contract.split('\n').find(line =>
+    line.startsWith('{"contract_version":2,"operation":"PublishWorldDailyV2"')));
+  expect(fixture.world_id).toBe(dailyWorldId);
+  expect(fixture.source_authority).toBe(dailyAuthority);
+  const db = setup.connect();
+  try {
+    const [{ id: version }] = (await db.query(
+      "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id")).rows;
+    const entries = [
+      ['Creature', 'rat', 'Rat', 'Szczur'],
+      ['Creature', 'ferumbras', 'Ferumbras', 'Ferumbras'],
+      ['Creature', 'dragon', 'Dragon', 'Smok'],
+      ['Creature', 'orshabaal', 'Orshabaal', 'Orshabaal'],
+      ['Raid', 'raid:orc_camp', 'Orc Camp', 'Obóz orków'],
+      ['Raid', 'raid:badger', 'Badger', 'Borsuk'],
+    ];
+    for (const [kind, key, en, pl] of entries) {
+      await db.query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,$2,$3,'{}',true)",
+        [version, kind, key]);
+      await db.query('INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,true)', [kind, key]);
+      await db.query('INSERT INTO world_admin_names(kind,key,en,pl) VALUES($1,$2,$3,$4)', [kind, key, en, pl]);
+    }
+    await db.query('UPDATE world_active_version SET version_id=$1', [version]);
+    await db.query("INSERT INTO world_status(id,name) VALUES($1,'Daily Fixture World')", [dailyWorldId]);
+    const [{ observed }] = (await db.query(
+      'SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS observed')).rows;
+    const shift = Number(observed) - Number(fixture.source_observed_at);
+    const timestamps = ['effective_from', 'effective_until', 'history_complete_from', 'started_at', 'scheduled_at'];
+    const content = JSON.stringify({ world_id: dailyWorldId, daily: fixture.daily }, (key, value) =>
+      timestamps.includes(key) && value !== 'unavailable' ? String(Number(value) + shift) : value);
+    await db.query('UPDATE public_projection_state SET highest_epoch=$1', [fixture.projection_epoch]);
+    await db.query(`INSERT INTO today_snapshots(authority,world_id,epoch,revision,observed,content,fingerprint)
+      VALUES($1,$2,$3,$4,$5,$6,sha256(convert_to($6,'UTF8')))`,
+    [dailyAuthority, dailyWorldId, fixture.projection_epoch, fixture.projection_revision, observed, content]);
+    await db.query('INSERT INTO today_watermarks(authority,epoch,complete_through,observed) VALUES($1,$2,$3,$3)',
+      [dailyAuthority, fixture.projection_epoch, observed]);
+  } finally {
+    await db.end();
+  }
+
+  const rendered = await page.goto(route);
+  expect(rendered.status()).toBe(200);
+  expect(rendered.headers()['cache-control']).toBe('no-store, max-age=0');
+  await expect(page.locator('html')).toHaveAttribute('lang', lang);
+  const main = page.locator('main');
+  await expect(main.getByRole('heading', { name: 'Daily Fixture World', exact: true })).toBeVisible();
+  await expect(main.locator('dd').first()).toHaveText(lang === 'pl' ? 'Szczur' : 'Rat');
+  await expect(main.locator('dd').nth(1)).toHaveText('Ferumbras');
+  await expect(main.locator('section').nth(1)).toContainText(lang === 'pl' ? 'Smok' : 'Dragon');
+  await expect(main.locator('section').nth(1)).toContainText('Orshabaal');
+  await expect(main.getByText(lang === 'pl' ? 'Obóz orków' : 'Orc Camp', { exact: true })).toBeVisible();
+  await expect(main.getByText(lang === 'pl' ? 'Borsuk' : 'Badger', { exact: true })).toBeVisible();
 });
