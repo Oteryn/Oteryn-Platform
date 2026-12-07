@@ -18,7 +18,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-mod issuance;
+pub(super) mod issuance;
 
 const PATH: &str = "/internal/v1/admin-control/delivery-evidence";
 const MAX_BODY: usize = 1024 * 1024;
@@ -65,7 +65,7 @@ impl IntoResponse for Error {
     }
 }
 
-fn reference(text: &str) -> Result<i64, Error> {
+pub(super) fn reference(text: &str) -> Result<i64, Error> {
     let id = text.parse::<i64>().map_err(|_| Error::Invalid)?;
     if id <= 0 || text != id.to_string() {
         return Err(Error::Invalid);
@@ -73,7 +73,7 @@ fn reference(text: &str) -> Result<i64, Error> {
     Ok(id)
 }
 
-fn timestamp(text: &str) -> Result<OffsetDateTime, Error> {
+pub(super) fn timestamp(text: &str) -> Result<OffsetDateTime, Error> {
     let time = OffsetDateTime::parse(text, &Rfc3339).map_err(|_| Error::Invalid)?;
     if text.len() == 20
         && time
@@ -86,16 +86,16 @@ fn timestamp(text: &str) -> Result<OffsetDateTime, Error> {
     }
 }
 
-fn fresh(now: OffsetDateTime, attested: OffsetDateTime) -> bool {
+pub(super) fn fresh(now: OffsetDateTime, attested: OffsetDateTime) -> bool {
     (now - Duration::seconds(300)..=now + Duration::seconds(30)).contains(&attested)
 }
 
-fn decoded<const N: usize>(text: &str) -> Result<[u8; N], Error> {
+pub(super) fn decoded<const N: usize>(text: &str) -> Result<[u8; N], Error> {
     let bytes = URL_SAFE_NO_PAD.decode(text).map_err(|_| Error::Invalid)?;
     bytes.try_into().map_err(|_| Error::Invalid)
 }
 
-fn valid_route(route: &str) -> bool {
+pub(super) fn valid_route(route: &str) -> bool {
     route == "global"
         || route
             .strip_prefix("world/")
@@ -114,13 +114,15 @@ struct Key {
     revoked_at: Option<i64>,
 }
 
-struct Keys(Vec<Key>);
+pub(super) struct Keys(Vec<Key>, pub(super) dispatch::Registry);
 
 impl Keys {
-    fn parse(raw: &str) -> Result<Self, ConfigError> {
+    pub(super) fn parse(raw: &str) -> Result<Self, ConfigError> {
         // Apply G0-A's complete registry validation before reading the evidence purpose.
-        dispatch::Registry::parse(raw)?;
-        serde_json::from_str(raw).map(Self).map_err(|_| ConfigError)
+        let registry = dispatch::Registry::parse(raw)?;
+        serde_json::from_str(raw)
+            .map(|keys| Self(keys, registry))
+            .map_err(|_| ConfigError)
     }
 
     fn trusted(
@@ -337,7 +339,7 @@ async fn publisher_grant_is_current(
     Ok(delivery.admission_generation.is_some())
 }
 
-async fn db_now(tx: &mut Transaction<'_, Postgres>) -> Result<OffsetDateTime, Error> {
+pub(super) async fn db_now(tx: &mut Transaction<'_, Postgres>) -> Result<OffsetDateTime, Error> {
     Ok(sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut **tx)
         .await?)
@@ -348,6 +350,10 @@ async fn db_now(tx: &mut Transaction<'_, Postgres>) -> Result<OffsetDateTime, Er
 enum Exchange {
     LookupBareIssuance {
         original_request_id: String,
+    },
+    AttestReceipt {
+        evidence: super::replay::Evidence,
+        receipt_base64url: String,
     },
     ConfirmInstall {
         install: InstallStatement,
@@ -472,7 +478,7 @@ async fn dispatch_exchange(control: &Control, env: &str, bytes: Bytes) -> Result
             let id = original_request_id.parse().map_err(|_| Error::Invalid)?;
             let mut tx = control.pool.begin().await?;
             shared_fences(&mut tx).await?;
-            let row = issuance::lookup_bare(&mut tx, env, id).await?;
+            let row = issuance::lookup_bare(&mut tx, env, id, false).await?;
             tx.commit().await?;
             return Ok(json!({
                 "request": row.request,
@@ -480,6 +486,19 @@ async fn dispatch_exchange(control: &Control, env: &str, bytes: Bytes) -> Result
                 "original_agent_id": row.original_agent,
                 "original_owner_epoch": row.original_epoch,
             }));
+        }
+        Exchange::AttestReceipt {
+            evidence,
+            receipt_base64url,
+        } => {
+            super::replay::attest(
+                &control.pool,
+                &control.keys,
+                env,
+                &evidence,
+                &receipt_base64url,
+            )
+            .await?;
         }
         Exchange::ConfirmInstall { install } => confirm_install(control, env, &install).await?,
         Exchange::RecoverDisposition {
@@ -715,14 +734,14 @@ async fn confirm_install(
     Ok(())
 }
 
-async fn shared_fences(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+pub(super) async fn shared_fences(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
     crate::rbac::mutation_budget(tx).await?;
     store::ownership_lock(tx, true).await?;
     dispatch::ingress_lock(tx, true).await?;
     Ok(())
 }
 
-async fn lock_dispatch(
+pub(super) async fn lock_dispatch(
     tx: &mut Transaction<'_, Postgres>,
     environment: &str,
     reference: i64,

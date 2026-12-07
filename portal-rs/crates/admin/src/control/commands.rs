@@ -1447,7 +1447,7 @@ pub(crate) fn generic_command(op: &catalog::GameOperation) -> bool {
     op.name != "world.state.set"
 }
 
-fn command_authorizer(pool: &PgPool) -> rbac::Authorizer<web::PortalIdentity> {
+pub(super) fn command_authorizer(pool: &PgPool) -> rbac::Authorizer<web::PortalIdentity> {
     rbac::Authorizer::new(pool.clone(), web::PortalIdentity::configured(pool.clone()))
         .with_game_flags(rbac::GamePermissionFlags {
             enabled: true,
@@ -1659,7 +1659,7 @@ pub(crate) async fn recent_totp(
     }))
 }
 
-async fn actor_evidence(
+pub(super) async fn actor_evidence(
     commands: &Commands,
     id: Uuid,
     tx: &mut Tx<'_>,
@@ -1914,7 +1914,7 @@ fn invalid_success(request: &Request, result: &signer::ResultEnvelope) -> bool {
 
 #[cfg(test)]
 #[path = "commands_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 #[test]

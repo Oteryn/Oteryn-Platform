@@ -11,6 +11,7 @@ pub mod control_http;
 pub mod controls;
 pub mod dispatch;
 pub mod recovery;
+pub mod replay;
 pub(crate) mod result_schema;
 mod retention;
 pub mod signer;

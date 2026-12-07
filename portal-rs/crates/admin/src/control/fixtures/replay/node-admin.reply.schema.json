@@ -1,0 +1,554 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NodeAdminReply",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "completed"
+        },
+        "receipt": {
+          "$ref": "#/$defs/NodeReceipt"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "receipt"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "kick_preview"
+        },
+        "preview": {
+          "$ref": "#/$defs/Preview"
+        },
+        "result": {
+          "$ref": "#/$defs/KickResult"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "result",
+        "preview"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "outcome": {
+          "type": "string",
+          "const": "not_issued"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "code"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "read_failed"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "const": "issued_unknown"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome"
+      ]
+    }
+  ],
+  "$defs": {
+    "BroadcastResult": {
+      "type": "object",
+      "properties": {
+        "recipients": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "recipients"
+      ]
+    },
+    "DrainResult": {
+      "type": "object",
+      "properties": {
+        "admission_closed": {
+          "type": "boolean"
+        },
+        "gameplay_sealed": {
+          "type": "boolean"
+        },
+        "sessions_remaining": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "admission_closed",
+        "gameplay_sealed",
+        "sessions_remaining"
+      ]
+    },
+    "Effect": {
+      "type": "object",
+      "properties": {
+        "after_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregate": {
+          "type": "string"
+        },
+        "before_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "aggregate",
+        "id"
+      ]
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "ADM_UNKNOWN_OPERATION",
+        "ADM_SIGNER_UNTRUSTED",
+        "ADM_BAD_SIGNATURE",
+        "ADM_EXPIRED",
+        "ADM_REPLAY",
+        "ADM_INVALID_PARAMS",
+        "ADM_FORBIDDEN",
+        "ADM_RISK_CLASS_MISMATCH",
+        "ADM_CONTROL_MISSING",
+        "ADM_PREVIEW_STALE",
+        "ADM_IDEMPOTENCY_CONFLICT",
+        "ADM_TARGET_NOT_FOUND",
+        "ADM_PRECONDITION_FAILED",
+        "ADM_TARGET_UNAVAILABLE",
+        "ADM_BUSY",
+        "ADM_AGENT_SUPERSEDED",
+        "ADM_LIMIT_EXCEEDED",
+        "ADM_INTERNAL",
+        "DELETION_SCHEDULE_SUPERSEDED",
+        "DELETION_STATUS_UNAVAILABLE",
+        "SCOPE_DENIED"
+      ]
+    },
+    "KickResult": {
+      "type": "object",
+      "properties": {
+        "fenced_session_generation": {
+          "$ref": "#/$defs/SessionGeneration"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fenced_session_generation"
+      ]
+    },
+    "MessageResult": {
+      "type": "object",
+      "properties": {
+        "delivered": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "delivered"
+      ]
+    },
+    "MotdResult": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "$ref": "#/$defs/MotdText"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ]
+    },
+    "MotdText": {
+      "type": "string",
+      "maxLength": 255,
+      "minLength": 0
+    },
+    "NodeReceipt": {
+      "type": "object",
+      "properties": {
+        "completed_at": {
+          "type": "string"
+        },
+        "ledger_id": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "preview": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Preview"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "preview_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/NodeResult"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ledger_id",
+        "request_id",
+        "operation_id",
+        "completed_at",
+        "result"
+      ]
+    },
+    "NodeResult": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "node.drain"
+            },
+            "result": {
+              "$ref": "#/$defs/DrainResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "player.kick"
+            },
+            "result": {
+              "$ref": "#/$defs/KickResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "player.message"
+            },
+            "result": {
+              "$ref": "#/$defs/MessageResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "player.teleport"
+            },
+            "result": {
+              "$ref": "#/$defs/TeleportResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "world.broadcast"
+            },
+            "result": {
+              "$ref": "#/$defs/BroadcastResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "world.motd.set"
+            },
+            "result": {
+              "$ref": "#/$defs/MotdResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "world.restart"
+            },
+            "result": {
+              "$ref": "#/$defs/RestartResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "world.save_now"
+            },
+            "result": {
+              "$ref": "#/$defs/SaveReceipt"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "const": "world.state.set"
+            },
+            "result": {
+              "$ref": "#/$defs/WorldStateResult"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "operation",
+            "result"
+          ]
+        }
+      ]
+    },
+    "Position": {
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "y": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "z": {
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "z"
+      ]
+    },
+    "Preview": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "type": "string"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "effects",
+        "digest"
+      ]
+    },
+    "RestartResult": {
+      "type": "object",
+      "properties": {
+        "restarted_node_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "save_receipt": {
+          "$ref": "#/$defs/SaveReceipt"
+        },
+        "state": {
+          "$ref": "#/$defs/WorldState"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "restarted_node_ids",
+        "save_receipt",
+        "state"
+      ]
+    },
+    "SaveReceipt": {
+      "type": "object",
+      "properties": {
+        "save_receipt_id": {
+          "type": "string"
+        },
+        "saved_at": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "save_receipt_id",
+        "saved_at"
+      ]
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    },
+    "TeleportResult": {
+      "type": "object",
+      "properties": {
+        "from_position": {
+          "$ref": "#/$defs/Position"
+        },
+        "to_position": {
+          "$ref": "#/$defs/Position"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from_position",
+        "to_position"
+      ]
+    },
+    "WorldState": {
+      "type": "string",
+      "enum": [
+        "open",
+        "closed",
+        "maintenance"
+      ]
+    },
+    "WorldStateResult": {
+      "type": "object",
+      "properties": {
+        "previous_state": {
+          "$ref": "#/$defs/WorldState"
+        },
+        "sessions_kicked": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "state": {
+          "$ref": "#/$defs/WorldState"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "previous_state",
+        "state",
+        "sessions_kicked"
+      ]
+    }
+  }
+}

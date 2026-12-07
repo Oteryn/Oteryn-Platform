@@ -377,7 +377,11 @@ async fn exercise_adm2_migration_replay(pool: &PgPool) -> Result<(), sqlx::Error
     tx.commit().await
 }
 
-async fn staff(pool: &PgPool, seed: u8, sudo: bool) -> Result<CheckContext, sqlx::Error> {
+pub(in crate::control) async fn staff(
+    pool: &PgPool,
+    seed: u8,
+    sudo: bool,
+) -> Result<CheckContext, sqlx::Error> {
     let account: Uuid = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
          VALUES($1,'test-only','active',clock_timestamp(),'en') RETURNING id",
@@ -413,7 +417,10 @@ async fn staff(pool: &PgPool, seed: u8, sudo: bool) -> Result<CheckContext, sqlx
     })
 }
 
-async fn record_test_totp(pool: &PgPool, context: CheckContext) -> Result<(), CommandError> {
+pub(in crate::control) async fn record_test_totp(
+    pool: &PgPool,
+    context: CheckContext,
+) -> Result<(), CommandError> {
     let proof = context.session_proof.ok_or(CommandError::Denied)?;
     let mut tx = pool.begin().await?;
     audit::append(

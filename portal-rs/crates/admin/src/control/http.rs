@@ -513,6 +513,45 @@ async fn channel(
     } else {
         None
     };
+    if let (Some(registry), Some(negotiated)) = (&ctx.registry, &negotiated) {
+        let reference = super::replay::lookup_ref(&headers, offered, p.wait_seconds, p.limit)
+            .map_err(replay_http_error)?;
+        let pending = match reference {
+            Some(reference) => Some(reference),
+            None => super::replay::pending(
+                &mut tx,
+                &negotiated.admission.environment,
+                &p.agent_id,
+                p.owner_epoch,
+                negotiated.admission.admission_generation,
+            )
+            .await
+            .map_err(replay_http_error)?,
+        };
+        let item = match pending {
+            Some(id) => super::replay::lookup(
+                &ctx.pool,
+                &mut tx,
+                registry,
+                negotiated,
+                super::replay::Poll {
+                    binding: &ctx.binding,
+                    epoch: p.owner_epoch,
+                    reference: id,
+                    exact: reference.is_some(),
+                },
+            )
+            .await
+            .map_err(replay_http_error)?,
+            None => None,
+        };
+        if item.is_some() || reference.is_some() {
+            tx.commit().await?;
+            return Ok(dispatch_items(item.into_iter()));
+        }
+    } else if ctx.registry.is_some() && headers.contains_key(super::replay::HEADER) {
+        return Err(HttpError::invalid());
+    }
     let validity = legacy_validity
         .or(negotiated.map(|session| session.validity))
         .ok_or_else(HttpError::untrusted_signer)?;
@@ -552,25 +591,7 @@ async fn channel(
         };
         if offered {
             if !items.is_empty() || tokio::time::Instant::now() >= deadline {
-                let mut bytes = vec![b'['];
-                for (index, item) in items.into_iter().enumerate() {
-                    if index != 0 {
-                        bytes.push(b',');
-                    }
-                    bytes.extend(item);
-                }
-                bytes.push(b']');
-                return Ok((
-                    [
-                        (
-                            axum::http::header::CONTENT_TYPE.as_str(),
-                            "application/json",
-                        ),
-                        (dispatch::HEADER, dispatch::CONTRACT),
-                    ],
-                    bytes,
-                )
-                    .into_response());
+                return Ok(dispatch_items(items.into_iter()));
             }
         } else if !requests.is_empty() || tokio::time::Instant::now() >= deadline {
             let mut envelopes = Vec::new();
@@ -592,6 +613,43 @@ async fn channel(
         .await;
     }
 }
+fn dispatch_items(items: impl Iterator<Item = Vec<u8>>) -> Response {
+    let mut bytes = vec![b'['];
+    for (index, item) in items.enumerate() {
+        if index != 0 {
+            bytes.push(b',');
+        }
+        bytes.extend(item);
+    }
+    bytes.push(b']');
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE.as_str(),
+                "application/json",
+            ),
+            (dispatch::HEADER, dispatch::CONTRACT),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn replay_http_error(error: super::recovery::Error) -> HttpError {
+    use super::recovery::Error;
+    match error {
+        Error::Invalid => HttpError::invalid(),
+        Error::Limit => HttpError::limit(),
+        Error::Forbidden => HttpError::forbidden(),
+        Error::Untrusted => HttpError::untrusted_signer(),
+        Error::Conflict => dispatch_conflict(),
+        Error::BadSignature => HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"),
+        Error::Missing => HttpError(StatusCode::NOT_FOUND, "ADM_TARGET_NOT_FOUND"),
+        Error::Storage(error) => error.into(),
+        Error::Fence(error) => error.into(),
+    }
+}
+
 fn publication(
     ctx: &Context,
     headers: &HeaderMap,

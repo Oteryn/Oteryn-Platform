@@ -4,11 +4,11 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(Debug)]
-pub(super) struct Issuance {
-    pub(super) request: Value,
-    pub(super) original_agent: String,
-    pub(super) original_epoch: i64,
-    pub(super) delivered_event: Uuid,
+pub(in crate::control) struct Issuance {
+    pub(in crate::control) request: Value,
+    pub(in crate::control) original_agent: String,
+    pub(in crate::control) original_epoch: i64,
+    pub(in crate::control) delivered_event: Uuid,
 }
 
 #[derive(sqlx::FromRow)]
@@ -20,10 +20,11 @@ struct DeliveredAudit {
     target: String,
 }
 
-pub(super) async fn lookup_bare(
+pub(in crate::control) async fn lookup_bare(
     tx: &mut Transaction<'_, Postgres>,
     env: &str,
     id: Uuid,
+    historical: bool,
 ) -> Result<Issuance, Error> {
     dispatch::lock_request(tx, id).await?;
     let work: store::Request =
@@ -100,7 +101,8 @@ pub(super) async fn lookup_bare(
         (Some(world), _) if dispatch::canonical_uuid_v7(world) => format!("world/{world}"),
         (None, None)
             if super::super::catalog::GLOBAL_READS.contains(&work.operation.as_str())
-                || super::super::catalog::global_alerts(&work.operation, &work.target.0) =>
+                || super::super::catalog::global_alerts(&work.operation, &work.target.0)
+                || (historical && work.operation == "sanction.ban.account") =>
         {
             "global".into()
         }

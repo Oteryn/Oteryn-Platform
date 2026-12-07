@@ -914,6 +914,12 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        // Negotiated claims share the lock order used by replay disclosure.
+        // Take the ingress fences before scheduled authorization can lock accounts.
+        if negotiation.is_some() {
+            ownership_lock(&mut tx, false).await?;
+            dispatch::ingress_lock(&mut tx, true).await?;
+        }
         let (eligible_schedules, blocked_schedules) = if scope.is_some() {
             super::commands::scheduled::authorize_delivery(&mut tx, &self.pool, agent, epoch, limit)
                 .await?
@@ -929,9 +935,10 @@ impl Store {
             // Immediate commands use the grants verified at admission.
             crate::rbac::lock_mutation_for_read(&mut tx).await?;
         }
-        ownership_lock(&mut tx, negotiation.is_none()).await?;
+        if negotiation.is_none() {
+            ownership_lock(&mut tx, true).await?;
+        }
         let dispatch_state = if let Some((registry, offered)) = negotiation {
-            dispatch::ingress_lock(&mut tx, true).await?;
             let session = dispatch::session(&mut tx, registry, agent, epoch, offered).await?;
             if session.is_some() {
                 dispatch::lock_identities(&mut tx).await?;
