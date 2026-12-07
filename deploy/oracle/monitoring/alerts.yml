@@ -57,7 +57,8 @@ groups:
           runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage
 
       - alert: PortalNativeAdmissionRateLimited
-        expr: increase(portal_native_admission_refusals_total{job="portal"}[2m]) > 0
+        # Keep recent bursts in view and count refusals without extrapolation.
+        expr: increase(portal_native_admission_refusals_total{job="portal"}[5m] anchored) >= 2
         for: 2m
         labels:
           severity: warning
