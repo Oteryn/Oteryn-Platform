@@ -280,19 +280,29 @@ for (const key of [...platformRoles, ...gameRoles]) {
       }
       if (allowed && path.startsWith('/console/')) {
         if (screen) {
-          const tabs = page.locator('header nav.op-tabs a');
-          const extra = [
-            has('game.node.read') && has('game.ops.read'),
-            has('game.ops.logs.read'),
-            has('game.ops.read'),
-            has('game.analytics.read'),
-            has('game.ops.read') || has('game.ops.logs.read') || has('game.analytics.read'),
-            has('game.world.read'),
-            has('game.world.read'),
-          ];
-          await expect(tabs).toHaveCount(Object.values(consolePermissions).filter(has).length + extra.filter(Boolean).length);
-          await expect(tabs.filter({ hasText: lang === 'pl' ? 'Dane dzienne świata' : 'World daily' }))
-            .toHaveCount(has('game.world.read') ? 1 : 0);
+          const tabs = consolePages.filter(section => has(consolePermissions[section]))
+            .map(section => `/console/${section}?lang=${lang}`);
+          if (has('game.node.read') && has('game.ops.read')) tabs.push(`/console/monitoring/nodes?lang=${lang}`);
+          if (has('game.ops.logs.read')) tabs.push(`/console/monitoring/logs?lang=${lang}`);
+          if (has('game.ops.read')) tabs.push(`/console/monitoring/alerts?lang=${lang}`);
+          if (has('game.analytics.read')) tabs.push(`/console/analytics/query-charts?lang=${lang}`);
+          const report = has('game.analytics.read') ? 'gold_supply' : has('game.ops.read') ? 'metrics'
+            : has('game.ops.logs.read') ? 'logs' : null;
+          if (report) tabs.push(`/console/reports/${report}?lang=${lang}`);
+          if (has('game.world.read')) tabs.push(`/console/worlds/daily?lang=${lang}`);
+          if (has('game.world.read') || has('game.node.read')) tabs.push(`/${lang}/admin/console/worlds`);
+          if (has('admin.integrity.manage')) tabs.push(`/console/integrity?lang=${lang}`);
+          if (has('game.analytics.player')) tabs.push(`/console/integrity/rules?lang=${lang}`);
+          if (has('game.ops.write') || has('game.world.ops')
+            || (has('game.world.config') && has('game.world.read'))
+            || (has('game.node.ops') && has('game.node.read'))
+            || (has('game.player.moderate') && has('game.player.read'))) {
+            tabs.push(`/console/commands?lang=${lang}`);
+          }
+          if (has('game.world.read')) tabs.push(`/admin/${lang}/world-directories`);
+          const links = page.locator('header nav.op-tabs a');
+          await expect(links).toHaveCount(tabs.length);
+          expect(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))).toEqual(tabs);
           await expect(page.locator('main form[method=post]')).toHaveCount(0);
         }
         expect((await page.request.get(`${path}?agent=disconnected`)).status())
@@ -377,14 +387,14 @@ test('read console navigation and filters preserve unavailable Game states', asy
     audit: ['Platforma · dziennik audytu', 'Agent gry · czas obserwacji'],
     access: ['Role i uprawnienia platformy', 'Identyfikatory kluczy podpisujących i okresy ważności (UTC)',
       'Weryfikacja wyników agentów', 'Operacje zmieniające stan gry',
-      'Połączeni agenci, czasy obserwacji i ogłaszane operacje', 'Polityka gry'],
+      'Połączeni agenci, czasy obserwacji i ogłaszane operacje', 'Stan połączenia agentów', 'Polityka gry'],
     approvals: ['Oczekujące żądania R4 i podglądy próbne', 'Zatwierdzanie'],
   } : {
     players: ['Characters and dossier', 'Inventory', 'Sanctions'],
     audit: ['Platform · audit log', 'Game agent · observed at'],
     access: ['Platform roles and permissions', 'Signer key IDs and validity windows (UTC)',
       'Agent result verification', 'Game-changing operations',
-      'Connected agents, observation times and advertised operations', 'Game policy'],
+      'Connected agents, observation times and advertised operations', 'Agent connection status', 'Game policy'],
     approvals: ['Pending R4 requests and dry-run previews', 'Approval controls'],
   };
   await staff.goto(`/admin/console/audit?lang=${lang}`);
@@ -469,8 +479,8 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
   }
   const titles = polish ? ['Pulpit', 'Światy', 'Węzły i hosty', 'Baza danych'] : ['Dashboard', 'Worlds', 'Nodes and hosts', 'Database'];
   const navLabels = polish
-    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', 'Analityka i monitoring', 'Dane dzienne świata', 'Stan katalogów światów']
-    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', 'Analytics and monitoring', 'World daily', 'World directory status'];
+    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', 'Analityka i monitoring', 'Dane dzienne świata', 'Światy i węzły', 'Stan katalogów światów']
+    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', 'Analytics and monitoring', 'World daily', 'Worlds and nodes', 'World directory status'];
   const key = `console_${manager.id.replaceAll('-', '')}`;
   await staff.goto('/admin/roles');
   await roleAction(staff, 'create', {
@@ -493,6 +503,8 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     const path = `/console/${section}`;
     const nav = page.locator('header nav.op-tabs');
     await expect(nav.getByRole('link')).toHaveText(navLabels);
+    await expect(nav.getByRole('link', { name: navLabels[5], exact: true }))
+      .toHaveAttribute('href', `/console/reports/metrics?lang=${lang}`);
     await nav.getByRole('link', { name: navLabels[index], exact: true }).click();
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(titles[index]);

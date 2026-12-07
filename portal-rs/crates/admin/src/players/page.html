@@ -48,7 +48,7 @@
 {% if let Some(row) = account %}
 {% if let Some(label) = watchlisted %}<p class="op-badge">{{ label }}</p>{% endif %}
 {% if sensitive_history %}
-<a href="/console/integrity/accounts/{{ row.id }}">{% if lang == "pl" %}Chroniona historia logowań{% else %}Restricted login history{% endif %}</a>
+<a href="/console/integrity/accounts/{{ row.id }}?lang={{ lang }}">{{ crate::console::text(lang, "integrity-login-history") }}</a>
 {% endif %}
 {% if let Some(label) = audit_label %}<a class="op-link" href="/admin/console/audit?lang={{ lang }}">{{ label }}</a>{% endif %}
 <section class="op-stack"><h2>{{ row.id }}</h2><dl><dt>{{ status }}</dt><dd>{{ row.status }}</dd><dt>{{ locale }}</dt><dd>{{ row.locale }}</dd><dt>{{ verified }}</dt><dd>{% if row.email_verified %}{{ yes }}{% else %}{{ no }}{% endif %}</dd></dl></section>

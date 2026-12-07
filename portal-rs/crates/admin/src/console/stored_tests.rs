@@ -1392,7 +1392,8 @@ async fn stored_console_browser_query_verified_result_and_ownership(
                         Some(request.request_id),
                     )
                     .await?;
-                assert!(matches!(foreign.status, QueryStatus::Pending));
+                assert!(matches!(foreign.status, QueryStatus::Unavailable));
+                assert!(foreign.result.is_none());
             }
             for (status, label) in [
                 ("queued", "Query expired"),

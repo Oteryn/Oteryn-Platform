@@ -39,10 +39,10 @@
       <input type="hidden" name="operation" value="{{ op.name }}">
       <fieldset class="op-stack">
         <legend>{{ self.label("commands-target") }}</legend>
-        <label>world_id <input class="op-input" name="world_id" maxlength="256"></label>
-        <label>node_id <input class="op-input" name="node_id" maxlength="256"></label>
-        <label>character_id <input class="op-input" name="character_id" maxlength="256"></label>
-        <label>account_ref <input class="op-input" name="account_ref" maxlength="256"></label>
+        <label>{{ self.label("commands-target-world-id") }} <input class="op-input" name="world_id" maxlength="256"></label>
+        <label>{{ self.label("commands-target-node-id") }} <input class="op-input" name="node_id" maxlength="256"></label>
+        <label>{{ self.label("commands-target-character-id") }} <input class="op-input" name="character_id" maxlength="256"></label>
+        <label>{{ self.label("commands-target-account-ref") }} <input class="op-input" name="account_ref" maxlength="256"></label>
       </fieldset>
       {% if typed %}
       {% for field in fields %}
@@ -51,7 +51,7 @@
         {% if field.kind == "boolean" || !field.options.is_empty() %}
           <select class="op-input" name="param.{{ field.name }}"{% if field.required %} required{% endif %}>
             <option value=""></option>
-            {% if field.kind == "boolean" %}<option value="true">true</option><option value="false">false</option>{% endif %}
+            {% if field.kind == "boolean" %}<option value="true">{{ self.label("commands-param-true") }}</option><option value="false">{{ self.label("commands-param-false") }}</option>{% endif %}
             {% for option in field.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}
           </select>
         {% else %}
@@ -59,7 +59,7 @@
         {% endif %}
         </label>
         {% if field.nullable %}
-        <label><input type="checkbox" name="null.{{ field.name }}" value="true"> {{ field.name }} · null</label>
+        <label><input type="checkbox" name="null.{{ field.name }}" value="true"> {{ field.name }} · {{ self.label("commands-param-null") }}</label>
         {% endif %}
         {% endif %}
       {% endfor %}

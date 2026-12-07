@@ -41,10 +41,10 @@
         <input class="op-input" type="number" name="{{ field.name }}" min="{{ min }}" max="{{ max }}" step="1" required>
       </label>
       <div class="op-row">
-        <button type="button" class="op-button" data-countdown="60">1 min</button>
-        <button type="button" class="op-button" data-countdown="300">5 min</button>
-        <button type="button" class="op-button" data-countdown="900">15 min</button>
-        <button type="button" class="op-button" data-countdown="1800">30 min</button>
+        <button type="button" class="op-button" data-countdown="60">{{ self.t("world-ops-countdown-1-min") }}</button>
+        <button type="button" class="op-button" data-countdown="300">{{ self.t("world-ops-countdown-5-min") }}</button>
+        <button type="button" class="op-button" data-countdown="900">{{ self.t("world-ops-countdown-15-min") }}</button>
+        <button type="button" class="op-button" data-countdown="1800">{{ self.t("world-ops-countdown-30-min") }}</button>
       </div>
       {% when InputKind::Text { max } %}
       <label for="{{ choice.name }}-text">{{ self.field_label(field.name) }}</label>

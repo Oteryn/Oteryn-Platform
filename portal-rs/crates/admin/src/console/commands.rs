@@ -46,7 +46,7 @@ pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
             enabled: true,
             deploy: false,
         });
-    for op in control::commands::definitions() {
+    for op in control::commands::definitions().filter(|op| !op.name.starts_with("sanction.")) {
         if can_access(&auth, context, op).await {
             return true;
         }
@@ -1534,7 +1534,7 @@ mod tests {
         let html = receipt.render()?;
         assert!(html.contains("name=\"action\" value=\"approve\""));
         assert!(html.contains("name=\"action\" value=\"reject\""));
-        assert!(!html.contains("/admin/control/step-up"));
+        assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
         Ok(())
     }
 
@@ -1545,7 +1545,7 @@ mod tests {
         receipt.has_fresh_totp = true;
         let html = receipt.render()?;
         assert!(html.contains("name=\"action\" value=\"confirm\""));
-        assert!(!html.contains("/admin/control/step-up"));
+        assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
         Ok(())
     }
 
@@ -1555,7 +1555,12 @@ mod tests {
         receipt.can_approve = true;
         receipt.needs_sudo = true;
         let html = receipt.render()?;
-        assert!(html.contains("/admin/control/step-up"));
+        assert!(html.contains(&format!(
+            "href=\"{}?request_id={}&amp;lang={}\"",
+            crate::controls::http::CONSOLE_STEP_UP,
+            receipt.id,
+            receipt.lang
+        )));
         assert!(!html.contains("name=\"action\" value=\"approve\""));
         Ok(())
     }
@@ -1569,7 +1574,7 @@ mod tests {
         let html = receipt.render()?;
         assert!(html.contains("name=\"password\""));
         assert!(html.contains("name=\"totp\""));
-        assert!(!html.contains("/admin/control/step-up"));
+        assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
         assert!(!html.contains("name=\"action\" value=\"approve\""));
         Ok(())
     }

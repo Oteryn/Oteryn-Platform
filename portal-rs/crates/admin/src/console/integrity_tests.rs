@@ -95,6 +95,7 @@ async fn adm2_integrity_either_flag_off_returns_404()
 fn adm2_integrity_masks_both_values_until_a_case_is_open() -> std::result::Result<(), askama::Error>
 {
     let mut view = Sensitive {
+        lang: "en",
         account: Uuid::now_v7(),
         case_id: None,
         rows: vec![Login {
@@ -107,6 +108,10 @@ fn adm2_integrity_masks_both_values_until_a_case_is_open() -> std::result::Resul
     assert_eq!(masked.matches("Masked").count(), 2);
     assert!(!masked.contains("192.0.2.1"));
     assert!(!masked.contains("device&#62;"));
+    view.lang = "pl";
+    let masked_pl = view.render()?;
+    assert!(masked_pl.contains(r#"<html lang="pl">"#));
+    assert_eq!(masked_pl.matches("Ukryte").count(), 2);
     view.case_id = Some(Uuid::now_v7());
     let unmasked = view.render()?;
     assert!(unmasked.contains("192.0.2.1"));
@@ -414,7 +419,7 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
     }
     let access_views: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log
-        WHERE actor=$1 AND action='console.access.viewed' AND target='access'",
+        WHERE actor=$1 AND action='console.viewed' AND target='access'",
     )
     .bind(actor)
     .fetch_one(pool)
@@ -423,8 +428,9 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
 
     sqlx::query(
         "ALTER TABLE audit_log ADD CONSTRAINT test_reject_view_audit
-        CHECK (action NOT IN ('console.access.viewed','console.integrity.sensitive.viewed',
-            'console.integrity.watch.badge_viewed')) NOT VALID",
+        CHECK (NOT (action='console.viewed' AND target='access')
+            AND action NOT IN ('console.integrity.sensitive.viewed',
+                'console.integrity.watch.badge_viewed')) NOT VALID",
     )
     .execute(pool)
     .await?;
@@ -783,6 +789,7 @@ async fn exercise_mutations(
 #[test]
 fn adm2_integrity_native_forms_send_same_origin() -> std::result::Result<(), askama::Error> {
     let list = Cases {
+        lang: "en",
         rows: Vec::new(),
         csrf: "test".into(),
         filters: Filters::default(),
@@ -803,6 +810,7 @@ fn adm2_integrity_native_forms_send_same_origin() -> std::result::Result<(), ask
         csrf: "test".into(),
     };
     let watchlist = Watchlist {
+        lang: "en",
         rows: vec![Watch {
             id: Uuid::now_v7(),
             subject: "character:42".into(),

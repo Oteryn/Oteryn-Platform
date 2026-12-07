@@ -270,6 +270,17 @@ struct Entry {
 }
 
 impl Entry {
+    fn label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "account" => "integrity-entry-account",
+            "character" => "integrity-entry-character",
+            "world" => "integrity-world",
+            "receipt" => "integrity-entry-receipt",
+            "analytics" => "integrity-entry-analytics",
+            _ => "integrity-entry-note",
+        }
+    }
+
     fn link(&self) -> String {
         match self.kind.as_str() {
             "account" => format!("/admin/players/{}", self.value),
@@ -289,6 +300,7 @@ struct Filters {
     assignee: Option<String>,
     subject: Option<String>,
     before: Option<Uuid>,
+    lang: Option<String>,
 }
 
 #[derive(Template)]
@@ -301,14 +313,17 @@ struct Cases {
     csrf: String,
     filters: Filters,
     next: Option<String>,
+    lang: &'static str,
 }
 
 async fn cases(
     state: Integrity,
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
     Query(filters): Query<Filters>,
 ) -> Result<Response> {
+    let lang = locale::select(filters.lang.as_deref(), &headers).ok_or(INVALID)?;
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
     let closed = match filters.state.as_deref() {
         None | Some("") => None,
@@ -351,6 +366,7 @@ async fn cases(
                     ("assignee", filters.assignee.clone().unwrap_or_default()),
                     ("subject", filters.subject.clone().unwrap_or_default()),
                     ("before", row.id.to_string()),
+                    ("lang", lang.to_owned()),
                 ])
                 .map_err(storage)
             })
@@ -363,6 +379,7 @@ async fn cases(
         next,
         csrf: csrf(&session).await?,
         filters,
+        lang,
     };
     audit(
         &mut tx,
@@ -394,15 +411,10 @@ async fn open(
     state: Integrity,
     Extension(actor): Extension<CheckContext>,
     Extension(_): Extension<oteryn_web::csrf::Verified>,
+    Query(query): Query<locale::LocaleQuery>,
     Form(form): Form<Open>,
 ) -> Result<Response> {
-    if form
-        .lang
-        .as_deref()
-        .is_some_and(|locale| !matches!(locale, "en" | "pl"))
-    {
-        return Err(INVALID);
-    }
+    let suffix = locale_suffix(form.lang.as_deref().or(query.lang.as_deref()))?;
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
     if let Some(response) = replay(&mut tx, actor, form.submission, ROOT, &form).await? {
         return Ok(response);
@@ -431,11 +443,7 @@ async fn open(
         ),
     )
     .await?;
-    let mut location = format!("{ROOT}/cases/{id}");
-    if let Some(locale) = &form.lang {
-        location.push_str("?lang=");
-        location.push_str(locale);
-    }
+    let location = format!("{ROOT}/cases/{id}{suffix}");
     finish_mutation(tx, actor, form.submission, ROOT, &form, &location).await
 }
 
@@ -495,14 +503,7 @@ async fn case(
         entries,
         next,
         csrf: csrf(&session).await?,
-        lang: lang(
-            &headers,
-            None,
-            &Selection {
-                lang: history.lang,
-                ..Selection::default()
-            },
-        ),
+        lang: locale::select(history.lang.as_deref(), &headers).ok_or(INVALID)?,
     };
     audit(
         &mut tx,
@@ -590,6 +591,7 @@ async fn change_case(
     Extension(actor): Extension<CheckContext>,
     Extension(_): Extension<oteryn_web::csrf::Verified>,
     Path(id): Path<Uuid>,
+    Query(query): Query<locale::LocaleQuery>,
     Form(change): Form<CaseChange>,
 ) -> Result<Response> {
     let assignee = match &change {
@@ -605,6 +607,8 @@ async fn change_case(
         | CaseChange::Close { submission, .. } => *submission,
     };
     let route = format!("{ROOT}/cases/{id}");
+    let suffix = locale_suffix(query.lang.as_deref())?;
+    let location = format!("{route}{suffix}");
     if let Some(response) = replay(&mut tx, actor, submission, &route, &change).await? {
         return Ok(response);
     }
@@ -656,7 +660,7 @@ async fn change_case(
         }
     };
     audit(&mut tx, actor, action, &subject, details).await?;
-    finish_mutation(tx, actor, submission, &route, &change, &route).await
+    finish_mutation(tx, actor, submission, &route, &change, &location).await
 }
 
 fn require_open(closed: bool) -> Result<()> {
@@ -683,6 +687,7 @@ struct Watchlist {
     rows: Vec<Watch>,
     csrf: String,
     next: Option<Uuid>,
+    lang: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -691,10 +696,20 @@ struct History {
     lang: Option<String>,
 }
 
+fn locale_suffix(lang: Option<&str>) -> Result<&'static str> {
+    match lang {
+        Some("en") => Ok("?lang=en"),
+        Some("pl") => Ok("?lang=pl"),
+        None => Ok(""),
+        _ => Err(INVALID),
+    }
+}
+
 async fn watchlist(
     state: Integrity,
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
     Query(history): Query<History>,
 ) -> Result<Response> {
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
@@ -713,6 +728,7 @@ async fn watchlist(
         rows,
         next,
         csrf: csrf(&session).await?,
+        lang: locale::select(history.lang.as_deref(), &headers).ok_or(INVALID)?,
     };
     audit(
         &mut tx,
@@ -766,10 +782,13 @@ async fn add_watch(
     state: Integrity,
     Extension(actor): Extension<CheckContext>,
     Extension(_): Extension<oteryn_web::csrf::Verified>,
+    Query(query): Query<locale::LocaleQuery>,
     Form(form): Form<AddWatch>,
 ) -> Result<Response> {
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
     let route = "/console/integrity/watchlist";
+    let suffix = locale_suffix(query.lang.as_deref())?;
+    let location = format!("{route}{suffix}");
     if let Some(response) = replay(&mut tx, actor, form.submission, route, &form).await? {
         return Ok(response);
     }
@@ -784,7 +803,7 @@ async fn add_watch(
         json!({"watch_id":id}),
     )
     .await?;
-    finish_mutation(tx, actor, form.submission, route, &form, route).await
+    finish_mutation(tx, actor, form.submission, route, &form, &location).await
 }
 
 #[derive(Deserialize, Serialize)]
@@ -816,14 +835,17 @@ async fn change_watch(
     Extension(actor): Extension<CheckContext>,
     Extension(_): Extension<oteryn_web::csrf::Verified>,
     Path(id): Path<Uuid>,
+    Query(query): Query<locale::LocaleQuery>,
     Form(change): Form<WatchChange>,
 ) -> Result<Response> {
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
     let submission = match &change {
         WatchChange::Renew { submission, .. } | WatchChange::End { submission, .. } => *submission,
     };
-    let location = "/console/integrity/watchlist";
-    let route = format!("{location}/{id}");
+    let watchlist = "/console/integrity/watchlist";
+    let route = format!("{watchlist}/{id}");
+    let suffix = locale_suffix(query.lang.as_deref())?;
+    let location = format!("{watchlist}{suffix}");
     if let Some(response) = replay(&mut tx, actor, submission, &route, &change).await? {
         return Ok(response);
     }
@@ -866,7 +888,7 @@ async fn change_watch(
         }
     };
     audit(&mut tx, actor, action, &subject, details).await?;
-    finish_mutation(tx, actor, submission, &route, &change, location).await
+    finish_mutation(tx, actor, submission, &route, &change, &location).await
 }
 
 async fn end_watch(
@@ -914,10 +936,7 @@ impl WatchBadge {
         match self {
             Self::Hidden => None,
             Self::Watched => Some(super::text(lang, "integrity-watchlisted")),
-            Self::Unavailable => Some(match lang {
-                "pl" => "Status listy obserwowanych niedostępny".into(),
-                _ => "Watchlist status unavailable".into(),
-            }),
+            Self::Unavailable => Some(super::text(lang, "integrity-watch-unavailable")),
         }
     }
 }
@@ -974,6 +993,7 @@ struct Sensitive {
     account: Uuid,
     case_id: Option<Uuid>,
     rows: Vec<Login>,
+    lang: &'static str,
 }
 
 const LOGIN_HISTORY: &str = "SELECT created_at,
@@ -983,11 +1003,11 @@ const LOGIN_HISTORY: &str = "SELECT created_at,
     ORDER BY created_at DESC,id DESC LIMIT 200";
 
 impl Sensitive {
-    fn display<'a>(&self, value: Option<&'a str>) -> &'a str {
+    fn display(&self, value: Option<&str>) -> String {
         match (value, self.case_id) {
-            (None, _) => "Unavailable",
-            (Some(_), None) => "Masked",
-            (Some(value), Some(_)) => value,
+            (None, _) => super::text(self.lang, "unavailable"),
+            (Some(_), None) => super::text(self.lang, "integrity-login-masked"),
+            (Some(value), Some(_)) => value.to_owned(),
         }
     }
 }
@@ -996,7 +1016,10 @@ async fn sensitive(
     state: Integrity,
     Extension(actor): Extension<CheckContext>,
     Path(account): Path<Uuid>,
+    headers: HeaderMap,
+    Query(query): Query<locale::LocaleQuery>,
 ) -> Result<Response> {
+    let lang = locale::select(query.lang.as_deref(), &headers).ok_or(INVALID)?;
     let mut tx = state.transaction(actor, SENSITIVE, &[]).await?;
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)")
         .bind(account)
@@ -1034,6 +1057,7 @@ async fn sensitive(
         account,
         case_id,
         rows,
+        lang,
     }))
 }
 

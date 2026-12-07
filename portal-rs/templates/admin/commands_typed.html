@@ -20,10 +20,10 @@
     <input type="hidden" name="operation" value="{{ op }}">
     <fieldset class="op-stack">
       <legend>{{ self.label("commands-target") }}</legend>
-      <label>world_id <input class="op-input" name="world_id" maxlength="256"></label>
-      <label>node_id <input class="op-input" name="node_id" maxlength="256"></label>
-      <label>character_id <input class="op-input" name="character_id" maxlength="256"></label>
-      <label>account_ref <input class="op-input" name="account_ref" maxlength="256"></label>
+      <label>{{ self.label("commands-target-world-id") }} <input class="op-input" name="world_id" maxlength="256"></label>
+      <label>{{ self.label("commands-target-node-id") }} <input class="op-input" name="node_id" maxlength="256"></label>
+      <label>{{ self.label("commands-target-character-id") }} <input class="op-input" name="character_id" maxlength="256"></label>
+      <label>{{ self.label("commands-target-account-ref") }} <input class="op-input" name="account_ref" maxlength="256"></label>
     </fieldset>
     {% for field in fields %}
     <label>{{ field.path }}
