@@ -20,10 +20,14 @@ pub(super) fn live_mapping_payload(
     delivery: &dispatch::Delivery,
     now: OffsetDateTime,
 ) -> Option<&[u8]> {
-    if delivery.recorded_at > now || delivery.recorded_at <= now - PAYLOAD_WINDOW {
+    if !payload_is_live(delivery.recorded_at, now) {
         return None;
     }
     delivery.signed_request.as_deref()
+}
+
+pub(super) fn payload_is_live(recorded: OffsetDateTime, now: OffsetDateTime) -> bool {
+    recorded <= now && recorded > now - PAYLOAD_WINDOW
 }
 
 pub(super) async fn bare_mapping_expired(
@@ -66,6 +70,21 @@ async fn purge_if_enabled(pool: &PgPool, enabled: bool) -> Result<(), store::Err
     Ok(())
 }
 
+pub(in crate::control) async fn purge_authorizations(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(
+        "WITH expired AS (
+            SELECT id FROM admin_control_recovery_authorizations
+            WHERE expires_at<=statement_timestamp()-interval '23 hours'
+            ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED
+         )
+         DELETE FROM admin_control_recovery_authorizations a USING expired
+         WHERE a.id=expired.id",
+    )
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
 async fn lock_fences(tx: &mut Transaction<'_, Postgres>) -> Result<(), store::Error> {
     crate::rbac::mutation_budget(tx).await?;
     store::ownership_lock(tx, true).await?;
@@ -89,6 +108,20 @@ async fn purge_at(
               FROM admin_control_deliveries
               WHERE signed_request IS NOT NULL AND recorded_at <= $1
               ORDER BY recorded_at, environment, dispatch_ref LIMIT 100)
+             UNION ALL
+             (SELECT d.environment, d.dispatch_ref, d.logical_request_id,
+                     s.accepted_at + interval '720 hours' AS due_at
+              FROM admin_control_dispositions s
+              JOIN admin_control_deliveries d USING (environment,dispatch_ref)
+              WHERE s.accepted_at <= $1 AND substring(s.frame FOR 1) <> decode('00','hex')
+              ORDER BY due_at, d.environment, d.dispatch_ref LIMIT 100)
+             UNION ALL
+             (SELECT d.environment, d.dispatch_ref, d.logical_request_id,
+                     r.recorded_at + interval '720 hours' AS due_at
+              FROM admin_control_bare_receipts r
+              JOIN admin_control_deliveries d USING (environment,dispatch_ref)
+              WHERE r.recorded_at <= $1 AND substring(r.receipt FOR 1) <> decode('00','hex')
+              ORDER BY due_at, d.environment, d.dispatch_ref LIMIT 100)
              UNION ALL
              (SELECT d.environment, d.dispatch_ref, d.logical_request_id,
                      least(g.expires_at,g.revoked_at) + interval '24 hours' AS due_at
@@ -208,6 +241,30 @@ async fn compact_dispatch_history(
     payload_cutoff: OffsetDateTime,
     grant_cutoff: OffsetDateTime,
 ) -> Result<(), store::Error> {
+    sqlx::query(
+        "UPDATE admin_control_dispositions
+         SET frame=decode('00','hex') || sha256(frame),
+             publication_proof=decode('00','hex') || sha256(publication_proof),
+             acknowledgement=decode('00','hex') || sha256(acknowledgement)
+         WHERE environment=$1 AND dispatch_ref=$2 AND accepted_at <= $3
+           AND substring(frame FOR 1) <> decode('00','hex')",
+    )
+    .bind(&delivery.environment)
+    .bind(delivery.dispatch_ref)
+    .bind(payload_cutoff)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE admin_control_bare_receipts
+         SET receipt=decode('00','hex'), node_result=NULL
+         WHERE environment=$1 AND dispatch_ref=$2 AND recorded_at <= $3
+           AND substring(receipt FOR 1) <> decode('00','hex')",
+    )
+    .bind(&delivery.environment)
+    .bind(delivery.dispatch_ref)
+    .bind(payload_cutoff)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query(
         "UPDATE admin_control_legacy_mappings
          SET evidence=decode('00','hex') || sha256(evidence), receipt=decode('00','hex')

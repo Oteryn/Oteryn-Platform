@@ -336,11 +336,17 @@ async fn gpo0_recovery_browser_and_grant_lifecycle() -> TestResult {
         Err(Refusal::Forbidden)
     ));
     tx.rollback().await?;
-    assert_eq!(prune(&pool).await?, 0);
+    assert_eq!(
+        crate::control::retention::purge_authorizations(&pool).await?,
+        0
+    );
     sqlx::query("UPDATE admin_control_recovery_authorizations SET created_at=now()-interval '25 hours',
         consumed_at=now()-interval '25 hours',expires_at=now()-interval '25 hours'+interval '1 minute' WHERE id=$1")
         .bind(authorization).execute(&pool).await?;
-    assert_eq!(prune(&pool).await?, 1);
+    assert_eq!(
+        crate::control::retention::purge_authorizations(&pool).await?,
+        1
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM audit_log WHERE request_id=$1

@@ -1629,13 +1629,22 @@ async fn audit(
     .await?)
 }
 
-/// Expiry has no outbound I/O and is registered only when the feature is enabled.
+/// Expire pending work and prune evidence without outbound I/O.
 #[derive(Debug)]
 pub struct ExpiryJob(pub Store);
 impl oteryn_db::outbox::Cleanup for ExpiryJob {
     fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
         Box::pin(async move {
-            self.0.expire_due().await.map_err(|e| e.to_string())?;
+            while super::retention::purge_authorizations(&self.0.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                == 1000
+            {
+                tokio::task::yield_now().await;
+            }
+            if self.0.enabled().is_ok() {
+                self.0.expire_due().await.map_err(|e| e.to_string())?;
+            }
             super::retention::purge(&self.0.pool)
                 .await
                 .map_err(|e| e.to_string())

@@ -358,24 +358,30 @@ impl<'a> Submission<'a> {
         tx: &mut PgConnection,
         row: &dispatch::Delivery,
         matching_bare_terminal: bool,
-    ) -> Result<(), Error> {
+        now: OffsetDateTime,
+    ) -> Result<Vec<u8>, Error> {
         let id = Uuid::parse_str(&self.frame.disposition_id).map_err(|_| Error::Internal)?;
-        let existing: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
-            "SELECT disposition_id, frame FROM admin_control_dispositions
+        let ack =
+            canonical::encode_wire(&self.frame.ack(self.bytes)).map_err(|_| Error::Internal)?;
+        let existing: Option<(Uuid, Vec<u8>, Option<Vec<u8>>, OffsetDateTime)> = sqlx::query_as(
+            "SELECT disposition_id, frame, acknowledgement, accepted_at FROM admin_control_dispositions
              WHERE environment=$1 AND dispatch_ref=$2 FOR UPDATE",
         )
         .bind(&row.environment)
         .bind(row.dispatch_ref)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((existing_id, bytes)) = existing {
-            if existing_id != id || bytes != self.bytes {
+        if let Some((existing_id, bytes, stored_ack, accepted_at)) = existing {
+            if existing_id != id
+                || bytes != self.bytes
+                || !retention::payload_is_live(accepted_at, now)
+            {
                 return Err(Error::Conflict);
             }
             return if matching_bare_terminal
                 || row.outcome.as_deref() == Some(self.frame.kind.outcome())
             {
-                Ok(())
+                Ok(stored_ack.unwrap_or(ack))
             } else {
                 Err(Error::Internal)
             };
@@ -384,9 +390,9 @@ impl<'a> Submission<'a> {
             return Err(Error::Conflict);
         }
         let inserted = sqlx::query(
-            "INSERT INTO admin_control_dispositions (environment, dispatch_ref, disposition_id, frame, publication_proof)
-             VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING"
-        ).bind(&row.environment).bind(row.dispatch_ref).bind(id).bind(self.bytes).bind(&self.proof_bytes)
+            "INSERT INTO admin_control_dispositions (environment, dispatch_ref, disposition_id, frame, publication_proof, acknowledgement, accepted_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING"
+        ).bind(&row.environment).bind(row.dispatch_ref).bind(id).bind(self.bytes).bind(&self.proof_bytes).bind(&ack).bind(now)
             .execute(&mut *tx).await?.rows_affected();
         if inserted != 1 {
             return Err(Error::Conflict);
@@ -394,7 +400,7 @@ impl<'a> Submission<'a> {
         if !matching_bare_terminal {
             claim_outcome(tx, row, self.frame.kind.outcome()).await?;
         }
-        Ok(())
+        Ok(ack)
     }
 }
 
@@ -565,8 +571,8 @@ pub(super) async fn post(
     if request.status == store::Status::Queued {
         return Err(Error::Precondition);
     }
-    submission
-        .record(&mut tx, &row, matching_bare_terminal)
+    let bytes = submission
+        .record(&mut tx, &row, matching_bare_terminal, now)
         .await?;
     if let Some(result) = recovered_result {
         store::Store::write_result(&mut tx, &request, &result, row.owner_epoch)
@@ -574,8 +580,6 @@ pub(super) async fn post(
             .map_err(recovery::Error::from)?;
     }
     tx.commit().await?;
-    let bytes = canonical::encode_wire(&submission.frame.ack(submission.bytes))
-        .map_err(|_| Error::Internal)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
@@ -635,7 +639,9 @@ pub(super) async fn guard_bare_result(
     }
     let evidence: Option<(Vec<u8>, String, Option<Value>)> = sqlx::query_as(
         "SELECT receipt, receipt_sha256, node_result FROM admin_control_bare_receipts
-         WHERE environment=$1 AND dispatch_ref=$2 FOR SHARE",
+         WHERE environment=$1 AND dispatch_ref=$2
+           AND recorded_at > clock_timestamp()-interval '720 hours'
+           AND substring(receipt FOR 1) <> decode('00','hex') FOR SHARE",
     )
     .bind(&row.environment)
     .bind(row.dispatch_ref)

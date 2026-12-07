@@ -432,38 +432,3 @@ pub(super) async fn check_candidate(
     }
     Ok(row.expires_at)
 }
-
-async fn prune(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let deleted = sqlx::query(
-        "WITH expired AS (
-            SELECT id FROM admin_control_recovery_authorizations
-            WHERE expires_at<=statement_timestamp()-interval '23 hours'
-            ORDER BY expires_at LIMIT 1000 FOR UPDATE SKIP LOCKED
-         )
-         DELETE FROM admin_control_recovery_authorizations a USING expired
-         WHERE a.id=expired.id",
-    )
-    .execute(pool)
-    .await?;
-    Ok(deleted.rows_affected())
-}
-
-/// Start the bounded retention sweep with the console's other command jobs.
-pub(crate) fn start_retention(pool: PgPool) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        loop {
-            interval.tick().await;
-            loop {
-                match prune(&pool).await {
-                    Ok(count) if count < 1000 => break,
-                    Ok(_) => tokio::task::yield_now().await,
-                    Err(error) => {
-                        tracing::warn!(%error, "recovery authorization retention failed");
-                        break;
-                    }
-                }
-            }
-        }
-    });
-}
