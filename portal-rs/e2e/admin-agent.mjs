@@ -44,7 +44,14 @@ export const wrongSanctionCharacterId = 'gm-e2e-wrong-sanction-target';
 export const accountSanctionId = 'gm-e2e-account-sanction';
 export const wrongAccountSanctionCharacterId = '019b0760-0000-7000-8000-000000000011';
 
+export const restartSaveReceipt = 'e2e-scheduled-save';
+
 const results = {
+  'world.restart': request => ({
+    restarted_node_ids: [nodeId],
+    save_receipt: { save_receipt_id: restartSaveReceipt, saved_at: request.issued_at },
+    state: 'open',
+  }),
   'ops.overview.get': () => ({ agents: [], worlds: [world], nodes: [node], players_online: 41, db_available: true, alerts: [] }),
   'world.list': () => ({ worlds: [world] }),
   'world.get': () => world,
@@ -356,6 +363,7 @@ export async function prepareAdminAgent({ out, dirs, openssl, server, caKey, caF
       PORTAL_PUBLIC_PROJECTIONS_AUTHORITY: dailyAuthority,
       PORTAL_WORLD_DAILY_WORLDS: dailyWorldId,
       PORTAL_ADMIN_CONTROL_ENABLED: 'true',
+      PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS: JSON.stringify(['world.restart']),
       PORTAL_ADMIN_CONTROL_SIGNER_KEY_FILE: signerFile,
       PORTAL_ADMIN_CONTROL_SIGNER_KEY_ID: 'platform-admin-signer-1',
       PORTAL_ADMIN_CONTROL_SIGNER_NOT_BEFORE: String(notBefore),
@@ -474,12 +482,13 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
         request_id: request.request_id, admin_operation_id: request.admin_operation_id,
         status: entry.status,
         error: success ? null : { code: 'ADM_FORBIDDEN', message: 'AdmForbidden', retryable: false },
-        result: success ? (
+        result: success && !request.dry_run ? (
           request.operation === 'admin.ledger.query'
             ? results[request.operation](request, ledger)
             : results[request.operation](request, accountRef, sanctionCharacter)
         ) : null,
-        dry_run_preview: null, game_ledger_id: entry.ledger_id, audit_event_ids: [],
+        dry_run_preview: success && request.dry_run ? { digest: 'e2e-restart-preview', effects: [] } : null,
+        game_ledger_id: request.dry_run ? null : entry.ledger_id, audit_event_ids: [],
         effective_revision: success ? resultRevision : null, progress: null,
         completed_at: completed, agent_id: agentId, agent_build: build,
       };
@@ -489,7 +498,7 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
         return submitted;
       }
       assert.deepEqual(await submitted, { status: 'recorded' });
-      ledger.push(entry);
+      if (!request.dry_run) ledger.push(entry);
       return completed;
     },
     close: () => tls.destroy(),

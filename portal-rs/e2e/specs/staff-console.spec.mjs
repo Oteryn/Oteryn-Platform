@@ -1,6 +1,7 @@
 import { escapeRegex } from '../regex.mjs';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { TOTP } from 'otpauth';
 import { randomUUID } from 'node:crypto';
 import { test as base, expect } from '../fixtures.mjs';
 import { password, submit } from '../helpers.mjs';
@@ -8,7 +9,7 @@ import { confirmStaffPassword, membership, queryWith } from '../staff-rbac-helpe
 import { fixtureDatabasePool } from '../local-database.mjs';
 import { trustHarnessCa } from '../trust.mjs';
 import {
-  adminAgent, agentId, characterId, characterName, dailyAuthority, dailyWorldId, ledgerId, nodeId, readStaffFixture, resultRevision, runStaffSeed,
+  adminAgent, agentId, characterId, characterName, dailyAuthority, dailyWorldId, ledgerId, nodeId, readStaffFixture, restartSaveReceipt, resultRevision, runStaffSeed,
   startStaffConsoleHarness, worldId,
 } from '../admin-agent.mjs';
 
@@ -58,8 +59,8 @@ function harness(directory) {
 async function seedAccount(setup, lang) {
   const account = { email: `console-${randomUUID()}@example.invalid`, password: password() };
   const { accountId } = await setup.seed('account', { ...account, locale: lang });
-  const { recoveryCodes } = await setup.seed('account-mfa', { accountId, password: account.password });
-  return { ...account, accountId, code: recoveryCodes[0] };
+  const { recoveryCodes, totpSecret } = await setup.seed('account-mfa', { accountId, password: account.password });
+  return { ...account, accountId, code: recoveryCodes[0], totpSecret };
 }
 
 async function staffLogin(page, lang, account, connect) {
@@ -460,4 +461,198 @@ test('World operator sees qualified daily boosts, history and raids', async ({ p
   await expect(main.locator('section').nth(1)).toContainText('Orshabaal');
   await expect(main.getByText(lang === 'pl' ? 'Obóz orków' : 'Orc Camp', { exact: true })).toBeVisible();
   await expect(main.getByText(lang === 'pl' ? 'Borsuk' : 'Badger', { exact: true })).toBeVisible();
+});
+
+async function commandStepUp(page, account, detail) {
+  await page.locator('a[href^="/console/commands/step-up?"]').click();
+  const totp = new TOTP({ secret: account.totpSecret });
+  const checked = await navigation(page, () => submit(page, 'main form', { code: totp.generate() }), 'POST');
+  expect(checked.status()).toBe(200);
+  // TOTP step-up clears sudo on rotation. Confirm the password on the new session.
+  await confirmStaffPassword(page, new URL(detail).searchParams.get('lang'), account.password);
+  expect((await page.goto(detail)).status()).toBe(200);
+}
+
+test('a two-person scheduled restart is rechecked, delivered and rendered', async ({ page, staffHarness: setup }, info) => {
+  const lang = info.project.metadata.locale;
+  const agent = adminAgent(setup);
+  const reviewerContext = await page.context().browser().newContext({ baseURL: setup.origin, locale: lang });
+  const reviewerPage = await reviewerContext.newPage();
+  try {
+    const requester = await seedAccount(setup, lang);
+    const reviewer = await seedAccount(setup, lang);
+    await queryWith(setup.connect, `INSERT INTO account_roles(account_id,role_id)
+      SELECT a.id,r.id FROM accounts a CROSS JOIN roles r
+      WHERE a.id=ANY($1::uuid[]) AND r.key='game_operator'`, [[requester.accountId, reviewer.accountId]]);
+    for (const [actorPage, account] of [[page, requester], [reviewerPage, reviewer]]) {
+      await staffLogin(actorPage, lang, account, setup.connect);
+      await confirmStaffPassword(actorPage, lang, account.password);
+    }
+    expect(await agent.hello()).toEqual({ status: 'registered' });
+
+    const operation = 'world.restart';
+    const due = new Date(Date.now() + 25_000);
+    const params = { countdown_seconds: 30 };
+    expect((await page.goto(url('/console/commands', { lang, operation }))).status()).toBe(200);
+    await submit(page, queryForm(operation), {
+      world_id: worldId, params: JSON.stringify(params), due_at: due.toISOString(),
+    });
+    const detail = page.url();
+    const id = new URL(detail).pathname.split('/').at(-1);
+    await expect(page.locator('main h1')).toHaveText(operation);
+    await commandStepUp(page, requester, detail);
+    await submit(page, 'main form:has(input[name=action][value=confirm])', {
+      acknowledge: 'true', confirmation: worldId, code: 'E2E_SCHEDULE', reason: 'Scheduled restart qualification',
+    });
+
+    const initial = await received(agent, operation, { world_id: worldId }, params);
+    expect(initial).toMatchObject({ dry_run: true, risk_class: 'R3', actor: { admin_id: requester.accountId } });
+    await agent.answer(initial, 'success');
+    await expect(page.locator('button[value=approve]')).toHaveCount(0);
+
+    expect((await reviewerPage.goto(detail)).status()).toBe(200);
+    await commandStepUp(reviewerPage, reviewer, detail);
+    const approval = reviewerPage.locator('main form:has(button[name=action][value=approve])');
+    await approval.locator('[name=acknowledge]').check();
+    await approval.locator('[name=confirmation]').fill(worldId);
+    const approved = await navigation(reviewerPage, () => approval.locator('button[value=approve]').click(), 'POST');
+    expect(approved.status()).toBe(303);
+
+    const [scheduled] = await queryWith(setup.connect,
+      `SELECT state, due_at, approval->>'approver' AS approver FROM admin_control_scheduled_commands WHERE intent_id=$1`,
+      [id]);
+    expect(scheduled).toEqual({ state: 'scheduled', due_at: due, approver: reviewer.accountId });
+    expect(await agent.poll()).toEqual([]);
+
+    // Poll the real scheduler's delivery channel and keep its owning agent connected.
+    let recheck = [];
+    while (!recheck.length && Date.now() < due.getTime() + 8_000) {
+      await agent.heartbeat();
+      recheck = await agent.poll(3);
+    }
+    expect(recheck).toHaveLength(1);
+    expect(recheck[0]).toMatchObject({
+      operation, dry_run: true, params, target: { world_id: worldId }, actor: { admin_id: requester.accountId },
+    });
+    expect(recheck[0].request_id).not.toBe(initial.request_id);
+    expect(Date.parse(recheck[0].issued_at)).toBeGreaterThanOrEqual(Math.floor(due.getTime() / 1000) * 1000);
+    await agent.answer(recheck[0], 'success');
+
+    await expect.poll(async () => (await queryWith(setup.connect,
+      'SELECT state FROM admin_control_scheduled_commands WHERE intent_id=$1', [id]))[0].state).toBe('executed');
+    const delivery = await received(agent, operation, { world_id: worldId },
+      { ...params, preview_digest: 'e2e-restart-preview' });
+    expect(delivery).toMatchObject({
+      request_id: id, dry_run: false, risk_class: 'R3', actor: { admin_id: requester.accountId },
+    });
+    expect(delivery.approvals).toMatchObject([{ admin_id: reviewer.accountId }]);
+    await agent.answer(delivery, 'success');
+    const [stored] = await queryWith(setup.connect, `SELECT s.state, r.status, r.agent_id, s.recheck_id
+      FROM admin_control_scheduled_commands s JOIN admin_control_requests r ON r.request_id=s.intent_id
+      WHERE s.intent_id=$1`, [id]);
+    expect(stored).toEqual({ state: 'executed', status: 'succeeded', agent_id: agentId, recheck_id: recheck[0].request_id });
+    expect((await page.reload()).status()).toBe(200);
+    await expect(page.locator('main')).toContainText(restartSaveReceipt);
+  } finally {
+    agent.close();
+    await reviewerContext.close();
+  }
+});
+
+test('stored analytics receipts produce a shadow hit and an acknowledgeable alert after promotion', async ({ page, staffHarness: setup }, info) => {
+  const lang = info.project.metadata.locale;
+  const actor = await seedAccount(setup, lang);
+  const name = `Wealth increase ${randomUUID()}`;
+  const rules = url('/console/integrity/rules', { lang });
+  const alerts = url('/console/integrity/alerts', { lang });
+  const agent = adminAgent(setup);
+  try {
+    await queryWith(setup.connect, `INSERT INTO account_roles(account_id,role_id)
+      SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_analyst')`, [actor.accountId]);
+    await staffLogin(page, lang, actor, setup.connect);
+    expect(await agent.hello()).toEqual({ status: 'registered' });
+    expect((await page.goto(rules)).status()).toBe(200);
+
+    const create = page.locator('main form:has([name=create_id])');
+    await create.locator('[name=name]').fill(name);
+    await create.locator('[name=kind]').selectOption('wealth');
+    await create.locator('[name=threshold]').fill('100');
+    await create.locator('[name=world]').fill(worldId);
+    expect((await navigation(page, () => create.getByRole('button').click(), 'POST')).status()).toBe(303);
+    const [{ rule_id: rule }] = await queryWith(setup.connect,
+      "SELECT rule_id FROM admin_integrity_rule_versions WHERE config->>'name'=$1", [name]);
+    const fixture = JSON.parse(readFileSync(new URL(
+      '../../crates/admin/src/control/fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json',
+      import.meta.url), 'utf8'));
+    // Start at the persisted analytics boundary. Only the worker creates evaluations.
+    async function storeWealth(to, gold) {
+      const params = { ...fixture.request.params, to: new Date(to).toISOString(),
+        from: new Date(to - 3_600_000).toISOString() };
+      const result = { ...fixture.result, filters: params, watermark: params.to,
+        context: { ...fixture.result.context, world_id: worldId },
+        rows: [{ ...fixture.result.rows[0], gold }] };
+      await queryWith(setup.connect, `WITH identity AS (SELECT uuidv7() AS id), stored AS (
+        INSERT INTO admin_control_requests (request_id,admin_operation_id,operation,operation_version,
+          kind,target,params,params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,
+          nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+        SELECT id,id,'analytics.query',1,'query',jsonb_build_object('world_id',$1::text),$2::jsonb,
+          sha256(convert_to($2::text,'UTF8')),false,'R1',$3,'{}','[]',now(),now()+interval '1 minute',
+          decode(repeat('00',16),'hex'),'e2e-retained-receipt','{}',decode(repeat('00',64),'hex'),
+          'succeeded',$4,now() FROM identity RETURNING request_id
+      ), receipt AS (
+        INSERT INTO admin_control_results(request_id,agent_id,status,payload)
+        SELECT request_id,$4,'succeeded',jsonb_build_object('result',$5::jsonb) FROM stored
+      )
+      INSERT INTO audit_log(actor,action,target,request_id,before,after)
+      SELECT $3,'console.query.admitted',request_id::text,request_id,'null','null' FROM stored`,
+      [worldId, JSON.stringify(params), actor.accountId, agentId, JSON.stringify(result)]);
+    }
+    async function evaluate(mode) {
+      const [{ id }] = await queryWith(setup.connect, `INSERT INTO outbox(kind,payload,idempotency_key)
+        VALUES('integrity.evaluate','{}',$1) RETURNING id`, [randomUUID()]);
+      await expect.poll(async () => (await queryWith(setup.connect,
+        'SELECT state FROM outbox WHERE id=$1', [id]))[0].state).toBe('done');
+      const [hit] = await queryWith(setup.connect, `SELECT id,status,hit_count,acknowledged_at
+        FROM admin_integrity_evaluations WHERE rule_id=$1 AND mode=$2`, [rule, mode]);
+      expect(hit).toMatchObject({ status: 'hit', hit_count: 1, acknowledged_at: null });
+      return hit.id;
+    }
+
+    const [{ observed }] = await queryWith(setup.connect, 'SELECT clock_timestamp() AS observed');
+    await storeWealth(observed.getTime() - 86_400_000, '1000');
+    await storeWealth(observed.getTime(), '2000');
+    const shadow = await evaluate('shadow');
+    expect((await page.goto(alerts)).status()).toBe(200);
+    await expect(page.locator('main li').filter({ hasText: name }))
+      .toContainText(lang === 'pl' ? 'Trafienia 1' : 'Hits 1');
+    await expect(page.locator('main article')).toHaveCount(0);
+    await expect(page.locator('main input[name=_csrf]')).toHaveCount(0);
+
+    // Age the version in the disposable database, then promote through the browser.
+    await queryWith(setup.connect, `UPDATE admin_integrity_rule_versions
+      SET created_at=clock_timestamp()-interval '8 days' WHERE rule_id=$1`, [rule]);
+    expect((await page.goto(rules)).status()).toBe(200);
+    const { _csrf } = await fields(create);
+    await post(page, url(`/console/integrity/alerts/${shadow}`, { lang }), { _csrf }, 409);
+    const promote = page.locator(`button[formaction^="/console/integrity/rules/${rule}/promote"]`);
+    expect((await navigation(page, () => promote.click(), 'POST')).status()).toBe(303);
+
+    const [{ observed: afterPromotion }] = await queryWith(setup.connect, 'SELECT clock_timestamp() AS observed');
+    await storeWealth(afterPromotion.getTime(), '2100');
+    const active = await evaluate('active');
+    expect(active).not.toBe(shadow);
+    expect((await page.goto(alerts)).status()).toBe(200);
+    const alert = page.locator('main article').filter({ has: page.getByRole('heading', { name, exact: true }) });
+    await expect(alert).toContainText(lang === 'pl' ? 'Trafienia 1' : 'Hits 1');
+    const ack = `form[action^="/console/integrity/alerts/${active}?"]`;
+    expect((await navigation(page, () => submit(page, ack), 'POST')).status()).toBe(303);
+    await expect(alert).toContainText(lang === 'pl' ? 'Odczyt potwierdzono' : 'Acknowledged');
+    expect(await queryWith(setup.connect,
+      'SELECT mode, acknowledged_at IS NOT NULL AS acknowledged FROM admin_integrity_evaluations WHERE id=ANY($1::uuid[]) ORDER BY mode',
+      [[shadow, active]])).toEqual([{ mode: 'active', acknowledged: true }, { mode: 'shadow', acknowledged: false }]);
+    expect(await queryWith(setup.connect, `SELECT actor FROM audit_log
+      WHERE action='console.integrity.alert_acknowledged' AND target=$1`, [active])).toEqual([{ actor: actor.accountId }]);
+  } finally {
+    agent.close();
+  }
 });
