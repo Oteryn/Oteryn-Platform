@@ -1095,6 +1095,7 @@ mod tests {
         let control = SigningKey::from_bytes(&[0x44; 32]);
         let result = SigningKey::from_bytes(&[0x22; 32]);
         let secondary = SigningKey::from_bytes(&[0x45; 32]);
+        let successor = SigningKey::from_bytes(&[0x33; 32]);
         Ok(recovery::Keys::parse(&json!([
             {"environment":"staging","key_id":"fixture-control","purpose":"control_evidence",
              "agent_id":null,"epochs":[],"public_key":URL_SAFE_NO_PAD.encode(control.verifying_key().as_bytes()),
@@ -1104,6 +1105,9 @@ mod tests {
              "not_before":now.unix_timestamp() - 86400,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":if revoked { Some(now.unix_timestamp()) } else { None }},
             {"environment":"staging","key_id":"fixture-result","purpose":"result",
              "agent_id":"agent-a","epochs":[10],"public_key":URL_SAFE_NO_PAD.encode(result.verifying_key().as_bytes()),
+             "not_before":now.unix_timestamp() - 600,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
+            {"environment":"staging","key_id":"fixture-successor","purpose":"result",
+             "agent_id":"agent-b","epochs":[11],"public_key":URL_SAFE_NO_PAD.encode(successor.verifying_key().as_bytes()),
              "not_before":now.unix_timestamp() - 600,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
         ]).to_string())?)
     }
@@ -1562,7 +1566,7 @@ mod tests {
             keys: std::sync::Arc::new(key_registry(now, false)?),
             disclosure: None,
         };
-        let statement = serde_json::from_value(continuation)?;
+        let statement = serde_json::from_value(continuation.clone())?;
         super::super::bridge::continue_ingress(&control, "staging", &statement).await?;
         let mut poll = pool.begin().await?;
         let staged: Value = serde_json::from_slice(
@@ -1635,12 +1639,110 @@ mod tests {
             }
         };
         let router = recovery::evidence_router(control);
+        assert_eq!(
+            submit(
+                router.clone(),
+                json!({"kind":"continue_ingress","ingress":continuation})
+            )
+            .await?,
+            (200, json!({"status":"recorded"}))
+        );
+        let mut successor_http_binding = successor.clone();
+        successor_http_binding.identity =
+            oteryn_internal_api::guard::Identity::san("urn:test:agent-b")?;
+        let successor_key = SigningKey::from_bytes(&[0x33; 32]);
+        sqlx::query("INSERT INTO admin_control_agents
+            (agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch)
+            VALUES ('agent-b','fixture',decode(repeat('00',32),'hex'),'[]',$1,'{}',11)")
+            .bind(world.clone().into_iter().collect::<Vec<_>>()).execute(pool).await?;
+        sqlx::query(
+            "INSERT INTO admin_control_dispatch_sessions
+             VALUES ('staging','agent-b',11,'oteryn.admin-dispatch.v1',true,'fixture-successor',$1,1)",
+        ).bind(successor_key.verifying_key().as_bytes().as_slice()).execute(pool).await?;
+        let successor_app = super::super::control_http::router_with_dispatch(
+            pool.clone(),
+            true,
+            vec![successor_http_binding.clone()],
+            store::Phase2Allowlist::default(),
+            Some(std::sync::Arc::new(key_registry(now, false)?.1)),
+        )?;
+        let send_successor =
+            |endpoint: &'static str, body: Vec<u8>, name: &'static str, value: String| {
+                let identity = successor_http_binding.identity.clone();
+                let app = successor_app.clone();
+                async move {
+                    use axum::{
+                        body::{Body, to_bytes},
+                        http::Request,
+                    };
+                    use tower::ServiceExt;
+                    let mut request =
+                        Request::post(format!("/internal/v1/admin-control/{endpoint}"))
+                            .header("content-type", "application/json")
+                            .header(dispatch::HEADER, dispatch::CONTRACT)
+                            .header(name, value)
+                            .body(Body::from(body))?;
+                    request.extensions_mut().insert(
+                        oteryn_internal_api::guard::VerifiedClient::from_verified_tls13_http11(
+                            identity,
+                        ),
+                    );
+                    request.extensions_mut().insert(
+                        super::super::control_http::VerifiedAgent::from_verified_certificate_cn(
+                            "oteryn-admin-agent/agent-b",
+                        )
+                        .map_err(|_| Error::Forbidden)?,
+                    );
+                    let response = app.oneshot(request).await?;
+                    let status = response.status().as_u16();
+                    Ok::<_, Box<dyn std::error::Error>>((
+                        status,
+                        to_bytes(response.into_body(), 1024 * 1024).await?,
+                    ))
+                }
+            };
+        let poll_over_http = || {
+            send_successor(
+                "channel",
+                bytes(&json!({"agent_id":"agent-b","owner_epoch":11,"wait_seconds":0,"limit":1}))
+                    .expect("canonical channel request"),
+                HEADER,
+                continuation_ref.to_string(),
+            )
+        };
+        let (status, body) = poll_over_http().await?;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([staged]));
         let exchange = json!({"kind":"recover_disposition","recovery":recovery,
                               "publisher_agent_id":"agent-b","publishing_epoch":11});
         assert_eq!(
             submit(router.clone(), exchange.clone()).await?,
             (200, json!({"status":"recorded"}))
         );
+        let mut proof = json!({
+            "contract":"oteryn.admin-publication.v1","purpose":"disposition",
+            "dispatch_ref":continuation_ref.to_string(),"route":route,
+            "request_fingerprint":continuation_assignment.request_fingerprint,
+            "body_sha256":exchange["recovery"]["body_sha256"], "publisher_agent_id":"agent-b",
+            "publishing_epoch":11,"signature":"",
+        });
+        sign(&mut proof, 0x33)?;
+        let encoded_proof = URL_SAFE_NO_PAD.encode(bytes(&proof)?);
+        let frame_bytes = bytes(&frame)?;
+        let publish = || {
+            send_successor(
+                "delivery-dispositions",
+                frame_bytes.clone(),
+                "oteryn-admin-publication",
+                encoded_proof.clone(),
+            )
+        };
+        let (status, ack) = publish().await?;
+        assert_eq!(status, 200);
+        assert_eq!(publish().await?, (status, ack));
+        let (status, resumed) = poll_over_http().await?;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&resumed)?, json!([staged]));
         let expiry_matches: bool = sqlx::query_scalar(
             "SELECT p.expires_at=g.expires_at FROM admin_control_publisher_grants p
              JOIN admin_control_replay_grants g USING (environment,dispatch_ref) WHERE p.dispatch_ref=$1",
@@ -1672,6 +1774,8 @@ mod tests {
                 json!({"error":{"code":"ADM_FORBIDDEN","retryable":false}})
             )
         );
+        assert_eq!(poll_over_http().await?.1.as_ref(), b"[]");
+        assert_eq!(publish().await?.0, 403);
         let mut poll = pool.begin().await?;
         assert!(
             lookup(pool, &mut poll, &keys.1, &session, successor_poll())

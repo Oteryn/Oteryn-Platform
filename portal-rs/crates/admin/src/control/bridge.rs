@@ -1070,6 +1070,7 @@ mod tests {
             let now = OffsetDateTime::now_utc().replace_nanosecond(0)?;
             let control_key = SigningKey::from_bytes(&[0x44; 32]);
             let result_key = SigningKey::from_bytes(&[0x22; 32]);
+            let successor_key = SigningKey::from_bytes(&[0x33; 32]);
             let registry = json!([{
                 "environment":"staging","key_id":"fixture-control","purpose":"control_evidence",
                 "agent_id":null,"epochs":[],"public_key":URL_SAFE_NO_PAD.encode(control_key.verifying_key()),
@@ -1077,6 +1078,10 @@ mod tests {
             },{
                 "environment":"staging","key_id":"fixture-agent","purpose":"result",
                 "agent_id":"agent-a","epochs":[10],"public_key":URL_SAFE_NO_PAD.encode(result_key.verifying_key()),
+                "not_before":0,"not_after":i64::MAX,"retired_at":null,"revoked_at":null
+            },{
+                "environment":"staging","key_id":"fixture-successor","purpose":"result",
+                "agent_id":"agent-b","epochs":[11],"public_key":URL_SAFE_NO_PAD.encode(successor_key.verifying_key()),
                 "not_before":0,"not_after":i64::MAX,"retired_at":null,"revoked_at":null
             }]).to_string();
             let control_peer = Identity::dns_san("game-control.staging.test")?;
@@ -1375,7 +1380,7 @@ mod tests {
             });
             let invalid = evidence_post(node_upload(node_evidence.clone()), true).await?;
             sign(&mut node_evidence)?;
-            let response = evidence_post(node_upload(node_evidence), true).await?;
+            let response = evidence_post(node_upload(node_evidence.clone()), true).await?;
             assert_eq!(
                 (complete_stream.is_ok(), incomplete_stream.status(), response.status(), invalid.status()),
                 (true, StatusCode::UNPROCESSABLE_ENTITY, StatusCode::OK, StatusCode::FORBIDDEN),
@@ -1391,6 +1396,110 @@ mod tests {
             let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_publisher_grants")
                 .fetch_one(&db.pool).await?;
             assert_eq!(grants, 0);
+            let reference = recovery::reference(mapped["dispatch_ref"].as_str().ok_or(Error::Invalid)?)?;
+            sqlx::query(
+                "INSERT INTO admin_control_command_intents
+                 (id,requester,operation,target,params,reason,requester_evidence,dispatched)
+                 SELECT request_id,actor,operation,target,params,reason,'null',request_id
+                 FROM admin_control_requests WHERE request_id=$1",
+            ).bind(node_id).execute(&db.pool).await?;
+            let node = node_request["target"]["node_id"].as_str().ok_or(Error::Invalid)?;
+            sqlx::query("UPDATE admin_control_admission SET admission_generation=2,draining=false WHERE environment='staging'")
+                .execute(&db.pool).await?;
+            sqlx::query("INSERT INTO admin_control_node_worlds VALUES ('staging',$1,$2::text::uuid)")
+                .bind(node).bind(world).execute(&db.pool).await?;
+            sqlx::query(
+                "INSERT INTO admin_control_agents
+                (agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch)
+                VALUES ('agent-b','fixture',decode(repeat('00',32),'hex'),'[]',ARRAY[$1::text],ARRAY[$2::text],11)",
+            ).bind(world).bind(node).execute(&db.pool).await?;
+            sqlx::query(
+                "INSERT INTO admin_control_dispatch_sessions
+                 VALUES ('staging','agent-b',11,'oteryn.admin-dispatch.v1',true,'fixture-successor',$1,2)",
+            ).bind(successor_key.verifying_key().as_bytes().as_slice()).execute(&db.pool).await?;
+            let identity = Identity::san("urn:test:agent-b")?;
+            let settlement_app = router_with_dispatch(
+                db.pool.clone(), true, vec![AgentBinding {
+                    allowed_worlds:vec![world.into()], allowed_nodes:vec![node.into()], agent_id:"agent-b".into(),
+                    identity:identity.clone(), result_key: None,
+                }],
+                store::Phase2Allowlist::default(),
+                Some(Arc::new(dispatch::Registry::parse(&registry)?)),
+            )?;
+            let payload = node_upload(node_evidence);
+            let historical = json!({
+                "contract":"oteryn.admin-delivery-disposition.v1",
+                "dispatch_ref":reference.to_string(), "disposition_id":Uuid::now_v7(),
+                "request_fingerprint":mapped["request_fingerprint"], "route":route,
+                "request_id":node_id, "admin_operation_id":node_id,
+                "recorded_at":now.format(&Rfc3339)?, "kind":"historical_replay",
+                "payload":{"evidence":payload["evidence"], "receipt_base64url": payload["receipt_base64url"]},
+            });
+            let frame_bytes = canonical::encode_wire(&historical)?;
+            let body_hash = dispatch::fingerprint(&frame_bytes);
+            let mut recovery = json!({
+                "contract":"oteryn.admin-disposition-recovery.v1",
+                "dispatch_ref":reference.to_string(),"request_fingerprint":mapped["request_fingerprint"],
+                "route":route,"disposition_id":historical["disposition_id"], "body_sha256":body_hash,
+                "attested_at":now.format(&Rfc3339)?,"signer_key_id":"fixture-control","signature":"",
+            });
+            sign(&mut recovery)?;
+            let recover_frame = || evidence_post(json!({
+                "kind":"recover_disposition", "recovery":recovery,
+                "publisher_agent_id":"agent-b","publishing_epoch":11,
+            }), true);
+            assert_eq!(recover_frame().await?.status(), StatusCode::FORBIDDEN);
+            let session = recovery::authorize_recovery_for_test(&db.pool, node_id, reference, "node.drain").await?;
+            assert_eq!(recover_frame().await?.status(), StatusCode::OK);
+            assert_eq!(recover_frame().await?.status(), StatusCode::FORBIDDEN);
+
+            let mut proof = json!({
+                "contract":"oteryn.admin-publication.v1","purpose":"disposition",
+                "dispatch_ref":reference.to_string(),"request_fingerprint":mapped["request_fingerprint"],
+                "route":route,"body_sha256":body_hash,"publisher_agent_id":"agent-b","publishing_epoch":11,
+                "signature":"",
+            });
+            proof["signature"] = json!(URL_SAFE_NO_PAD.encode(successor_key
+                .sign(&signer::adm_x1_signing_bytes(&proof)?).to_bytes()));
+            let proof = URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof)?);
+            let publish = || {
+                let app = settlement_app.clone();
+                let identity = identity.clone();
+                let bytes = frame_bytes.clone();
+                let proof = proof.clone();
+                async move {
+                    let mut request = Request::post("/internal/v1/admin-control/delivery-dispositions")
+                        .header("content-type","application/json")
+                        .header("oteryn-admin-publication",proof).body(Body::from(bytes))?;
+                    request.extensions_mut().insert(VerifiedClient::from_verified_tls13_http11(identity));
+                    request.extensions_mut().insert(crate::control::control_http::VerifiedAgent::from_verified_certificate_cn(
+                        "oteryn-admin-agent/agent-b").map_err(|_| Error::Forbidden)?);
+                    Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+                }
+            };
+            let expected_ack = canonical::encode_wire(&json!({
+                "status":"recorded","disposition_id":historical["disposition_id"],
+                "dispatch_ref":reference.to_string(),"body_sha256":body_hash,
+            }))?;
+            for _ in 0..2 {
+                let response = publish().await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(to_bytes(response.into_body(), 1024).await?.as_ref(), expected_ack);
+            }
+            let settled: (String, String, i64, Vec<u8>) = sqlx::query_as(
+                "SELECT r.status,d.outcome,
+                    (SELECT count(*) FROM admin_control_results WHERE request_id=r.request_id),s.acknowledgement
+                 FROM admin_control_requests r
+                 JOIN admin_control_deliveries d ON d.logical_request_id=r.request_id
+                 JOIN admin_control_dispositions s USING (environment, dispatch_ref)
+                 WHERE r.request_id=$1 AND d.dispatch_ref=$2",
+            ).bind(node_id).bind(reference).fetch_one(&db.pool).await?;
+            assert_eq!(settled, ("succeeded".into(), "historical_replay".into(), 1, expected_ack));
+            sqlx::query("DELETE FROM web_sessions WHERE session_id=$1").bind(session).execute(&db.pool).await?;
+            assert_eq!(publish().await?.status(), StatusCode::FORBIDDEN);
+            assert!(sqlx::query_scalar::<_, bool>(
+                "SELECT revoked_at IS NOT NULL FROM admin_control_publisher_grants WHERE dispatch_ref=$1",
+            ).bind(reference).fetch_one(&db.pool).await?);
             Ok::<_, Box<dyn std::error::Error>>(())
         }.await;
         db.close().await;

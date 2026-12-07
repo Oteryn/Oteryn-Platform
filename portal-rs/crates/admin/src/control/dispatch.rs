@@ -489,12 +489,17 @@ pub async fn lock_delivery(
 pub(super) async fn lock_execution_delivery(
     connection: &mut PgConnection,
     request_id: Uuid,
+    bridge_enabled: bool,
 ) -> Result<Option<Delivery>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT * FROM admin_control_deliveries
-         WHERE logical_request_id=$1 AND delivery_id=$1 FOR UPDATE",
+        "SELECT d.* FROM admin_control_deliveries d
+         WHERE d.logical_request_id=$1 AND d.delivery_id=$1
+           AND ($2 OR NOT EXISTS (SELECT 1 FROM admin_control_legacy_mappings m
+                        WHERE m.environment=d.environment AND m.dispatch_ref=d.dispatch_ref))
+         FOR UPDATE OF d",
     )
     .bind(request_id)
+    .bind(bridge_enabled)
     .fetch_optional(connection)
     .await
 }

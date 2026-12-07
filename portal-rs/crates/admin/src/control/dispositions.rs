@@ -486,10 +486,12 @@ pub(super) async fn post(
              AND a.served_worlds <@ $7 AND a.served_nodes <@ $8
              AND ($9::text IS NULL OR $9=ANY(a.served_worlds))
              AND ($10::text IS NULL OR $10=ANY(a.served_nodes))
-             AND (($9 IS NULL AND $11='global') OR $11='world/' || $9)
+             AND (($9 IS NULL AND $10 IS NULL AND $11='global')
+                   OR ($11='world/' || coalesce($9,substring($11 from 7))
+                       AND substring($11 from 7)=ANY(a.served_worlds)))
              AND ($10::text IS NULL OR EXISTS (
                SELECT 1 FROM admin_control_node_worlds n
-               WHERE n.environment=s.environment AND n.node_id=$10 AND n.world_id::text=$9)))"
+               WHERE n.environment=s.environment AND n.node_id=$10 AND $11='world/' || n.world_id)))"
     ).bind(&row.environment).bind(&binding.agent_id).bind(owner.owner_epoch).bind(dispatch::CONTRACT)
         .bind(key_id).bind(key.as_bytes().as_slice()).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes)
         .bind(&request.target.world_id).bind(&request.target.node_id).bind(&row.route).fetch_one(&mut *tx).await?;

@@ -432,3 +432,6 @@ pub(super) async fn check_candidate(
     }
     Ok(row.expires_at)
 }
+
+#[cfg(test)]
+pub(crate) use console::authorize_recovery_for_test;

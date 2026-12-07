@@ -297,3 +297,6 @@ async fn insert(
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::authorize_recovery_for_test;

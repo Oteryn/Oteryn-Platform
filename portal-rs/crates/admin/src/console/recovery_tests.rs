@@ -164,6 +164,54 @@ async fn dispatch(
     Ok((request_id, reference, fingerprint))
 }
 
+pub(crate) async fn authorize_recovery_for_test(
+    pool: &PgPool,
+    request_id: Uuid,
+    reference: i64,
+    operation: &str,
+) -> Result<Uuid, Box<dyn std::error::Error>> {
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let cookie = Uuid::now_v7().simple().to_string().repeat(2);
+    let csrf = Uuid::now_v7().simple().to_string().repeat(2);
+    let (context, session_id) = account(pool, &mfa, &cookie, &csrf).await?;
+    sqlx::query("UPDATE admin_control_command_intents SET approved_by=$2 WHERE dispatched=$1")
+        .bind(request_id)
+        .bind(context.account)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='game_operator'")
+        .bind(context.account)
+        .execute(pool)
+        .await?;
+    let allowlist = store::Phase2Allowlist::new(vec![operation.into()])?;
+    let store = store::Store::new(pool.clone(), store::Config { enabled: true })
+        .with_phase2_allowlist(allowlist);
+    let app = action_routes(
+        commands::Commands::new(pool.clone(), store, None, true),
+        true,
+        Some(mfa),
+    )
+    .layer(Extension(context))
+    .layer(Extension(ConnectInfo(
+        "192.0.2.18:1180".parse::<SocketAddr>()?,
+    )))
+    .route_layer(middleware::from_fn_with_state(
+        session::SessionLayer::new(pool.clone()),
+        session::middleware,
+    ));
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
+        .generate_current()?;
+    let response = app
+        .oneshot(request(
+            request_id,
+            &cookie,
+            format!("_csrf={csrf}&dispatch_ref={reference}&password={PASSWORD}&totp={totp}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    Ok(session_id)
+}
+
 #[tokio::test]
 async fn gpo0_recovery_browser_and_grant_lifecycle() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;

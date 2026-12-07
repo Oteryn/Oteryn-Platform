@@ -929,8 +929,9 @@ async fn record_result(
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &e.agent_id, epoch).await?;
     }
-    let bare_delivery = if ctx.registry.is_some() && delivery.is_none() && mapping.is_none() {
-        dispatch::lock_execution_delivery(&mut tx, request.request_id).await?
+    let bare_delivery = if delivery.is_none() && mapping.is_none() {
+        dispatch::lock_execution_delivery(&mut tx, request.request_id, ctx.registry.is_some())
+            .await?
     } else {
         None
     };
@@ -1144,8 +1145,8 @@ async fn stream(
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &p.agent_id, epoch).await?;
     }
-    let fenced_delivery = ctx.registry.is_some()
-        && dispatch::lock_execution_delivery(&mut tx, p.request_id)
+    let fenced_delivery =
+        dispatch::lock_execution_delivery(&mut tx, p.request_id, ctx.registry.is_some())
             .await?
             .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
     let mut fenced_chunk = false;

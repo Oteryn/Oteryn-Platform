@@ -851,3 +851,6 @@ pub(super) async fn lock_dispatch(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) use authorization::authorize_recovery_for_test;
