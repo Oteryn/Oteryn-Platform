@@ -886,7 +886,7 @@ fn uncompressed(key: &p256::PublicKey) -> Vec<u8> {
 fn encrypt_aes128gcm(p256dh: &str, auth: &str, plaintext: &[u8]) -> Option<Vec<u8>> {
     use aes_gcm::{Aes128Gcm, KeyInit, Nonce, aead::Aead};
     use hkdf::Hkdf;
-    use sha2::Sha256;
+    use sha2_hkdf::Sha256;
     const RECORD_SIZE: u32 = 4096;
     // Single record: plaintext, the 0x02 delimiter and the 16-byte tag fit in `rs`.
     if plaintext.len() > 3800 {
