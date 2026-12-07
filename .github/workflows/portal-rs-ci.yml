@@ -25,6 +25,10 @@ env:
   PORTAL_SHARD_5: oteryn-community oteryn-store oteryn-gameauth
   # Split out of shard 6 (run of 2026-12-03: payments ~310 s, support ~155 s, wiki ~105 s).
   PORTAL_SHARD_7: oteryn-payments oteryn-support oteryn-wiki
+  # Shard 1 reached 28-29 min of its 30 min limit on main (2026-12-06): the bazaar lib binary alone
+  # took ~1160 s, ~910 s of it in game::authority_tests. Shard 8 runs exactly those lib tests and
+  # shard 1 skips them, so every bazaar and wallet test still runs once.
+  PORTAL_SHARD_8_FILTER: game::authority_tests
 
 concurrency:
   group: portal-rs-ci-${{ github.event.pull_request.number || github.sha }}
@@ -39,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     defaults:
       run:
         working-directory: portal-rs
@@ -76,9 +80,14 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           case "$SHARD" in
-            [1-5]|7)
+            1)
+              read -ra packages <<< "$PORTAL_SHARD_1"; args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done
+              args+=(-- --skip "$PORTAL_SHARD_8_FILTER") ;;
+            [2-5]|7)
               list="PORTAL_SHARD_$SHARD"
               read -ra packages <<< "${!list}"; args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done ;;
+            8)
+              args=(-p oteryn-bazaar --lib -- "$PORTAL_SHARD_8_FILTER") ;;
             6)
               read -ra packages <<< "$PORTAL_SHARD_1 $PORTAL_SHARD_2 $PORTAL_SHARD_3 $PORTAL_SHARD_4 $PORTAL_SHARD_5 $PORTAL_SHARD_7"
               args=(--workspace); for p in "${packages[@]}"; do args+=(--exclude "$p"); done ;;
