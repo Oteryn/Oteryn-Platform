@@ -39,3 +39,4 @@ item-sources = Znajdź źródła przedmiotu
 creature-loot = Sprawdź łupy stworzenia
 partial = Brak opublikowanych danych katalogowych dla typów:
 partial-empty = Brak wyników w dostępnych typach.
+thumbnail-unavailable = Miniatura jest niedostępna.

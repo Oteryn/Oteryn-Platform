@@ -2,10 +2,11 @@
 name: oteryn-observer
 services:
   prometheus:
-    image: quay.io/prometheus/prometheus:v3.11.0
+    image: quay.io/prometheus/prometheus:v3.16.0
     network_mode: host
     restart: unless-stopped
     command:
+      - --enable-feature=created-timestamp-zero-ingestion,promql-extended-range-selectors
       - --config.file=/etc/monitoring/prometheus.yml
       - --web.listen-address=127.0.0.1:19090
       - --storage.tsdb.path=/prometheus

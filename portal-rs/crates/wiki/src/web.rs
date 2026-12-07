@@ -297,6 +297,7 @@ struct Message<'a> {
 #[template(path = "wiki/index.html", config = "wiki_askama.toml")]
 struct Index<'a> {
     lang: &'a str,
+    canonical: String,
     query: String,
     rows: Vec<Translation>,
     next: i64,
@@ -343,7 +344,26 @@ async fn index(
                     Ok(next) => !next.is_empty(),
                     Err(e) => return failure(e, lang),
                 };
+            let route = if uri.path().ends_with("/search") {
+                "wiki/search"
+            } else {
+                "wiki"
+            };
+            let mut canonical = format!("/{lang}/{route}");
+            let mut params = url::form_urlencoded::Serializer::new(String::new());
+            if !query.q.is_empty() {
+                params.append_pair("q", &query.q);
+            }
+            if number > 1 {
+                params.append_pair("page", &number.to_string());
+            }
+            let params = params.finish();
+            if !params.is_empty() {
+                canonical.push('?');
+                canonical.push_str(&params);
+            }
             page(Index {
+                canonical,
                 has_next,
                 lang,
                 query: query.q,
@@ -382,6 +402,7 @@ async fn legacy_article(
 #[template(path = "wiki/article.html", config = "wiki_askama.toml")]
 struct Article<'a> {
     lang: &'a str,
+    canonical: Option<String>,
     other: &'a str,
     alternate: &'a str,
     home: &'a str,
@@ -409,6 +430,7 @@ async fn article(
             language_page(
                 Article {
                     lang,
+                    canonical: Some(format!("/{lang}/wiki/articles/{}", value.slug)),
                     value,
                     rendered,
                     other,
@@ -904,6 +926,7 @@ async fn preview<A: AccountStateReader>(
             language_page(
                 Article {
                     lang: &locale,
+                    canonical: None,
                     other,
                     alternate: &alternate,
                     home: &format!("/admin/wiki/articles?lang={locale}"),

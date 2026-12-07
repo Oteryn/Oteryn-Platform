@@ -48,15 +48,25 @@ async function change(optIn) {
         const worker = supported && (optIn
             ? await ready || await registration()
             : await navigator.serviceWorker.getRegistration("/journal-reminders/worker.js"));
-        const current = await worker?.pushManager?.getSubscription();
+        let current = await worker?.pushManager?.getSubscription();
         if (optIn) {
+            const key = Uint8Array.from(atob(settings.dataset.key.replace(/-/g, "+").replace(/_/g, "/")),
+                byte => byte.charCodeAt(0));
+            if (current) {
+                const oldKey = new Uint8Array(current.options.applicationServerKey);
+                if (oldKey.length !== key.length || !oldKey.every((byte, index) => byte === key[index])) {
+                    await update("DELETE", {endpoint: current.endpoint});
+                    await current.unsubscribe();
+                    current = null;
+                }
+            }
             const subscription = current || await worker.pushManager.subscribe({
                 userVisibleOnly: true,
-                applicationServerKey: settings.dataset.key,
+                applicationServerKey: key,
             });
             const data = subscription.toJSON();
             if (data.expirationTime != null) data.expirationTime = Math.floor(data.expirationTime);
-            await update("POST", data);
+            await update("POST", { ...data, bazaar: true });
             feedback.textContent = pl ? "Włączono przypomnienia w przeglądarce." : "Browser reminders enabled.";
         } else {
             await update("DELETE", current ? {endpoint: current.endpoint} : {});

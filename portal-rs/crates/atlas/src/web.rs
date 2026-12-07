@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::tiles::{Bounds, Manifest, NpcMarker};
+use crate::tiles::{Bounds, FloorManifest, Manifest, NpcMarker};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -18,7 +18,9 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_world::{Entity, WorldOptions, WorldStore};
+use oteryn_world::{
+    Entity, NpcMarkerSnapshot, WorldOptions, WorldStore, sprites::public as sprites,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{fs::File, io::AsyncReadExt};
@@ -147,7 +149,101 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
     }
     Ok((id, report.source_commit))
 }
+/// Staff publication preflight for the mounted Atlas. The release directory is
+/// immutable after installation, so verification can finish before World locks its pointer.
+pub fn configured_publication_check() -> Option<oteryn_world::admin::PublicationArtifacts> {
+    let flags = crate::config::Flags::configured();
+    (flags.world && viewer_mounted(flags.viewer, &configured_directory())).then_some(
+        oteryn_world::admin::PublicationArtifacts(|version| {
+            Box::pin(async move { release_available(&configured_directory(), &version).await })
+        }),
+    )
+}
+
+async fn release_available(directory: &FsPath, version: &str) -> bool {
+    if !matches!(version.len(), 40 | 64)
+        || !version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return false;
+    }
+    let Ok(mut entries) = tokio::fs::read_dir(directory.join(version)).await else {
+        return false;
+    };
+    let mut found = false;
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return found,
+            Err(_) => return false,
+        };
+        let name = entry.file_name();
+        let Some(floor) = name.to_str().and_then(|name| {
+            let floor = name.parse::<u8>().ok()?;
+            (name == floor.to_string()).then_some(floor)
+        }) else {
+            continue;
+        };
+        let Some(manifest) = manifest(directory, version, floor).await else {
+            return false;
+        };
+        if !verify_floor(&entry.path(), &manifest).await {
+            return false;
+        }
+        found = true;
+    }
+}
+
+async fn verify_floor(directory: &FsPath, manifest: &Manifest) -> bool {
+    let tiles: HashMap<_, _> = manifest
+        .tiles
+        .iter()
+        .map(|tile| (&tile.path, &tile.sha256))
+        .collect();
+    let size = manifest.tile_size;
+    let mut expected_tiles = 0_u64;
+    let mut width = manifest.bounds.max_x - manifest.bounds.min_x;
+    let mut height = manifest.bounds.max_y - manifest.bounds.min_y;
+    for (index, level) in manifest.levels.iter().rev().enumerate() {
+        if level.z as usize != manifest.levels.len() - 1 - index
+            || (level.width, level.height) != (width, height)
+            || (level.columns, level.rows) != (width.div_ceil(size), height.div_ceil(size))
+        {
+            return false;
+        }
+        let count = u64::from(level.columns) * u64::from(level.rows);
+        // Bound the work even for a malformed manifest claiming a very large floor.
+        expected_tiles += count;
+        if expected_tiles > tiles.len() as u64 {
+            return false;
+        }
+        for x in 0..level.columns {
+            for y in 0..level.rows {
+                let path = format!("{}/{x}/{y}.webp", level.z);
+                let Some(digest) = tiles.get(&path) else {
+                    return false;
+                };
+                if read_tile(&directory.join(path), digest).await.is_none() {
+                    return false;
+                }
+            }
+        }
+        width = width.div_ceil(2);
+        height = height.div_ceil(2);
+    }
+    expected_tiles == manifest.tiles.len() as u64
+}
+
 pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
+    Some(read_manifest(directory, version, floor).await?.tiles)
+}
+
+pub(crate) async fn read_manifest(
+    directory: &FsPath,
+    version: &str,
+    floor: u8,
+) -> Option<FloorManifest> {
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     let file = File::open(
         directory
@@ -165,7 +261,8 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
-    let m: Manifest = serde_json::from_slice(&bytes).ok()?;
+    let manifest: FloorManifest = serde_json::from_slice(&bytes).ok()?;
+    let m = &manifest.tiles;
     (m.format_version == 1
         && m.world_version == version
         && m.floor == floor
@@ -173,7 +270,7 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
         && m.bounds.max_x > m.bounds.min_x
         && m.bounds.max_y > m.bounds.min_y
         && !m.levels.is_empty())
-    .then_some(m)
+    .then_some(manifest)
 }
 
 #[derive(Serialize)]
@@ -182,6 +279,7 @@ struct MapData {
     wiki_entities: bool,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
+    npc_thumbnails: HashMap<String, String>,
     wiki_npcs: HashSet<String>,
     x: u32,
     y: u32,
@@ -293,7 +391,7 @@ async fn render_page(
     }
     let mut manifests = Vec::new();
     for floor in 0..=u8::MAX {
-        if let Some(m) = manifest(&v.directory, &version, floor).await {
+        if let Some(m) = read_manifest(&v.directory, &version, floor).await {
             manifests.push(m);
         }
     }
@@ -302,10 +400,11 @@ async fn render_page(
     }
     let Some(m) = manifests
         .iter()
+        .map(|m| &m.tiles)
         .find(|m| m.floor == coords.z.unwrap_or(7))
         .or_else(|| {
             if coords.z.is_none() {
-                manifests.first()
+                manifests.first().map(|m| &m.tiles)
             } else {
                 None
             }
@@ -320,39 +419,30 @@ async fn render_page(
     let (x, y, zoom) = coords.resolve(m)?;
     let floor = m.floor;
     // Read the placements and their approved targets in the same publication snapshot.
-    let Some((marker_version, entities)) = v
+    let release_keys: HashSet<_> = manifests
+        .iter()
+        .flat_map(|m| &m.published_markers)
+        .filter_map(|published| published.placement_key.as_deref())
+        .collect();
+    let Some(snapshot) = v
         .world
-        .public_snapshot(&["npc-placements", "NPC"])
+        .npc_marker_snapshot(&release_keys.into_iter().collect::<Vec<_>>())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     else {
         return unavailable(lang);
     };
-    if marker_version != id {
+    if snapshot.version_id != id {
         return unavailable(lang);
     }
-    let npcs: HashMap<_, _> = entities
+    let npcs: HashMap<_, _> = snapshot
+        .public_entities
         .iter()
         .filter(|entity| entity.kind == "NPC")
         .map(|entity| (entity.key.as_str(), entity))
         .collect();
-    let mut markers: Vec<_> = entities
-        .iter()
-        .filter(|entity| entity.kind == "npc-placements")
-        .filter_map(|entity| placement_marker(&entity.data))
-        .filter(|marker| {
-            npcs.contains_key(marker.entity_key.as_str())
-                && manifests
-                    .iter()
-                    .any(|m| m.floor == marker.floor && contains(&m.bounds, marker.x, marker.y))
-        })
-        .collect();
-    let cell_order = |a: &NpcMarker, b: &NpcMarker| {
-        (&a.entity_key, a.floor, a.x, a.y).cmp(&(&b.entity_key, b.floor, b.x, b.y))
-    };
-    markers.sort_unstable_by(cell_order);
-    markers.dedup_by(|a, b| cell_order(a, b).is_eq());
-    let hits = rank_markers(query, lang, &markers, &npcs);
+    let mut markers = marker_candidates(&manifests, &snapshot, &npcs);
+    let manifests = manifests.into_iter().map(|m| m.tiles).collect();
     let wiki_npcs = if let Some(Extension(wiki)) = wiki {
         let keys: HashSet<_> = markers
             .iter()
@@ -363,6 +453,37 @@ async fn render_page(
     } else {
         HashSet::new()
     };
+    // The pinned map import can omit NPC definitions. A release marker may
+    // also use the same staff-approved NPC target that the public Wiki serves.
+    markers.retain(|marker| {
+        npcs.contains_key(marker.entity_key.as_str()) || wiki_npcs.contains(&marker.entity_key)
+    });
+    let hits = rank_markers(query, lang, &markers, &npcs);
+    // Atlas resolves sprite mappings from its pinned WorldStore publication.
+    // A native Wiki target can authorize a label without a WorldStore sprite mapping.
+    let npc_thumbnails = if let Some((family, _)) = sprites::mapping_family("NPC")
+        && !markers.is_empty()
+    {
+        let keys: HashSet<_> = markers
+            .iter()
+            .map(|marker| marker.entity_key.as_str())
+            .collect();
+        let mappings = v
+            .world
+            .get_entities(family, &keys.into_iter().collect::<Vec<_>>())
+            .await
+            .unwrap_or_default();
+        sprites::entity_urls(
+            &sprites::configured_static_dir(),
+            &version,
+            id,
+            "NPC",
+            &mappings,
+        )
+        .await
+    } else {
+        HashMap::new()
+    };
     if active_world(&v.world).await.ok() != Some((id, version)) {
         return unavailable(lang);
     }
@@ -371,6 +492,7 @@ async fn render_page(
         wiki_entities: wiki_enabled.is_some_and(|Extension(links)| links.0),
         manifests,
         markers,
+        npc_thumbnails,
         wiki_npcs,
         x,
         y,
@@ -435,6 +557,57 @@ async fn render_page(
     Ok(response)
 }
 
+fn marker_candidates(
+    manifests: &[FloorManifest],
+    snapshot: &NpcMarkerSnapshot,
+    npcs: &HashMap<&str, &Entity>,
+) -> Vec<NpcMarker> {
+    let vetoed_keys: HashSet<_> = snapshot
+        .placement_vetoes
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let vetoed_cells: HashSet<_> = snapshot
+        .placement_vetoes
+        .iter()
+        .filter_map(|(_, data)| placement_marker(data.as_ref()?))
+        .collect();
+    let mut markers: Vec<_> = snapshot
+        .public_entities
+        .iter()
+        .filter(|entity| entity.kind == "npc-placements")
+        .filter_map(|entity| placement_marker(&entity.data))
+        .filter(|marker| npcs.contains_key(marker.entity_key.as_str()))
+        .chain(manifests.iter().flat_map(|m| {
+            let vetoed_keys = &vetoed_keys;
+            let vetoed_cells = &vetoed_cells;
+            m.published_markers
+                .iter()
+                .filter(move |published| {
+                    published
+                        .placement_key
+                        .as_deref()
+                        .is_none_or(|key| !vetoed_keys.contains(key))
+                        && !vetoed_cells.contains(&published.marker)
+                        && published.marker.floor == m.tiles.floor
+                        && contains(&m.tiles.bounds, published.marker.x, published.marker.y)
+                })
+                .map(|published| published.marker.clone())
+        }))
+        .filter(|marker| {
+            manifests.iter().any(|m| {
+                m.tiles.floor == marker.floor && contains(&m.tiles.bounds, marker.x, marker.y)
+            })
+        })
+        .collect();
+    let cell_order = |a: &NpcMarker, b: &NpcMarker| {
+        (&a.entity_key, a.floor, a.x, a.y).cmp(&(&b.entity_key, b.floor, b.x, b.y))
+    };
+    markers.sort_unstable_by(cell_order);
+    markers.dedup_by(|a, b| cell_order(a, b).is_eq());
+    markers
+}
+
 #[derive(Deserialize)]
 struct TileQuery {
     publication: Option<Uuid>,
@@ -465,17 +638,15 @@ async fn tile(
         .iter()
         .find(|t| t.path == path)
         .ok_or(StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(
-        v.directory
+    let bytes = read_tile(
+        &v.directory
             .join(&version)
             .join(floor.to_string())
             .join(path),
+        &t.sha256,
     )
     .await
-    .map_err(|_| StatusCode::NOT_FOUND)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != t.sha256 {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    .ok_or(StatusCode::NOT_FOUND)?;
     if active_world(&v.world).await? != (id, version) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -488,6 +659,11 @@ async fn tile(
         bytes,
     )
         .into_response())
+}
+
+pub(crate) async fn read_tile(path: &FsPath, sha256: &str) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    (format!("{:x}", Sha256::digest(&bytes)) == sha256).then_some(bytes)
 }
 
 fn rank_markers(
@@ -515,8 +691,9 @@ fn rank_markers(
     let mut ranked: Vec<_> = markers
         .iter()
         .filter_map(|marker| {
-            let npc = npcs.get(marker.entity_key.as_str())?;
-            let name = npc_name(npc, lang);
+            let name = npcs
+                .get(marker.entity_key.as_str())
+                .map_or(marker.entity_key.as_str(), |npc| npc_name(npc, lang));
             let rank = score(name).max(score(&marker.entity_key));
             (rank > 0).then_some((rank, name, marker))
         })
@@ -564,7 +741,7 @@ fn npc_name<'a>(npc: &'a Entity, lang: &str) -> &'a str {
 
 // SOURCE: Oteryn/Oteryn-Game @857f15f376907c592bb28d854fccff18a15cdf87,
 // content/world/npc-placements/placements-00000-00032.json (declaration shape).
-fn placement_marker(data: &serde_json::Value) -> Option<NpcMarker> {
+pub(crate) fn placement_marker(data: &serde_json::Value) -> Option<NpcMarker> {
     let declaration = data.get("declaration")?;
     let cell = declaration.get("cell")?;
     Some(NpcMarker {
@@ -601,3 +778,24 @@ fn translate(lang: &str, key: &str) -> String {
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod release_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publication_requires_the_matching_installed_atlas_release() {
+        let directory =
+            FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../test-support/staging-atlas");
+        assert!(release_available(&directory, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await);
+        assert!(!release_available(&directory, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await);
+    }
+
+    #[tokio::test]
+    async fn activation_requires_matching_atlas_release() {
+        let directory =
+            FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../test-support/staging-atlas");
+        assert!(release_available(&directory, &"a".repeat(40)).await);
+        assert!(!release_available(&directory, &"b".repeat(40)).await);
+    }
+}

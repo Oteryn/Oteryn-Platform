@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -24,6 +24,16 @@ struct SnapshotRow {
     kind: Option<String>,
     key: Option<String>,
     data: Option<serde_json::Value>,
+    vetoed: bool,
+}
+
+#[derive(Debug)]
+pub struct NpcMarkerSnapshot {
+    pub version_id: Uuid,
+    pub public_entities: Vec<Entity>,
+    /// Server-side veto data. An active placement includes its declaration so
+    /// older Atlas manifests without placement keys can match the same cell.
+    pub placement_vetoes: Vec<(String, Option<serde_json::Value>)>,
 }
 
 impl WorldStore {
@@ -230,21 +240,72 @@ impl WorldStore {
         previous: Option<Uuid>,
         documents: &[Document],
     ) -> Result<(), WorldError> {
-        for document in documents {
-            sqlx::query(
-                "INSERT INTO world_entities (version_id, kind, key, data, publishable) VALUES ($1, $2, $3, $4, $5)",
-            )
+        Self::write_ready(tx, id, documents).await?;
+        switch_active(tx, id, previous).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_staff_import_failure(
+        pool: &PgPool,
+        id: Uuid,
+        source_commit: &str,
+        issues: &[ImportIssue],
+    ) -> Result<(), WorldError> {
+        sqlx::query(
+            "INSERT INTO world_versions (id, source_commit, status, errors)
+             VALUES ($1, $2, 'failed', $3) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(source_commit)
+        .bind(sqlx::types::Json(issues))
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Write a ready version inside the staff caller's authorized audit transaction.
+    pub(crate) async fn stage_directory(
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        source_commit: &str,
+        documents: &[Document],
+    ) -> Result<ImportReport, WorldError> {
+        validate_source_commit(source_commit)?;
+        sqlx::query("INSERT INTO world_versions (id, source_commit) VALUES ($1, $2)")
             .bind(id)
-            .bind(&document.kind)
-            .bind(&document.key)
-            .bind(&document.data)
-            .bind(document.publishable)
+            .bind(source_commit)
             .execute(&mut **tx)
             .await?;
+        Self::write_ready(tx, id, documents).await?;
+        Ok(ImportReport {
+            version_id: id,
+            source_commit: source_commit.into(),
+            status: VersionStatus::Ready,
+            document_count: documents.len() as i64,
+            errors: Vec::new(),
+        })
+    }
+
+    async fn write_ready(
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        documents: &[Document],
+    ) -> Result<(), WorldError> {
+        for batch in documents.chunks(500) {
+            let mut query = QueryBuilder::new(
+                "INSERT INTO world_entities (version_id, kind, key, data, publishable) ",
+            );
+            query.push_values(batch, |mut row, document| {
+                row.push_bind(id)
+                    .push_bind(&document.kind)
+                    .push_bind(&document.key)
+                    .push_bind(&document.data)
+                    .push_bind(document.publishable);
+            });
+            query.build().execute(&mut **tx).await?;
         }
         sqlx::query("UPDATE world_versions SET status = 'ready', document_count = $2, updated_at = now() WHERE id = $1")
             .bind(id).bind(documents.len() as i64).execute(&mut **tx).await?;
-        switch_active(tx, id, previous).await?;
         Ok(())
     }
 
@@ -421,20 +482,51 @@ impl WorldStore {
         &self,
         kinds: &[&str],
     ) -> Result<Option<(Uuid, Vec<Entity>)>, WorldError> {
+        self.snapshot(kinds, None)
+            .await
+            .map(|snapshot| snapshot.map(|s| (s.version_id, s.public_entities)))
+    }
+
+    /// Read approved NPC data and release-placement vetoes in a single publication cut.
+    pub async fn npc_marker_snapshot(
+        &self,
+        release_keys: &[&str],
+    ) -> Result<Option<NpcMarkerSnapshot>, WorldError> {
+        self.snapshot(&["npc-placements", "NPC"], Some(release_keys))
+            .await
+    }
+
+    async fn snapshot(
+        &self,
+        kinds: &[&str],
+        release_keys: Option<&[&str]>,
+    ) -> Result<Option<NpcMarkerSnapshot>, WorldError> {
         self.check_enabled()?;
         let kinds: Vec<_> = kinds.iter().map(|k| crate::canonical_kind(k)).collect();
         let rows: Vec<SnapshotRow> = sqlx::query_as(
-            "SELECT a.version_id,e.kind,e.key,e.data FROM world_active_version a
+            "SELECT a.version_id,e.kind,e.key,e.data,COALESCE(e.vetoed,false) AS vetoed
+                 FROM world_active_version a
                  JOIN world_versions version ON version.id=a.version_id AND version.status='ready'
                  LEFT JOIN LATERAL (
-                   SELECT w.kind,w.key,w.data FROM world_entities w
+                   SELECT w.kind,w.key,w.data,false AS vetoed FROM world_entities w
                    JOIN world_visibility v ON v.kind=w.kind AND v.key=w.key AND v.allowed
                    WHERE w.version_id=a.version_id AND w.kind=ANY($1) AND w.publishable
+                   UNION ALL
+                   SELECT w.kind,w.key,w.data,true FROM world_entities w
+                   LEFT JOIN world_visibility v ON v.kind=w.kind AND v.key=w.key
+                   WHERE $2::text[] IS NOT NULL AND w.version_id=a.version_id
+                     AND w.kind='npc-placements' AND (NOT w.publishable OR NOT v.allowed)
+                   UNION ALL
+                   SELECT v.kind,v.key,NULL,true FROM world_visibility v
+                   WHERE v.kind='npc-placements' AND NOT v.allowed AND v.key=ANY($2)
+                     AND NOT EXISTS (SELECT 1 FROM world_entities w
+                       WHERE w.version_id=a.version_id AND w.kind=v.kind AND w.key=v.key)
                    LIMIT 200001
                  ) e ON TRUE
                  WHERE a.singleton",
         )
         .bind(kinds)
+        .bind(release_keys)
         .fetch_all(&self.pool)
         .await?;
         if rows.len() > 200_000 {
@@ -445,18 +537,26 @@ impl WorldStore {
         let Some(version_id) = rows.first().map(|row| row.version_id) else {
             return Ok(None);
         };
-        let entities = rows
-            .into_iter()
-            .filter_map(|row| {
-                Some(Entity {
+        let mut snapshot = NpcMarkerSnapshot {
+            version_id,
+            public_entities: Vec::new(),
+            placement_vetoes: Vec::new(),
+        };
+        for row in rows {
+            if row.vetoed {
+                if let Some(key) = row.key {
+                    snapshot.placement_vetoes.push((key, row.data));
+                }
+            } else if let (Some(kind), Some(key), Some(data)) = (row.kind, row.key, row.data) {
+                snapshot.public_entities.push(Entity {
                     version_id,
-                    kind: row.kind?,
-                    key: row.key?,
-                    data: row.data?,
-                })
-            })
-            .collect();
-        Ok(Some((version_id, entities)))
+                    kind,
+                    key,
+                    data,
+                });
+            }
+        }
+        Ok(Some(snapshot))
     }
 
     /// Keyset pagination, ordered by bytewise key. Limits must be 1..=1000.

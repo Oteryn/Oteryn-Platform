@@ -1,4 +1,4 @@
-//! Offline minimap pipeline. Call [`build`] from a worker with a pinned world version.
+//! Offline minimap pipeline for a pinned world version.
 //!
 //! Input is a directory of `minimap-32-<x>-<y>-<floor>-<hash>.bmp.lzma`
 //! chunks. Coordinates are native map pixels. Output is
@@ -29,13 +29,20 @@ pub struct TilePipeline {
     pub enabled: bool,
 }
 
-/// A placement adapter can be implemented by the world import coordinator later.
-/// This pipeline does not infer or publish placements without that adapter.
+impl TilePipeline {
+    pub fn configured() -> Self {
+        Self {
+            enabled: crate::config::Flags::configured().viewer,
+        }
+    }
+}
+
+/// Source of NPC markers for a pinned world version.
 pub trait MarkerSource {
     fn npc_placements(&self, world_version: &str) -> Result<Vec<NpcMarker>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NpcMarker {
     pub entity_key: String,
     pub x: u32,
@@ -78,6 +85,50 @@ pub struct Manifest {
     pub tiles: Vec<Tile>,
 }
 
+/// On-disk floor manifest. Only explicitly approved release placements are public.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FloorManifest {
+    #[serde(flatten)]
+    pub tiles: Manifest,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_markers: Vec<PublishedMarker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PublishedMarker {
+    #[serde(flatten)]
+    pub marker: NpcMarker,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_key: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum BuildError {
+    Disabled,
+    InvalidVersion,
+    Placements(Box<dyn std::error::Error + Send + Sync>),
+    Tiles(Box<dyn std::error::Error + Send + Sync>),
+    ViewerRejected(PathBuf),
+    Output(io::Error),
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("atlas tiles are disabled"),
+            Self::InvalidVersion => {
+                f.write_str("expected a full lowercase hexadecimal world commit")
+            }
+            Self::Placements(error) => write!(f, "invalid NPC placements input: {error}"),
+            Self::Tiles(error) => write!(f, "minimap build failed: {error}"),
+            Self::ViewerRejected(path) => write!(f, "viewer rejected {}", path.display()),
+            Self::Output(error) => write!(f, "atlas output: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
 #[derive(Debug, Default)]
 pub struct BuildReport {
     pub manifests: Vec<Manifest>,
@@ -96,6 +147,135 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// Build a new version under the private Atlas root. The placement input is a JSON
+/// array of npc-placements records from the same pinned release as the minimap.
+/// The release operator marks reviewed public records with `"publishable": true`
+/// and can supply their World import identity as `key` (a string or integer).
+/// Older inputs without a key are matched to active vetoes by NPC and cell.
+/// The viewer requires the same active commit and a public NPC target.
+pub async fn build_release(
+    config: TilePipeline,
+    input: &Path,
+    placements: &Path,
+    output: &Path,
+    world_version: &str,
+) -> std::result::Result<BuildReport, BuildError> {
+    if !config.enabled {
+        return Err(BuildError::Disabled);
+    }
+    if !matches!(world_version.len(), 40 | 64)
+        || !world_version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(BuildError::InvalidVersion);
+    }
+    let markers = read_placements(placements).map_err(BuildError::Placements)?;
+    let destination = output.join(world_version);
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => {
+            return Err(BuildError::Output(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", destination.display()),
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(BuildError::Output(error)),
+    }
+    fs::create_dir_all(output).map_err(BuildError::Output)?;
+    let staging = output.join(format!(".atlas-build-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&staging).map_err(BuildError::Output)?;
+
+    let result = async {
+        let (report, manifests) =
+            render(config, input, &staging, world_version, &markers).map_err(BuildError::Tiles)?;
+        for expected in manifests {
+            let floor = expected.tiles.floor;
+            let directory = staging.join(world_version).join(floor.to_string());
+            let actual = crate::web::read_manifest(&staging, world_version, floor).await;
+            if actual.as_ref() != Some(&expected) {
+                return Err(BuildError::ViewerRejected(directory.join("manifest.json")));
+            }
+            for tile in &expected.tiles.tiles {
+                let path = directory.join(&tile.path);
+                if crate::web::read_tile(&path, &tile.sha256).await.is_none() {
+                    return Err(BuildError::ViewerRejected(path));
+                }
+            }
+        }
+        fs::rename(staging.join(world_version), destination).map_err(BuildError::Output)?;
+        Ok(report)
+    }
+    .await;
+    let _ = fs::remove_dir_all(&staging);
+    result
+}
+
+fn read_placements(path: &Path) -> Result<Vec<PublishedMarker>> {
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid("placements exceed byte limit").into());
+    }
+    let records: Vec<serde_json::Value> = serde_json::from_slice(&bytes)?;
+    let mut markers = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            crate::web::placement_marker(record)
+                .filter(|marker| {
+                    !marker.entity_key.trim().is_empty()
+                        && !marker.entity_key.chars().any(char::is_control)
+                })
+                .map(|marker| {
+                    (
+                        record
+                            .get("publishable")
+                            .and_then(serde_json::Value::as_bool),
+                        marker,
+                        record.get("key"),
+                    )
+                })
+                .ok_or_else(|| invalid(&format!("invalid placement at array index {index}")))
+        })
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(publishable, _, _)| *publishable == Some(true))
+        .map(|(_, marker, key)| {
+            let placement_key = match key {
+                None => None,
+                Some(serde_json::Value::String(key))
+                    if !key.trim().is_empty() && !key.chars().any(char::is_control) =>
+                {
+                    Some(key.clone())
+                }
+                Some(serde_json::Value::Number(key)) if key.is_i64() || key.is_u64() => {
+                    Some(key.to_string())
+                }
+                Some(_) => return Err(invalid("invalid approved placement key")),
+            };
+            Ok(PublishedMarker {
+                marker,
+                placement_key,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let cell_order =
+        |marker: &PublishedMarker| (marker.marker.floor, marker.marker.x, marker.marker.y);
+    markers.sort_unstable_by(|a, b| {
+        (cell_order(a), &a.marker.entity_key, &a.placement_key).cmp(&(
+            cell_order(b),
+            &b.marker.entity_key,
+            &b.placement_key,
+        ))
+    });
+    markers.dedup();
+    Ok(markers)
+}
+
 /// Decode and render all floors in deterministic order. The caller owns exclusive
 /// access to this version's output directory until the import is activated.
 /// No database, network access or world activation occurs here.
@@ -105,6 +285,16 @@ pub fn build(
     output: &Path,
     world_version: &str,
 ) -> Result<BuildReport> {
+    render(config, input, output, world_version, &[]).map(|(report, _)| report)
+}
+
+fn render(
+    config: TilePipeline,
+    input: &Path,
+    output: &Path,
+    world_version: &str,
+    markers: &[PublishedMarker],
+) -> Result<(BuildReport, Vec<FloorManifest>)> {
     if !config.enabled {
         return Err(
             io::Error::new(io::ErrorKind::PermissionDenied, "atlas tiles are disabled").into(),
@@ -156,6 +346,7 @@ pub fn build(
         .map(|(&floor, chunks)| Ok((floor, floor_bounds(chunks)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
     let mut report = BuildReport::default();
+    let mut manifests = Vec::new();
     for (floor, chunks) in floors {
         let bounds = bounds
             .get(&floor)
@@ -230,14 +421,27 @@ pub fn build(
             }
             manifest.levels.push(level);
         }
+        let markers = markers
+            .iter()
+            .filter(|marker| {
+                marker.marker.floor == floor
+                    && crate::web::contains(&manifest.bounds, marker.marker.x, marker.marker.y)
+            })
+            .cloned()
+            .collect();
+        let floor_manifest = FloorManifest {
+            tiles: manifest,
+            published_markers: markers,
+        };
         write_changed(
             &directory.join("manifest.json"),
-            &serde_json::to_vec_pretty(&manifest)?,
+            &serde_json::to_vec_pretty(&floor_manifest)?,
             &mut report,
         )?;
-        report.manifests.push(manifest);
+        report.manifests.push(floor_manifest.tiles.clone());
+        manifests.push(floor_manifest);
     }
-    Ok(report)
+    Ok((report, manifests))
 }
 
 fn parse_name(name: &str) -> Result<(u32, u32, u8)> {
@@ -367,3 +571,92 @@ fn write_changed(path: &Path, bytes: &[u8], report: &mut BuildReport) -> Result<
 #[cfg(test)]
 #[path = "tiles/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use image::{DynamicImage, Rgba};
+
+    const VERSION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ENABLED: TilePipeline = TilePipeline { enabled: true };
+
+    #[tokio::test]
+    async fn atlas_release_round_trips_through_viewer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let input = root.path().join("minimap");
+        let placements = root.path().join("placements.json");
+        let output = root.path().join("atlas");
+        fs::create_dir(&input)?;
+        let color = Rgba([12, 34, 56, 255]);
+        let mut bmp = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(257, 2, color))
+            .write_to(&mut bmp, ImageFormat::Bmp)?;
+        let mut compressed = Vec::new();
+        lzma_rs::lzma_compress(&mut Cursor::new(bmp.into_inner()), &mut compressed)?;
+        fs::write(
+            input.join(format!(
+                "minimap-32-100-200-7-{}.bmp.lzma",
+                hash(&compressed)
+            )),
+            compressed,
+        )?;
+        fs::write(
+            &placements,
+            br#"[
+                {"key":42,"publishable":true,"declaration":{"npc":"keeper","cell":{"x":100,"y":200,"floor":7}}},
+                {"declaration":{"npc":"keeper","cell":{"x":101,"y":200,"floor":7}}},
+                {"publishable":false,"declaration":{"npc":"keeper","cell":{"x":102,"y":200,"floor":7}}},
+                {"publishable":"true","declaration":{"npc":"keeper","cell":{"x":103,"y":200,"floor":7}}}
+            ]"#,
+        )?;
+
+        let report = build_release(ENABLED, &input, &placements, &output, VERSION).await?;
+        let manifest = crate::web::read_manifest(&output, VERSION, 7)
+            .await
+            .ok_or_else(|| invalid("missing viewer manifest"))?;
+        assert_eq!(report.manifests, vec![manifest.tiles.clone()]);
+        assert_eq!(manifest.tiles.levels.len(), 2);
+        assert_eq!(manifest.tiles.tiles.len(), 3);
+        assert_eq!(
+            manifest.published_markers,
+            vec![PublishedMarker {
+                marker: NpcMarker {
+                    entity_key: "keeper".into(),
+                    x: 100,
+                    y: 200,
+                    floor: 7,
+                },
+                placement_key: Some("42".into()),
+            }]
+        );
+        let tile = &manifest.tiles.tiles[0];
+        let path = output.join(VERSION).join("7").join(&tile.path);
+        let bytes = crate::web::read_tile(&path, &tile.sha256)
+            .await
+            .ok_or_else(|| invalid("missing viewer tile"))?;
+        let image = image::load_from_memory_with_format(&bytes, ImageFormat::WebP)?.to_rgba8();
+        assert_eq!(image.dimensions(), (256, 256));
+        assert_eq!(*image.get_pixel(0, 0), color);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn atlas_release_rejects_bad_inputs_with_typed_errors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let placements = root.path().join("placements.json");
+        let output = root.path().join("atlas");
+        fs::write(
+            &placements,
+            br#"[{"declaration":{"npc":"keeper","cell":{"x":100,"y":200,"floor":256}}}]"#,
+        )?;
+        let result = build_release(ENABLED, root.path(), &placements, &output, VERSION).await;
+        assert!(matches!(result, Err(BuildError::Placements(_))));
+        assert!(!output.exists());
+
+        fs::write(&placements, b"[]")?;
+        let result = build_release(ENABLED, root.path(), &placements, &output, VERSION).await;
+        assert!(matches!(result, Err(BuildError::Tiles(_))));
+        assert!(fs::read_dir(output)?.next().is_none());
+        Ok(())
+    }
+}

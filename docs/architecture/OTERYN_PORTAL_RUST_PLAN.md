@@ -590,7 +590,7 @@ Reguły:
 | Pomocnik w domu | Zakup jako uprawnienie przez wire sklepu; komendy wyprawy (start, odbiór) idempotentne przez outbox jak komendy postaci; wynik wyprawy i łup liczy gra, portal dostaje receipt (G-14) | Gra ma domy i hirelinga w domu (mechaniki 0425, 0610: usługi, strój, jedzenie). Brak zawodów z poziomami, wypraw z tabelą nagród, limitu łupu, skrzyni pomocnika i komend portalu. G-14 rozszerza istniejącego hirelinga; w kolejce gry po pierwszym wydaniu (Game main @dba9befb) |
 | Restore | V2_GAME_RESTORE_RECONCILIATION | Domyślnie wyłączony |
 | Dane świata (wiki, Atlas) | Odczyt `content/**` z przypiętego commita gry (§6.1) | Dane są; flaga widoczności brak (G-2); publikacja grafik: zgoda (D7) |
-| Granty admission | FND-04B-AMEND-1 | Pole status: ACCEPTED (2026-11-05), ale treść ma otwarte decyzje właściciela. Traktujemy jako propozycję i **nie implementujemy na jej podstawie**, dopóki decyzje nie zapadną |
+| Granty admission | FND-04B-AMEND-1 | Właściciel zaakceptował decyzje 1–4 i dodał decyzję 5 (2026-11-11). Zaakceptował tagi `ServerAccepted.12` i `ServerResumeAccepted.8` oraz mapowanie `PREPARE`/`COMMIT` (2026-12-01). Zgoda na produkcję pozostaje `NONE` i wymaga osobnej decyzji właściciela |
 
 **Gateway `POST /v1/login`** (serwuje gateway logowania, woła klient gry; kontrakt `docs/contracts/OTERYN_V2_NATIVE_GATEWAY_LOGIN_CONTRACT.md`):
 
@@ -927,6 +927,9 @@ Pozostałe warunki:
 | D22 | Akceptacja projektu (było Q5) | **Akceptuję** (2026-11-05); start od T00 (PR #1685), potem kolejność z §10 |
 | D23 | Konsultacja prawna (bazar, sklep i coiny, regulamin i RODO, §5.10) | **Nie blokuje prac** (2026-11-05); właściciel zrobi ją później |
 | D24 | Wersja PostgreSQL | **18.6** (2026-11-05), jak w grze i w środowisku Codexa. Stara baza Laravela zostaje na 17.11 do wyłączenia, bez aktualizacji; importu nie ma (2026-11-11) |
+| D25 | Dostawca płatności (aktualizacja D3) | **Stripe** (2026-12-06), najpierw sandbox (#1236) |
+| D26 | Schemat uprawnień | **Ogólny schemat uprawnień** (2026-12-06), #1467 |
+| D27 | Odznaki, lojalność i osiągnięcia na profilu | **Pełny zakres** (2026-12-06), #325, #323 |
 
 ## 12. Otwarte pytania
 
@@ -934,7 +937,7 @@ Pozostałe warunki:
 | --- | --- | --- | --- |
 | Q2 | Kontrakt `client/directory` w locku gry, z regułą postaci tylko dla właściciela (§5.2) | Koordynator, G-1 | Tylko pole `characters` w T36 |
 | Q3 | Aktualizacja locka gry: N4P (z `native-admissions`) i GAME-CHAR-CMD-0 (§6) | Koordynator, G-1 | Nic; portal implementuje według kodu |
-| Q4 | Decyzje właściciela w FND-04B-AMEND-1 (§6) | Właściciel | Zmiany grantów w T19 |
+| Q4 | Decyzje właściciela w FND-04B-AMEND-1 (§6) | Właściciel | **Rozstrzygnięte** (2026-11-11: decyzje 1–4 zaakceptowane, 5 dodana; 2026-12-01: tagi i mapowanie zaakceptowane). T19 może uwzględnić te decyzje. Zgoda na produkcję pozostaje `NONE` i wymaga osobnej decyzji właściciela |
 
 Pozostałe zadania nie czekają na te odpowiedzi.
 

@@ -1,6 +1,7 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
 use oteryn_db::outbox::{self, Job, PgPool};
 use oteryn_notify::money_events;
+use oteryn_playerdata::reminders::{Reminders, push};
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
 use sqlx::Row;
@@ -466,6 +467,7 @@ async fn run_until(
     registry: Registry,
     shutdown: impl Future<Output = ()>,
     progress_interval: Duration,
+    on_drain: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
     let mut progress_due = tokio::time::Instant::now();
@@ -488,6 +490,7 @@ async fn run_until(
                 if !claim_started.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                on_drain();
                 tracing::info!(name: "outbox_worker_drain_started", "outbox worker draining in-flight batch");
                 if let Ok(result) = tokio::time::timeout(registry.shutdown_budget, &mut batch).await {
                     result?;
@@ -514,6 +517,28 @@ async fn run_until(
         }
     }
 }
+const REMINDER_PUSH_JOB: &str = "playerdata.reminders.push";
+
+#[derive(Debug)]
+struct ReminderPush {
+    authority: Arc<oteryn_bazaar::game::runtime::Config>,
+    reminders: Reminders,
+    transport: push::WebPushTransport,
+}
+
+impl Cleanup for ReminderPush {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            push::dispatch_due(&self.reminders, &self.transport, &|| {
+                self.authority.current()?;
+                Ok(true)
+            })
+            .await
+            .map_err(|_| "journal push dispatch failed".to_owned())
+        })
+    }
+}
+
 fn register_journal_cleanup(registry: &mut Registry, pool: &PgPool) -> Result<(), String> {
     registry.cleanup(
         "cleanup.journal-payloads",
@@ -662,7 +687,22 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             1,
             Arc::new(oteryn_bazaar::PortalNotices(runtime.clone())),
         )?;
+        let authority = runtime.config.clone();
         registry.cleanup("bazaar.authority", 1, Arc::new(runtime))?;
+        if let Some(transport) = push::WebPushTransport::configured()? {
+            registry.cleanup(
+                REMINDER_PUSH_JOB,
+                1,
+                Arc::new(ReminderPush {
+                    authority,
+                    reminders: Reminders {
+                        pool: pool.clone(),
+                        flags: push::configured_flags(),
+                    },
+                    transport,
+                }),
+            )?;
+        }
     }
     registry.cleanup(
         "league.retention",
@@ -888,6 +928,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         observability_alerts::ALERT_JOB,
         observability_alerts::MAIL_JOB,
         "bazaar.authority",
+        REMINDER_PUSH_JOB,
         oteryn_bazaar::PORTAL_NOTICE_JOB,
         "league.ingest",
         "identity.email-change",
@@ -910,7 +951,7 @@ pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let registry = configured(pool.clone()).await?;
     let shutdown = crate::shutdown_signal()?;
     tracing::info!("outbox worker started");
-    run_until(pool, registry, shutdown, Duration::from_secs(15)).await
+    run_until(pool, registry, shutdown, Duration::from_secs(15), || {}).await
 }
 impl Handler for oteryn_notify::Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
@@ -1361,6 +1402,7 @@ mod tests {
                 Registry::default(),
                 shutdown,
                 Duration::from_secs(15),
+                || {},
             ),
         )
         .await?;

@@ -6,12 +6,13 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::join_all;
 use http_body_util::Full;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -21,6 +22,10 @@ use hyper_util::{
 use oteryn_web::session::{self, BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, SystemTime},
+};
 use uuid::Uuid;
 
 type HttpResult<T> = std::result::Result<T, StatusCode>;
@@ -161,14 +166,14 @@ async fn page(
     let (title, enable, revoke, unavailable) = if lang == "pl" {
         (
             "Przypomnienia dziennika",
-            "Włącz powiadomienia",
+            "Włącz powiadomienia o kończących się aukcjach",
             "Wyłącz powiadomienia",
             "Wysyłka powiadomień w przeglądarce jest niedostępna.",
         )
     } else {
         (
             "Journal reminders",
-            "Enable browser reminders",
+            "Enable browser reminders for ending Bazaar auctions",
             "Revoke browser reminders",
             "Browser reminder delivery is unavailable.",
         )
@@ -198,6 +203,8 @@ pub struct Subscription {
     keys: Keys,
     #[serde(rename = "expirationTime")]
     expires_at_ms: Option<i64>,
+    #[serde(default)]
+    bazaar: bool,
 }
 
 impl std::fmt::Debug for Subscription {
@@ -263,8 +270,8 @@ async fn subscribe(
     let changed = sqlx::query_scalar::<_, bool>(
         "WITH owner AS (
              SELECT id FROM accounts WHERE id=$2 AND status='active' AND email_verified_at IS NOT NULL
-             FOR SHARE
-         ), opt_in AS (
+             FOR NO KEY UPDATE
+         ), binding AS (
          INSERT INTO pd_journal_push_subscriptions(id,account_id,endpoint,p256dh,auth,expires_at_ms)
          SELECT $1,id,$3,$4,$5,$6 FROM owner
          ON CONFLICT(account_id) DO UPDATE SET id=EXCLUDED.id, endpoint=EXCLUDED.endpoint,
@@ -273,10 +280,17 @@ async fn subscribe(
          WHERE ROW(pd_journal_push_subscriptions.endpoint,pd_journal_push_subscriptions.p256dh,
                    pd_journal_push_subscriptions.auth,pd_journal_push_subscriptions.expires_at_ms)
             IS DISTINCT FROM ROW(EXCLUDED.endpoint,EXCLUDED.p256dh,EXCLUDED.auth,EXCLUDED.expires_at_ms)
+         ), bazaar_consent AS (
+             INSERT INTO pd_journal_reminder_preferences(account_id,kind,channel,enabled)
+             SELECT id,'bazaar','web_push',true FROM owner WHERE $7
+             ON CONFLICT(account_id,kind,channel) DO UPDATE
+             SET enabled=true, consent_revision=EXCLUDED.consent_revision, updated_at=EXCLUDED.updated_at
+             WHERE NOT pd_journal_reminder_preferences.enabled
          ) SELECT EXISTS(SELECT FROM owner)",
     )
     .bind(Uuid::now_v7()).bind(owner).bind(subscription.endpoint)
     .bind(subscription.keys.p256dh).bind(subscription.keys.auth).bind(subscription.expires_at_ms)
+    .bind(subscription.bazaar)
     .fetch_one(&state.pool).await;
     match changed {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
@@ -309,13 +323,24 @@ async fn revoke(
         return Err(StatusCode::BAD_REQUEST);
     }
     let permitted: bool = sqlx::query_scalar(
-        "WITH removed AS (
-             DELETE FROM pd_journal_push_subscriptions
-             WHERE account_id=$1 AND ($2::text IS NULL OR endpoint=$2)
-             RETURNING id
+        "WITH owner AS (
+             SELECT id FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL
+             FOR NO KEY UPDATE
+         ), removed AS (
+             DELETE FROM pd_journal_push_subscriptions USING owner
+             WHERE account_id=owner.id AND ($2::text IS NULL OR endpoint=$2)
+             RETURNING account_id
+         ), opt_out AS (
+             UPDATE pd_journal_reminder_preferences
+             SET enabled=false, consent_revision=uuidv7(), updated_at=clock_timestamp()
+             WHERE account_id IN (SELECT id FROM owner
+                                  WHERE $2 IS NULL OR EXISTS (SELECT FROM removed))
+               AND kind='bazaar' AND channel='web_push' AND enabled
          )
-         SELECT EXISTS (SELECT FROM removed) OR NOT EXISTS (
-             SELECT FROM pd_journal_push_subscriptions WHERE endpoint=$2
+         SELECT EXISTS (SELECT FROM owner) AND (
+             EXISTS (SELECT FROM removed) OR NOT EXISTS (
+                 SELECT FROM pd_journal_push_subscriptions WHERE endpoint=$2
+             )
          )",
     )
     .bind(owner)
@@ -366,7 +391,7 @@ impl Delivery for PushDelivery {
     }
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct Job {
     intent_id: Uuid,
     subscription_id: Uuid,
@@ -376,38 +401,161 @@ struct Job {
     entity_key: String,
     cut: Option<sqlx::types::Json<crate::dashboard::Cut>>,
     due_at_ms: i64,
+    attempts: i32,
+    consent_revision: Option<Uuid>,
 }
 
-/// Takes one work item. A successful claim permits one transport attempt. A timeout
-/// or crash after the claim can lose a reminder, but cannot cause a duplicate send.
+/// Takes one work item using the caller's reminder authority.
 pub async fn deliver_next(
     reminders: &Reminders,
     authority: &dyn Authority,
     transport: &dyn Transport,
 ) -> Result<bool> {
-    if !enabled(reminders.flags) {
-        return Ok(false);
+    Ok(deliver_one(reminders, Source::Journal(authority), transport).await? == Some(true))
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Journal(&'a dyn Authority),
+    Bazaar(&'a (dyn Fn() -> Result<bool> + Sync)),
+}
+
+impl Source<'_> {
+    fn current(self) -> Result<bool> {
+        match self {
+            Self::Journal(_) => Ok(true),
+            Self::Bazaar(current) => current(),
+        }
     }
-    let mut tx = reminders.pool.begin().await?;
-    let job = sqlx::query_as::<_, Job>(
-        "WITH claim AS (
-             UPDATE pd_journal_push_queue SET claimed=true
-             WHERE intent_id=(SELECT intent_id FROM pd_journal_push_queue
-                              WHERE NOT claimed ORDER BY intent_id FOR UPDATE SKIP LOCKED LIMIT 1)
-             RETURNING intent_id,subscription_id
-         )
-         SELECT r.id AS intent_id,c.subscription_id,r.account_id,r.character_id,
-                r.kind,r.entity_key,r.cut,r.due_at_ms
-         FROM claim c
-         JOIN pd_scoped_reminders r ON r.id=c.intent_id
-         WHERE r.channel='web_push' AND r.state='delivered'",
+}
+
+// The outer worker cancels delivery at 30 seconds. Leave time for an
+// in-flight claim and its existing five-second provider request to finish.
+const CLAIM_WINDOW: Duration = Duration::from_secs(15);
+const PARALLEL_DELIVERIES: usize = 16;
+const DELIVERY_BATCH: usize = 64;
+
+/// A bounded worker tick for the Bazaar deadline source.
+pub async fn dispatch_due(
+    reminders: &Reminders,
+    transport: &dyn Transport,
+    authority_current: &(dyn Fn() -> Result<bool> + Sync),
+) -> Result<()> {
+    let source = Source::Bazaar(authority_current);
+    if !enabled(reminders.flags) || !source.current()? {
+        return Ok(());
+    }
+
+    let claim_deadline = tokio::time::Instant::now() + CLAIM_WINDOW;
+    // Drain existing jobs even if producing another batch fails.
+    let scheduled = reminders.schedule_bazaar(Channel::WebPush).await;
+    if !source.current()? {
+        return scheduled.map(|_| ());
+    }
+    let jobs = due_jobs(reminders, source, i64::try_from(DELIVERY_BATCH)?).await?;
+    let next = AtomicUsize::new(0);
+    let failures = drain_tick(
+        || async {
+            let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                return Ok(None);
+            };
+            if !source.current()? {
+                return Ok(None);
+            }
+            // A concurrent consumer can win this job's claim. Only an
+            // exhausted batch should stop this lane from taking another job.
+            Ok(Some(
+                deliver_job(reminders, source, transport, job.clone()).await? == Some(true),
+            ))
+        },
+        || tokio::time::Instant::now() < claim_deadline,
     )
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(job) = job else {
-        tx.commit().await?;
-        return Ok(false);
+    .await;
+    if failures > 0 {
+        tracing::warn!(failures, "journal push jobs failed");
+    }
+    source.current()?;
+    scheduled.map(|_| ())
+}
+
+// Keep up to a pool's worth of provider requests in flight. Each request
+// releases its connection before HTTP. A tick still processes at most 64 jobs.
+async fn drain_tick<F>(attempt: impl Fn() -> F, can_claim: impl Fn() -> bool) -> usize
+where
+    F: Future<Output = Result<Option<bool>>>,
+{
+    join_all((0..PARALLEL_DELIVERIES).map(|_| drain_batch(&attempt, &can_claim)))
+        .await
+        .into_iter()
+        .sum()
+}
+
+async fn drain_batch<F>(attempt: &impl Fn() -> F, can_claim: &impl Fn() -> bool) -> usize
+where
+    F: Future<Output = Result<Option<bool>>>,
+{
+    let mut failures = 0;
+    for _ in 0..DELIVERY_BATCH / PARALLEL_DELIVERIES {
+        if !can_claim() {
+            break;
+        }
+        match attempt().await {
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(_) => failures += 1,
+        }
+    }
+    failures
+}
+
+const MAX_ATTEMPTS: i32 = 5;
+
+fn retry_delay_seconds(attempts: i32) -> Option<i32> {
+    (1..MAX_ATTEMPTS)
+        .contains(&attempts)
+        .then(|| 30 << (attempts - 1))
+}
+
+async fn due_jobs(reminders: &Reminders, source: Source<'_>, limit: i64) -> Result<Vec<Job>> {
+    Ok(sqlx::query_as(
+        "SELECT q.intent_id,q.subscription_id,r.account_id,r.character_id,r.kind,r.entity_key,
+                r.cut,r.due_at_ms,q.attempts,q.consent_revision
+         FROM pd_journal_push_queue q JOIN pd_scoped_reminders r ON r.id=q.intent_id
+         WHERE NOT q.claimed AND q.retry_at<=statement_timestamp()
+           AND r.due_at_ms<=EXTRACT(EPOCH FROM statement_timestamp())*1000
+           AND r.channel='web_push' AND r.state='delivered' AND (r.kind='bazaar')=$1
+         ORDER BY r.due_at_ms,q.intent_id LIMIT $2",
+    )
+    .bind(matches!(source, Source::Bazaar(_)))
+    .bind(limit)
+    .fetch_all(&reminders.pool)
+    .await?)
+}
+
+async fn deliver_one(
+    reminders: &Reminders,
+    source: Source<'_>,
+    transport: &dyn Transport,
+) -> Result<Option<bool>> {
+    if !enabled(reminders.flags) || !source.current()? {
+        return Ok(None);
+    }
+    let Some(job) = due_jobs(reminders, source, 1).await?.pop() else {
+        return Ok(None);
     };
+    deliver_job(reminders, source, transport, job).await
+}
+
+/// Commit the consent-checked claim before HTTP. Only a confirmed retryable
+/// response reopens it. An ambiguous timeout or crash cannot trigger a resend.
+async fn deliver_job(
+    reminders: &Reminders,
+    source: Source<'_>,
+    transport: &dyn Transport,
+    job: Job,
+) -> Result<Option<bool>> {
+    let mut tx = reminders.pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
     let intent = Intent {
         owner: job.account_id,
         character: job.character_id,
@@ -424,42 +572,151 @@ pub async fn deliver_next(
         channel: Channel::WebPush,
         due_at_ms: job.due_at_ms,
     };
-    let now: i64 =
-        sqlx::query_scalar("SELECT floor(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint")
-            .fetch_one(&mut *tx)
-            .await?;
-    if now < intent.due_at_ms || !eligible(reminders.flags, &intent, authority, now)? {
-        tx.commit().await?;
-        return Ok(false);
-    }
-    // Recheck the binding and account at the last database read before handoff.
-    // Lock the rows through claim commit so revocation and claim have a defined order.
+    let bazaar = matches!(source, Source::Bazaar(_));
+    let listing = if bazaar {
+        oteryn_bazaar::moderation::lock_listing_policy(&mut tx).await?;
+        if let Some((listing, deadline)) = super::jobs::bazaar_push_deadline(&intent)
+            && super::jobs::lock_active_listing(&mut tx, listing, deadline).await?
+        {
+            Some((listing, deadline))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // The account lock fences enrollment and preference changes and comes
+    // before the queue row, as it does in account disposal.
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(intent.owner)
+        .execute(&mut *tx)
+        .await?;
+    let attempt: Option<i32> = sqlx::query_scalar(
+        "UPDATE pd_journal_push_queue q SET claimed=true,attempts=q.attempts+1
+         FROM pd_scoped_reminders r
+         WHERE q.intent_id=$1 AND q.attempts=$2 AND NOT q.claimed AND q.retry_at<=clock_timestamp()
+           AND r.id=q.intent_id AND r.state='delivered'
+           AND r.due_at_ms<=EXTRACT(EPOCH FROM clock_timestamp())*1000
+         RETURNING q.attempts",
+    )
+    .bind(job.intent_id)
+    .bind(job.attempts)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(attempt) = attempt else {
+        return Ok(None);
+    };
     let destination = sqlx::query_as::<_, (String, String, String, Option<i64>)>(
         "SELECT s.endpoint,s.p256dh,s.auth,s.expires_at_ms
          FROM pd_journal_push_subscriptions s JOIN accounts a ON a.id=s.account_id
          WHERE s.id=$1 AND s.account_id=$2 AND a.status='active' AND a.email_verified_at IS NOT NULL
+           AND CASE WHEN $4 THEN EXISTS (
+               SELECT 1 FROM pd_journal_reminder_preferences p
+               WHERE p.account_id=a.id AND p.kind='bazaar' AND p.channel='web_push'
+                 AND p.enabled AND p.consent_revision=$5
+           ) ELSE NOT EXISTS (
+               SELECT 1 FROM pd_journal_reminder_preferences p
+               JOIN pd_scoped_reminders r ON r.id=$3
+               WHERE p.account_id=a.id AND p.kind=r.kind AND p.channel='web_push'
+                 AND (NOT p.enabled OR p.updated_at>r.created_at)
+           ) END
            AND (s.expires_at_ms IS NULL OR s.expires_at_ms>EXTRACT(EPOCH FROM clock_timestamp())*1000)
          FOR SHARE OF s,a",
     )
-    .bind(job.subscription_id).bind(intent.owner).fetch_optional(&mut *tx).await?;
-    tx.commit().await?;
+    .bind(job.subscription_id)
+    .bind(intent.owner)
+    .bind(job.intent_id)
+    .bind(bazaar)
+    .bind(job.consent_revision)
+    .fetch_optional(&mut *tx)
+    .await?;
     let Some((endpoint, p256dh, auth, expires_at_ms)) = destination else {
-        return Ok(false);
+        tx.commit().await?;
+        return Ok(Some(false));
     };
+    let deadline = match source {
+        Source::Journal(authority) => {
+            let now: i64 = sqlx::query_scalar(
+                "SELECT floor(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if now < intent.due_at_ms || !eligible(reminders.flags, &intent, authority, now)? {
+                tx.commit().await?;
+                return Ok(Some(false));
+            }
+            None
+        }
+        Source::Bazaar(_) => {
+            if let Some((listing, deadline)) = listing
+                && super::jobs::current_bazaar(
+                    &mut tx,
+                    listing,
+                    intent.owner,
+                    deadline,
+                    Channel::WebPush,
+                )
+                .await?
+            {
+                Some(deadline)
+            } else {
+                tx.commit().await?;
+                return Ok(Some(false));
+            }
+        }
+    };
+    if !source.current()? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    if !source.current()?
+        || deadline.is_some_and(|ends_at| ends_at <= time::OffsetDateTime::now_utc())
+        || expires_at_ms.is_some_and(|expires| now_ms().is_ok_and(|now| expires <= now))
+    {
+        return Ok(Some(false));
+    }
     let subscription = Subscription {
         endpoint,
         keys: Keys { p256dh, auth },
         expires_at_ms,
+        bazaar: false,
     };
     match transport.send(&subscription, job.intent_id).await? {
-        SendOutcome::Sent => Ok(true),
+        SendOutcome::Sent => Ok(Some(true)),
+        SendOutcome::Rejected => {
+            tracing::warn!("journal push provider returned a terminal response");
+            Ok(Some(false))
+        }
+        SendOutcome::Retryable {
+            retry_after_seconds,
+        } => {
+            if let Some(seconds) = retry_delay_seconds(attempt)
+                && let Ok(provider_delay) = i32::try_from(retry_after_seconds)
+            {
+                sqlx::query(
+                    "WITH scheduled AS (SELECT clock_timestamp()+make_interval(secs=>$3) AS at)
+                     UPDATE pd_journal_push_queue SET claimed=false,retry_at=scheduled.at
+                     FROM scheduled
+                     WHERE intent_id=$1 AND attempts=$2 AND claimed
+                       AND ($4::timestamptz IS NULL OR scheduled.at<$4)",
+                )
+                .bind(job.intent_id)
+                .bind(attempt)
+                .bind(f64::from(seconds.max(provider_delay)))
+                .bind(deadline)
+                .execute(&reminders.pool)
+                .await?;
+            }
+            Ok(Some(false))
+        }
         SendOutcome::Expired => {
             sqlx::query("DELETE FROM pd_journal_push_subscriptions WHERE id=$1 AND account_id=$2")
                 .bind(job.subscription_id)
                 .bind(intent.owner)
                 .execute(&reminders.pool)
                 .await?;
-            Ok(false)
+            Ok(Some(false))
         }
     }
 }
@@ -468,6 +725,8 @@ pub async fn deliver_next(
 pub enum SendOutcome {
     Sent,
     Expired,
+    Retryable { retry_after_seconds: u64 },
+    Rejected,
 }
 
 #[async_trait::async_trait]
@@ -488,23 +747,33 @@ impl std::fmt::Debug for WebPushTransport {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("journal push configuration unavailable")]
+pub struct PushConfigurationError;
+
 impl WebPushTransport {
-    pub fn configured() -> Result<Option<Self>> {
+    pub fn configured() -> std::result::Result<Option<Self>, PushConfigurationError> {
         if !enabled(configured_flags()) {
             return Ok(None);
         }
-        let invalid = || "journal push configuration unavailable";
-        let contact = std::env::var("OTERYN_PUBLIC_ORIGIN").map_err(|_| invalid())?;
-        let origin = url::Url::parse(&contact).map_err(|_| invalid())?;
+        let private_key = match std::env::var("OTERYN_JOURNAL_PUSH_VAPID_PRIVATE_KEY") {
+            Ok(key) if !key.is_empty() => key,
+            Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(_) => return Err(PushConfigurationError),
+        };
+        let contact = match std::env::var("OTERYN_PUBLIC_ORIGIN") {
+            Ok(origin) if !origin.is_empty() => origin,
+            Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(_) => return Err(PushConfigurationError),
+        };
+        let origin = url::Url::parse(&contact).map_err(|_| PushConfigurationError)?;
         if origin.scheme() != "https" || origin.origin().ascii_serialization() != contact {
-            return Err(invalid().into());
+            return Err(PushConfigurationError);
         }
-        let private_key =
-            std::env::var("OTERYN_JOURNAL_PUSH_VAPID_PRIVATE_KEY").map_err(|_| invalid())?;
-        let key = VapidKey::from_base64(&private_key).ok_or_else(invalid)?;
+        let key = VapidKey::from_base64(&private_key).ok_or(PushConfigurationError)?;
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-            .map_err(|_| invalid())?
+            .map_err(|_| PushConfigurationError)?
             .https_only()
             .enable_http1()
             .build();
@@ -524,18 +793,42 @@ impl Transport for WebPushTransport {
     async fn send(&self, subscription: &Subscription, reference: Uuid) -> Result<SendOutcome> {
         let failure = || "journal push transport failed";
         let outbound = push_request(&self.key, &self.contact, subscription, reference)?;
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.client.request(outbound),
-        )
-        .await
-        .map_err(|_| failure())?
-        .map_err(|_| failure())?;
-        match response.status() {
-            status if status.is_success() => Ok(SendOutcome::Sent),
-            StatusCode::GONE | StatusCode::NOT_FOUND => Ok(SendOutcome::Expired),
-            _ => Err(failure().into()),
-        }
+        let response = tokio::time::timeout(Duration::from_secs(5), self.client.request(outbound))
+            .await
+            .map_err(|_| failure())?
+            .map_err(|_| failure())?;
+        Ok(provider_outcome(
+            response.status(),
+            response.headers(),
+            SystemTime::now(),
+        ))
+    }
+}
+
+fn provider_outcome(status: StatusCode, headers: &HeaderMap, now: SystemTime) -> SendOutcome {
+    match status {
+        status if status.is_success() => SendOutcome::Sent,
+        StatusCode::GONE | StatusCode::NOT_FOUND => SendOutcome::Expired,
+        StatusCode::TOO_MANY_REQUESTS
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::INTERNAL_SERVER_ERROR => SendOutcome::Retryable {
+            retry_after_seconds: headers
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    if value.bytes().all(|byte| byte.is_ascii_digit()) && !value.is_empty() {
+                        return Some(value.parse().unwrap_or(u64::MAX));
+                    }
+                    let delay = httpdate::parse_http_date(value)
+                        .ok()?
+                        .duration_since(now)
+                        .ok()?;
+                    Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
+                })
+                .unwrap_or_default(),
+        },
+        // An intermediary can report a gateway failure after upstream acceptance.
+        _ => SendOutcome::Rejected,
     }
 }
 

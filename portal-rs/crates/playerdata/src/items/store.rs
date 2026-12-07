@@ -1,4 +1,5 @@
 use super::model::*;
+use crate::pricing::view::{Selections, ViewPrices};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -412,6 +413,19 @@ impl Projection {
         query: &str,
         location: Location,
     ) -> Result<Inventory> {
+        self.inventory_with_prices(actor, world, character, query, location, None)
+            .await
+    }
+
+    pub(super) async fn inventory_with_prices(
+        &self,
+        actor: Uuid,
+        world: Uuid,
+        character: Uuid,
+        query: &str,
+        location: Location,
+        prices: Option<(&ViewPrices, &Selections)>,
+    ) -> Result<Inventory> {
         if !self.flags.items {
             return Err(Error::Unavailable);
         }
@@ -461,11 +475,32 @@ impl Projection {
                 )
             })
             .collect();
+        let mut quotes = HashMap::new();
         for i in &snapshot.items {
             let d = self.evidence.definition(&mut tx, i).await?;
-            let estimate = d
-                .estimated_gold
-                .filter(|_| d.price_source.as_ref().is_some_and(|s| !s.is_empty()))
+            let mut unit_gold = d.estimated_gold;
+            let mut price_source = d.price_source;
+            if let Some((sources, selection)) = prices.and_then(|(sources, choices)| {
+                choices
+                    .get(&(false, i.definition_production_key.clone()))
+                    .map(|choice| (sources, choice))
+            }) {
+                let identity = (&i.definition_production_key, &i.definition_revision_ref);
+                if i.definition_family == "Item" && !quotes.contains_key(&identity) {
+                    let quote = sources
+                        .inventory(&mut tx, world, identity.0, identity.1, selection)
+                        .await;
+                    quotes.insert(identity, quote);
+                }
+                let quote = quotes
+                    .get(&identity)
+                    .and_then(Option::as_ref)
+                    .filter(|_| i.definition_family == "Item");
+                unit_gold = quote.and_then(|q| u64::try_from(q.unit_gold).ok());
+                price_source = quote.map(|q| q.provenance.clone());
+            }
+            let estimate = unit_gold
+                .filter(|_| price_source.as_ref().is_some_and(|s| !s.is_empty()))
                 .filter(|v| *v <= GOLD_MAX)
                 .and_then(|v| v.checked_mul(u64::from(i.quantity)));
             if estimate.is_none() {
@@ -483,7 +518,7 @@ impl Projection {
                         .and_then(|id| containers.get(id))
                         .map(|name| (*name).to_owned()),
                     estimate,
-                    price_source: d.price_source.filter(|_| estimate.is_some()),
+                    price_source: price_source.filter(|_| estimate.is_some()),
                     bazaar_shortcut: self.flags.bazaar_shortcut && d.tradeable,
                 });
             }

@@ -13,6 +13,7 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
       const cell = {x: 100, y: 200, floor: 7};
       const data = {
         ...cell, zoom: 0, publication: 'fixture', wiki_entities: enabled,
+        wiki_npcs: enabled ? ['keeper'] : [],
         markers: [{...cell, entity_key: 'keeper'}],
         manifests: [{floor: 7, bounds: {min_x: 0, min_y: 0, max_x: 256, max_y: 256}, levels: [{z: 0}]}],
       };
@@ -30,7 +31,7 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
         } else if (path === `/atlas/spawns-text/${lang}`) {
           await route.fulfill({json: {spawns: 'Spawns', respawn: 'Respawn'}});
         } else if (path === '/atlas/spawns') {
-          await route.fulfill({json: [{cell, creature: 'stone golem', spawn: 'fixture', respawn_ms: 90000}]});
+          await route.fulfill({json: [{cell, creature: 'stone golem', spawn: 'fixture', respawn_ms: 90000, wiki_link: enabled}]});
         } else {
           await route.fulfill({status: 404});
         }

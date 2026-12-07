@@ -828,9 +828,11 @@ signals and can report a full Oracle outage while the observer remains up.
    observer, place the same token in
    `/etc/oteryn/monitoring/metrics-token`, mode 0400, owned by UID 65534.
    Keep the token out of shell history, command arguments and logs.
-2. On Oracle, grant a dedicated SSH identity local forwarding only, to
-   `127.0.0.1:19080`. Use `MaxSessions 0`, `AllowTcpForwarding local` and
-   `PermitOpen 127.0.0.1:19080` in the account's `Match User` block and
+2. Install node_exporter on the Oracle host under its own unprivileged service
+   account with `--web.listen-address=127.0.0.1:19100` and the filesystem
+   collector enabled. Grant the dedicated SSH identity local forwarding only
+   to the edge and exporter. Use `MaxSessions 0`, `AllowTcpForwarding local` and
+   `PermitOpen 127.0.0.1:19080 127.0.0.1:19100` in the account's `Match User` block and
    disable agent, X11 and remote forwarding for that identity. Pin Oracle's
    verified host key in an owner-managed known-hosts file. On the observer
    install `monitoring/oracle-monitor-tunnel.service`, create its dedicated
@@ -850,9 +852,12 @@ signals and can report a full Oracle outage while the observer remains up.
        ServerAliveInterval 15
        ServerAliveCountMax 2
        LocalForward 127.0.0.1:19080 127.0.0.1:19080
+       LocalForward 127.0.0.1:19100 127.0.0.1:19100
    ```
 
-3. Put the configured submission service in
+3. Put `[{"targets":["127.0.0.1:19100"]}]` in
+   `/etc/oteryn/monitoring/targets/oracle-disk.json` on the observer. Also put
+   the configured submission service in
    `/etc/oteryn/monitoring/targets/smtp.json`. For implicit TLS, use the
    `smtp_implicit` module and the matching port. Use a DNS name that matches
    the provider certificate.
@@ -872,8 +877,8 @@ signals and can report a full Oracle outage while the observer remains up.
    the affected service so the bind mount follows the replacement.
 5. Start the tunnel and run
    `docker compose -f deploy/oracle/monitoring.compose.yml up -d` on the
-   observer. Check that Prometheus sees the three probes and the private
-   scrape, and open **Oteryn Portal operations** in Grafana. Alertmanager
+   observer. Check that Prometheus sees the three HTTP probes and both private
+   scrapes, and open **Oteryn Portal operations** in Grafana. Alertmanager
    groups by severity, waits 30 seconds to group new alerts, and batches
    updates per severity at five-minute intervals. Unchanged firing groups
    repeat after four hours. Recovery messages use the same route. Discord
@@ -883,7 +888,8 @@ signals and can report a full Oracle outage while the observer remains up.
    `docker compose -f deploy/oracle/monitoring.compose.yml logs discord`.
 
 Before activation, run `python3 deploy/oracle/monitoring/test_monitoring.py`
-with `prometheus`, `promtool`, `alertmanager`, `amtool`,
+with PyYAML installed and the pinned Prometheus and `promtool` version from the
+observer Compose file, plus `alertmanager`, `amtool`,
 `blackbox_exporter`, `caddy` and `openssl` on PATH. In the disposable observer drill,
 confirm firing and recovery, suppression of duplicate notifications,
 missing database and SMTP signals, and paging after the test origin is
@@ -898,6 +904,13 @@ stale agents. For older exporters, the aggregate count is used when the
 target exports only the aggregate signal.
 
 ### Rust application deployment
+
+After a successful release applies a migration, retain every applied migration
+file in an application rollback image, including the Web Push retry migration
+and its additive columns. SQLx validates the embedded migration history at
+startup. A post-release revert that removes an applied version fails this
+check. The deployment transaction's backup restore is the recovery path for a
+failed in-progress deployment.
 
 The retained `/opt/oteryn-oracle` composition below (`public-platform.compose.yml`)
 is no longer what `actions-deploy.py` deploys; see the section above. It builds
@@ -948,6 +961,15 @@ PostgreSQL image as a one-off client with the migration role's exact database UR
 TLS configuration and read-only certificates. The client shell expands the URL
 inside the container, keeping it out of host-side Docker arguments and logs.
 Failure prevents disruption. No automatic schema rollback is attempted.
+
+After a successful release applies `20261207205000_t79_push_retries.sql`,
+roll back T79 delivery with a new application commit that restores the prior
+worker behavior and retains this migration unchanged. Keep the retry columns and
+the SQLx ledger entry in the deployed database. SQLx validates the applied
+migration against the candidate image before startup, so an application revert
+that removes the migration file fails validation. This procedure applies after
+release. The deployment runner's in-progress failure recovery still uses its
+pre-deploy backup.
 
 Caddy forwards its already-resolved `{client_ip}` as a single `X-Forwarded-For`
 value. Its strict trust policy accepts forwarding only from cloudflared at

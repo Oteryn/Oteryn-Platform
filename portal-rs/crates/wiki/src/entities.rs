@@ -9,9 +9,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use oteryn_world::{Entity, WorldOptions, WorldStore};
+use oteryn_world::{Entity, WorldOptions, WorldStore, sprites::public as sprites};
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::{collections::HashMap, path::PathBuf};
 
 use crate::{
     domain::{self, ENTITY_KINDS as KINDS},
@@ -33,6 +34,16 @@ fn route_kind(family: &str) -> &'static str {
         .unwrap_or_default()
 }
 
+#[derive(sqlx::FromRow)]
+struct SitemapDocument {
+    pl: Option<String>,
+    en: Option<String>,
+    lastmod: String,
+    route: Option<String>,
+    key: Option<String>,
+    total: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct EntityState {
     pool: PgPool,
@@ -40,6 +51,7 @@ pub struct EntityState {
     enabled: bool,
     catalog: Option<oteryn_world::catalog::CatalogStore>,
     delivery: bool,
+    static_dir: PathBuf,
 }
 impl EntityState {
     pub fn new(pool: PgPool, enabled: bool) -> Self {
@@ -49,6 +61,7 @@ impl EntityState {
             enabled,
             catalog: None,
             delivery: false,
+            static_dir: sprites::configured_static_dir(),
         }
     }
     pub fn configured(pool: PgPool, ready: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -71,6 +84,135 @@ impl EntityState {
         self.catalog.as_ref()
     }
 
+    /// Read article editions and visible entities from the same publication cut as the wiki.
+    pub async fn sitemap(
+        &self,
+        page: Option<u32>,
+    ) -> Result<oteryn_web::seo::EditorialSitemap, StatusCode> {
+        use oteryn_web::seo::{EditorialSitemap, MAX_SITEMAP_PAGES, SitemapPage, WIKI_PAGE_SIZE};
+
+        const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+        let selection = if self.enabled {
+            self.selected_publication().await?
+        } else {
+            None
+        };
+        let version = selection.as_ref().map(|(version, _)| *version);
+        let routes = selection.map_or_else(Vec::new, |(_, routes)| routes);
+        let kinds: Vec<_> = routes.iter().map(|route| world_kind(route)).collect();
+        let offset = i64::from(page.unwrap_or(1).saturating_sub(1)) * WIKI_PAGE_SIZE;
+        let mut tx = self.pool.begin().await.map_err(|_| UNAVAILABLE)?;
+        sqlx::query("SET LOCAL statement_timeout = '2s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        // Include landing pages in the same count and locale snapshot as guide editions.
+        let records: Vec<SitemapDocument> =
+            sqlx::query_as(
+                "WITH guides AS (
+                    SELECT 1 AS source, g.id::text AS sort_key, '' AS sort_kind,
+                           '/pl/wiki/articles/' || max(r.slug) FILTER (WHERE r.locale='pl') AS pl,
+                           '/en/wiki/articles/' || max(r.slug) FILTER (WHERE r.locale='en') AS en,
+                           greatest(g.updated_at,g.published_at) AS modified,
+                           NULL::text AS route, NULL::text AS key
+                    FROM wiki_guides g
+                    JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
+                    WHERE g.status='published' AND g.published_at<=statement_timestamp()
+                    GROUP BY g.id
+                ), documents AS (
+                    SELECT 0 AS source, '' AS sort_key, '' AS sort_kind,
+                           CASE WHEN NOT $9 OR $1::uuid IS NOT NULL OR EXISTS (
+                               SELECT FROM guides WHERE pl IS NOT NULL
+                           ) THEN '/pl/wiki' END AS pl,
+                           CASE WHEN NOT $9 OR $1::uuid IS NOT NULL OR EXISTS (
+                               SELECT FROM guides WHERE en IS NOT NULL
+                           ) THEN '/en/wiki' END AS en,
+                           NULL::timestamptz AS modified, NULL::text AS route, NULL::text AS key
+                    UNION ALL
+                    SELECT 0, 'creatures', '', '/pl/wiki/creatures', '/en/wiki/creatures',
+                           w.updated_at, NULL, NULL
+                    FROM world_versions w
+                    WHERE w.id=$1 AND 'creatures'=ANY($3::text[])
+                    UNION ALL
+                    SELECT * FROM guides
+                    UNION ALL
+                    SELECT 2, e.key, e.kind, NULL, NULL,
+                           greatest(w.updated_at,v.updated_at), kinds.route, e.key
+                    FROM world_entities e
+                    JOIN world_versions w ON w.id=e.version_id
+                    JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+                    JOIN unnest($2::text[], $3::text[]) AS kinds(kind, route) ON kinds.kind=e.kind
+                    WHERE e.version_id=$1 AND e.publishable
+                      AND e.key NOT IN ('.','..') AND e.key !~ '[[:cntrl:]]'
+                      AND octet_length(e.key)<=$7
+                      AND (CASE WHEN $4 THEN EXISTS (
+                          SELECT FROM world_catalog_publication p JOIN world_catalog_versions cv USING(snapshot_id)
+                          WHERE p.singleton AND cv.version_id=e.version_id
+                      ) ELSE EXISTS (
+                          SELECT FROM world_active_version a WHERE a.singleton AND a.version_id=e.version_id
+                      ) END)
+                )
+                SELECT pl,en,coalesce(to_char(modified AT TIME ZONE 'UTC','YYYY-MM-DD'), '') AS lastmod,route,key,
+                       CASE WHEN $5=0 AND $8 THEN count(*) OVER () ELSE 0 END AS total
+                FROM documents WHERE pl IS NOT NULL OR en IS NOT NULL OR route IS NOT NULL
+                ORDER BY source,sort_kind,sort_key COLLATE \"C\"
+                LIMIT $6 OFFSET $5",
+            )
+            .bind(version)
+            .bind(&kinds)
+            .bind(&routes)
+            .bind(self.catalog.is_some())
+            .bind(offset)
+            .bind(WIKI_PAGE_SIZE)
+            .bind(domain::WORLD_KEY_BYTES as i32)
+            .bind(page.is_none())
+            .bind(self.enabled)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        tx.commit().await.map_err(|_| UNAVAILABLE)?;
+        if self.enabled && self.active_version_id().await? != version {
+            return Err(UNAVAILABLE);
+        }
+        if let Some(first) = records.first()
+            && first.total > WIKI_PAGE_SIZE
+        {
+            let pages = (first.total + WIKI_PAGE_SIZE - 1) / WIKI_PAGE_SIZE;
+            if pages > MAX_SITEMAP_PAGES as i64 {
+                return Err(UNAVAILABLE);
+            }
+            return Ok(EditorialSitemap::Index(pages as usize));
+        }
+        let rows = records
+            .into_iter()
+            .map(
+                |SitemapDocument {
+                     pl,
+                     en,
+                     lastmod,
+                     route,
+                     key,
+                     ..
+                 }| {
+                    let (pl, en) = if let (Some(route), Some(key)) = (&route, key) {
+                        let key = segment(&key);
+                        (
+                            Some(format!("/pl/wiki/{route}/{key}")),
+                            Some(format!("/en/wiki/{route}/{key}")),
+                        )
+                    } else {
+                        (pl, en)
+                    };
+                    SitemapPage { pl, en, lastmod }
+                },
+            )
+            .collect();
+        Ok(EditorialSitemap::Pages {
+            rows,
+            include_static: false,
+        })
+    }
+
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match &self.catalog {
             Some(c) if c.unconfigured() => Ok(None),
@@ -86,24 +228,33 @@ impl EntityState {
         }
     }
     async fn selection(&self) -> Result<(uuid::Uuid, Vec<&'static str>), StatusCode> {
-        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        self.selected_publication()
+            .await?
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    async fn selected_publication(
+        &self,
+    ) -> Result<Option<(uuid::Uuid, Vec<&'static str>)>, StatusCode> {
         if let Some(catalog) = &self.catalog {
-            return catalog
+            if catalog.unconfigured() {
+                return Ok(None);
+            }
+            return Ok(catalog
                 .active_kinds()
                 .await
-                .map_err(|_| unavailable)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                 .map(|(version, kinds)| {
                     let supported = KINDS
                         .into_iter()
                         .filter(|kind| kinds.contains(&world_kind(kind)));
                     (version, supported.collect())
-                })
-                .ok_or(unavailable);
+                }));
         }
-        self.active_version_id()
+        Ok(self
+            .active_version_id()
             .await?
-            .map(|version| (version, KINDS.to_vec()))
-            .ok_or(unavailable)
+            .map(|version| (version, KINDS.to_vec())))
     }
 
     async fn list_by_kind(
@@ -135,6 +286,46 @@ impl EntityState {
                 .get_entity(kind, key)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+
+    async fn thumbnails(&self, version: uuid::Uuid, rows: &mut [Row]) {
+        // Reviewed sprite mappings are part of the WorldStore publication.
+        if self.catalog.is_some() {
+            return;
+        }
+        let Ok(Some(report)) = self.world.import_report(version).await else {
+            return;
+        };
+        if report.status != oteryn_world::VersionStatus::Ready {
+            return;
+        }
+        for kind in ["Item", "Creature", "NPC"] {
+            let Some((family, _)) = sprites::mapping_family(kind) else {
+                continue;
+            };
+            let keys: Vec<_> = rows
+                .iter()
+                .filter(|r| r.kind == kind)
+                .map(|r| r.key.as_str())
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let mappings = self
+                .world
+                .get_entities(family, &keys)
+                .await
+                .unwrap_or_default();
+            let urls = sprites::entity_urls(
+                &self.static_dir,
+                &report.source_commit,
+                version,
+                kind,
+                &mappings,
+            )
+            .await;
+            apply_thumbnails(rows, kind, &urls);
         }
     }
 
@@ -371,6 +562,9 @@ fn name(entity: &Entity, lang: &str) -> String {
     entity.key.clone()
 }
 struct Row {
+    kind: String,
+    key: String,
+    thumbnail: Option<String>,
     title: String,
     href: String,
     category: String,
@@ -378,6 +572,9 @@ struct Row {
 }
 fn row(entity: &Entity, lang: &str) -> Row {
     Row {
+        kind: entity.kind.clone(),
+        key: entity.key.clone(),
+        thumbnail: None,
         title: name(entity, lang),
         href: format!(
             "/{lang}/wiki/{}/{}",
@@ -388,6 +585,18 @@ fn row(entity: &Entity, lang: &str) -> Row {
         classification: scalar(body(entity), "classification").into(),
     }
 }
+fn apply_thumbnails(rows: &mut [Row], kind: &str, urls: &HashMap<String, String>) {
+    for row in rows.iter_mut().filter(|row| row.kind == kind) {
+        row.thumbnail = urls.get(&row.key).cloned();
+    }
+}
+
+impl Row {
+    fn has_sprite_family(&self) -> bool {
+        sprites::mapping_family(&self.kind).is_some()
+    }
+}
+
 #[derive(Template)]
 #[template(path = "wiki/entities_list.html", config = "wiki_askama.toml")]
 struct Listing {
@@ -530,7 +739,10 @@ async fn listing(
     } else {
         0
     };
-    let rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
+    let mut rows: Vec<_> = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
+    if let Some(active) = version.filter(|_| rows.iter().any(Row::has_sprite_family)) {
+        state.thumbnails(active, &mut rows).await;
+    }
     let repo = PublicRepository::new(state.pool.clone());
     let scope = version
         .filter(|_| filtered)
@@ -565,7 +777,9 @@ async fn listing(
     } else {
         false
     };
-    if filtered && state.active_version_id().await.ok().flatten() != version {
+    if (filtered || rows.iter().any(|row| row.thumbnail.is_some()))
+        && state.active_version_id().await.ok().flatten() != version
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, lang);
     }
     let next = if more_guides { number + 1 } else { next };
@@ -756,6 +970,7 @@ async fn dispatch_listing(
 #[derive(Template)]
 #[template(path = "wiki/entity.html", config = "wiki_askama.toml")]
 struct Detail {
+    entity: Row,
     delivery_link: Option<String>,
     lang: &'static str,
     title: String,
@@ -858,17 +1073,24 @@ async fn detail(
         Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
-    // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.
+    let mut card = row(&entity, lang);
+    if card.has_sprite_family() {
+        state
+            .thumbnails(entity.version_id, std::slice::from_mut(&mut card))
+            .await;
+    }
+    // Recheck after editorial, thumbnail and delivery I/O so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, lang),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     }
     render(Detail {
+        title: card.title.clone(),
+        entity: card,
         route: format!("/wiki/{kind}/{}", segment(key)),
         suffix: "",
         lang,
-        title: name(&entity, lang),
         kind: kind.into(),
         key: key.into(),
         version: entity.version_id.to_string(),

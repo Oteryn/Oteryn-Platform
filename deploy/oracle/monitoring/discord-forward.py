@@ -13,6 +13,8 @@ MAX_MESSAGE = 2000
 DISCORD_HOST = 'discord.com'
 WEBHOOK_URL = re.compile(r'https://discord\.com(/api/webhooks/[0-9]+/[A-Za-z0-9_-]+)')
 DEFAULT_FILE = '/etc/oteryn/alerts/discord-webhook-url'
+SERVICES = ('portal', 'database', 'worker', 'smtp', 'admin-control', 'character-commands',
+            'native-admission', 'disk', 'payments', 'content', 'cdn')
 
 
 def webhook_path(file):
@@ -30,16 +32,22 @@ def webhook_path(file):
 
 
 def message(payload):
+    alerts = payload['alerts']
+    if not isinstance(alerts, list):
+        raise ValueError('invalid alert group')
     lines = set()
-    for alert in payload['alerts']:
-        status = alert['status']
-        severity = alert['labels']['severity']
-        service = alert['labels']['service']
-        summary = alert['annotations']['summary']
+    for alert in alerts:
+        try:
+            status = alert['status']
+            severity = alert['labels']['severity']
+            service = alert['labels']['service']
+            summary = alert['annotations']['summary']
+        except (KeyError, TypeError):
+            continue
         if (status not in ('firing', 'resolved') or severity not in ('critical', 'warning')
-                or service not in ('portal', 'database', 'worker', 'smtp')
+                or service not in SERVICES
                 or not isinstance(summary, str) or not summary.isprintable() or not 0 < len(summary) <= 160):
-            raise ValueError('invalid alert')
+            continue
         lines.add(f'[{status} / {severity}] {service} — {summary}')
     content = '\n'.join(sorted(lines))
     if not 0 < len(content) <= MAX_MESSAGE:

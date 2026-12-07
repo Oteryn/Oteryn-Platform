@@ -1608,7 +1608,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:31",
+      "source": "templates/admin/world/index.html:32",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1626,7 +1626,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:32",
+      "source": "templates/admin/world/index.html:33",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1644,7 +1644,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:35",
+      "source": "templates/admin/world/index.html:36",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1677,7 +1677,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:38",
+      "source": "templates/admin/world/index.html:39",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -3459,6 +3459,18 @@
           "name": "action",
           "value": "submit"
         },
+        {}
+      ]
+    },
+    {
+      "source": "templates/world/import.html:16",
+      "ordinal": 1,
+      "action": "/admin/world/import",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
         {}
       ]
     },
@@ -5397,7 +5409,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:74",
           "handler": "revoke"
         }
       ]
@@ -5677,8 +5689,8 @@
       "route": "/admin/console/enforcement",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:229",
-          "handler": "submit::"
+          "source": "crates/admin/src/console/enforcement/mod.rs:234",
+          "handler": "submit"
         }
       ]
     },
@@ -5687,8 +5699,8 @@
       "route": "/admin/console/enforcement/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:230",
-          "handler": "step_up::"
+          "source": "crates/admin/src/console/enforcement/mod.rs:235",
+          "handler": "step_up"
         }
       ]
     },
@@ -6317,7 +6329,7 @@
       "route": "/admin/world",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:118",
+          "source": "crates/world/src/admin.rs:135",
           "handler": "change::"
         }
       ]
@@ -6367,8 +6379,18 @@
       "route": "/admin/world/catalog/authorize",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:120",
+          "source": "crates/world/src/admin.rs:152",
           "handler": "authorize_candidate::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world/import",
+      "sources": [
+        {
+          "source": "crates/world/src/admin.rs:141",
+          "handler": "stage_import::"
         }
       ]
     },
@@ -6961,7 +6983,7 @@
       "route": "/{lang}/account/bazaar/history",
       "sources": [
         {
-          "source": "crates/bazaar/src/history/mod.rs:29",
+          "source": "crates/bazaar/src/history/mod.rs:30",
           "handler": "mutate"
         }
       ]
@@ -7083,7 +7105,7 @@
       "route": "/{lang}/account/hunts/{id}/share",
       "sources": [
         {
-          "source": "crates/playerdata/src/hunts_web.rs:62",
+          "source": "crates/playerdata/src/hunts_web.rs:66",
           "handler": "share"
         }
       ]
@@ -7113,7 +7135,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:74",
           "handler": "subscribe"
         }
       ]

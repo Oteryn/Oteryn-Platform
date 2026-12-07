@@ -68,7 +68,7 @@ impl Permit {
 fn v7(id: Uuid) -> bool {
     id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122
 }
-fn key(value: &str) -> bool {
+pub(crate) fn key(value: &str) -> bool {
     let Some((family, name)) = value.split_once(':') else {
         return false;
     };

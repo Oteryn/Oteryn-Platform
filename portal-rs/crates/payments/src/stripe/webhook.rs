@@ -363,20 +363,15 @@ struct Binding {
 }
 
 impl Service {
-    pub(crate) async fn deliver(&self, headers: &HeaderMap, body: &[u8]) -> Delivery {
-        if body.len() > MAX_BODY_BYTES {
-            return Delivery::TooLarge;
-        }
-        let Some(signature) = single(headers, "stripe-signature") else {
-            return Delivery::Unauthenticated;
-        };
-        if self
-            .provider
-            .verify_webhook_signature(body, signature.as_bytes())
-            .is_err()
-        {
-            return Delivery::Unauthenticated;
-        }
+    pub(crate) fn verify(&self, headers: &HeaderMap, body: &[u8]) -> bool {
+        single(headers, "stripe-signature").is_some_and(|signature| {
+            self.provider
+                .verify_webhook_signature(body, signature.as_bytes())
+                .is_ok()
+        })
+    }
+
+    pub(crate) async fn deliver_verified(&self, body: &[u8]) -> Delivery {
         if let Some(merchant) = self.provider.merchant() {
             return self.deliver_qualified(merchant, body).await;
         }

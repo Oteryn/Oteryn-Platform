@@ -22,7 +22,7 @@ sha2 = "0.10.9"
 sqlx = { version = "0.9.0", default-features = false, features = ["derive", "runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "json"] }
 tempfile = "3.27"
 thiserror = "2.0.18"
-tokio = { version = "1.54", features = ["rt", "sync", "net", "time", "io-util"] }
+tokio = { version = "1.54", features = ["rt", "sync", "net", "time", "io-util", "fs"] }
 url = "2.5"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 

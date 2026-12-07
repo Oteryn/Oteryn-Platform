@@ -4,6 +4,7 @@
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
   const wikiNpcs = new Set(data.wiki_npcs);
+  const npcThumbnails = new Map(Object.entries(data.npc_thumbnails ?? {}));
   const lang = document.documentElement.lang;
   const atlasPath = `/${lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
@@ -15,6 +16,35 @@
   const list = document.getElementById('entities');
   const zoomIn = document.getElementById('in'), zoomOut = document.getElementById('out');
   const cache = new Map();
+  const failedImages = new Set();
+  let lastVisibleImages = new Set();
+  let redrawFrame;
+  function scheduleDraw() {
+    if (redrawFrame !== undefined) return;
+    redrawFrame = requestAnimationFrame(() => {
+      redrawFrame = undefined;
+      draw();
+    });
+  }
+  function imageFor(url, visibleImages) {
+    visibleImages.add(url);
+    if (!cache.has(url)) {
+      const image = new Image();
+      cache.set(url, image);
+      image.onload = scheduleDraw;
+      image.onerror = () => {
+        if (!lastVisibleImages.has(url)) {
+          cache.delete(url);
+          return;
+        }
+        cache.set(url, null);
+        failedImages.add(url);
+        scheduleDraw();
+      };
+      image.src = url;
+    }
+    return cache.get(url);
+  }
   let markerFloor = null, markersShown = false;
   let historyTimer, shareUrl;
   let x = data.x, y = data.y, z = data.floor, zoom = data.zoom;
@@ -36,16 +66,13 @@
     ctx.fillStyle = '#111820'; ctx.fillRect(0,0,canvas.width,canvas.height);
     const left = (x-m.bounds.min_x)/scale-canvas.width/2;
     const top = (y-m.bounds.min_y)/scale-canvas.height/2;
+    const visibleImages = new Set();
     let missing = false;
     if (tiles.checked) {
       for (let tx=Math.max(0,Math.floor(left/256));tx<Math.min(level.columns,Math.ceil((left+canvas.width)/256));tx++) {
         for (let ty=Math.max(0,Math.floor(top/256));ty<Math.min(level.rows,Math.ceil((top+canvas.height)/256));ty++) {
           const url = `/atlas/tiles/${encodeURIComponent(m.world_version)}/${z}/${zoom}/${tx}/${ty}.webp?publication=${data.publication}`;
-          if (!cache.has(url)) {
-            const image = new Image(); cache.set(url,image);
-            image.onload = draw; image.onerror = () => { cache.set(url,null); draw(); }; image.src = url;
-          }
-          const image = cache.get(url);
+          const image = imageFor(url, visibleImages);
           if (image && image.complete && image.naturalWidth) ctx.drawImage(image,tx*256-left,ty*256-top);
           if (image === null) missing = true;
         }
@@ -59,13 +86,35 @@
       markersShown = markers.checked;
     }
     if (markers.checked) for (const marker of data.markers.filter(mk => mk.floor === z)) {
-      ctx.fillStyle = '#ffdc78'; ctx.beginPath();
-      ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
+      const mx = (marker.x - m.bounds.min_x) / scale - left;
+      const my = (marker.y - m.bounds.min_y) / scale - top;
+      if (mx >= -16 && mx <= canvas.width + 16 && my >= -16 && my <= canvas.height + 16) {
+        const url = npcThumbnails.get(marker.entity_key);
+        const image = url && imageFor(url, visibleImages);
+        if (image?.complete && image.naturalWidth) {
+          const scale = 32 / Math.max(image.naturalWidth, image.naturalHeight);
+          const width = image.naturalWidth * scale;
+          const height = image.naturalHeight * scale;
+          ctx.drawImage(image, mx - width / 2, my - height / 2, width, height);
+        } else {
+          ctx.fillStyle = '#ffdc78'; ctx.beginPath();
+          ctx.arc(mx, my, 6, 0, 2 * Math.PI); ctx.fill();
+        }
+      }
       if (updateMarkerList) {
         const li = document.createElement('li');
         const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
         li.append(wikiEntityLabel(wikiNpcs.has(marker.entity_key), lang, 'npcs', marker.entity_key, label));
         list.append(li);
+      }
+    }
+    // Retry failed images when they next enter view. A failed visible
+    // image must not spin in a request/redraw loop.
+    lastVisibleImages = visibleImages;
+    for (const url of failedImages) {
+      if (!visibleImages.has(url)) {
+        failedImages.delete(url);
+        cache.delete(url);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
@@ -115,7 +164,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
+  atlasSpawns(data.publication, draw, scheduleDraw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -131,7 +180,7 @@ function wikiEntityLabel(enabled, lang, kind, key, label = key) {
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
-async function atlasSpawns(publication, redraw, install) {
+async function atlasSpawns(publication, redraw, scheduleDraw, install) {
   const lang = document.documentElement.lang;
   let text;
   try {
@@ -182,6 +231,7 @@ async function atlasSpawns(publication, redraw, install) {
       clearTimeout(timer);
       controller?.abort();
       requestKey = '';
+      list.removeAttribute('aria-busy');
       announce(notice, '');
     }
     redraw();
@@ -216,6 +266,7 @@ async function atlasSpawns(publication, redraw, install) {
     requestKey=key; loadedKey=''; points=[];
     clearTimeout(timer); if(controller) controller.abort();
     announce(notice, text.loading);
+    list.setAttribute('aria-busy', 'true');
     timer=setTimeout(async () => {
       const request = new AbortController();
       controller = request;
@@ -224,10 +275,15 @@ async function atlasSpawns(publication, redraw, install) {
         if(!response.ok) throw new Error('unavailable');
         const result=await response.json();
         if(request.signal.aborted) return;
-        points=result; loadedKey=key; announce(notice, ''); redraw();
+        points=result; loadedKey=key; announce(notice, '');
       } catch {
         if (!request.signal.aborted) {
-          points=[]; announce(notice, text['spawns-unavailable']); redraw();
+          points=[]; announce(notice, text['spawns-unavailable']);
+        }
+      } finally {
+        if (!request.signal.aborted) {
+          list.removeAttribute('aria-busy');
+          scheduleDraw();
         }
       }
     },180);

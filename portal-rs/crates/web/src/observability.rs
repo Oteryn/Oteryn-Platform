@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex, Once, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -51,6 +51,13 @@ impl ErrorOrigin {
     }
 }
 
+/// An authorized operation failed independently of any database transaction.
+#[derive(Clone, Copy, Debug)]
+pub enum OperationFailure {
+    PaymentWebhook,
+    ContentImport,
+}
+
 #[derive(Default)]
 struct RouteStats {
     classes: BTreeMap<u16, u64>,
@@ -63,8 +70,11 @@ struct Telemetry {
     pool: PgPool,
     token: Option<[u8; 32]>,
     started: Instant,
+    started_at: SystemTime,
     active: AtomicUsize,
     missed_records: AtomicUsize,
+    webhook_failures: AtomicUsize,
+    last_import_failure: Mutex<Option<Instant>>,
     record_slots: Semaphore,
     outbox_snapshot: AsyncMutex<Option<(Instant, String)>>,
     routes: Mutex<BTreeMap<String, RouteStats>>,
@@ -79,8 +89,11 @@ impl Telemetry {
                 .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()))
                 .map(|value| Sha256::digest(value).into()),
             started: Instant::now(),
+            started_at: SystemTime::now(),
             active: AtomicUsize::new(0),
             missed_records: AtomicUsize::new(0),
+            webhook_failures: AtomicUsize::new(0),
+            last_import_failure: Mutex::new(None),
             record_slots: Semaphore::new(record_slots as usize),
             outbox_snapshot: AsyncMutex::new(None),
             routes: Mutex::new(BTreeMap::new()),
@@ -98,7 +111,36 @@ impl Telemetry {
         }
     }
 
+    fn measure_operation(&self, response: &Response) {
+        match response.extensions().get::<OperationFailure>() {
+            Some(OperationFailure::PaymentWebhook) => {
+                self.webhook_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(OperationFailure::ContentImport) => {
+                *self
+                    .last_import_failure
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
+            None => {}
+        }
+    }
+
     fn write_http_metrics(&self, output: &mut String) {
+        let recent_import_failure = self
+            .last_import_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3600));
+        let _ = writeln!(
+            output,
+            "# TYPE portal_payment_webhook_failures_total counter\nportal_payment_webhook_failures_total {}\n\
+             # TYPE portal_content_import_attempt_failed_last_hour gauge\nportal_content_import_attempt_failed_last_hour {}\n\
+             # TYPE portal_native_admission_refusals_total counter\nportal_native_admission_refusals_total {}",
+            self.webhook_failures.load(Ordering::Relaxed),
+            u8::from(recent_import_failure),
+            oteryn_gameauth::admission::AdmissionConfig::budget_refusals(),
+        );
         let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writeln!(output, "# TYPE portal_http_requests_total counter");
         for (route, stats) in routes.iter() {
@@ -288,6 +330,7 @@ async fn track(
         .or_else(|| deferred.as_ref().and_then(|deferred| deferred.0.get()))
         .map_or("<unmatched>", MatchedPath::as_str);
     let status = response.status();
+    telemetry.measure_operation(&response);
     if status.is_server_error() {
         let (kind, frame) = if let Some(frame) = panic_frame {
             ("panic".to_owned(), frame)
@@ -394,14 +437,26 @@ async fn metrics(State(telemetry): State<Arc<Telemetry>>, headers: HeaderMap) ->
                 output
             }
         };
-        (
-            [(
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            )],
-            exposition(&telemetry, &database),
-        )
-            .into_response()
+        let output = exposition(&telemetry, &database);
+        let openmetrics = headers.get_all(header::ACCEPT).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(',').any(|entry| {
+                    entry
+                        .split(';')
+                        .next()
+                        .is_some_and(|media| media.trim() == "application/openmetrics-text")
+                })
+            })
+        });
+        let (content_type, output) = if openmetrics {
+            (
+                "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                openmetrics_exposition(&output, telemetry.started_at),
+            )
+        } else {
+            ("text/plain; version=0.0.4; charset=utf-8", output)
+        };
+        ([(header::CONTENT_TYPE, content_type)], output).into_response()
     } else {
         (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "2")]).into_response()
     };
@@ -432,9 +487,69 @@ fn exposition(telemetry: &Telemetry, database: &str) -> String {
     output
 }
 
+fn openmetrics_exposition(metrics: &str, started_at: SystemTime) -> String {
+    let created = started_at.duration_since(UNIX_EPOCH).ok();
+    let mut output = String::with_capacity(metrics.len());
+    for line in metrics.lines() {
+        if let Some(name) = line
+            .strip_prefix("# TYPE ")
+            .and_then(|kind| kind.strip_suffix("_total counter"))
+        {
+            let _ = writeln!(output, "# TYPE {name} counter");
+        } else {
+            let _ = writeln!(output, "{line}");
+            if let Some((sample, _)) = line.split_once(' ')
+                && matches!(
+                    sample,
+                    "portal_native_admission_refusals_total"
+                        | "portal_payment_webhook_failures_total"
+                )
+                && let Some(created) = created
+            {
+                let family = sample.trim_end_matches("_total");
+                let _ = writeln!(
+                    output,
+                    "{family}_created {}.{:03}",
+                    created.as_secs(),
+                    created.subsec_millis()
+                );
+            }
+        }
+    }
+    output.push_str("# EOF\n");
+    output
+}
+
+#[cfg(test)]
+mod counter_start_tests {
+    use super::*;
+
+    #[test]
+    fn openmetrics_exports_start_timestamps_for_both_alert_counters() {
+        let metrics = concat!(
+            "# TYPE portal_native_admission_refusals_total counter\n",
+            "portal_native_admission_refusals_total 10\n",
+            "# TYPE portal_payment_webhook_failures_total counter\n",
+            "portal_payment_webhook_failures_total 0\n",
+        );
+        assert_eq!(
+            openmetrics_exposition(metrics, UNIX_EPOCH + Duration::from_millis(1234)),
+            concat!(
+                "# TYPE portal_native_admission_refusals counter\n",
+                "portal_native_admission_refusals_total 10\n",
+                "portal_native_admission_refusals_created 1.234\n",
+                "# TYPE portal_payment_webhook_failures counter\n",
+                "portal_payment_webhook_failures_total 0\n",
+                "portal_payment_webhook_failures_created 1.234\n",
+                "# EOF\n",
+            ),
+        );
+    }
+}
+
 async fn database_metrics(pool: &PgPool) -> String {
     let mut output = String::from("# TYPE portal_metrics_db_up gauge\n");
-    match tokio::time::timeout(STORAGE_BUDGET, outbox_metrics(pool)).await {
+    match tokio::time::timeout(STORAGE_BUDGET, storage_metrics(pool)).await {
         Ok(Ok(database)) => {
             let _ = writeln!(output, "portal_metrics_db_up 1");
             output.push_str(&database);
@@ -503,7 +618,7 @@ async fn write_admin_agent_metrics(
     Ok(())
 }
 
-async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
+async fn storage_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     let mut tx = telemetry_transaction(pool).await?;
     let (pending, running, done, dead, oldest, mail): (i64, i64, i64, i64, f64, i64) =
         sqlx::query_as(
@@ -520,6 +635,15 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         )
         .fetch_one(&mut *tx)
         .await?;
+    let (command_age, content_failures): (f64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COALESCE(GREATEST(0, extract(epoch FROM statement_timestamp() -
+                min(updated_at))), 0)::float8 FROM character_commands WHERE state = 'PENDING'),
+            (SELECT count(*) FROM world_versions WHERE status = 'failed'
+                AND updated_at > statement_timestamp() - interval '1 hour')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let mut agents = String::new();
     write_admin_agent_metrics(&mut tx, &mut agents).await?;
     tx.commit().await?;
@@ -539,6 +663,13 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
          # TYPE portal_outbox_oldest_age_seconds gauge\nportal_outbox_oldest_age_seconds {oldest}\n\
          # TYPE portal_mail_outbox_backlog gauge\nportal_mail_outbox_backlog {mail}",
         pending + running,
+    );
+    let _ = writeln!(
+        output,
+        "# TYPE portal_character_command_oldest_pending_age_seconds gauge\n\
+         portal_character_command_oldest_pending_age_seconds {command_age}\n\
+         # TYPE portal_content_import_failures_last_hour gauge\n\
+         portal_content_import_failures_last_hour {content_failures}",
     );
     output.push_str(&agents);
     Ok(output)
