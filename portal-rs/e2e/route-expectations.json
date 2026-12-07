@@ -474,6 +474,33 @@
   },
   {
     "crate": "bazaar",
+    "route": "/{lang}/bazaar/stats",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "target": "/{lang}/bazaar/stats?world=019a541b-a000-7000-8000-000000000001",
+    "reason": "localized market statistics with no published cohort"
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/bazaar/stats/compare",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "target": "/{lang}/bazaar/stats/compare?left=019a541b-a000-7000-8000-000000000001&right=019a541b-a000-7000-8000-000000000002",
+    "reason": "localized comparison with unknown listings"
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/bazaar/stats/estimate",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "target": "/{lang}/bazaar/stats/estimate?listing=019a541b-a000-7000-8000-000000000001",
+    "reason": "localized estimate with no published cohort"
+  },
+  {
+    "crate": "bazaar",
     "route": "/{lang}/account/bazaar",
     "actor": "player",
     "method": "GET",
