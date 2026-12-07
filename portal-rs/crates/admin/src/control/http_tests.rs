@@ -8,13 +8,13 @@ use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use store::*;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
-struct Database {
-    pool: PgPool,
+pub(in crate::control) struct Database {
+    pub(in crate::control) pool: PgPool,
     root: PgPool,
     schema: String,
 }
 impl Database {
-    async fn open() -> Option<Self> {
+    pub(in crate::control) async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("skipping admin-control PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -50,7 +50,7 @@ impl Database {
     fn store(&self) -> Store {
         Store::new(self.pool.clone(), Config { enabled: true })
     }
-    async fn close(self) {
+    pub(in crate::control) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -209,7 +209,7 @@ pub(in crate::control) async fn post(
     post_dispatch(app, path, value, identity, None).await
 }
 
-async fn post_dispatch(
+pub(in crate::control) async fn post_dispatch(
     app: Router,
     path: &str,
     value: Value,
@@ -244,7 +244,7 @@ async fn post_dispatch(
 /// Game agent hello framing, transcribed from Oteryn-Game
 /// `crates/admin/agent/src/channel.rs` L120-129 at
 /// 3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa (framing ratified 2026-11-19).
-fn game_hello(epoch: i64, operations: Value) -> Value {
+pub(in crate::control) fn game_hello(epoch: i64, operations: Value) -> Value {
     json!({"agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),"operations":operations,"worlds":["world-a"],"nodes":[],"owner_epoch":epoch,"clock":"2026-11-05T23:00:00Z"})
 }
 fn hello_body(epoch: i64) -> Value {
@@ -254,7 +254,7 @@ fn hello_body(epoch: i64) -> Value {
     )
 }
 /// Game poll framing (`channel.rs` L329 at the same commit).
-fn game_poll(epoch: i64, wait_seconds: u8) -> Value {
+pub(in crate::control) fn game_poll(epoch: i64, wait_seconds: u8) -> Value {
     json!({"agent_id":"agent-a","owner_epoch":epoch,"wait_seconds":wait_seconds,"limit":32})
 }
 /// Game heartbeat framing (`channel.rs` L131 and L322 at the same commit).
@@ -2164,9 +2164,9 @@ async fn delivery_dispatch_epoch_boundary() {
     db.close().await;
 }
 
-const DISPATCH_V1: &str = "oteryn.admin-dispatch.v1";
+pub(in crate::control) const DISPATCH_V1: &str = "oteryn.admin-dispatch.v1";
 
-fn registry_fixture() -> Value {
+pub(in crate::control) fn registry_fixture() -> Value {
     json!([
         {"environment":"staging","key_id":"result-agent-a","purpose":"result",
          "agent_id":"agent-a","epochs":[2],"public_key":URL_SAFE_NO_PAD.encode(result_key().0.as_bytes()),
@@ -2408,7 +2408,7 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     let mut request: Value = serde_json::from_slice(&own.canonical_envelope).unwrap();
     request["signature"] = json!(URL_SAFE_NO_PAD.encode(&own.signature));
     let exact = canonical::encode_wire(&request).unwrap();
-    assert_eq!(row.signed_request, exact);
+    assert_eq!(row.signed_request.as_deref(), Some(exact.as_slice()));
     assert_eq!(row.logical_request_id, own.request_id);
     assert_eq!(row.delivery_id, own.request_id);
     let event_request: Uuid = sqlx::query_scalar(
@@ -2460,6 +2460,42 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
         );
         URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
     };
+    // Contract line 229 treats both storage and audit failures as retryable.
+    for table in ["admin_control_results", "audit_log"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD CONSTRAINT reject_test_write CHECK (false) NOT VALID"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let failed = post_dispatch(
+            app.clone(),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string()),
+            )),
+        )
+        .await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(failed).await,
+            json!({"error":{"code":"ADM_TARGET_UNAVAILABLE","retryable":true}})
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP CONSTRAINT reject_test_write"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let delivery = dispatch::delivery(&db.pool, "staging", reference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivery.outcome.is_none());
+    }
     for (header, expected) in [
         ("invalid".into(), StatusCode::BAD_REQUEST),
         (publication(i64::MAX.to_string()), StatusCode::NOT_FOUND),
@@ -2484,6 +2520,31 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
         .unwrap()
         .unwrap();
     assert_eq!(settled.outcome.as_deref(), Some("ordinary_result"));
+
+    // Age the committed fixture without waiting for the cleanup worker.
+    let mut fixture = db.pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE admin_control_deliveries DISABLE TRIGGER admin_control_preserve_dispatch_assignment")
+        .execute(&mut *fixture).await.unwrap();
+    sqlx::query("UPDATE admin_control_deliveries SET recorded_at=clock_timestamp()-interval '721 hours' WHERE dispatch_ref=$1")
+        .bind(reference).execute(&mut *fixture).await.unwrap();
+    sqlx::query("ALTER TABLE admin_control_deliveries ENABLE TRIGGER admin_control_preserve_dispatch_assignment")
+        .execute(&mut *fixture).await.unwrap();
+    fixture.commit().await.unwrap();
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string())
+            )),
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let result_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
             .bind(own.request_id)

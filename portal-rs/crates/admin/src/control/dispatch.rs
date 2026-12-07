@@ -65,6 +65,17 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
     Option::deserialize(d)
 }
 
+impl Entry {
+    fn historical_at(&self, signed: i64, now: i64) -> bool {
+        self.revoked_at.is_none()
+            && (self.not_before..self.not_after).contains(&signed)
+            && self.not_before <= now
+            && self.retired_at.map_or(now < self.not_after, |retired| {
+                signed < retired && now < retired.saturating_add(30 * 86400)
+            })
+    }
+}
+
 pub(super) struct Registry(Vec<(Entry, VerifyingKey)>);
 
 impl Registry {
@@ -129,6 +140,40 @@ impl Registry {
         Ok(Self(entries.into_iter().zip(registry).collect()))
     }
 
+    pub(super) fn historical_result(
+        &self,
+        env: &str,
+        agent: &str,
+        epoch: i64,
+        completed: i64,
+        now: i64,
+    ) -> Option<&VerifyingKey> {
+        self.0.iter().find_map(|(entry, key)| {
+            (entry.environment == env
+                && entry.purpose == Purpose::Result
+                && entry.agent_id.as_deref() == Some(agent)
+                && entry.epochs.contains(&epoch)
+                && entry.historical_at(completed, now))
+            .then_some(key)
+        })
+    }
+
+    pub(super) fn historical_control(
+        &self,
+        env: &str,
+        id: &str,
+        signed: i64,
+        now: i64,
+    ) -> Option<&VerifyingKey> {
+        self.0.iter().find_map(|(entry, key)| {
+            (entry.environment == env
+                && entry.purpose == Purpose::ControlEvidence
+                && entry.key_id == id
+                && entry.historical_at(signed, now))
+            .then_some(key)
+        })
+    }
+
     pub(super) fn current_result(
         &self,
         env: &str,
@@ -173,7 +218,8 @@ pub struct Delivery {
     pub delivery_id: Uuid,
     pub logical_request_id: Uuid,
     pub admin_operation_id: Uuid,
-    pub signed_request: Vec<u8>,
+    pub signed_request: Option<Vec<u8>>,
+    pub recorded_at: time::OffsetDateTime,
     pub request_fingerprint: String,
     pub mode: String,
     pub route: String,
@@ -222,7 +268,7 @@ pub(super) struct Admission {
 }
 
 impl Admission {
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.activation_confirmed && !self.draining
     }
 }
@@ -543,7 +589,7 @@ pub(super) fn fingerprint(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }
 
-fn eligible_envelope(request: &store::Request, value: &Value) -> bool {
+pub(super) fn eligible_envelope(request: &store::Request, value: &Value) -> bool {
     let Ok(envelope) = serde_json::from_value::<super::signer::RequestEnvelope>(value.clone())
     else {
         return false;

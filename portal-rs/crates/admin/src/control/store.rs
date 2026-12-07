@@ -929,7 +929,8 @@ impl Store {
             // Immediate commands use the grants verified at admission.
             crate::rbac::lock_mutation_for_read(&mut tx).await?;
         }
-        ownership_lock(&mut tx, negotiation.is_none()).await?;
+        // Match the scheduler: acquire scheduled account and RBAC locks before ownership.
+        ownership_lock(&mut tx, true).await?;
         let dispatch_state = if let Some((registry, offered)) = negotiation {
             dispatch::ingress_lock(&mut tx, true).await?;
             let session = dispatch::session(&mut tx, registry, agent, epoch, offered).await?;
@@ -1623,10 +1624,9 @@ pub struct ExpiryJob(pub Store);
 impl oteryn_db::outbox::Cleanup for ExpiryJob {
     fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
         Box::pin(async move {
-            self.0
-                .expire_due()
+            self.0.expire_due().await.map_err(|e| e.to_string())?;
+            super::retention::purge(&self.0.pool)
                 .await
-                .map(|_| ())
                 .map_err(|e| e.to_string())
         })
     }

@@ -1,0 +1,475 @@
+{
+  "704": {
+    "scope": "platform",
+    "request": {
+      "actor": {
+        "admin_id": "019a5620-0000-7000-8000-000000000024",
+        "ip_hash": "89f0a5bea85a9a9fc18559a3c6d397807f7f6458b18ff46427dae8a6b1286165",
+        "mfa_at": "2026-11-05T11:59:00Z",
+        "permission": "game.world.config",
+        "roles": [
+          "fixture"
+        ],
+        "session_ref": "92a684adefd6ddaf253e72042460067e128440ee025e25d299fd581bc495b1ad",
+        "step_up_at": "2026-11-05T11:59:50Z"
+      },
+      "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+      "approvals": [
+        {
+          "admin_id": "019a5620-0000-7000-8000-000000000027",
+          "approved_at": "2026-11-05T11:59:55Z",
+          "approval_id": "019a5620-0000-7000-8000-000000000026"
+        }
+      ],
+      "contract": "oteryn.admin-control.v1",
+      "dry_run": false,
+      "expires_at": "2026-11-05T12:01:00Z",
+      "issued_at": "2026-11-05T12:00:00Z",
+      "kind": "command",
+      "nonce": "AZpWIAAAcACAAAAAAAAAMQ",
+      "operation": "world.state.set",
+      "operation_version": 1,
+      "params": {
+        "kick_sessions": false,
+        "state": "maintenance",
+        "expected_revision": "019a5620-0000-7000-8000-000000000020",
+        "preview_digest": "5vc9rc74XmtKQvpKebYg9mr4_finEJzEjgfS6fxuV18"
+      },
+      "reason": {
+        "code": "TEST",
+        "text": "Conformance vector.",
+        "ticket_ref": null
+      },
+      "request_id": "019a5620-0000-7000-8000-000000000031",
+      "risk_class": "R3",
+      "signer_key_id": "fixture-platform",
+      "target": {
+        "account_ref": null,
+        "character_id": null,
+        "node_id": null,
+        "world_id": "019a5620-0000-7000-8000-000000000011"
+      },
+      "signature": "B8yccqbRV2aMclkz2gqbcdSJx5PgS32YAT7EU_0VxP99AzV1MNF4p74nRHq8w4k5obmBm7egacTwFRLPcAcyCw"
+    },
+    "frame": {
+      "contract": "oteryn.admin-delivery-disposition.v1",
+      "disposition_id": "019a5620-0000-7000-8000-000000000064",
+      "dispatch_ref": "704",
+      "request_fingerprint": "guQbX9lC-s21l48J_Lyp7Yq0rhDrYgJEmOBu2Dk4J8U",
+      "request_id": "019a5620-0000-7000-8000-000000000031",
+      "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+      "route": "world/019a5620-0000-7000-8000-000000000011",
+      "kind": "historical_replay",
+      "recorded_at": "2026-11-05T12:00:10Z",
+      "payload": {
+        "evidence": {
+          "contract": "oteryn.admin-legacy-receipt-evidence.v1",
+          "issuer": "platform/staging",
+          "route": "world/019a5620-0000-7000-8000-000000000011",
+          "original_request_id": "019a5620-0000-7000-8000-000000000021",
+          "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+          "original_request_fingerprint": "-I_n414WwTBIh5OENBLjUBRKWolpN5ZDscIe54ylj1M",
+          "intent_digest": "bPFBrq_imZuuUwWpTwTDvLphESvI34rp0Ner3z_l7i4",
+          "original_agent_id": "agent-a",
+          "original_owner_epoch": 10,
+          "receipt_kind": "node_receipt",
+          "receipt_sha256": "QRs0Z1LwqTKoAPjU29_XgjxSzNBHWHA_dzB99uKdjwY",
+          "attested_at": "2026-11-05T12:00:10Z",
+          "signer_key_id": "fixture-control",
+          "signature": "FkDtEwLXF-a-pnWSDd1yNpncAcut6jaC7ASM67NsjgFiocWum04Qbrx46ZfLWwrexWCaOto7ThosyQHuF8o0Cg"
+        },
+        "receipt_base64url": "eyJjb21wbGV0ZWRfYXQiOiIyMDI2LTExLTA1VDEyOjAwOjAwWiIsImxlZGdlcl9pZCI6IjAxOWE1NjIwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAyMyIsIm9wZXJhdGlvbl9pZCI6IjAxOWE1NjIwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAyMSIsInByZXZpZXciOm51bGwsInJlcXVlc3RfaWQiOiIwMTlhNTYyMC0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMjEiLCJyZXN1bHQiOnsib3BlcmF0aW9uIjoid29ybGQuc3RhdGUuc2V0IiwicmVzdWx0Ijp7InByZXZpb3VzX3N0YXRlIjoib3BlbiIsInNlc3Npb25zX2tpY2tlZCI6MCwic3RhdGUiOiJtYWludGVuYW5jZSJ9fX0"
+      }
+    },
+    "poll_item": {
+      "assignment": {
+        "contract": "oteryn.admin-dispatch.v1",
+        "dispatch_ref": "704",
+        "request_fingerprint": "guQbX9lC-s21l48J_Lyp7Yq0rhDrYgJEmOBu2Dk4J8U",
+        "route": "world/019a5620-0000-7000-8000-000000000011",
+        "agent_id": "agent-a",
+        "owner_epoch": 10,
+        "admission_generation": 7,
+        "mode": "replay_only",
+        "history_ref": "soLWacgvCVaGTEpuZjiTPd_maWKi499KD6Z_Bwn-Xbw"
+      },
+      "request": {
+        "actor": {
+          "admin_id": "019a5620-0000-7000-8000-000000000024",
+          "ip_hash": "89f0a5bea85a9a9fc18559a3c6d397807f7f6458b18ff46427dae8a6b1286165",
+          "mfa_at": "2026-11-05T11:59:00Z",
+          "permission": "game.world.config",
+          "roles": [
+            "fixture"
+          ],
+          "session_ref": "92a684adefd6ddaf253e72042460067e128440ee025e25d299fd581bc495b1ad",
+          "step_up_at": "2026-11-05T11:59:50Z"
+        },
+        "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+        "approvals": [
+          {
+            "admin_id": "019a5620-0000-7000-8000-000000000027",
+            "approved_at": "2026-11-05T11:59:55Z",
+            "approval_id": "019a5620-0000-7000-8000-000000000026"
+          }
+        ],
+        "contract": "oteryn.admin-control.v1",
+        "dry_run": false,
+        "expires_at": "2026-11-05T12:01:00Z",
+        "issued_at": "2026-11-05T12:00:00Z",
+        "kind": "command",
+        "nonce": "AZpWIAAAcACAAAAAAAAAMQ",
+        "operation": "world.state.set",
+        "operation_version": 1,
+        "params": {
+          "kick_sessions": false,
+          "state": "maintenance",
+          "expected_revision": "019a5620-0000-7000-8000-000000000020",
+          "preview_digest": "5vc9rc74XmtKQvpKebYg9mr4_finEJzEjgfS6fxuV18"
+        },
+        "reason": {
+          "code": "TEST",
+          "text": "Conformance vector.",
+          "ticket_ref": null
+        },
+        "request_id": "019a5620-0000-7000-8000-000000000031",
+        "risk_class": "R3",
+        "signer_key_id": "fixture-platform",
+        "target": {
+          "account_ref": null,
+          "character_id": null,
+          "node_id": null,
+          "world_id": "019a5620-0000-7000-8000-000000000011"
+        },
+        "signature": "B8yccqbRV2aMclkz2gqbcdSJx5PgS32YAT7EU_0VxP99AzV1MNF4p74nRHq8w4k5obmBm7egacTwFRLPcAcyCw"
+      },
+      "history": {
+        "grant": {
+          "dispatch_ref": "704",
+          "request_fingerprint": "guQbX9lC-s21l48J_Lyp7Yq0rhDrYgJEmOBu2Dk4J8U",
+          "history_ref": "soLWacgvCVaGTEpuZjiTPd_maWKi499KD6Z_Bwn-Xbw",
+          "principal_admin_id": "fixture-reader",
+          "principal_session_ref": "fixture-session",
+          "issued_at": "2026-11-05T12:00:00Z",
+          "expires_at": "2026-11-05T12:01:00Z"
+        },
+        "evidence": {
+          "contract": "oteryn.admin-legacy-receipt-evidence.v1",
+          "issuer": "platform/staging",
+          "route": "world/019a5620-0000-7000-8000-000000000011",
+          "original_request_id": "019a5620-0000-7000-8000-000000000021",
+          "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+          "original_request_fingerprint": "-I_n414WwTBIh5OENBLjUBRKWolpN5ZDscIe54ylj1M",
+          "intent_digest": "bPFBrq_imZuuUwWpTwTDvLphESvI34rp0Ner3z_l7i4",
+          "original_agent_id": "agent-a",
+          "original_owner_epoch": 10,
+          "receipt_kind": "node_receipt",
+          "receipt_sha256": "QRs0Z1LwqTKoAPjU29_XgjxSzNBHWHA_dzB99uKdjwY",
+          "attested_at": "2026-11-05T12:00:10Z",
+          "signer_key_id": "fixture-control",
+          "signature": "FkDtEwLXF-a-pnWSDd1yNpncAcut6jaC7ASM67NsjgFiocWum04Qbrx46ZfLWwrexWCaOto7ThosyQHuF8o0Cg"
+        },
+        "receipt_base64url": "eyJjb21wbGV0ZWRfYXQiOiIyMDI2LTExLTA1VDEyOjAwOjAwWiIsImxlZGdlcl9pZCI6IjAxOWE1NjIwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAyMyIsIm9wZXJhdGlvbl9pZCI6IjAxOWE1NjIwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAyMSIsInByZXZpZXciOm51bGwsInJlcXVlc3RfaWQiOiIwMTlhNTYyMC0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMjEiLCJyZXN1bHQiOnsib3BlcmF0aW9uIjoid29ybGQuc3RhdGUuc2V0IiwicmVzdWx0Ijp7InByZXZpb3VzX3N0YXRlIjoib3BlbiIsInNlc3Npb25zX2tpY2tlZCI6MCwic3RhdGUiOiJtYWludGVuYW5jZSJ9fX0"
+      }
+    },
+    "publication": [
+      {
+        "proof": {
+          "contract": "oteryn.admin-publication.v1",
+          "purpose": "disposition",
+          "dispatch_ref": "704",
+          "request_fingerprint": "guQbX9lC-s21l48J_Lyp7Yq0rhDrYgJEmOBu2Dk4J8U",
+          "route": "world/019a5620-0000-7000-8000-000000000011",
+          "body_sha256": "jzBj70k_ka9_FC1saqkgqwgjFhvJ_LGMuN-IQOY2UXw",
+          "publisher_agent_id": "agent-b",
+          "publishing_epoch": 11,
+          "signature": "AGlBzLy0HtTbKTbEB9bFsVxyXJntxQnnpMu5qUQHXAMA2odGeObo0JapEBqOiyqVOEBsw41OZgpenD34nUs8BQ"
+        },
+        "header_base64url": "eyJib2R5X3NoYTI1NiI6Imp6Qmo3MGtfa2E5X0ZDMXNhcWtncXdnakZodkpfTEdNdU4tSVFPWTJVWHciLCJjb250cmFjdCI6Im90ZXJ5bi5hZG1pbi1wdWJsaWNhdGlvbi52MSIsImRpc3BhdGNoX3JlZiI6IjcwNCIsInB1Ymxpc2hlcl9hZ2VudF9pZCI6ImFnZW50LWIiLCJwdWJsaXNoaW5nX2Vwb2NoIjoxMSwicHVycG9zZSI6ImRpc3Bvc2l0aW9uIiwicmVxdWVzdF9maW5nZXJwcmludCI6Imd1UWJYOWxDLXMyMWw0OEpfTHlwN1lxMHJoRHJZZ0pFbU9CdTJEazRKOFUiLCJyb3V0ZSI6IndvcmxkLzAxOWE1NjIwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAxMSIsInNpZ25hdHVyZSI6IkFHbEJ6THkwSHRUYktUYkVCOWJGc1Z4eVhKbnR4UW5ucE11NXFVUUhYQU1BMm9kR2VPYm8wSmFwRUJxT2l5cVZPRUJzdzQxT1pncGVuRDM0blVzOEJRIn0"
+      }
+    ],
+    "historical_request": {
+      "actor": {
+        "admin_id": "019a5620-0000-7000-8000-000000000024",
+        "ip_hash": "89f0a5bea85a9a9fc18559a3c6d397807f7f6458b18ff46427dae8a6b1286165",
+        "mfa_at": "2026-11-05T11:59:00Z",
+        "permission": "game.world.config",
+        "roles": [
+          "fixture"
+        ],
+        "session_ref": "92a684adefd6ddaf253e72042460067e128440ee025e25d299fd581bc495b1ad",
+        "step_up_at": "2026-11-05T11:59:50Z"
+      },
+      "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+      "approvals": [
+        {
+          "admin_id": "019a5620-0000-7000-8000-000000000027",
+          "approved_at": "2026-11-05T11:59:55Z",
+          "approval_id": "019a5620-0000-7000-8000-000000000026"
+        }
+      ],
+      "contract": "oteryn.admin-control.v1",
+      "dry_run": false,
+      "expires_at": "2026-11-05T12:01:00Z",
+      "issued_at": "2026-11-05T12:00:00Z",
+      "kind": "command",
+      "nonce": "AZpWIAAAcACAAAAAAAAAIQ",
+      "operation": "world.state.set",
+      "operation_version": 1,
+      "params": {
+        "kick_sessions": false,
+        "state": "maintenance",
+        "expected_revision": "019a5620-0000-7000-8000-000000000020",
+        "preview_digest": "5vc9rc74XmtKQvpKebYg9mr4_finEJzEjgfS6fxuV18"
+      },
+      "reason": {
+        "code": "TEST",
+        "text": "Conformance vector.",
+        "ticket_ref": null
+      },
+      "request_id": "019a5620-0000-7000-8000-000000000021",
+      "risk_class": "R3",
+      "signer_key_id": "fixture-platform",
+      "target": {
+        "account_ref": null,
+        "character_id": null,
+        "node_id": null,
+        "world_id": "019a5620-0000-7000-8000-000000000011"
+      },
+      "signature": "7uclrU35UNoYPUt9KoDdypggXLjsyw_usVeSWPgobbgypwycbyR_8ThelvMMOjB2sP2i96iSxU1eQ0gKoEGABA"
+    },
+    "historical_signing_audit": {
+      "actor": "019a5620-0000-7000-8000-000000000024",
+      "action": "admin.control.phase2.signed",
+      "target": "019a5620-0000-7000-8000-000000000021",
+      "before": null,
+      "after": null,
+      "request_id": "019a5620-0000-7000-8000-000000000021"
+    }
+  },
+  "705": {
+    "scope": "platform",
+    "request": {
+      "actor": {
+        "admin_id": "a-17",
+        "ip_hash": "test-hash",
+        "mfa_at": "2026-11-05T11:59:00Z",
+        "permission": "game.sanction.ban",
+        "roles": [
+          "fixture"
+        ],
+        "session_ref": "test-session",
+        "step_up_at": "2026-11-05T11:59:50Z"
+      },
+      "admin_operation_id": "019a5620-0000-7000-8001-000000000033",
+      "approvals": [],
+      "contract": "oteryn.admin-control.v1",
+      "dry_run": false,
+      "expires_at": "2026-11-05T12:01:00Z",
+      "issued_at": "2026-11-05T12:00:00Z",
+      "kind": "command",
+      "nonce": "VVVVVVVVVVVVVVVVVVVVVQ",
+      "operation": "sanction.ban.account",
+      "operation_version": 1,
+      "params": {
+        "decision_revision": 1,
+        "effective_at_ms": 1793880000000,
+        "expires_at_ms": null,
+        "operation_id": "019a5620-0000-7000-8001-000000000033",
+        "sanction_stream_id": "019a0000-0000-7000-8000-000000000201"
+      },
+      "reason": {
+        "code": "TEST",
+        "text": "Conformance vector.",
+        "ticket_ref": null
+      },
+      "request_id": "019a5620-0000-7000-8000-000000000032",
+      "risk_class": "R3",
+      "signer_key_id": "fixture-platform",
+      "target": {
+        "account_ref": "019a0000-0000-7000-8000-000000000002",
+        "character_id": null,
+        "node_id": null,
+        "world_id": null
+      },
+      "signature": "r31fRJ_wBummkI3JTL4vQTBEIEl9B50irY_2Dl_gXxqzGRN0RBh0OfhDgIVQA6xTTMlM08Hqkb52dLmuf95kDg"
+    },
+    "frame": {
+      "contract": "oteryn.admin-delivery-disposition.v1",
+      "disposition_id": "019a5620-0000-7000-8000-000000000065",
+      "dispatch_ref": "705",
+      "request_fingerprint": "sO_2VuNQwdjkZMI6F2qLglJ24-3dINnW7uPB15m1q0Y",
+      "request_id": "019a5620-0000-7000-8000-000000000032",
+      "admin_operation_id": "019a5620-0000-7000-8001-000000000033",
+      "route": "global",
+      "kind": "historical_replay",
+      "recorded_at": "2026-11-05T12:00:10Z",
+      "payload": {
+        "evidence": {
+          "contract": "oteryn.admin-legacy-receipt-evidence.v1",
+          "issuer": "platform/staging",
+          "route": "global",
+          "original_request_id": "019a5620-0000-7000-8000-000000000033",
+          "admin_operation_id": "019a5620-0000-7000-8001-000000000033",
+          "original_request_fingerprint": "R9Atu-RYu4kSa-uK0dhJS1myHph7kuoIgzMtrn8fWm4",
+          "intent_digest": "tjdZWDKLS5WKu1KSwwxOgE0SbIT_H77fLO-4oGk5Auw",
+          "original_agent_id": "agent-a",
+          "original_owner_epoch": 10,
+          "receipt_kind": "agent_result",
+          "receipt_sha256": "aKljwBY6S_ztc5Zf8TWDwXjzY7vcwJiYt7HQqXrbL8Q",
+          "attested_at": "2026-11-05T12:00:10Z",
+          "signer_key_id": "fixture-control",
+          "signature": "yDce1tu9blyBs03aVcGCap7zlEA6AEyLfGGIquugOkJ2lym1LMDc_H6J2w_tig8CKumIAx10pmrJpg8905kJDA"
+        },
+        "receipt_base64url": "eyJhZG1pbl9vcGVyYXRpb25faWQiOiIwMTlhNTYyMC0wMDAwLTcwMDAtODAwMS0wMDAwMDAwMDAwMzMiLCJhZ2VudF9idWlsZCI6ImZpeHR1cmUiLCJhZ2VudF9pZCI6ImFnZW50LWEiLCJhdWRpdF9ldmVudF9pZHMiOltdLCJjb21wbGV0ZWRfYXQiOiIyMDI2LTExLTA1VDEyOjAwOjAwWiIsImRyeV9ydW5fcHJldmlldyI6bnVsbCwiZWZmZWN0aXZlX3JldmlzaW9uIjpudWxsLCJlcnJvciI6eyJjb2RlIjoiQURNX1RBUkdFVF9OT1RfRk9VTkQiLCJtZXNzYWdlIjoiVGFyZ2V0IHVuYXZhaWxhYmxlIiwicmV0cnlhYmxlIjpmYWxzZX0sImdhbWVfbGVkZ2VyX2lkIjoiMDE5YTU2MjAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDMzIiwicHJvZ3Jlc3MiOm51bGwsInJlcXVlc3RfaWQiOiIwMTlhNTYyMC0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMzMiLCJyZXN1bHQiOm51bGwsInNpZ25hdHVyZSI6Im9ZMXZnMHE0OGx1VmdJLVI4R1Bhd2Z1VndEdWlIUnpzZlVwQ3dmSHJrTWw3VHI4bHdvSENMNFJ6SEVCT3hxMWJNU016SDJiOG16YU04UUJJR29xdURRIiwic3RhdHVzIjoicmVqZWN0ZWQifQ"
+      }
+    },
+    "poll_item": {
+      "assignment": {
+        "contract": "oteryn.admin-dispatch.v1",
+        "dispatch_ref": "705",
+        "request_fingerprint": "sO_2VuNQwdjkZMI6F2qLglJ24-3dINnW7uPB15m1q0Y",
+        "route": "global",
+        "agent_id": "agent-a",
+        "owner_epoch": 10,
+        "admission_generation": 7,
+        "mode": "replay_only",
+        "history_ref": "251cfwhfmyBZoLBR0MPc5Lurz3rxWzH84Xsbwd2tDP8"
+      },
+      "request": {
+        "actor": {
+          "admin_id": "a-17",
+          "ip_hash": "test-hash",
+          "mfa_at": "2026-11-05T11:59:00Z",
+          "permission": "game.sanction.ban",
+          "roles": [
+            "fixture"
+          ],
+          "session_ref": "test-session",
+          "step_up_at": "2026-11-05T11:59:50Z"
+        },
+        "admin_operation_id": "019a5620-0000-7000-8001-000000000033",
+        "approvals": [],
+        "contract": "oteryn.admin-control.v1",
+        "dry_run": false,
+        "expires_at": "2026-11-05T12:01:00Z",
+        "issued_at": "2026-11-05T12:00:00Z",
+        "kind": "command",
+        "nonce": "VVVVVVVVVVVVVVVVVVVVVQ",
+        "operation": "sanction.ban.account",
+        "operation_version": 1,
+        "params": {
+          "decision_revision": 1,
+          "effective_at_ms": 1793880000000,
+          "expires_at_ms": null,
+          "operation_id": "019a5620-0000-7000-8001-000000000033",
+          "sanction_stream_id": "019a0000-0000-7000-8000-000000000201"
+        },
+        "reason": {
+          "code": "TEST",
+          "text": "Conformance vector.",
+          "ticket_ref": null
+        },
+        "request_id": "019a5620-0000-7000-8000-000000000032",
+        "risk_class": "R3",
+        "signer_key_id": "fixture-platform",
+        "target": {
+          "account_ref": "019a0000-0000-7000-8000-000000000002",
+          "character_id": null,
+          "node_id": null,
+          "world_id": null
+        },
+        "signature": "r31fRJ_wBummkI3JTL4vQTBEIEl9B50irY_2Dl_gXxqzGRN0RBh0OfhDgIVQA6xTTMlM08Hqkb52dLmuf95kDg"
+      },
+      "history": {
+        "grant": {
+          "dispatch_ref": "705",
+          "request_fingerprint": "sO_2VuNQwdjkZMI6F2qLglJ24-3dINnW7uPB15m1q0Y",
+          "history_ref": "251cfwhfmyBZoLBR0MPc5Lurz3rxWzH84Xsbwd2tDP8",
+          "principal_admin_id": "fixture-reader",
+          "principal_session_ref": "fixture-session",
+          "issued_at": "2026-11-05T12:00:00Z",
+          "expires_at": "2026-11-05T12:01:00Z"
+        },
+        "evidence": {
+          "contract": "oteryn.admin-legacy-receipt-evidence.v1",
+          "issuer": "platform/staging",
+          "route": "global",
+          "original_request_id": "019a5620-0000-7000-8000-000000000033",
+          "admin_operation_id": "019a5620-0000-7000-8001-000000000033",
+          "original_request_fingerprint": "R9Atu-RYu4kSa-uK0dhJS1myHph7kuoIgzMtrn8fWm4",
+          "intent_digest": "tjdZWDKLS5WKu1KSwwxOgE0SbIT_H77fLO-4oGk5Auw",
+          "original_agent_id": "agent-a",
+          "original_owner_epoch": 10,
+          "receipt_kind": "agent_result",
+          "receipt_sha256": "aKljwBY6S_ztc5Zf8TWDwXjzY7vcwJiYt7HQqXrbL8Q",
+          "attested_at": "2026-11-05T12:00:10Z",
+          "signer_key_id": "fixture-control",
+          "signature": "yDce1tu9blyBs03aVcGCap7zlEA6AEyLfGGIquugOkJ2lym1LMDc_H6J2w_tig8CKumIAx10pmrJpg8905kJDA"
+        },
+        "receipt_base64url": "eyJhZG1pbl9vcGVyYXRpb25faWQiOiIwMTlhNTYyMC0wMDAwLTcwMDAtODAwMS0wMDAwMDAwMDAwMzMiLCJhZ2VudF9idWlsZCI6ImZpeHR1cmUiLCJhZ2VudF9pZCI6ImFnZW50LWEiLCJhdWRpdF9ldmVudF9pZHMiOltdLCJjb21wbGV0ZWRfYXQiOiIyMDI2LTExLTA1VDEyOjAwOjAwWiIsImRyeV9ydW5fcHJldmlldyI6bnVsbCwiZWZmZWN0aXZlX3JldmlzaW9uIjpudWxsLCJlcnJvciI6eyJjb2RlIjoiQURNX1RBUkdFVF9OT1RfRk9VTkQiLCJtZXNzYWdlIjoiVGFyZ2V0IHVuYXZhaWxhYmxlIiwicmV0cnlhYmxlIjpmYWxzZX0sImdhbWVfbGVkZ2VyX2lkIjoiMDE5YTU2MjAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDMzIiwicHJvZ3Jlc3MiOm51bGwsInJlcXVlc3RfaWQiOiIwMTlhNTYyMC0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMzMiLCJyZXN1bHQiOm51bGwsInNpZ25hdHVyZSI6Im9ZMXZnMHE0OGx1VmdJLVI4R1Bhd2Z1VndEdWlIUnpzZlVwQ3dmSHJrTWw3VHI4bHdvSENMNFJ6SEVCT3hxMWJNU016SDJiOG16YU04UUJJR29xdURRIiwic3RhdHVzIjoicmVqZWN0ZWQifQ"
+      }
+    },
+    "publication": [
+      {
+        "proof": {
+          "contract": "oteryn.admin-publication.v1",
+          "purpose": "disposition",
+          "dispatch_ref": "705",
+          "request_fingerprint": "sO_2VuNQwdjkZMI6F2qLglJ24-3dINnW7uPB15m1q0Y",
+          "route": "global",
+          "body_sha256": "5ibgVLHBPVkl-Y8hOiHXbAj3N5pFPowmcbAKUCHu92M",
+          "publisher_agent_id": "agent-a",
+          "publishing_epoch": 10,
+          "signature": "5I8rprNKHVPpni86s2wztTJkWcLapPtXN3a9glu57ES6VksNR1wiwn6etfo_sItEKINXaGC4dzLh-4OM5PigDg"
+        },
+        "header_base64url": "eyJib2R5X3NoYTI1NiI6IjVpYmdWTEhCUFZrbC1ZOGhPaUhYYkFqM041cEZQb3dtY2JBS1VDSHU5Mk0iLCJjb250cmFjdCI6Im90ZXJ5bi5hZG1pbi1wdWJsaWNhdGlvbi52MSIsImRpc3BhdGNoX3JlZiI6IjcwNSIsInB1Ymxpc2hlcl9hZ2VudF9pZCI6ImFnZW50LWEiLCJwdWJsaXNoaW5nX2Vwb2NoIjoxMCwicHVycG9zZSI6ImRpc3Bvc2l0aW9uIiwicmVxdWVzdF9maW5nZXJwcmludCI6InNPXzJWdU5Rd2Rqa1pNSTZGMnFMZ2xKMjQtM2RJTm5XN3VQQjE1bTFxMFkiLCJyb3V0ZSI6Imdsb2JhbCIsInNpZ25hdHVyZSI6IjVJOHJwck5LSFZQcG5pODZzMnd6dFRKa1djTGFwUHRYTjNhOWdsdTU3RVM2VmtzTlIxd2l3bjZldGZvX3NJdEVLSU5YYUdDNGR6TGgtNE9NNVBpZ0RnIn0"
+      }
+    ],
+    "historical_request": {
+      "actor": {
+        "admin_id": "a-17",
+        "ip_hash": "test-hash",
+        "mfa_at": "2026-11-05T11:59:00Z",
+        "permission": "game.sanction.ban",
+        "roles": [
+          "fixture"
+        ],
+        "session_ref": "test-session",
+        "step_up_at": "2026-11-05T11:59:50Z"
+      },
+      "admin_operation_id": "019a5620-0000-7000-8001-000000000033",
+      "approvals": [],
+      "contract": "oteryn.admin-control.v1",
+      "dry_run": false,
+      "expires_at": "2026-11-05T12:01:00Z",
+      "issued_at": "2026-11-05T12:00:00Z",
+      "kind": "command",
+      "nonce": "ISEhISEhISEhISEhISEhIQ",
+      "operation": "sanction.ban.account",
+      "operation_version": 1,
+      "params": {
+        "decision_revision": 1,
+        "effective_at_ms": 1793880000000,
+        "expires_at_ms": null,
+        "operation_id": "019a5620-0000-7000-8001-000000000033",
+        "sanction_stream_id": "019a0000-0000-7000-8000-000000000201"
+      },
+      "reason": {
+        "code": "TEST",
+        "text": "Conformance vector.",
+        "ticket_ref": null
+      },
+      "request_id": "019a5620-0000-7000-8000-000000000033",
+      "risk_class": "R3",
+      "signer_key_id": "fixture-platform",
+      "target": {
+        "account_ref": "019a0000-0000-7000-8000-000000000002",
+        "character_id": null,
+        "node_id": null,
+        "world_id": null
+      },
+      "signature": "idYV_H5yCoA5ArEUtuxms6ggZtRfmlEU6nx1pjbOBolW8zLizuhADqrXbcYe-Z0fUam8C8-b273GhLnBbvpwCQ"
+    }
+  }
+}

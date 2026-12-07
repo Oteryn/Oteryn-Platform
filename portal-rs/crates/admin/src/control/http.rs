@@ -12,7 +12,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use oteryn_internal_api::guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -126,9 +126,9 @@ struct Context {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Debug)]
-pub struct HttpError(StatusCode, &'static str);
+pub struct HttpError(pub(super) StatusCode, pub(super) &'static str);
 impl HttpError {
-    fn invalid() -> Self {
+    pub(super) fn invalid() -> Self {
         Self(StatusCode::BAD_REQUEST, "ADM_INVALID_PARAMS")
     }
     fn forbidden() -> Self {
@@ -195,7 +195,7 @@ pub fn router_with_phase2(
     router_with_dispatch(pool, enabled, bindings, phase2, None)
 }
 
-fn router_with_dispatch(
+pub(super) fn router_with_dispatch(
     pool: PgPool,
     enabled: bool,
     bindings: Vec<AgentBinding>,
@@ -273,17 +273,26 @@ fn router_with_dispatch(
             .with_state(context);
         agents.push((binding.agent_id, routes));
     }
+    let dispositions_disabled = registry.is_none() || !enabled;
     let dispatch = Dispatch {
         enabled,
         dispositions_enabled: enabled && registry.is_some(),
         agents: Arc::new(agents),
     };
-    Ok(Router::new()
+    let router = Router::new()
         .route(
             "/internal/v1/admin-control/{endpoint}",
             post(|| async { StatusCode::NOT_FOUND }),
         )
-        .layer(middleware::from_fn_with_state(dispatch, dispatch_peer)))
+        .layer(middleware::from_fn_with_state(dispatch, dispatch_peer));
+    Ok(if dispositions_disabled {
+        router.route(
+            "/internal/v1/admin-control/delivery-dispositions",
+            post(|| async { super::recovery::Error::Disabled }),
+        )
+    } else {
+        router
+    })
 }
 #[derive(Clone)]
 struct Dispatch {
@@ -546,6 +555,56 @@ async fn channel(
         dispatch::check_bare_admission(&mut tx).await?;
         None
     };
+    if let (Some(registry), Some(negotiated)) = (&ctx.registry, &negotiated) {
+        let reference = super::replay::lookup_ref(&headers, offered, p.wait_seconds, p.limit)
+            .map_err(replay_http_error)?;
+        let mut after = 0;
+        let mut item = None;
+        loop {
+            let pending = match reference {
+                Some(reference) => Some(reference),
+                None => super::replay::pending(
+                    &mut tx,
+                    &negotiated.admission.environment,
+                    &p.agent_id,
+                    p.owner_epoch,
+                    negotiated.admission.admission_generation,
+                    after,
+                )
+                .await
+                .map_err(replay_http_error)?,
+            };
+            let Some(id) = pending else { break };
+            // Release request, dispatch and account locks before inspecting another replay.
+            let mut candidate = tx.begin().await?;
+            item = super::replay::lookup(
+                &ctx.pool,
+                &mut candidate,
+                registry,
+                negotiated,
+                super::replay::Poll {
+                    binding: &ctx.binding,
+                    epoch: p.owner_epoch,
+                    reference: id,
+                    exact: reference.is_some(),
+                },
+            )
+            .await
+            .map_err(replay_http_error)?;
+            if item.is_some() || reference.is_some() {
+                candidate.commit().await?;
+                break;
+            }
+            candidate.rollback().await?;
+            after = id;
+        }
+        if item.is_some() || reference.is_some() {
+            tx.commit().await?;
+            return Ok(dispatch_items(item.into_iter()));
+        }
+    } else if ctx.registry.is_some() && headers.contains_key(super::replay::HEADER) {
+        return Err(HttpError::invalid());
+    }
     let validity = legacy_validity
         .or(negotiated.map(|session| session.validity))
         .ok_or_else(HttpError::untrusted_signer)?;
@@ -585,25 +644,7 @@ async fn channel(
         };
         if offered {
             if !items.is_empty() || tokio::time::Instant::now() >= deadline {
-                let mut bytes = vec![b'['];
-                for (index, item) in items.into_iter().enumerate() {
-                    if index != 0 {
-                        bytes.push(b',');
-                    }
-                    bytes.extend(item);
-                }
-                bytes.push(b']');
-                return Ok((
-                    [
-                        (
-                            axum::http::header::CONTENT_TYPE.as_str(),
-                            "application/json",
-                        ),
-                        (dispatch::HEADER, dispatch::CONTRACT),
-                    ],
-                    bytes,
-                )
-                    .into_response());
+                return Ok(dispatch_items(items.into_iter()));
             }
         } else if !requests.is_empty() || tokio::time::Instant::now() >= deadline {
             let mut envelopes = Vec::new();
@@ -625,6 +666,46 @@ async fn channel(
         .await;
     }
 }
+fn dispatch_items(items: impl Iterator<Item = Vec<u8>>) -> Response {
+    let mut bytes = vec![b'['];
+    for (index, item) in items.enumerate() {
+        if index != 0 {
+            bytes.push(b',');
+        }
+        bytes.extend(item);
+    }
+    bytes.push(b']');
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE.as_str(),
+                "application/json",
+            ),
+            (dispatch::HEADER, dispatch::CONTRACT),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn replay_http_error(error: super::recovery::Error) -> HttpError {
+    use super::recovery::Error;
+    match error {
+        Error::Invalid => HttpError::invalid(),
+        Error::UnknownOperation => HttpError::unknown_operation(),
+        Error::Disabled => HttpError(StatusCode::NOT_FOUND, "ADM_CONTROL_MISSING"),
+        Error::Superseded => HttpError(StatusCode::CONFLICT, "ADM_AGENT_SUPERSEDED"),
+        Error::Limit => HttpError::limit(),
+        Error::Forbidden => HttpError::forbidden(),
+        Error::Untrusted => HttpError::untrusted_signer(),
+        Error::Conflict => dispatch_conflict(),
+        Error::BadSignature => HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"),
+        Error::Missing => HttpError(StatusCode::NOT_FOUND, "ADM_TARGET_NOT_FOUND"),
+        Error::Storage(error) => error.into(),
+        Error::Fence(error) => error.into(),
+    }
+}
+
 fn publication(
     ctx: &Context,
     headers: &HeaderMap,
@@ -719,11 +800,13 @@ async fn authorize_publication(
     {
         return Err(HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"));
     }
+    let signed_request = super::retention::live_mapping_payload(&row, session.admission.now)
+        .ok_or_else(dispatch_conflict)?;
     let expected = dispatch::signed_request(&request.canonical_envelope, &request.signature)?;
     if proof.route != row.route
         || proof.request_fingerprint != row.request_fingerprint
-        || row.request_fingerprint != dispatch::fingerprint(&row.signed_request)
-        || row.signed_request != dispatch::exact_bytes(&expected)?
+        || row.request_fingerprint != dispatch::fingerprint(signed_request)
+        || signed_request != dispatch::exact_bytes(&expected)?
         || row.delivery_id != result.request_id
         || row.admin_operation_id != result.admin_operation_id
         || request.request_id != result.request_id
@@ -758,6 +841,29 @@ async fn results(
         return Err(HttpError::forbidden());
     }
     let publication = publication(&ctx, &headers)?;
+    let negotiated = publication.is_some()
+        || (ctx.registry.is_some()
+            && headers
+                .get(dispatch::HEADER)
+                .is_some_and(|value| value == dispatch::CONTRACT));
+    record_result(&ctx, headers, e, publication)
+        .await
+        .map_err(|error| {
+            if negotiated && error.0 == StatusCode::SERVICE_UNAVAILABLE && error.1 == "ADM_INTERNAL"
+            {
+                HttpError(StatusCode::SERVICE_UNAVAILABLE, "ADM_TARGET_UNAVAILABLE")
+            } else {
+                error
+            }
+        })
+}
+
+async fn record_result(
+    ctx: &Context,
+    headers: HeaderMap,
+    e: signer::ResultEnvelope,
+    publication: Option<(i64, dispatch::Publication)>,
+) -> Result<Json<Value>, HttpError> {
     let validity = if publication.is_none() {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let (key, validity) = ctx
@@ -780,7 +886,7 @@ async fn results(
     ingress_lock(&mut tx, true).await?;
     let (request, epoch, delivery) = if let Some((reference, proof)) = &publication {
         let (request, row) =
-            authorize_publication(&mut tx, &ctx, *reference, proof, &e, &payload).await?;
+            authorize_publication(&mut tx, ctx, *reference, proof, &e, &payload).await?;
         (request, row.owner_epoch, Some(row))
     } else {
         lock_request(&mut tx, e.request_id).await?;
@@ -793,6 +899,12 @@ async fn results(
                 .await?;
         if !ctx.binding.allows_target(&request.target.0) {
             return Err(store::Error::Unavailable.into());
+        }
+        if ctx.registry.is_some() {
+            let now = super::retention::db_now(&mut tx).await?;
+            if super::retention::bare_mapping_expired(&mut tx, e.request_id, now).await? {
+                return Err(dispatch_conflict());
+            }
         }
         (request, epoch, None)
     };
@@ -808,7 +920,15 @@ async fn results(
         }
         return Err(dispatch_conflict());
     }
-    let bare_delivery = if delivery.is_none() {
+    let mapping = if ctx.registry.is_some() && delivery.is_none() {
+        super::bridge::lock_mapping(&mut tx, request.request_id).await?
+    } else {
+        None
+    };
+    if let Some(mapping) = &mapping {
+        super::bridge::validate_publisher(&mut tx, mapping, &e.agent_id, epoch).await?;
+    }
+    let bare_delivery = if delivery.is_none() && mapping.is_none() {
         dispatch::lock_execution_delivery(&mut tx, request.request_id).await?
     } else {
         None
@@ -846,6 +966,26 @@ async fn results(
         tx.commit().await?;
         return Err(HttpError::invalid());
     }
+    if let (Some(mapping), Some(registry)) = (&mapping, ctx.registry.as_deref())
+        && super::bridge::check_result(
+            &mut tx,
+            mapping,
+            &request,
+            &e,
+            &payload,
+            now,
+            (
+                registry,
+                headers
+                    .get(dispatch::HEADER)
+                    .is_some_and(|value| value == dispatch::CONTRACT),
+            ),
+        )
+        .await?
+    {
+        tx.commit().await?;
+        return Ok(Json(json!({"status":"recorded"})));
+    }
     let duplicate: bool = if !phase2 || bare_delivery.is_some() {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM admin_control_results
@@ -859,7 +999,9 @@ async fn results(
     } else {
         false
     };
-    if let Some(row) = &bare_delivery {
+    if let Some(row) = &bare_delivery
+        && mapping.is_none()
+    {
         if phase2
             && !store::valid_phase2_receipt(&mut tx, &request, &e, &payload, now, duplicate).await?
         {
@@ -917,6 +1059,9 @@ async fn results(
                 store::Error::Conflict.into()
             });
         }
+    }
+    if let Some(mapping) = mapping {
+        super::bridge::settle(&mut tx, &mapping.environment, mapping.dispatch_ref).await?;
     }
     tx.commit().await?;
     Ok(Json(json!({"status":"recorded"})))
@@ -984,17 +1129,39 @@ async fn stream(
         return Err(store::Error::Unavailable.into());
     }
     owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
+    let mapping = if ctx.registry.is_some() {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
+        )
+        .bind(p.request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::bridge::lock_mapping(&mut tx, p.request_id).await?
+    } else {
+        None
+    };
+    if let Some(mapping) = &mapping {
+        super::bridge::validate_publisher(&mut tx, mapping, &p.agent_id, epoch).await?;
+    }
     let fenced_delivery = dispatch::lock_execution_delivery(&mut tx, p.request_id)
         .await?
         .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
     let mut fenced_chunk = false;
     for (index, bytes) in chunks {
-        let existing:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1 AND chunk_index=$2").bind(p.request_id).bind(i32::from(index)).fetch_optional(&mut *tx).await?;
+        let existing: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT payload FROM admin_control_stream_chunks
+             WHERE request_id=$1 AND chunk_index=$2 AND ($3::text IS NULL OR agent_id=$3)",
+        )
+        .bind(p.request_id)
+        .bind(i32::from(index))
+        .bind(mapping.as_ref().map(|_| p.agent_id.as_str()))
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(old) = existing {
             if old != bytes {
                 return Err(store::Error::Conflict.into());
             }
-        } else if fenced_delivery {
+        } else if fenced_delivery || mapping.is_some() {
             fenced_chunk = true;
         } else {
             sqlx::query("INSERT INTO admin_control_stream_chunks(request_id,chunk_index,agent_id,payload) VALUES($1,$2,$3,$4)").bind(p.request_id).bind(i32::from(index)).bind(&p.agent_id).bind(bytes).execute(&mut *tx).await?;
@@ -1078,16 +1245,20 @@ pub(super) mod tests;
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = store::Config::from_env().enabled;
     if !enabled {
-        return Ok(router(pool, false, Vec::new())?);
+        return Ok(router(pool, false, Vec::new())?.merge(super::recovery::disabled_router()));
     }
+    let bindings = configured_bindings()?;
+    let evidence = super::recovery::router(pool.clone(), &bindings)?;
     Ok(router_with_dispatch(
         pool,
         true,
-        configured_bindings()?,
+        bindings,
         store::Phase2Allowlist::from_env()?,
         dispatch::Registry::from_env()?.map(Arc::new),
-    )?)
+    )?
+    .merge(evidence))
 }
+
 pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::error::Error>> {
     let config = std::env::var("PORTAL_ADMIN_CONTROL_AGENTS_JSON")?;
     let bindings: Vec<ConfiguredAgent> = serde_json::from_str(&config)?;
