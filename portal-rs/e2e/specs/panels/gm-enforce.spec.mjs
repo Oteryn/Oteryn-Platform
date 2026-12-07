@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Secret, TOTP } from 'otpauth';
 import { expect, test as base } from '../../fixtures.mjs';
-import { loginWithRecoveryCode, query } from '../../staff-rbac-helpers.mjs';
+import { loginWithRecoveryCode, query, sudoFields } from '../../staff-rbac-helpers.mjs';
 import { pool } from '../../helpers.mjs';
 import { fixture } from '../../api/transport.mjs';
 import { gameJson, gamePeer, portalCommand, seededAccount, sourceTime } from '../../outbox-helpers.mjs';
@@ -61,7 +61,7 @@ async function staffActor(screen, lang, role) {
     accountId: account.id, password: account.password,
   })]));
   await loginWithRecoveryCode(screen, lang, account, enrolled.recoveryCodes[0]);
-  return { account, totp: new TOTP({ secret: Secret.fromBase32(enrolled.totpSecret) }) };
+  return { account: { ...account, totpSecret: enrolled.totpSecret }, totp: new TOTP({ secret: Secret.fromBase32(enrolled.totpSecret) }) };
 }
 
 async function seedOwnershipBaseline(account, character, world) {
@@ -540,7 +540,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   await page.locator(`main a[href="${sudo}"]`).click();
   const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
   const confirmed = await post(page, sudoForm.target ?? sudo, {
-    ...sudoForm.fields, current_password: staff.account.password,
+    ...sudoForm.fields, ...await sudoFields(staff.account),
   });
   expect(confirmed.status()).toBe(302);
   expect(confirmed.headers()['location']).toBe(create);

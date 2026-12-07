@@ -7,7 +7,7 @@ test('admin cannot grant itself a role and revokes its secondary role while reta
   const id=await role(s.page);
   const actor=(await query("SELECT actor FROM audit_log WHERE action='rbac.role.created' AND target=$1",[id]))[0].actor;
   // Four eyes (plan §5.4): a role manager never grants a role to itself.
-  await confirmStaffPassword(s.page,info.project.metadata.locale,s.account.password);
+  await confirmStaffPassword(s.page,info.project.metadata.locale,s.account);
   await rolePage(s.page,id);
   const token=await s.page.locator('form:has(input[name=account]) input[name=_csrf]').first().inputValue();
   const denials=async()=>Number((await query("SELECT count(*) AS n FROM audit_log WHERE actor=$1 AND action='admin.access.denied' AND target='/admin/roles'",[actor]))[0].n);

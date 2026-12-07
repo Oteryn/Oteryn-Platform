@@ -44,8 +44,9 @@ export async function signInWithMfa(page, lang, credentials, checkInvalidPasswor
   await submit(page, enrollment, { password: credentials.password });
   const confirmation = 'main form[action$="/mfa/confirm"]';
   await expect(page.locator(confirmation)).toBeVisible();
+  credentials.totpSecret = (await page.locator('main .op-prose').innerText()).trim();
   const authenticator = new OTPAuth.TOTP({
-    secret: await page.locator('main .op-prose').innerText(), algorithm: 'SHA1', digits: 6, period: 30,
+    secret: credentials.totpSecret, algorithm: 'SHA1', digits: 6, period: 30,
   });
   await submit(page, confirmation, { password: credentials.password, code: authenticator.generate() });
   const recovery = page.locator('main textarea[readonly]').first();

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect } from './fixtures.mjs';
 import { csrfRejected, fixtureDatabaseEnv, password, waitForLoginBudget } from './helpers.mjs';
-import { query } from './staff-rbac-helpers.mjs';
+import { query, sudoFields } from './staff-rbac-helpers.mjs';
 import { revealPortalLink } from './journey-navigation.mjs';
 
 export async function newActor(browser, info, storageState) {
@@ -62,7 +62,7 @@ export async function provision(browser, info, role, mfa = Boolean(role)) {
       });
       if (!role) {
         await page.goto(`/${lang}/account/sudo`, { waitUntil: 'commit' });
-        await clickForm(page, page.locator('main form'), { current_password: account.password });
+        await clickForm(page, page.locator('main form'), await sudoFields({ ...account, totpSecret: factors.totpSecret }));
       }
     }
     // Mandatory login redirects and session rotation finish before copying

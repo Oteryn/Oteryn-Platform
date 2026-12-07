@@ -569,8 +569,25 @@ impl Handler for GatedHandler {
 #[tokio::test]
 async fn shutdown_drains_in_flight_job() -> TestResult {
     use std::sync::atomic::AtomicBool;
-    use tracing::instrument::WithSubscriber;
     use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    // Tracing caches callsite interest across threads. Give the event observer
+    // a global dispatcher in an isolated process, as in the worker alarm tests.
+    const CHILD: &str = "PORTAL_TEST_SHUTDOWN_DRAIN_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "worker::tests::shutdown_drains_in_flight_job", "--nocapture"])
+            .env(CHILD, "1")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "drain test failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+        return Ok(());
+    }
 
     struct ObserveDrain(Arc<AtomicBool>);
     impl<S: tracing::Subscriber> Layer<S> for ObserveDrain {
@@ -598,14 +615,14 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
     )?;
     let drain_event_seen = Arc::new(AtomicBool::new(false));
     let subscriber = tracing_subscriber::registry().with(ObserveDrain(drain_event_seen.clone()));
+    tracing::subscriber::set_global_default(subscriber)?;
     let worker = run_until(
         db.pool.clone(),
         registry,
         shutdown.notified(),
         Duration::from_millis(50),
         || draining.notify_one(),
-    )
-    .with_subscriber(subscriber);
+    );
     let control = async {
         // Observe two distinct completed cycles before starting the gated job.
         let mut previous = None;

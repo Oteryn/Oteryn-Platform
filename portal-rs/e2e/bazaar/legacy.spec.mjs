@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, login, password, submit } from '../helpers.mjs';
-import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
+import { csrfRejected, login, password, pool, submit } from '../helpers.mjs';
+import { loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 import { listing, post, uuid7 } from '../game-sim-helpers.mjs';
 import { withFallback } from './fallback.mjs';
 
@@ -42,10 +42,10 @@ async function seedPlayer(databaseURL, page, lang, { mfa = false } = {}) {
   const account = { email: `bazaar-${id}@example.invalid`, password: password() };
   seed(databaseURL, 'account', { ...account, accountId: id, locale: lang });
   if (mfa) {
-    const { recoveryCodes: [code] } = seed(databaseURL, 'account-mfa', { accountId: id, password: account.password });
+    const { recoveryCodes: [code], totpSecret } = seed(databaseURL, 'account-mfa', { accountId: id, password: account.password });
     await loginWithRecoveryCode(page, lang, account, code);
     await page.goto(`/${lang}/account/sudo`);
-    await submit(page, 'main form', { current_password: account.password });
+    await submit(page, 'main form', await sudoFields({ ...account, totpSecret }, () => pool(databaseURL)));
   } else {
     await login(page, lang, account);
   }

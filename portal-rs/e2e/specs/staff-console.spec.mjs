@@ -57,8 +57,8 @@ function harness(directory) {
 async function seedAccount(setup, lang) {
   const account = { email: `console-${randomUUID()}@example.invalid`, password: password() };
   const { accountId } = await setup.seed('account', { ...account, locale: lang });
-  const { recoveryCodes } = await setup.seed('account-mfa', { accountId, password: account.password });
-  return { ...account, accountId, code: recoveryCodes[0] };
+  const { recoveryCodes, totpSecret } = await setup.seed('account-mfa', { accountId, password: account.password });
+  return { ...account, accountId, totpSecret, code: recoveryCodes[0] };
 }
 
 async function staffLogin(page, lang, account, connect) {
@@ -174,7 +174,7 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
     );
     expect(granted).toEqual([{account_id: admin.accountId}, {account_id: admin.accountId}]);
     await staffLogin(managerPage, lang, admin, setup.connect);
-    await confirmStaffPassword(managerPage, lang, admin.password);
+    await confirmStaffPassword(managerPage, lang, admin, setup.connect);
     const roles = await queryWith(setup.connect, "SELECT id,key FROM roles WHERE key IN ('game_support','support')");
     await membership(managerPage, actor, roles.find(role => role.key === 'game_support').id, 'grant', setup.connect);
     await membership(managerPage, support.accountId, roles.find(role => role.key === 'support').id, 'grant', setup.connect);

@@ -146,9 +146,9 @@ class OperationalAlertRules(unittest.TestCase):
              'A character command has been waiting for a Game receipt for more than 15 minutes.',
              triage),
             ('PortalNativeAdmissionRateLimited', 'warning', 'native-admission', {'job': 'portal'},
-             [('portal_native_admission_refusals_total' + portal, '0 60 120 180 180x3'),
-              ('portal_native_admission_rate_limited' + portal, '0x6')],
-             '3m', '4m', 'Native requests are repeatedly exceeding the shared issuer budget.', triage),
+             [('portal_native_admission_refusals_total' + portal, '0 60 120 180 180x4'),
+              ('portal_native_admission_rate_limited' + portal, '0x8')],
+             '3m', '8m', 'Native requests are repeatedly exceeding the shared issuer budget.', triage),
             ('PortalDiskSpaceLow', 'critical', 'disk',
              {'job': 'oracle_disk', 'fstype': 'ext4', 'mountpoint': '/'},
              [('node_filesystem_avail_bytes' + disk, '10 9x5 10'),
@@ -224,10 +224,30 @@ class OperationalAlertRules(unittest.TestCase):
             for test in tests
             if test['alert_rule_test'][0]['alertname'] == 'PortalNativeAdmissionRateLimited'
         )
+        admission_alert = 'PortalNativeAdmissionRateLimited'
+        admission_counter = 'portal_native_admission_refusals_total'
+        # Bursts are three minutes apart. The first gap spans the pending period.
+        # A lone refusal never pages, even after the pending period could elapse.
+        for values, checks in [
+            ('0 2x5 4x5 6x15', [
+                ('2m', []), ('2m30s', expected_admission), ('3m', expected_admission),
+                ('6m', expected_admission), ('11m', expected_admission), ('11m30s', []),
+            ]),
+            ('0x10 1x12', [('7m30s', []), ('10m', []), ('10m30s', [])]),
+        ]:
+            tests.append({
+                'interval': '30s',
+                'input_series': [{'series': admission_counter + portal, 'values': values}],
+                'alert_rule_test': [
+                    {'eval_time': at, 'alertname': admission_alert, 'exp_alerts': alerts}
+                    for at, alerts in checks
+                ],
+            })
+
         # The zero samples represent the start timestamps ingested by Prometheus.
         # Each observed webhook process reports the same positive first sample.
         for alert, metric, values, firing, expected in [
-            ('PortalNativeAdmissionRateLimited', 'portal_native_admission_refusals_total',
+            (admission_alert, admission_counter,
              '0 10 10 20 20x5', '2m30s', expected_admission),
             (webhook_alert, 'portal_payment_webhook_failures_total',
              '0 1 0 1 0 1 1x10', '4m30s', expected_webhook),
