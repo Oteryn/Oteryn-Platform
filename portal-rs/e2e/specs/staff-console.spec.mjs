@@ -417,6 +417,16 @@ async function fixtureTransaction(setup, run) {
   }
 }
 
+async function waitForFixtureJobs(setup, accounts, evaluationJobs = []) {
+  // Wait outside the cleanup transaction so the worker can finish its lease.
+  await expect.poll(async () => queryWith(setup.connect, `SELECT state FROM outbox
+    WHERE state NOT IN ('done','dead') AND (id=ANY($2::uuid[]) OR (
+      kind='notify.email' AND idempotency_key IN (
+        SELECT id::text FROM email_outbox WHERE account_id=ANY($1::uuid[])
+      )
+    ))`, [accounts, evaluationJobs])).toEqual([]);
+}
+
 async function cleanStaffFixtures(db, accounts, requests = []) {
   // Only this disposable fixture transaction may remove its own retained evidence.
   // PostgreSQL holds these table locks through commit or rollback.
@@ -542,6 +552,7 @@ test('World operator sees qualified daily boosts, history and raids', async ({ p
     await expect(main.getByText(lang === 'pl' ? 'Obóz orków' : 'Orc Camp', { exact: true })).toBeVisible();
     await expect(main.getByText(lang === 'pl' ? 'Borsuk' : 'Badger', { exact: true })).toBeVisible();
   } finally {
+    await waitForFixtureJobs(setup, accounts);
     await fixtureTransaction(setup, async db => {
       if (fixtureState) {
         const { active, epoch, revision, modified_in, version, entries } = fixtureState;
@@ -660,6 +671,7 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
     try {
       await reviewerContext.close();
     } finally {
+      await waitForFixtureJobs(setup, accounts);
       await fixtureTransaction(setup, async db => {
         // Follow scheduler lock order so teardown can also remove a failed test's pending work.
         await db.query('SELECT id FROM accounts WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [accounts]);
@@ -774,6 +786,7 @@ test('stored analytics receipts produce a shadow hit and an acknowledgeable aler
       WHERE action='console.integrity.alert_acknowledged' AND target=$1`, [active])).toEqual([{ actor: actor.accountId }]);
   } finally {
     agent.close();
+    await waitForFixtureJobs(setup, accounts, evaluationJobs);
     await fixtureTransaction(setup, async db => {
       const { rows } = await db.query(`SELECT id FROM admin_integrity_rules WHERE id IN (
         SELECT rule_id FROM admin_integrity_rule_versions WHERE config->>'name'=$1
