@@ -6,6 +6,7 @@
   <title>{{ title }} · Oteryn</title>
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/components.css">
+  {% if logs %}<script src="/console/monitoring/logs.js" defer></script>{% endif %}
 </head>
 <body class="op-theme op-stack">
 <a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
@@ -72,7 +73,7 @@
   {% endif %}
   <section class="op-card op-stack">
     <h2 id="report-result">{{ self.tr("report-result") }}</h2>
-    <p role="status">{{ self.tr(state) }}</p>
+    <p{% if logs %} id="log-result-state" data-expired-label="{{ self.tr("stale") }}"{% endif %} role="status">{{ self.tr(state) }}</p>
     <dl>
       <dt>{{ self.tr("report-last-update") }}</dt>
       <dd>{% match last_update %}{% when Some with (stamp) %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% when None %}{{ self.tr("unknown") }}{% endmatch %}</dd>
@@ -91,6 +92,7 @@
       </form>
     {% endif %}
     {% if let Some(result) = table %}
+      {% if let Some(remaining) = log_remaining_ms %}<div id="log-result" data-remaining-ms="{{ remaining }}">{% endif %}
       {% if result.rows.is_empty() %}
         <p>{{ self.tr("report-empty") }}</p>
       {% else %}
@@ -102,6 +104,7 @@
           </table>
         </div>
       {% endif %}
+      {% if log_remaining_ms.is_some() %}</div>{% endif %}
     {% endif %}
   </section>
 </main>

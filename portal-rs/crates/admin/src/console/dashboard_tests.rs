@@ -666,3 +666,69 @@ async fn postgres_topology_views_append_audit_before_disclosure() {
     assert!(!body(response).await.contains("fixture-healthy"));
     db.close().await;
 }
+
+struct LimitedReportGrant(Permission);
+
+impl Permissions for LimitedReportGrant {
+    async fn navigation(&self, _: CheckContext) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn check(&self, _: CheckContext, _: Operation) -> Result<(), Error> {
+        Err(Error::Denied)
+    }
+
+    async fn check_report(&self, _: CheckContext, permission: Permission) -> Result<(), Error> {
+        if self.0 == permission {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+
+#[tokio::test]
+async fn adm3_limited_staff_landing_preserves_adm2_reports() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@localhost/unused")
+        .unwrap();
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    for (grant, location) in [
+        (
+            Permission::GameAnalyticsRead,
+            "/console/reports/gold_supply?lang=pl",
+        ),
+        (Permission::GameOpsLogsRead, "/console/reports/logs?lang=pl"),
+    ] {
+        let app = routes(Console {
+            enabled: true,
+            permissions: LimitedReportGrant(grant),
+            channel: fixture(0),
+            pool: pool.clone(),
+        })
+        .layer(Extension(actor));
+        let response = get(app, "/console?lang=pl").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], location);
+    }
+}
+
+#[tokio::test]
+async fn adm3_world_daily_navigation_is_shared_and_permission_gated() {
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    let path = "/console/worlds/daily?lang=en";
+    let allowed = navigation(&Grants(true), actor, "en").await;
+    assert_eq!(allowed.iter().filter(|link| link.url == path).count(), 1);
+    let denied = navigation(&Grants(false), actor, "en").await;
+    assert!(!denied.iter().any(|link| link.url == path));
+}

@@ -347,6 +347,50 @@
       ]
     },
     {
+      "source": "templates/admin/alert_triage.html:21",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "scope"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:69",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts/ack?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "request",
+        "alert_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:87",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "scope",
+        "previous"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/audit_evidence.html:15",
       "ordinal": 1,
       "action": "/admin/audit-evidence",
@@ -572,6 +616,25 @@
       ]
     },
     {
+      "source": "templates/admin/economy_query_charts.html:26",
+      "ordinal": 1,
+      "action": "/console/analytics/query-charts?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "query",
+        "target",
+        "range",
+        "item_type_id",
+        "npc_type_id",
+        "source"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/errors/detail.html:34",
       "ordinal": 1,
       "action": "/admin/errors/{{ group.id }}/resolve",
@@ -641,7 +704,7 @@
       ]
     },
     {
-      "source": "templates/admin/game-report.html:31",
+      "source": "templates/admin/game-report.html:32",
       "ordinal": 1,
       "action": "{{ path }}?lang={{ lang }}",
       "actionVariants": [],
@@ -657,7 +720,7 @@
       ]
     },
     {
-      "source": "templates/admin/game-report.html:85",
+      "source": "templates/admin/game-report.html:86",
       "ordinal": 1,
       "action": "{{ path }}",
       "actionVariants": [],
@@ -981,6 +1044,20 @@
       ]
     },
     {
+      "source": "templates/admin/log_search.html:22",
+      "ordinal": 1,
+      "action": "/console/monitoring/logs?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/mail_outbox.html:80",
       "ordinal": 1,
       "action": "/admin/mail-outbox/retry-kind",
@@ -1060,6 +1137,21 @@
       "fields": [
         "_csrf",
         "current_password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/node_telemetry.html:41",
+      "ordinal": 1,
+      "action": "/console/monitoring/nodes?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "node",
+        "metric"
       ],
       "submits": [
         {}
@@ -6364,6 +6456,16 @@
     },
     {
       "method": "POST",
+      "route": "/console/analytics/query-charts",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/economy_query_charts.rs:312",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/commands",
       "sources": [
         {
@@ -6417,7 +6519,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:566",
+          "source": "crates/admin/src/console/mod.rs:635",
           "handler": "submit::"
         }
       ]
@@ -6427,7 +6529,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:578",
+          "source": "crates/admin/src/console/mod.rs:647",
           "handler": "submit::"
         }
       ]
@@ -6524,10 +6626,50 @@
     },
     {
       "method": "POST",
+      "route": "/console/monitoring/alerts",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:20",
+          "handler": "list::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/alerts/ack",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:21",
+          "handler": "ack::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/logs",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:35",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/nodes",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:574",
+          "source": "crates/admin/src/console/mod.rs:643",
           "handler": "submit::"
         }
       ]
@@ -6537,7 +6679,7 @@
       "route": "/console/reports/{report}",
       "sources": [
         {
-          "source": "crates/admin/src/console/monitoring.rs:364",
+          "source": "crates/admin/src/console/monitoring.rs:380",
           "handler": "submit::"
         }
       ]
@@ -6547,7 +6689,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:570",
+          "source": "crates/admin/src/console/mod.rs:639",
           "handler": "submit::"
         }
       ]

@@ -5,9 +5,19 @@
 <form method="get" class="op-stack"><label>{{ self.text("economy-world") }}<input class="op-input" name="world" value="{{ world }}" required></label><label>{{ self.text("economy-from") }}<input class="op-input" type="datetime-local" name="from" value="{{ from }}" step="86400" required></label><label>{{ self.text("economy-to") }}<input class="op-input" type="datetime-local" name="to" value="{{ to }}" step="86400" required></label><button class="op-button" type="submit">{{ self.text("economy-show") }}</button></form>
 <p>{{ self.text("economy-policy") }} {{ policy }}.</p>
 <p>{{ self.text("economy-scope") }}</p>
-{% for group in groups %}<section class="op-stack"><h2>{{ self.group_label(group, "title") }}</h2><p>{{ self.group_label(group, "columns") }}</p>
-{% if group.cells.is_empty() %}<p role="status" data-state="{{ group.state }}">{{ self.state(group.state) }}{% if group.state == "unavailable" %}: {{ self.unavailable_reason(group) }}{% endif %}</p><p>{{ self.text("economy-freshness") }}: {% if group.state == "available" %}{{ group.cut }} / {{ group.age }} s; {{ self.text("economy-version") }}: {{ group.epoch }} / {{ group.revision }}. {{ self.text("economy-empty") }}{% else %}—{% endif %}</p>{% else %}
+{% for group in groups %}<section class="op-stack"><h2>{{ self.group_label(group, "title") }}</h2>
+{% if group.cells.is_empty() %}<p>{{ self.group_label(group, "columns") }}</p><p role="status" data-state="{{ group.state }}">{{ self.state(group.state) }}{% if group.state == "unavailable" %}: {{ self.unavailable_reason(group) }}{% endif %}</p><p>{{ self.text("economy-freshness") }}: {% if group.state == "available" %}<time datetime="{{ group.cut_at }}">{{ group.cut }}</time> / {{ group.age }} s; {{ self.text("economy-version") }}: {{ group.epoch }} / {{ group.revision }}. {{ self.text("economy-empty") }}{% else %}—{% endif %}</p>{% else %}
+<div class="op-table-wrap" role="region" aria-label="{{ self.group_label(group, "title") }}" tabindex="0">
 <table><thead><tr><th scope="col">{{ self.text("economy-key") }}</th><th scope="col">{{ self.text("economy-source") }}</th><th scope="col">{{ self.text("economy-state") }}</th><th scope="col">{{ self.group_label(group, "columns") }}</th><th scope="col">{{ self.text("economy-freshness-utc") }}</th><th scope="col">{{ self.text("economy-version-heading") }}</th></tr></thead><tbody>
-{% for cell in group.cells %}<tr data-state="{{ cell.state }}"><td>{{ cell.key }}</td><td>{{ self.source(group) }}</td><td>{{ self.state(cell.state) }}{% if cell.state == "incomplete" %}: {{ self.coverage_gap(cell.key) }}{% endif %}</td><td>{% for value in cell.values %}<span>{{ value }}</span> {% endfor %}</td><td>{{ cell.cut }} / {{ cell.age }} s</td><td>{{ cell.epoch }} / {{ cell.revision }}</td></tr>{% endfor %}
-</tbody></table>{% endif %}</section>{% endfor %}
+{% for (cell, points) in self.chart_rows(group) %}<tr data-state="{{ cell.state }}"><td>{{ cell.key }}</td><td>{{ self.source(group) }}</td><td>{{ self.state(cell.state) }}{% if cell.state == "incomplete" %}: {{ self.coverage_gap(cell.key) }}{% endif %}</td><td>{% for point in points %}
+  <span>{% if let Some(maximum) = point.maximum %}<meter aria-hidden="true" min="0" max="{{ maximum }}" value="{{ point.value }}"></meter> {% endif %}{{ point.value }}</span>
+{% endfor %}</td><td><time datetime="{{ group.cut_at }}">{{ cell.cut }}</time> / {{ cell.age }} s</td><td>{{ cell.epoch }} / {{ cell.revision }}</td></tr>{% endfor %}
+</tbody></table>
+</div>{% endif %}
+{% if group.source == "Game" && group.state != "expired" %}
+    <p>{% if lang == "pl" %}Ostatnia aktualizacja źródła{% else %}Last feed update{% endif %} ·
+      {% if let Some(update) = group.last_update %}<time datetime="{{ update }}">{{ update }}</time>{% else %}—{% endif %}
+    </p>
+    {% endif %}
+</section>{% endfor %}
 </main></body></html>

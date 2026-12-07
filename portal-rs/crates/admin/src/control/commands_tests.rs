@@ -336,6 +336,7 @@ async fn postgres_phase2_staff_command_workflow() -> Result<(), Box<dyn std::err
     let result = async {
         exercise(&pool).await?;
         exercise_adm2_migration_replay(&pool).await?;
+        adm3_alert_ack_duplicate_preview_reuses_the_intent(&pool).await?;
         postgres_command_operation_key_replays_preview(&pool).await?;
         exercise_schedules(&pool).await?;
         exercise_drain_authority(&pool).await
@@ -2353,5 +2354,123 @@ async fn adm2_player_shared_readiness_denies_an_unbound_owner()
         commands.disabled_reason(op, &[owner], Some(&target())),
         Some("commands-agent-unavailable")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn adm3_alert_ack_requires_the_verified_list_owner_and_epoch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let store = Store::new(pool.clone(), Config { enabled: true }).with_phase2_allowlist(
+        Phase2Allowlist::new(vec![ALERT_LIST.into(), ALERT_ACK.into()])?,
+    );
+    let keys = std::sync::Arc::new(signer::KeyRing::new(true));
+    let service = Commands::new(pool, store, Some((keys, "test".into())), true);
+    let op = service.operation(ALERT_ACK)?;
+    let authority = ReceiptOwner {
+        agent_id: "list-owner".into(),
+        owner_epoch: 1,
+    };
+    let advert = |operation: &str, kind| AdvertisedOperation {
+        operation: operation.into(),
+        operation_version: catalog::PHASE2_VERSION,
+        kind,
+    };
+    let list = Agent {
+        agent_id: authority.agent_id.clone(),
+        build: "fixture".into(),
+        catalog_digest: vec![],
+        advertised_operations: Json(vec![advert(ALERT_LIST, Kind::Query)]),
+        served_worlds: vec!["world-a".into()],
+        served_nodes: vec![],
+        owner_epoch: 1,
+        last_seen_at: OffsetDateTime::now_utc(),
+        connected: true,
+    };
+    let ack = Agent {
+        agent_id: "different-ack-owner".into(),
+        advertised_operations: Json(vec![advert(ALERT_ACK, Kind::Command)]),
+        served_worlds: vec!["world-b".into()],
+        ..list.clone()
+    };
+    let global = Target::default();
+    assert!(!service.alert_owner_available(op, &[list.clone(), ack], &global, &authority));
+
+    let mut qualified = list;
+    qualified
+        .advertised_operations
+        .0
+        .push(advert(ALERT_ACK, Kind::Command));
+    for target in [global, target()] {
+        assert!(service.alert_owner_available(op, &[qualified.clone()], &target, &authority));
+        let stale_authority = ReceiptOwner {
+            owner_epoch: 2,
+            ..authority.clone()
+        };
+        assert!(!service.alert_owner_available(
+            op,
+            &[qualified.clone()],
+            &target,
+            &stale_authority
+        ));
+    }
+    Ok(())
+}
+
+async fn adm3_alert_ack_duplicate_preview_reuses_the_intent(
+    pool: &PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let actor = staff(pool, 45, true).await?;
+    let keys = std::sync::Arc::new(signer::KeyRing::new(true));
+    let store = Store::new(pool.clone(), Config { enabled: true }).with_phase2_allowlist(
+        Phase2Allowlist::new(vec![ALERT_LIST.into(), ALERT_ACK.into()])?,
+    );
+    let hello = AgentHello {
+        agent_id: "adm3-alert-owner".into(),
+        build: "fixture".into(),
+        catalog_digest: vec![1; 32],
+        advertised_operations: vec![AdvertisedOperation {
+            operation: ALERT_ACK.into(),
+            operation_version: catalog::PHASE2_VERSION,
+            kind: Kind::Command,
+        }],
+        served_nodes: vec![],
+        served_worlds: vec!["adm3-alert-world".into()],
+        owner_epoch: 1,
+    };
+    store.register_agent(&hello).await?;
+    let service = Commands::new(pool.clone(), store, Some((keys, "test".into())), true);
+    let request = Uuid::now_v7();
+    let source = || AlertSource {
+        request,
+        owner: ReceiptOwner {
+            agent_id: hello.agent_id.clone(),
+            owner_epoch: hello.owner_epoch,
+        },
+        expires_at: OffsetDateTime::now_utc() + Duration::minutes(1),
+    };
+    let target = Target {
+        world_id: Some("adm3-alert-world".into()),
+        ..Target::default()
+    };
+    let (first, duplicate) = tokio::join!(
+        service.preview_alert(actor, target.clone(), "alert-1", source()),
+        service.preview_alert(actor, target.clone(), "alert-1", source()),
+    );
+    let id = first?;
+    assert_eq!(id, duplicate?);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action=$2 AND after->>'receipt'=$3",
+    )
+    .bind(actor.account)
+    .bind(ALERT_SOURCE)
+    .bind(request.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(count, 1);
+    let distinct = service
+        .preview_alert(actor, target, "alert-2", source())
+        .await?;
+    assert_ne!(id, distinct);
     Ok(())
 }

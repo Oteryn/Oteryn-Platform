@@ -31,7 +31,9 @@ test('economy analytics localizes the unavailable view', async ({ page }, info) 
     ? ['Obieg złota', 'Przepływy złota', 'Handel między graczami', 'Rynek', 'Sklep w grze']
     : ['Gold circulation', 'Gold flows', 'Player trades', 'Market', 'In-game store'];
   for (const name of headings) {
-    await expect(page.locator('main').getByRole('heading', { level: 2, name, exact: true })).toBeVisible();
+    const heading = page.locator('main').getByRole('heading', { level: 2, name, exact: true });
+    await expect(heading).toHaveCount(1);
+    await expect(heading).toBeVisible();
   }
   await expect(page.locator('main')).not.toContainText(/economy_\w+_daily/);
   if (lang === 'pl') {

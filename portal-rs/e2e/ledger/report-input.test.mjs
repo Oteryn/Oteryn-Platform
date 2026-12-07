@@ -39,8 +39,8 @@ function fixture(t) {
     directory, env, capture,
     run: () => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs')], { env, encoding: 'utf8' }),
     saveResults: file => writeFileSync(file, JSON.stringify(results)),
-    saveHits: () => writeFileSync(join(directory, 'test-results/ledger/requests.jsonl'),
-      [200, 403].map(status => JSON.stringify({ ...hit, status })).join('\n') + '\n'),
+    saveHits: (paths = [hit.route_pattern]) => writeFileSync(join(directory, 'test-results/ledger/requests.jsonl'),
+      paths.flatMap(route_pattern => [200, 403].map(status => JSON.stringify({ ...hit, route_pattern, status }))).join('\n') + '\n'),
   };
 }
 
@@ -81,4 +81,22 @@ test('ledger reporter refuses missing Playwright results or request evidence', t
   assert.ok(report.stderr.includes(`No Playwright ledger evidence in ${join(directory, 'test-results/ledger')}`), report.stderr);
   assert.equal(existsSync(join(directory, 'ledger.json')), false);
   assert.equal(existsSync(join(directory, 'LEDGER.md')), false);
+});
+
+test('ledger reporter credits every ADM3 GET route in the committed inventory', t => {
+  const { directory, run, saveResults, saveHits } = fixture(t);
+  const paths = [
+    '/console/monitoring/nodes', '/console/monitoring/logs', '/console/monitoring/logs.js',
+    '/console/monitoring/alerts', '/console/analytics/query-charts', '/console/worlds/daily',
+  ];
+  saveResults(join(directory, 'test-results/results.json'));
+  saveHits(paths);
+  const report = run();
+  assert.equal(report.status, 0, report.stderr);
+  const { rows } = JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8'));
+  for (const path of paths) {
+    const row = rows.find(row => row.id.startsWith('R-') && row.route === path && row.method === 'GET');
+    assert.equal(row?.hit, true, path);
+    assert.deepEqual(row.evidence.map(hit => hit.status), [200, 403]);
+  }
 });

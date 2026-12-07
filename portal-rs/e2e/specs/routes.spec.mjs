@@ -89,6 +89,7 @@ async function verify(row, page, browser, info) {
  }
  const response=await page.request.fetch(target,{method:row.method,headers:{accept:'text/html',origin:'https://localhost:18443','accept-language':lang},...(row.method==='GET'?{}:{form:row.route==='/oauth/token'?{client_id:'e2e-local'}:{}})});
  expect(response.status(),`${target}: ${row.reason}`).toBe(expectedStatus);
+ if(row.method==='HEAD')expect((await response.body()).length).toBe(0);
  if(expectedStatus===503)expect(response.headers()['cache-control']).toContain('no-store');
  documentPath=new URL(response.url()).pathname;
  if (row.method === 'GET' && (row.exactPath || (row.actor === 'staff' || gmRoute))) {
