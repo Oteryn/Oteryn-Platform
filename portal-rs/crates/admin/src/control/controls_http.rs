@@ -173,10 +173,11 @@ async fn step_page<A: Authority, T: TotpVerifier>(
     query: Result<Query<StepRequest>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    let locale = Locale::from(&headers);
     let Ok(Query(query)) = query else {
-        return refusal(locale, Refusal::InvalidInput);
+        return refusal(Locale::from(&headers), Refusal::InvalidInput);
     };
+    let selected = query.selected_locale();
+    let locale = selected.unwrap_or_else(|| Locale::from(&headers));
     if query.request_id.get_version_num() != 7 {
         return refusal(locale, Refusal::InvalidInput);
     }
@@ -185,7 +186,11 @@ async fn step_page<A: Authority, T: TotpVerifier>(
     }
     match session.csrf_token().await {
         Ok(csrf) => {
-            let action = format!("{}?request_id={}", path.as_str(), query.request_id);
+            let mut action = format!("{}?request_id={}", path.as_str(), query.request_id);
+            if let Some(selected) = selected {
+                action.push_str("&lang=");
+                action.push_str(selected.0);
+            }
             oteryn_web::render(&Page::new(locale, csrf, Some(action)))
         }
         Err(_) => refusal(locale, Refusal::Unavailable),
@@ -198,6 +203,16 @@ struct Code {
 #[derive(Deserialize)]
 struct StepRequest {
     request_id: Uuid,
+    lang: Option<String>,
+}
+impl StepRequest {
+    fn selected_locale(&self) -> Option<Locale> {
+        match self.lang.as_deref() {
+            Some("en") => Some(Locale("en")),
+            Some("pl") => Some(Locale("pl")),
+            _ => None,
+        }
+    }
 }
 async fn step_submit<A: Authority, T: TotpVerifier>(
     State(s): State<Arc<Controls<A, T>>>,
@@ -206,11 +221,13 @@ async fn step_submit<A: Authority, T: TotpVerifier>(
     headers: HeaderMap,
     form: Result<Form<Code>, FormRejection>,
 ) -> Response {
-    let locale = Locale::from(&headers);
-    let Ok(Form(form)) = form else {
-        return refusal(locale, Refusal::InvalidInput);
-    };
     let Ok(Query(query)) = query else {
+        return refusal(Locale::from(&headers), Refusal::InvalidInput);
+    };
+    let locale = query
+        .selected_locale()
+        .unwrap_or_else(|| Locale::from(&headers));
+    let Ok(Form(form)) = form else {
         return refusal(locale, Refusal::InvalidInput);
     };
     match s

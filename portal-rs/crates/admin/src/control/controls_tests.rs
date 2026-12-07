@@ -610,6 +610,68 @@ async fn pg_forms_csrf_locales_and_step_up_redirect() -> TestResult {
     assert_eq!(redirect.headers()["location"], "/admin/control/step-up");
     db.close().await
 }
+#[tokio::test]
+async fn pg_step_up_preserves_selected_locale_through_submission() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let app = http::router(
+        controls(&db),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "admin.test".into(),
+        },
+        Staff,
+        Staff,
+    );
+    for (lang, browser_lang, done) in [
+        ("en", "pl", "Confirmation recorded."),
+        ("pl", "en", "Potwierdzenie zapisane."),
+    ] {
+        let (session, cookie) = session(&db.pool, 400).await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(session.account_id().await).execute(&db.pool).await?;
+        let csrf = session.csrf_token().await?;
+        let url = format!(
+            "/admin/control/step-up?request_id={}&lang={lang}",
+            Uuid::now_v7()
+        );
+        let request = |method| {
+            Request::builder()
+                .method(method)
+                .uri(&url)
+                .header("host", "admin.test")
+                .header("cookie", &cookie)
+                .header("accept-language", browser_lang)
+        };
+        let response = app
+            .clone()
+            .oneshot(request("GET").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 100000).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("action=\"{}\"", url.replace('&', "&#38;"))));
+
+        let response = app
+            .clone()
+            .oneshot(
+                request("POST")
+                    .header("origin", "https://admin.test")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("code=123456&_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 100000).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(done));
+    }
+    db.close().await
+}
+
 #[test]
 fn policy_bad_input_and_boundaries() {
     let actor = Identity {

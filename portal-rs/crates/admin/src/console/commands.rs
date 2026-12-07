@@ -1555,7 +1555,12 @@ mod tests {
         receipt.can_approve = true;
         receipt.needs_sudo = true;
         let html = receipt.render()?;
-        assert!(html.contains(crate::controls::http::CONSOLE_STEP_UP));
+        assert!(html.contains(&format!(
+            "href=\"{}?request_id={}&amp;lang={}\"",
+            crate::controls::http::CONSOLE_STEP_UP,
+            receipt.id,
+            receipt.lang
+        )));
         assert!(!html.contains("name=\"action\" value=\"approve\""));
         Ok(())
     }
