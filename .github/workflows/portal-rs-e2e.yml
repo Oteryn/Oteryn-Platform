@@ -39,7 +39,7 @@ env:
 concurrency:
   # An unrelated label notification must never cancel a real PR run.
   group: platform-heavy-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-tests') && format('-label-{0}', github.run_id) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
   scope:
@@ -140,8 +140,8 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Leave room for 9 reusable Rust jobs, 4 CI jobs, and 3 PR validation jobs.
-      max-parallel: 4
+      # PR peak across these workflows is 6 Playwright + 9 Rust + 4 CI + 3 validation = 22 hosted jobs.
+      max-parallel: 6
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     env:
       # Disposable CI-only PostgreSQL administrator; local.mjs accepts only a localhost URL and
