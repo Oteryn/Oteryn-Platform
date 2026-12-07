@@ -202,6 +202,45 @@ impl Mapping {
             && frame["receipt_base64url"] == URL_SAFE_NO_PAD.encode(&self.receipt)
     }
 
+    pub(super) fn historical_result(
+        &self,
+        request: &store::Request,
+    ) -> Result<store::NewResult, Error> {
+        let evidence: Evidence =
+            serde_json::from_slice(&self.evidence).map_err(|_| Error::Conflict)?;
+        let (status, payload) = match Receipt::parse(&evidence.receipt_kind, &self.receipt)? {
+            Receipt::Agent(payload) => {
+                let result: signer::ResultEnvelope =
+                    serde_json::from_value(payload.clone()).map_err(|_| Error::Conflict)?;
+                (store::Status::from(result.status), payload)
+            }
+            Receipt::Node(receipt) => {
+                let mut payload = Receipt::project_node(&receipt, &request.operation);
+                let fields = payload.as_object_mut().ok_or(Error::Conflict)?;
+                fields.insert("agent_id".into(), json!(self.agent_id));
+                (store::Status::Succeeded, payload)
+            }
+        };
+        if matches!(
+            status,
+            store::Status::Queued
+                | store::Status::Delivered
+                | store::Status::Accepted
+                | store::Status::InProgress
+        ) || !(request.status.permits(status) || request.status == store::Status::Expired)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(store::NewResult {
+            request_id: request.request_id,
+            agent_id: self.agent_id.clone(),
+            status,
+            game_ledger_id: payload["game_ledger_id"].as_str().map(str::to_owned),
+            error_code: payload["error"]["code"].as_str().map(str::to_owned),
+            payload,
+        })
+    }
+
     pub(super) fn matches(&self, request: &store::Request, post: &Value) -> Result<bool, Error> {
         let signed = dispatch::signed_request(&request.canonical_envelope, &request.signature)?;
         let stored = self.signed_request.as_deref().ok_or(Error::Conflict)?;

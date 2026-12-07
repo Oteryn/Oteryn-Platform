@@ -1294,6 +1294,17 @@ impl Store {
         if !request.status.permits(input.status) && !reconcile {
             return Err(Error::IllegalTransition);
         }
+        Self::write_result(tx, &request, input, epoch).await
+    }
+
+    /// Persist a result after the caller has validated its provenance and
+    /// serialized the transition against competing publishers.
+    pub(super) async fn write_result(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        request: &Request,
+        input: &NewResult,
+        epoch: i64,
+    ) -> Result<ResultRow, Error> {
         let result = sqlx::query_as("INSERT INTO admin_control_results
             (request_id,agent_id,game_ledger_id,error_code,status,payload,received_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()) RETURNING *")
             .bind(input.request_id).bind(&input.agent_id).bind(&input.game_ledger_id)

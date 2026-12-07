@@ -516,6 +516,7 @@ pub(super) async fn post(
     .bind(request.request_id)
     .fetch_optional(&mut *tx)
     .await?;
+    let mut recovered_result = None;
     let matching_bare_terminal = match (submission.frame.kind, row.mode.as_str()) {
         (Kind::BindingConflict, "execute") if row.admission_generation.is_some() => {
             if terminal.is_some() {
@@ -533,13 +534,18 @@ pub(super) async fn post(
             {
                 return Err(Error::Conflict);
             }
-            if let Some(existing) = &terminal
-                && (row.outcome.as_deref() != Some("ordinary_result")
-                    || !mapping.matches(&request, existing)?)
-            {
-                return Err(Error::Conflict);
+            if let Some(existing) = &terminal {
+                if !matches!(
+                    row.outcome.as_deref(),
+                    Some("ordinary_result" | "historical_replay")
+                ) || !mapping.matches(&request, existing)?
+                {
+                    return Err(Error::Conflict);
+                }
+            } else if row.outcome.is_none() {
+                recovered_result = Some(mapping.historical_result(&request)?);
             }
-            terminal.is_some()
+            row.outcome.as_deref() == Some("ordinary_result") && terminal.is_some()
         }
         (Kind::HistoricalReplay, "replay_only") => {
             let bundle = replay::live_bundle(pool, &mut tx, registry, &row)
@@ -562,6 +568,11 @@ pub(super) async fn post(
     submission
         .record(&mut tx, &row, matching_bare_terminal)
         .await?;
+    if let Some(result) = recovered_result {
+        store::Store::write_result(&mut tx, &request, &result, row.owner_epoch)
+            .await
+            .map_err(recovery::Error::from)?;
+    }
     tx.commit().await?;
     let bytes = canonical::encode_wire(&submission.frame.ack(submission.bytes))
         .map_err(|_| Error::Internal)?;
