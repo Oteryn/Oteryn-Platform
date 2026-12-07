@@ -57,16 +57,20 @@ struct Target {
 
 impl Target {
     fn from_delivery(delivery: dispatch::Delivery) -> Result<Self, Refusal> {
+        let signed_request = delivery
+            .signed_request
+            .as_deref()
+            .ok_or(Refusal::Forbidden)?;
         if delivery.mode != "execute"
             || delivery.admission_generation.is_some()
             || delivery.delivery_id != delivery.logical_request_id
             || delivery.delivered_event_id.is_none()
-            || dispatch::fingerprint(&delivery.signed_request) != delivery.request_fingerprint
+            || dispatch::fingerprint(signed_request) != delivery.request_fingerprint
         {
             return Err(Refusal::Forbidden);
         }
         let signed: signer::RequestEnvelope =
-            serde_json::from_slice(&delivery.signed_request).map_err(|_| Refusal::Forbidden)?;
+            serde_json::from_slice(signed_request).map_err(|_| Refusal::Forbidden)?;
         let operation = catalog::phase2_operation(&signed.operation)
             .filter(|op| op.kind == signer::Kind::Command)
             .ok_or(Refusal::Forbidden)?;
@@ -168,7 +172,7 @@ async fn lock_target(
         || request.admin_operation_id != delivery.admin_operation_id
         || request.delivered_at.is_none()
         || request.agent_id.as_deref() != Some(&delivery.agent_id)
-        || signed != delivery.signed_request
+        || delivery.signed_request.as_deref() != Some(signed.as_slice())
     {
         return Err(Refusal::Forbidden);
     }
@@ -262,7 +266,10 @@ pub async fn lookup(pool: &PgPool, evidence: &EvidenceTarget<'_>) -> Result<Uuid
     lookup_candidate(pool, evidence).await
 }
 
-pub(super) async fn lookup_candidate(pool: &PgPool, evidence: &EvidenceTarget<'_>) -> Result<Uuid, Refusal> {
+pub(super) async fn lookup_candidate(
+    pool: &PgPool,
+    evidence: &EvidenceTarget<'_>,
+) -> Result<Uuid, Refusal> {
     validate_evidence(evidence)?;
     let mut db = pool.acquire().await?;
     let delivery = dispatch::delivery(&mut *db, evidence.environment, evidence.dispatch_ref)

@@ -19,8 +19,8 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 mod authorization;
-pub use authorization::{EvidenceTarget, Refusal, check_consumed, consume, lookup};
 pub(crate) use authorization::routes;
+pub use authorization::{EvidenceTarget, Refusal, check_consumed, consume, lookup};
 pub(super) mod issuance;
 use super::bridge;
 use bridge::ReplayDisclosure;
@@ -294,27 +294,12 @@ pub(super) async fn owns_route(
 
 /// Call after taking ownership, ingress, original request and dispatch locks.
 /// An existing acknowledgement also requires a current publisher grant.
-pub async fn current_publisher_grant(
+pub(super) async fn current_publisher_grant(
     pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     publisher: &FramePublisher<'_>,
-) -> Result<bool, Error> {
-    if !dispatch::enabled() {
-        return Ok(false);
-    }
-    let registry =
-        std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON").map_err(|_| Error::Untrusted)?;
-    let keys = Keys::parse(&registry).map_err(|_| Error::Untrusted)?;
-    publisher_grant_is_current(pool, tx, delivery, publisher, &keys).await
-}
-
-async fn publisher_grant_is_current(
-    pool: &PgPool,
-    tx: &mut Transaction<'_, Postgres>,
-    delivery: &dispatch::Delivery,
-    publisher: &FramePublisher<'_>,
-    keys: &Keys,
+    registry: &dispatch::Registry,
 ) -> Result<bool, Error> {
     if !owns_route(tx, delivery, publisher.agent_id, publisher.epoch).await? {
         return Ok(false);
@@ -324,7 +309,7 @@ async fn publisher_grant_is_current(
         return Ok(false);
     }
     if delivery.mode == "replay_only"
-        && super::replay::live_bundle_with_expiry(pool, tx, &keys.1, delivery, Some(now))
+        && super::replay::live_bundle_with_expiry(pool, tx, registry, delivery, Some(now))
             .await?
             .is_none()
     {
@@ -342,15 +327,17 @@ async fn publisher_grant_is_current(
     {
         return Ok(false);
     }
-    keys.trusted(
-        &delivery.environment,
-        &row.signer_key_id,
-        row.attested_at,
-        now,
-    )?;
+    registry
+        .historical_control(
+            &delivery.environment,
+            &row.signer_key_id,
+            row.attested_at.unix_timestamp(),
+            now.unix_timestamp(),
+        )
+        .ok_or(Error::Untrusted)?;
     if let Some(id) = row.authorization_id {
-        bridge::recovery_mapping(tx, delivery, keys, now).await?;
-        return match authorization::check_candidate(tx, pool, &evidence_target(delivery), id).await {
+        return match authorization::check_candidate(tx, pool, &evidence_target(delivery), id).await
+        {
             Ok(_) => Ok(true),
             Err(Refusal::Forbidden) => Ok(false),
             Err(err) => Err(err.into()),
@@ -568,14 +555,17 @@ async fn recover(
         .await?
         .ok_or(Error::Missing)?;
     let authorization_candidate = if candidate.admission_generation.is_none() {
-        Some(authorization::lookup_candidate(
-            &control.pool,
-            &EvidenceTarget {
-                environment: env,
-                dispatch_ref: reference,
-                request_fingerprint: &statement.request_fingerprint,
-            },
-        ).await)
+        Some(
+            authorization::lookup_candidate(
+                &control.pool,
+                &EvidenceTarget {
+                    environment: env,
+                    dispatch_ref: reference,
+                    request_fingerprint: &statement.request_fingerprint,
+                },
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -696,7 +686,8 @@ async fn recover(
             &control.pool,
             &evidence_target(&delivery),
             id,
-        ).await?;
+        )
+        .await?;
         expires_at = expires_at.min(expires);
         Some(id)
     } else {

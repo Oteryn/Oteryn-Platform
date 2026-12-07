@@ -1,5 +1,7 @@
 //! Game disposition ingress and the shared delivery settlement fence.
-use super::{canonical, control_http::AgentBinding, dispatch, store};
+use super::{
+    bridge, canonical, control_http::AgentBinding, dispatch, recovery, replay, retention, store,
+};
 use axum::{
     Json,
     body::Bytes,
@@ -86,6 +88,24 @@ impl From<sqlx::Error> for Error {
                 Self::Unavailable
             }
             _ => Self::Internal,
+        }
+    }
+}
+
+impl From<recovery::Error> for Error {
+    fn from(error: recovery::Error) -> Self {
+        match error {
+            recovery::Error::Invalid | recovery::Error::UnknownOperation => Self::Invalid,
+            recovery::Error::Disabled => Self::Disabled,
+            recovery::Error::Superseded => Self::Superseded,
+            recovery::Error::Limit => Self::Limit,
+            recovery::Error::Forbidden => Self::Forbidden,
+            recovery::Error::Missing => Self::Hidden,
+            recovery::Error::Untrusted => Self::Untrusted,
+            recovery::Error::BadSignature => Self::Signature,
+            recovery::Error::Conflict => Self::Conflict,
+            recovery::Error::Storage(error) => error.into(),
+            recovery::Error::Fence(_) => Self::Unavailable,
         }
     }
 }
@@ -302,16 +322,21 @@ impl<'a> Submission<'a> {
         row: &dispatch::Delivery,
         request: &store::Request,
     ) -> Result<(), Error> {
-        let expected = dispatch::signed_request(&request.canonical_envelope, &request.signature)
-            .and_then(|request| dispatch::exact_bytes(&request))
-            .map_err(|_| Error::Internal)?;
-        let fingerprint = dispatch::fingerprint(&row.signed_request);
+        let signed_request = row.signed_request.as_deref().ok_or(Error::Conflict)?;
+        let fingerprint = dispatch::fingerprint(signed_request);
         if row.request_fingerprint != fingerprint
-            || row.signed_request != expected
             || row.admin_operation_id != request.admin_operation_id
-            || row.delivery_id != request.request_id
         {
             return Err(Error::Internal);
+        }
+        if row.mode == "execute" {
+            let expected =
+                dispatch::signed_request(&request.canonical_envelope, &request.signature)
+                    .and_then(|request| dispatch::exact_bytes(&request))
+                    .map_err(|_| Error::Internal)?;
+            if signed_request != expected || row.delivery_id != request.request_id {
+                return Err(Error::Internal);
+            }
         }
         if self.frame.dispatch_ref != row.dispatch_ref.to_string()
             || self.frame.request_fingerprint != fingerprint
@@ -332,6 +357,7 @@ impl<'a> Submission<'a> {
         &self,
         tx: &mut PgConnection,
         row: &dispatch::Delivery,
+        matching_bare_terminal: bool,
     ) -> Result<(), Error> {
         let id = Uuid::parse_str(&self.frame.disposition_id).map_err(|_| Error::Internal)?;
         let existing: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
@@ -346,13 +372,15 @@ impl<'a> Submission<'a> {
             if existing_id != id || bytes != self.bytes {
                 return Err(Error::Conflict);
             }
-            return if row.outcome.as_deref() == Some(self.frame.kind.outcome()) {
+            return if matching_bare_terminal
+                || row.outcome.as_deref() == Some(self.frame.kind.outcome())
+            {
                 Ok(())
             } else {
                 Err(Error::Internal)
             };
         }
-        if row.outcome.is_some() {
+        if row.outcome.is_some() && !matching_bare_terminal {
             return Err(Error::Conflict);
         }
         let inserted = sqlx::query(
@@ -363,7 +391,10 @@ impl<'a> Submission<'a> {
         if inserted != 1 {
             return Err(Error::Conflict);
         }
-        claim_outcome(tx, row, self.frame.kind.outcome()).await
+        if !matching_bare_terminal {
+            claim_outcome(tx, row, self.frame.kind.outcome()).await?;
+        }
+        Ok(())
     }
 }
 
@@ -390,7 +421,6 @@ pub(super) async fn post(
         .ok_or(Error::Unavailable)?;
     let candidate = dispatch::delivery(&mut *tx, &state.environment, submission.reference)
         .await?
-        .filter(|row| row.agent_id == binding.agent_id)
         .ok_or(Error::Hidden)?;
 
     dispatch::lock_request(&mut tx, candidate.logical_request_id).await?;
@@ -401,40 +431,41 @@ pub(super) async fn post(
             .await?;
     let row = dispatch::lock_delivery(&mut tx, &state.environment, submission.reference)
         .await?
-        .filter(|row| {
-            row.agent_id == binding.agent_id && row.logical_request_id == request.request_id
-        })
+        .filter(|row| row.logical_request_id == request.request_id)
         .ok_or(Error::Hidden)?;
-    if submission.proof.publisher_agent_id != binding.agent_id
-        || !binding.allows_target(&request.target.0)
-    {
-        return Err(Error::Forbidden);
-    }
     let owner = dispatch::route_owner(&mut *tx, &row.environment, &row.route)
         .await?
         .ok_or(Error::Unavailable)?;
-    if owner.owner_epoch > row.owner_epoch || owner.agent_id != row.agent_id {
+    let assigned = row.agent_id == binding.agent_id;
+    let current = owner.agent_id == binding.agent_id;
+    if !assigned && !current {
+        return Err(Error::Hidden);
+    }
+    if !current || owner.owner_epoch > submission.proof.publishing_epoch {
         return Err(Error::Superseded);
     }
-    if owner.owner_epoch != row.owner_epoch || submission.proof.publishing_epoch != row.owner_epoch
+    if submission.proof.publisher_agent_id != binding.agent_id
+        || !binding.allows_target(&request.target.0)
+        || owner.owner_epoch != submission.proof.publishing_epoch
+        || owner.owner_epoch < row.owner_epoch
     {
         return Err(Error::Forbidden);
     }
-    // Historical disclosure and bare recovery require separate grants.
-    if row.mode != "execute" || submission.frame.kind != Kind::BindingConflict {
-        return Err(Error::Forbidden);
-    }
-    if row.admission_generation != Some(state.admission_generation) {
+    let original = assigned && owner.owner_epoch == row.owner_epoch;
+    if original && row.admission_generation != Some(state.admission_generation) {
         return Err(Error::Forbidden);
     }
     let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
+    if retention::live_mapping_payload(&row, now).is_none() {
+        return Err(Error::Conflict);
+    }
     let (key_id, key, _) = registry
         .current_result(
             &row.environment,
-            &row.agent_id,
-            row.owner_epoch,
+            &binding.agent_id,
+            owner.owner_epoch,
             now.unix_timestamp(),
         )
         .ok_or(Error::Untrusted)?;
@@ -453,7 +484,7 @@ pub(super) async fn post(
              AND ($10::text IS NULL OR EXISTS (
                SELECT 1 FROM admin_control_node_worlds n
                WHERE n.environment=s.environment AND n.node_id=$10 AND n.world_id::text=$9)))"
-    ).bind(&row.environment).bind(&row.agent_id).bind(row.owner_epoch).bind(dispatch::CONTRACT)
+    ).bind(&row.environment).bind(&binding.agent_id).bind(owner.owner_epoch).bind(dispatch::CONTRACT)
         .bind(key_id).bind(key.as_bytes().as_slice()).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes)
         .bind(&request.target.world_id).bind(&request.target.node_id).bind(&row.route).fetch_one(&mut *tx).await?;
     if !valid_session || request.agent_id.as_deref() != Some(&row.agent_id) {
@@ -463,22 +494,74 @@ pub(super) async fn post(
         return Err(Error::Signature);
     }
     submission.check_binding(&row, &request)?;
-    if row.outcome.is_none() {
-        let ordinary_terminal: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM admin_control_results
-             WHERE request_id=$1 AND status NOT IN ('accepted', 'in_progress'))",
-        )
-        .bind(request.request_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if ordinary_terminal {
-            return Err(Error::Conflict);
-        }
-        if request.status == store::Status::Queued {
-            return Err(Error::Precondition);
+    if !original {
+        let publisher = recovery::FramePublisher {
+            disposition_id: submission
+                .frame
+                .disposition_id
+                .parse()
+                .map_err(|_| Error::Invalid)?,
+            body_sha256: &dispatch::fingerprint(submission.bytes),
+            agent_id: &binding.agent_id,
+            epoch: owner.owner_epoch,
+        };
+        if !recovery::current_publisher_grant(pool, &mut tx, &row, &publisher, registry).await? {
+            return Err(Error::Forbidden);
         }
     }
-    submission.record(&mut tx, &row).await?;
+    let terminal: Option<Value> = sqlx::query_scalar(
+        "SELECT payload FROM admin_control_results WHERE request_id=$1
+         AND status NOT IN ('accepted', 'in_progress') ORDER BY received_at DESC LIMIT 1",
+    )
+    .bind(request.request_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let matching_bare_terminal = match (submission.frame.kind, row.mode.as_str()) {
+        (Kind::BindingConflict, "execute") if row.admission_generation.is_some() => {
+            if terminal.is_some() {
+                return Err(Error::Conflict);
+            }
+            false
+        }
+        (Kind::HistoricalReplay, "execute") if row.admission_generation.is_none() => {
+            let mapping = bridge::lock_mapping(&mut tx, request.request_id)
+                .await?
+                .ok_or(Error::Forbidden)?;
+            mapping.revalidate_evidence(registry, now)?;
+            if mapping.dispatch_ref != row.dispatch_ref
+                || !mapping.binds_frame(&submission.frame.payload)
+            {
+                return Err(Error::Conflict);
+            }
+            if let Some(existing) = &terminal
+                && (row.outcome.as_deref() != Some("ordinary_result")
+                    || !mapping.matches(&request, existing)?)
+            {
+                return Err(Error::Conflict);
+            }
+            terminal.is_some()
+        }
+        (Kind::HistoricalReplay, "replay_only") => {
+            let bundle = replay::live_bundle(pool, &mut tx, registry, &row)
+                .await?
+                .ok_or(Error::Forbidden)?;
+            let bundle: Value = serde_json::from_slice(&bundle).map_err(|_| Error::Internal)?;
+            if bundle["history"]["evidence"] != submission.frame.payload["evidence"]
+                || bundle["history"]["receipt_base64url"]
+                    != submission.frame.payload["receipt_base64url"]
+            {
+                return Err(Error::Conflict);
+            }
+            false
+        }
+        _ => return Err(Error::Forbidden),
+    };
+    if request.status == store::Status::Queued {
+        return Err(Error::Precondition);
+    }
+    submission
+        .record(&mut tx, &row, matching_bare_terminal)
+        .await?;
     tx.commit().await?;
     let bytes = canonical::encode_wire(&submission.frame.ack(submission.bytes))
         .map_err(|_| Error::Internal)?;
@@ -552,8 +635,8 @@ pub(super) async fn guard_bare_result(
         dispatch::signed_request(&request.canonical_envelope, &request.signature)
             .and_then(|request| dispatch::exact_bytes(&request))
             .map_err(|_| store::Error::Conflict)?;
-    if row.signed_request != expected_request
-        || dispatch::fingerprint(&row.signed_request) != row.request_fingerprint
+    if row.signed_request.as_deref() != Some(expected_request.as_slice())
+        || dispatch::fingerprint(&expected_request) != row.request_fingerprint
         || dispatch::fingerprint(&receipt) != hash
     {
         return Err(store::Error::Conflict);

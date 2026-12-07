@@ -1146,8 +1146,8 @@ async fn stream(
     }
     let fenced_delivery = ctx.registry.is_some()
         && dispatch::lock_execution_delivery(&mut tx, p.request_id)
-        .await?
-        .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
+            .await?
+            .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
     let mut fenced_chunk = false;
     for (index, bytes) in chunks {
         let existing: Option<Vec<u8>> = sqlx::query_scalar(

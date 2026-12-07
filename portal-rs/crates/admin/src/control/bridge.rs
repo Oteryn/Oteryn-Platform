@@ -156,7 +156,7 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
-    fn revalidate_evidence(
+    pub(super) fn revalidate_evidence(
         &self,
         registry: &dispatch::Registry,
         now: OffsetDateTime,
@@ -195,6 +195,11 @@ impl Mapping {
             verify_agent_signature(&completed, key)?;
         }
         Ok(())
+    }
+
+    pub(super) fn binds_frame(&self, frame: &Value) -> bool {
+        canonical::encode_wire(&frame["evidence"]).is_ok_and(|bytes| bytes == self.evidence)
+            && frame["receipt_base64url"] == URL_SAFE_NO_PAD.encode(&self.receipt)
     }
 
     pub(super) fn matches(&self, request: &store::Request, post: &Value) -> Result<bool, Error> {

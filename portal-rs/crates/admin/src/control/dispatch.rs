@@ -684,3 +684,16 @@ impl PendingDispatch {
         Ok(self.item)
     }
 }
+
+pub(super) async fn negotiated_delivery_exists(
+    connection: &mut PgConnection,
+    request_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM admin_control_deliveries
+        WHERE logical_request_id=$1 AND delivery_id=$1 AND admission_generation IS NOT NULL)",
+    )
+    .bind(request_id)
+    .fetch_one(connection)
+    .await
+}
