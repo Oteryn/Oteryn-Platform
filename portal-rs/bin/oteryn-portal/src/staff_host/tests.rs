@@ -190,6 +190,7 @@ async fn finish_mfa(
     app: &Router,
     host: &str,
     sign_in: &str,
+    email: &str,
     recovery_code: &str,
     destination: &str,
 ) -> TestResult<String> {
@@ -250,14 +251,12 @@ async fn finish_mfa(
             .await?;
         assert_eq!(other_tab.status(), StatusCode::OK);
     }
-    let response = app
-        .clone()
-        .oneshot(post(
-            action,
-            &cookie,
-            format!("_csrf={csrf}&email=operator%40example.test&password=test+password"),
-        )?)
-        .await?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf.as_str()),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    let response = app.clone().oneshot(post(action, &cookie, form)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
     let pending_cookie = session_cookie(&response)?;
@@ -330,29 +329,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?
         .ok_or("PostgreSQL required")?;
     let pool = &db.pool;
-    let account: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('operator@example.test',$1,'active','en',now()) RETURNING id",
-    )
-    .bind(oteryn_identity::password::hash("test password")?)
-    .fetch_one(pool).await?;
-    let (totp, codes) = enroll_confirmation_totp(pool, account).await?;
-    let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
-        .bind(account).execute(pool).await?;
-    assert_eq!(grant.rows_affected(), 1);
-    let family = uuid::Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,
-         native_generation,absolute_expires_at,idle_expires_at,persistence_class)
-         VALUES($1,$2,$3,$4,1,1,9999999999,9999999999,'remembered')",
-    )
-    .bind(family)
-    .bind(account)
-    .bind(uuid::Uuid::now_v7())
-    .bind(family.to_string())
-    .execute(pool)
-    .await?;
-    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
-        .bind(account).execute(pool).await?;
+    let email = "operator@example.test";
+    let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
 
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
@@ -409,7 +387,15 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let location = response.headers()[header::LOCATION].to_str()?;
     assert!(location.starts_with("/login?"));
     let mut codes = codes.iter();
-    let cookie = finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, "/admin").await?;
+    let cookie = finish_mfa(
+        &app,
+        STAFF,
+        location,
+        email,
+        codes.next().ok_or("code")?,
+        "/admin",
+    )
+    .await?;
     let admin = app
         .clone()
         .oneshot(
@@ -459,6 +445,24 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         }
     }
 
+    // Device revocation and enforcement exercise a separate operator's proof
+    // sequence. The two locales above still test replay on the same account.
+    let email = "device-operator@example.test";
+    let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
+    let mut codes = codes.iter();
+    let family = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,
+         native_generation,absolute_expires_at,idle_expires_at,persistence_class)
+         VALUES($1,$2,$3,$4,1,1,9999999999,9999999999,'remembered')",
+    )
+    .bind(family)
+    .bind(account)
+    .bind(uuid::Uuid::now_v7())
+    .bind(family.to_string())
+    .execute(pool)
+    .await?;
+
     let path = "/admin/roles?view=active";
     let response = app
         .clone()
@@ -466,11 +470,11 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
-    // The dashboard session above was signed out; native-device checks use this new one.
     let cookie = finish_mfa(
         &app,
         "STAFF.example.test:443",
         location,
+        email,
         codes.next().ok_or("code")?,
         path,
     )
@@ -481,6 +485,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             &app,
             STAFF,
             &format!("/en/login?{query}"),
+            email,
             codes.next().ok_or("code")?,
             "/admin",
         )
@@ -490,6 +495,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         &app,
         PUBLIC,
         "/en/login?next=%2Fadmin",
+        email,
         codes.next().ok_or("code")?,
         "/en/",
     )
@@ -830,6 +836,30 @@ async fn postgres_staff_sanction_confirmation(
         }
     }
     Ok(cookie)
+}
+
+async fn enrolled_staff_operator(
+    pool: &PgPool,
+    email: &str,
+) -> TestResult<(uuid::Uuid, totp_rs::Totp, Vec<String>)> {
+    let account = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'active','en',now()) RETURNING id",
+    )
+    .bind(email)
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let (totp, codes) = enroll_confirmation_totp(pool, account).await?;
+    let grants = sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_master_senior')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert_eq!(grants.rows_affected(), 2);
+    Ok((account, totp, codes))
 }
 
 async fn enroll_confirmation_totp(
