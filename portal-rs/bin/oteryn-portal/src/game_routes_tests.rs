@@ -1643,9 +1643,7 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     );
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 

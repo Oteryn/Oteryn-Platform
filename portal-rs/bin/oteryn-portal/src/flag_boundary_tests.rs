@@ -835,9 +835,7 @@ mod flag_boundary {
         }
         .await;
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         result?;
         eprintln!(
             "referrals {referrals_enabled} case completed in {:.3}s",

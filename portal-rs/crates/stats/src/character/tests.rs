@@ -324,9 +324,7 @@ async fn postgres_character_history_privacy_and_comparison()
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
     assert!(!body.contains("&lt;Public&gt;"));
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     db.close().await;
     Ok(())
 }
@@ -427,9 +425,7 @@ async fn postgres_comparison_rejects_revoked_disclosures() -> Result<(), Box<dyn
             Err(Error::Unavailable)
         ));
     }
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     db.close().await;
     Ok(())
 }
@@ -507,9 +503,7 @@ async fn configured_character_evidence() -> Result<(), Box<dyn std::error::Error
     let test_db = db.clone();
     let result = tokio::spawn(async move { configured_requests(&test_db).await }).await;
     db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result?
 }
 

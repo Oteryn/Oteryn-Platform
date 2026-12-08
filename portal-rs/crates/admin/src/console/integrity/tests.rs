@@ -194,9 +194,7 @@ async fn postgres_integrity_routes_audit_and_worker() -> TestResult {
         .await?;
     let outcome = exercise(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     outcome
 }
 

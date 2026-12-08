@@ -273,9 +273,7 @@ async fn matching_retained_publication_must_pass_current_payload_validation()
         ready.clone(),
     )
     .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     assert_eq!(result, Err(Error::InvalidInput));
     assert!(!ready.load(Ordering::Acquire));
     Ok(())

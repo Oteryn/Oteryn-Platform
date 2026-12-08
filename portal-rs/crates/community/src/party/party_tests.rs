@@ -203,13 +203,9 @@ impl Database {
     }
     async fn close(self) {
         self.pool.close().await;
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.root)
-        .await
-        .unwrap();
+        oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema)
+            .await
+            .unwrap();
         self.root.close().await;
     }
     async fn staff_session(&self, staff: Uuid) -> (String, String) {

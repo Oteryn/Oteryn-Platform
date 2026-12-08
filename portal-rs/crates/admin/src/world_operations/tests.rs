@@ -190,8 +190,6 @@ async fn only_current_scoped_staff_can_record_a_window_decision()
     }
     .await;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     outcome
 }

@@ -1571,8 +1571,7 @@ async fn postgres_concurrent_receipt_publication_commits_one_immutable_decision(
         );
     }
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema)
         .await
         .unwrap();
     admin.close().await;
@@ -2606,13 +2605,9 @@ impl BrowserFixture {
 
     pub(super) async fn end(self) {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema)
+            .await
+            .unwrap();
         self.admin.close().await;
         std::fs::remove_dir_all(self.directory).unwrap();
     }
@@ -3520,8 +3515,7 @@ async fn l6_04_suspended_leader_can_be_outbid_and_exact_hold_released() {
     assert_eq!(releases, 1);
     tx.rollback().await.unwrap();
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema)
         .await
         .unwrap();
     admin.close().await;
@@ -5156,8 +5150,7 @@ async fn a3_l6_01_coin_payout_capacity_precedes_item_and_character_handoff() {
             .unwrap();
     assert_eq!(promises, (2, 180));
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     eprintln!(

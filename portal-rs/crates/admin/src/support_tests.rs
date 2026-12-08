@@ -674,8 +674,7 @@ async fn postgres_support_atomic_audit_and_refusal() {
     assert_eq!(count, 1);
     character_enforcement_requests(&pool, actor).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
 }

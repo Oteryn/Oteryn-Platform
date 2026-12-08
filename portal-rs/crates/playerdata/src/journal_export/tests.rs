@@ -259,9 +259,7 @@ async fn exports_only_current_serveable_journal_data() -> TestResult {
     oteryn_db::migrate(&pool).await?;
     let result = exercise(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result
 }
 

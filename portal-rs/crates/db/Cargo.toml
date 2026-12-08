@@ -18,5 +18,6 @@ tracing = "0.1.44"
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
+oteryn-db = { path = ".", features = ["test-support"] }
 oteryn-core = { version = "0.1.0", path = "../core" }
 tokio = { version = "1", features = ["macros", "rt"] }

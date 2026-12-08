@@ -94,9 +94,7 @@ async fn forum_database(url: &str, test: impl AsyncFn(&PgPool) -> Result) -> Res
         .await?;
     let result = test(&pool).await;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 

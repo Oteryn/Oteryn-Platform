@@ -397,9 +397,7 @@ async fn postgres_viewer_routes() -> TestResult {
     let pinned_body = String::from_utf8(to_bytes(pinned.into_body(), 4096).await?.to_vec())?;
     assert!(pinned_body.contains("World data is currently unavailable."));
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

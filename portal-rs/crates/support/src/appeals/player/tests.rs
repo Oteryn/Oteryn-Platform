@@ -179,9 +179,7 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
     assert_eq!(detail(&pool, owner, active).await?.version, filed.version);
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -379,9 +377,7 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
     }
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -506,8 +502,6 @@ async fn postgres_owner_can_view_acknowledge_and_appeal_character_sanctions()
     }
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }

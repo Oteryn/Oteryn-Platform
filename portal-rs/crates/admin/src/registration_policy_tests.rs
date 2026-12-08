@@ -133,8 +133,6 @@ async fn saves_current_policy_with_confirmation_permission_and_history()
     assert!(rows[0].1.reason_en.is_empty());
     assert_eq!(rows[0].2.0, closed);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }

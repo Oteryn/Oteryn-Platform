@@ -1576,9 +1576,7 @@ async fn database_rotation_rolls_back_when_original_family_deadline_elapses()
     let schema: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(&sessions.pool)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&sessions.pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&sessions.pool, &schema).await?;
     sessions.pool.close().await;
     Ok(())
 }

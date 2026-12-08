@@ -303,8 +303,6 @@ async fn owner_opt_out_fences_before_purge_and_survives_retry() -> TestResult<()
     assert_eq!(jobs(&pool).await?, 0);
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }

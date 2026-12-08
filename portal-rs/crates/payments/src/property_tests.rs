@@ -726,9 +726,7 @@ async fn payment_sequences_conserve_coins_across_reversals_and_holds() -> TestRe
         }
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     eprintln!(
         "payment_sequences_conserve_coins_across_reversals_and_holds: {:?}",
         started.elapsed()
@@ -838,9 +836,7 @@ async fn native_credit_uses_snapshot_and_local_capture_and_holds_missing_evidenc
     assert_eq!(available, 500);
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

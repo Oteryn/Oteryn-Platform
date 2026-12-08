@@ -206,6 +206,50 @@
   },
   {
     "crate": "admin",
+    "route": "/console/agents",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "The agent catalog requires Game operations read permission",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "The agent catalog requires Game operations read permission"
+      },
+      {
+        "actor": "game_master_senior",
+        "method": "POST",
+        "status": 403,
+        "reason": "Submitting a Game catalog query requires session-bound CSRF"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/analytics-catalog",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "The analytics catalog requires Game analytics read permission",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "The analytics catalog requires Game analytics read permission"
+      },
+      {
+        "actor": "game_master_senior",
+        "method": "POST",
+        "status": 403,
+        "reason": "Submitting a Game catalog query requires session-bound CSRF"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
     "route": "/console/monitoring/nodes",
     "actor": "game_master_senior",
     "method": "GET",
@@ -1988,6 +2032,15 @@
     "method": "GET",
     "status": 200,
     "reason": "page, redirect alias or resource read"
+  },
+  {
+    "crate": "store",
+    "route": "/{lang}/shop/history/redemptions",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "exactPath": true,
+    "reason": "Signed-in players can read their own code redemption history"
   },
   {
     "crate": "store",

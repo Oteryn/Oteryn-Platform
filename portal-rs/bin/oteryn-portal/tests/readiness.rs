@@ -41,9 +41,7 @@ async fn release_readiness_checks_live_schema_and_completed_worker_progress()
     let db = oteryn_db::lazy_pool(&url)?;
     let result = check_schema_and_worker(&url, &db).await;
     db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result
 }
 

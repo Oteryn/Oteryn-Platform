@@ -190,9 +190,7 @@ async fn pg_signed_completion_before_expiry_reconciles_after_local_expiry() -> T
         Err(Error::IllegalTransition)
     ));
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     eprintln!(
         "PG pg_signed_completion_before_expiry_reconciles_after_local_expiry duration={:.3}s",

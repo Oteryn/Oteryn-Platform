@@ -34,9 +34,7 @@ async fn campaign_checks_state_and_permission_and_queues_each_batch_once() -> Te
     oteryn_db::migrate(&pool).await?;
     let result = exercise(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 

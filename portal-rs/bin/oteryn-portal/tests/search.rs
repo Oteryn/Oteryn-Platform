@@ -157,9 +157,7 @@ async fn postgres_search_uses_native_catalogue_and_readiness()
         Err(StatusCode::SERVICE_UNAVAILABLE)
     ));
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     eprintln!(
         "postgres_search_uses_native_catalogue_and_readiness: {:.3}s",
@@ -490,8 +488,6 @@ async fn postgres_operator_contributions_require_staff_guards()
     }
     .await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }

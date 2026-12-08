@@ -207,9 +207,7 @@ async fn db_gift_code_browser_flow() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(effects, (2, rewards[0].2, rewards[1].2, 0));
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 
@@ -500,9 +498,7 @@ async fn db_codes_production_dispatch_issues_redeems_and_refuses_unfulfillable_i
         );
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     eprintln!(
         "PG db_codes_production_dispatch_issues_redeems_and_refuses_unfulfillable_items duration={:.3}s",
@@ -652,9 +648,7 @@ async fn a3_l6_02_premium_code_route_refuses_restricted_acquisitions()
     .await?;
     assert_eq!(effects, (1, 1));
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     eprintln!(
         "PG a3_l6_02_premium_code_route_refuses_restricted_acquisitions {:.3}s",
         started.elapsed().as_secs_f64()
