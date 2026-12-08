@@ -3,7 +3,7 @@
 //! proven by Character Authority (`oteryn_playerdata::authority::ownership`) and only
 //! when the snapshot's `character_revision` meets that ownership cut. No staff
 //! permission widens the owner-only views; there is no public view of them.
-use super::{Family, now, storage, wire};
+use super::{Family, achievement_feed, now, storage, wire};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -43,7 +43,7 @@ pub struct ServingConfig {
     pub source_authority: String,
 }
 impl ServingConfig {
-    fn permits(&self, family: Family) -> bool {
+    pub(super) fn permits(&self, family: Family) -> bool {
         wire::authority(&self.source_authority)
             && match family {
                 Family::Skills => self.skills,
@@ -454,9 +454,11 @@ async fn owner_rows(
         .execute(&mut *tx)
         .await?;
     // Take the Character Authority issuance fence before scanning transfer receipts.
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
-        .execute(&mut *tx)
-        .await?;
+    if family != Family::Achievements {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+            .execute(&mut *tx)
+            .await?;
+    }
     // Only the actor's own projected characters are candidates: another account's
     // character is indistinguishable from a missing one.
     let characters: Vec<Uuid> = sqlx::query_scalar(
@@ -469,6 +471,38 @@ async fn owner_rows(
     let [character] = characters.as_slice() else {
         return Err(Refusal::NotFound);
     };
+    if family == Family::Achievements {
+        let evidence = achievement_feed::read_on(
+            &mut tx,
+            achievement_feed::ViewerScope {
+                account: actor,
+                config: &s.config,
+            },
+            *character,
+        )
+        .await
+        .map_err(|error| match error {
+            achievement_feed::Refusal::OutsideScope => Refusal::Forbidden,
+            achievement_feed::Refusal::Unavailable => Refusal::Unavailable,
+        })?;
+        let achievement_feed::ReadContract::Complete {
+            earned,
+            complete_through,
+            ..
+        } = evidence.contract
+        else {
+            tx.commit().await?;
+            return Err(Refusal::Unavailable);
+        };
+        tx.commit().await?;
+        serving_fresh(complete_through.parse().map_err(|_| Refusal::Unavailable)?)?;
+        return evidence
+            .catalogue
+            .into_iter()
+            .zip(earned)
+            .map(|(entry, earned)| Ok((entry.name, date(&earned.earned_at)?)))
+            .collect();
+    }
     let cut = match ownership(&mut tx, actor, *character).await {
         Ok(Ownership::Owner(cut)) => cut,
         Ok(Ownership::Former | Ownership::Stranger) => return Err(Refusal::Forbidden),
@@ -505,15 +539,7 @@ async fn owner_rows(
     };
     let parse = |_| Refusal::Unavailable;
     let rows = match family {
-        Family::Achievements => {
-            let records: Vec<wire::Achievements> = serde_json::from_value(body).map_err(parse)?;
-            let r = records.first().ok_or(Refusal::NotFound)?;
-            floor(&r.world_id, &r.character_revision)?;
-            r.earned
-                .iter()
-                .map(|e| Ok((e.key.clone(), date(&e.earned_at)?)))
-                .collect::<Result<Vec<_>, Unavailable>>()?
-        }
+        Family::Achievements => return Err(Refusal::Unavailable),
         Family::Equipment => {
             let records: Vec<wire::Equipment> = serde_json::from_value(body).map_err(parse)?;
             let r = records.first().ok_or(Refusal::NotFound)?;

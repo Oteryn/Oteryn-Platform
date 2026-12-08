@@ -156,6 +156,14 @@ fn routes<A: AccountStateReader + 'static>(
     } else {
         router
     };
+    let router = if std::env::var("OTERYN_G4_ACHIEVEMENT_CATALOG_ADMIN").as_deref() == Ok("true") {
+        router.route(
+            "/admin/world/achievement-catalogue",
+            post(achievement_catalogue::<A>),
+        )
+    } else {
+        router
+    };
     // Rollback targets exist only for the configured, publication-enabled source.
     let router = match native.source.clone() {
         Some(source) if native.publication => router.layer(Extension(source)),
@@ -973,6 +981,87 @@ async fn record_authorization<A: AccountStateReader>(
     }
     recheck_mutation(s, &mut tx, context, permission).await?;
     tx.commit().await.map_err(unavailable)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AchievementCatalogueForm {
+    action: AchievementCatalogueAction,
+    catalogue_revision: Option<String>,
+    #[serde(rename = "_csrf")]
+    _csrf: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AchievementCatalogueAction {
+    Import,
+    Activate,
+}
+
+async fn achievement_catalogue<A: AccountStateReader + 'static>(
+    State(s): State<Arc<Panel<A>>>,
+    Extension(context): Extension<CheckContext>,
+    Extension(_csrf): Extension<oteryn_web::csrf::Verified>,
+    Form(form): Form<AchievementCatalogueForm>,
+) -> Result<StatusCode, StatusCode> {
+    use crate::catalog::achievements::Source;
+
+    let (permission, audit_action) = match (&form.action, &form.catalogue_revision) {
+        (AchievementCatalogueAction::Import, None) => {
+            (IMPORT_PERMISSION, "world.achievement_catalogue.import")
+        }
+        (AchievementCatalogueAction::Activate, Some(revision))
+            if catalog::achievements::revision(revision) =>
+        {
+            (
+                Permission::ActivateGameCatalogSnapshots,
+                "world.achievement_catalogue.activate",
+            )
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    authorize(&s, context, Permission::ViewGameCatalogSnapshots).await?;
+    authorize(&s, context, permission).await?;
+    let source = Source::configured().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let candidate = source.fetch().await.map_err(achievement_catalogue_error)?;
+    let revision = candidate.catalogue_revision();
+    let mut tx = begin_mutation(&s, context, permission).await?;
+    match form.action {
+        AchievementCatalogueAction::Import => candidate.persist_inactive(&mut tx).await,
+        AchievementCatalogueAction::Activate => {
+            if form.catalogue_revision.as_deref() != Some(revision) {
+                return Err(StatusCode::CONFLICT);
+            }
+            candidate.activate(&mut tx).await
+        }
+    }
+    .map_err(achievement_catalogue_error)?;
+    audit::append(
+        &mut tx,
+        Entry {
+            context: AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
+            action: audit_action,
+            target: revision,
+            before: json!(null),
+            after: json!({"catalogue_revision": revision}),
+        },
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn achievement_catalogue_error(error: catalog::Error) -> StatusCode {
+    match error {
+        catalog::Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        catalog::Error::ProvenanceConflict => StatusCode::CONFLICT,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    }
 }
 
 async fn begin_mutation<A: AccountStateReader>(

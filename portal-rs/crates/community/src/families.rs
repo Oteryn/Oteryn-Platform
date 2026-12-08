@@ -18,6 +18,7 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub mod achievement_feed;
 mod storage;
 mod web;
 mod wire;
