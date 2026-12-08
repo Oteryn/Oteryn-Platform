@@ -1,4 +1,5 @@
 //! Stripe Checkout for the native coin purchase service.
+use oteryn_web::session::BrowserSession;
 mod inbox;
 pub(crate) use inbox::RefundReadback;
 pub(crate) use inbox::lock_financial_evidence;
@@ -396,15 +397,18 @@ impl StripeProvider {
     }
 }
 
-impl PaymentProvider for StripeProvider {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-
-    async fn create_intent(&self, operation: Uuid, amount: &Amount) -> Result<String, Error> {
+impl StripeProvider {
+    pub(crate) async fn create_intent_with_session(
+        &self,
+        operation: Uuid,
+        amount: &Amount,
+        session: Option<&BrowserSession>,
+    ) -> Result<String, Error> {
         amount.validate()?;
         if let Some(merchant) = &self.merchant {
-            return self.ensure_checkout(merchant, operation, amount).await;
+            return self
+                .ensure_checkout(merchant, operation, amount, session)
+                .await;
         }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -431,6 +435,11 @@ impl PaymentProvider for StripeProvider {
                 .bind(purchase)
                 .fetch_one(&mut *tx)
                 .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::SessionExpired);
+        }
         tx.commit().await?;
         if let Some(reference) = existing {
             return Ok(reference);
@@ -440,20 +449,40 @@ impl PaymentProvider for StripeProvider {
         if !retryable {
             return Err(Error::Unavailable);
         }
-        let session = self
+        let checkout = self
             .create_session(operation, purchase, amount, coins)
             .await?;
-        sqlx::query_scalar(
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let reference = sqlx::query_scalar(
             "UPDATE stripe_checkouts SET session_id=$2,checkout_url=$3
              WHERE order_id=$1 AND (session_id IS NULL OR session_id=$2)
              RETURNING session_id",
         )
         .bind(purchase)
-        .bind(session.id)
-        .bind(session.url)
-        .fetch_optional(&self.pool)
+        .bind(checkout.id)
+        .bind(checkout.url)
+        .fetch_optional(&mut *tx)
         .await?
-        .ok_or(Error::Unavailable)
+        .ok_or(Error::Unavailable)?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::SessionExpired);
+        }
+        tx.commit().await?;
+        Ok(reference)
+    }
+}
+
+impl PaymentProvider for StripeProvider {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    async fn create_intent(&self, operation: Uuid, amount: &Amount) -> Result<String, Error> {
+        self.create_intent_with_session(operation, amount, None)
+            .await
     }
 
     fn verify_webhook_signature(&self, body: &[u8], signature: &[u8]) -> Result<(), Error> {

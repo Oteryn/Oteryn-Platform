@@ -120,7 +120,7 @@ pub(super) async fn submit(
     };
     let result = match form {
         Ok(Form(Input::Quote { package, .. })) => match canonical_id(&package) {
-            Some(id) => match service.browser_quote(payer, id).await {
+            Some(id) => match service.browser_quote(payer, id, &session).await {
                 Ok(quote) => {
                     return render_page(&service, &session, payer, locale, Some(quote), None)
                         .await
@@ -131,7 +131,10 @@ pub(super) async fn submit(
             None => CoinError::Invalid,
         },
         Ok(Form(Input::Order(form))) => match form.order_request() {
-            Ok(request) => match service.create_order(payer, &request).await {
+            Ok(request) => match service
+                .create_order_with_session(payer, &request, Some(&session))
+                .await
+            {
                 Ok(order) => {
                     return Redirect::to(&format!("{}?lang={lang}", checkout_path(order.order_id)))
                         .into_response();
@@ -142,6 +145,9 @@ pub(super) async fn submit(
         },
         Err(_) => CoinError::Invalid,
     };
+    if result == CoinError::Unauthorized {
+        return Redirect::to(&format!("/{lang}/login")).into_response();
+    }
     let notice = match result {
         CoinError::Invalid => "sandbox-invalid",
         CoinError::Conflict => "sandbox-conflict",
