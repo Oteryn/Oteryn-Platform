@@ -126,8 +126,11 @@ pub(super) fn valid_payload(
 pub(crate) fn qualified_read(request: &store::Request) -> bool {
     request.kind == store::Kind::Query
         && !request.dry_run
-        && super::catalog::advertised_kind(&request.operation, request.operation_version)
+        && (super::catalog::advertised_kind(&request.operation, request.operation_version)
             == Some(signer::Kind::Query)
+            || (request.operation_version == 1
+                && super::catalog::AGENT_CATALOG_READS.contains(&request.operation.as_str())
+                && request.target.0 == super::Target::default()))
 }
 
 pub(crate) fn valid_receipt(
