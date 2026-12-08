@@ -1,5 +1,9 @@
 # ADR 0048 — Generic entitlement identity and lifecycle
 
+## Status
+
+Accepted — 2026-12-08
+
 Accepted 2026-12-08 for D26 and ENT-1. [Issue #1467](https://github.com/Oteryn/Oteryn-Platform/issues/1467)
 
 ## Identity and authority
