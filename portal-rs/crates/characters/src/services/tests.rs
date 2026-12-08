@@ -1618,7 +1618,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         .unwrap();
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes')").bind(Sha256::digest(token.as_bytes()).to_vec()).bind(a).bind(&csrf).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)").bind(Sha256::digest(token.as_bytes()).to_vec()).bind(a).bind(&csrf).execute(&db.pool).await.unwrap();
     let character = c.to_string();
     let get_character = character.clone();
     let post_character = character.clone();
@@ -2566,7 +2566,7 @@ async fn revoked_sudo_session_denies_paid_rename() {
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)")
         .bind(&hash).bind(account).bind(&csrf).execute(&db.pool).await.unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -2605,6 +2605,90 @@ async fn revoked_sudo_session_denies_paid_rename() {
     .await
     .unwrap();
     assert_eq!(counts, (0, 0));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn stale_session_generation_during_service_wait_rolls_back_rename() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL is required");
+    let services = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&services, account, character, 100).await;
+    let hash = Sha256::digest("a".repeat(64)).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,repeat('b',64),'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)")
+        .bind(&hash).bind(account).execute(&db.pool).await.unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!("__Host-oteryn_session={}", "a".repeat(64))
+            .parse()
+            .unwrap(),
+    );
+    let proof = recent(&db.pool, Some(account), &headers).await.unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,47))")
+        .bind(account.to_string())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let request = rename(character);
+    let pending = tokio::spawn({
+        let services = services.clone();
+        let request = request.clone();
+        async move {
+            services
+                .request_in_session(account, request, Some(&proof))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid).fetch_one(&db.pool).await.unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    sqlx::query("UPDATE web_sessions SET authorization_generation=2 WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    blocker.rollback().await.unwrap();
+    assert!(matches!(pending.await.unwrap(), Err(Error::Denied)));
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM wallet_reservations),
+                    (SELECT count(*) FROM character_commands),
+                    (SELECT count(*) FROM character_service_orders)",
+        )
+        .fetch_one(&db.pool)
+    };
+    assert_eq!(counts().await.unwrap(), (0, 0, 0));
+
+    sqlx::query("UPDATE web_sessions SET authorization_generation=1 WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let proof = recent(&db.pool, Some(account), &headers).await.unwrap();
+    services
+        .request_in_session(account, request, Some(&proof))
+        .await
+        .unwrap();
+    assert_eq!(counts().await.unwrap(), (1, 1, 1));
     db.close().await;
 }
 

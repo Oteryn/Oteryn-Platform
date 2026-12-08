@@ -664,7 +664,12 @@ async fn db_browser_actor_to_command_flash_and_owner_only_status() -> TestResult
         .oneshot(Request::get(&location).body(Body::empty())?)
         .await?;
     assert!(html(response).await?.contains("being processed"));
-    session.0.lock().await.account_id = Some(db.account("active").await?);
+    let other = db.account("active").await?;
+    {
+        let mut context = session.0.lock().await;
+        context.account_id = Some(other);
+        context.session_hash = Some(session_hash(other).to_vec());
+    }
     assert_eq!(
         app.clone()
             .oneshot(Request::get(&location).body(Body::empty())?)
@@ -672,7 +677,11 @@ async fn db_browser_actor_to_command_flash_and_owner_only_status() -> TestResult
             .status(),
         StatusCode::NOT_FOUND
     );
-    session.0.lock().await.account_id = Some(account);
+    {
+        let mut context = session.0.lock().await;
+        context.account_id = Some(account);
+        context.session_hash = Some(session_hash(account).to_vec());
+    }
     assert_eq!(
         app.clone()
             .oneshot(Request::get("/en/account/characters/requests/invalid").body(Body::empty())?)
@@ -1202,23 +1211,7 @@ async fn db_browser_session_revoked_during_issuer_wait_rolls_back_creation() -> 
         .execute(&mut *blocker)
         .await?;
     let request = tokio::spawn(app.clone().oneshot(post("Aldric", world, submission, CSRF)));
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE application_name=$1 AND $2=ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(&db.schema)
-            .bind(blocker_pid)
-            .fetch_one(&db.admin)
-            .await?;
-            if waiting {
-                return Ok::<_, sqlx::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??;
+    wait_for_browser_lock(&db, blocker_pid).await?;
     sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
         .bind(session_hash(account).as_slice())
         .execute(&db.pool)
@@ -1256,4 +1249,83 @@ async fn db_browser_session_revoked_during_issuer_wait_rolls_back_creation() -> 
             .await?;
     assert_eq!(commands, 1);
     db.close().await
+}
+
+#[tokio::test]
+async fn db_browser_session_revoked_during_read_limit_wait_rolls_back_charge() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = db.account("active").await?;
+    let (app, _) = app(db.pool.clone(), settings(), Some(account));
+    db.world().await?;
+    let creation = Creation::new(db.pool.clone(), settings());
+    creation.limit(account, "read").await?;
+    let count = || {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT requests FROM character_create_web_limits WHERE account_id=$1 AND surface='read'",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+    };
+
+    for (path, valid_status) in [
+        ("/en/account/characters/suggest".to_owned(), StatusCode::OK),
+        (
+            format!("/en/account/characters/requests/{}", Uuid::now_v7()),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let before = count().await?;
+        let mut blocker = db.pool.begin().await?;
+        sqlx::query(
+            "SELECT 1 FROM character_create_web_limits WHERE account_id=$1 AND surface='read' FOR UPDATE",
+        )
+        .bind(account)
+        .execute(&mut *blocker)
+        .await?;
+        let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        let request = || Request::get(&path).body(Body::empty());
+        let pending = tokio::spawn(app.clone().oneshot(request()?));
+        wait_for_browser_lock(&db, blocker_pid).await?;
+        sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+            .bind(session_hash(account).as_slice())
+            .execute(&db.pool)
+            .await?;
+        blocker.rollback().await?;
+        assert_eq!(pending.await??.status(), StatusCode::FORBIDDEN);
+        assert_eq!(count().await?, before);
+
+        insert_session(&mut *db.pool.acquire().await?, account).await?;
+        assert_eq!(
+            app.clone().oneshot(request()?).await?.status(),
+            valid_status
+        );
+        assert_eq!(count().await?, before + 1);
+    }
+    db.close().await
+}
+
+async fn wait_for_browser_lock(db: &Database, blocker_pid: i32) -> TestResult {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE application_name=$1 AND $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&db.schema)
+            .bind(blocker_pid)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
 }
