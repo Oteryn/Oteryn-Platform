@@ -1,0 +1,8 @@
+<nav aria-labelledby="security-privacy-title">
+  <h2 id="security-privacy-title">{{ security_title }}</h2>
+  <ul>
+  {% for (url, label) in security_links %}
+    <li><a href="{{ url }}">{{ label }}</a></li>
+  {% endfor %}
+  </ul>
+</nav>

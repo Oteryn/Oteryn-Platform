@@ -232,8 +232,9 @@ async fn security_landing(Extension(lang): Extension<Language>) -> Redirect {
 
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}<p><a href=\"{{ native_devices }}\">{{ native_devices_label }}</a></p>{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
-    ext = "html"
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}{% include \"account/security_navigation.html\" %}{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
+    ext = "html",
+    config = "../../templates/account/lifecycle/askama.toml"
 )]
 struct Page {
     lang: &'static str,
@@ -249,8 +250,8 @@ struct Page {
     error: String,
     back: String,
     back_label: String,
-    native_devices: String,
-    native_devices_label: String,
+    security_title: String,
+    security_links: Vec<(String, String)>,
 }
 fn text(lang: Language, key: &str) -> String {
     let source = if lang == Language::En {
@@ -277,14 +278,19 @@ fn text(lang: Language, key: &str) -> String {
 async fn page(
     lang: Language,
     session: BrowserSession,
-    change: bool,
+    security: Option<&Credentials>,
     requires_totp: bool,
     return_to: SudoReturn,
     reference: Option<uuid::Uuid>,
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_none() {
+    let Some(account) = session.account_id().await else {
         return Ok(redirect("/login"));
-    }
+    };
+    let change = security.is_some();
+    let security_links = match security {
+        Some(service) => security_links(lang, &service.pool, account).await?,
+        None => Vec::new(),
+    };
     let breached = session
         .get(BREACHED)
         .await
@@ -331,8 +337,8 @@ async fn page(
             SudoReturn::Security => String::new(),
             target => sudo_destination(target, lang, reference),
         },
-        native_devices: SudoReturn::NativeDevices.path(lang.code()),
-        native_devices_label: lang.text("shell-account-native-devices"),
+        security_title: text(lang, "security-privacy"),
+        security_links,
         back_label: match return_to {
             SudoReturn::Security => lang.text("shell-account-overview-back"),
             _ => text(lang, "back-to-action"),
@@ -352,11 +358,69 @@ async fn page(
     )
     .into_response())
 }
+async fn security_links(
+    lang: Language,
+    pool: &sqlx::PgPool,
+    account: uuid::Uuid,
+) -> Result<Vec<(String, String)>, StatusCode> {
+    use oteryn_identity::{navigation, passkeys, reset, termination};
+
+    let eligibility: Option<(String, bool, bool)> = sqlx::query_as(
+        "SELECT status, email_verified_at IS NOT NULL, login_mfa_required
+         FROM accounts WHERE id = $1",
+    )
+    .bind(account)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let passkeys_eligible = eligibility.is_some_and(|(status, verified, mfa_required)| {
+        passkeys::account_eligible(&status, verified, mfa_required)
+    });
+    let pending_closure = termination::pending_closure(pool, account)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let locale = lang.code();
+    let mut links = Vec::new();
+    for item in navigation::overview_actions(locale, passkeys_eligible, pending_closure) {
+        let label = match item.section.as_str() {
+            "account-security" => text(lang, "password-title"),
+            "account-remembered-devices" => text(lang, "security-browser-devices"),
+            _ => item.label,
+        };
+        links.push((item.url, label));
+        match item.section.as_str() {
+            "account-security"
+                if reset::enabled() && reset::DeliveryKey::configured_for_browser().is_some() =>
+            {
+                links.push((
+                    format!("/{locale}/forgot-password"),
+                    text(lang, "security-password-reset"),
+                ));
+            }
+            "account-mfa" => links.push((
+                format!("/{locale}/mfa#recovery-codes"),
+                text(lang, "security-recovery-codes"),
+            )),
+            _ => {}
+        }
+    }
+    Ok(links)
+}
+
 async fn show_password(
+    State(service): State<Credentials>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(lang, session, true, false, SudoReturn::default(), None).await
+    page(
+        lang,
+        session,
+        Some(&service),
+        false,
+        SudoReturn::default(),
+        None,
+    )
+    .await
 }
 #[derive(serde::Deserialize)]
 struct SudoQuery {
@@ -397,7 +461,7 @@ async fn show_sudo(
     let requires_totp = mfa::confirmed(&service.pool, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    page(lang, session, false, requires_totp, return_to, before).await
+    page(lang, session, None, requires_totp, return_to, before).await
 }
 
 fn sudo_target(

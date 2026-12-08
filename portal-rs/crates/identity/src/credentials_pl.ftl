@@ -34,3 +34,7 @@ native-devices-disabled = Rejestracja w tym wdrożeniu jest wyłączona.
 native-devices-restricted = Rejestracja w tym wdrożeniu jest niedostępna.
 native-devices-enabled = Rejestracja po stronie platformy jest skonfigurowana do weryfikacji w środowisku testowym lub przedprodukcyjnym.
 native-devices-game = Weryfikacja integracji z grą i stan aktywnych sesji.
+security-privacy = Bezpieczeństwo i prywatność
+security-browser-devices = Zapamiętane przeglądarki
+security-password-reset = Zresetuj hasło po wylogowaniu
+security-recovery-codes = Kody odzyskiwania

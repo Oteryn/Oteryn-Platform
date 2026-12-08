@@ -34,3 +34,7 @@ native-devices-disabled = Enrollment is disabled on this deployment.
 native-devices-restricted = Enrollment is unavailable on this deployment.
 native-devices-enabled = Platform enrollment is configured for qualification in testing or preproduction.
 native-devices-game = Game qualification and active session status.
+security-privacy = Security and privacy
+security-browser-devices = Remembered browsers
+security-password-reset = Reset password after signing out
+security-recovery-codes = Recovery codes
