@@ -7,7 +7,9 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use oteryn_characters::badges::{Evidence, FeaturedAchievements, Service as BadgeService};
+use oteryn_characters::badges::{
+    Evidence, FeaturedAchievements, PREMIUM_BADGE, Service as BadgeService,
+};
 use oteryn_web::search::{Hit, Provider, segment};
 use sqlx::PgPool;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -289,6 +291,7 @@ struct Page {
     online_label: String,
     unavailable: String,
     sections: Vec<(String, String)>,
+    premium_badge: Option<(&'static str, String)>,
     comment: String,
     death_link: Option<(String, String)>,
     portal_search: String,
@@ -311,9 +314,15 @@ fn page(en: bool, status: StatusCode, message: &str, character: Option<Character
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let premium_badge = c
+        .badges
+        .iter()
+        .any(|(key, _)| key == PREMIUM_BADGE)
+        .then(|| (PREMIUM_BADGE, badge_text(en, PREMIUM_BADGE)));
     let page = Page {
         lang,
         featured,
+        premium_badge,
         title: text(en, "title"),
         name_label: text(en, "name"),
         search: text(en, "search"),
@@ -337,6 +346,7 @@ fn page(en: bool, status: StatusCode, message: &str, character: Option<Character
             .chain(
                 c.badges
                     .into_iter()
+                    .filter(|(key, _)| key != PREMIUM_BADGE)
                     .map(|(key, value)| (badge_text(en, &key), value.to_string())),
             )
             .collect(),

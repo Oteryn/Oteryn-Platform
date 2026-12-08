@@ -22,6 +22,9 @@
       <h2>{{ name }}</h2>
       {% if let Some(href) = compare_href %}<p><a href="{{ href }}">{{ compare_label }}</a></p>{% endif %}
       {% if let Some((href, label)) = death_link %}<p><a href="{{ href }}">{{ label }}</a></p>{% endif %}
+      {% if let Some((key, label)) = premium_badge %}
+        <p><span class="op-badge" data-badge="{{ key }}">{{ label }}</span></p>
+      {% endif %}
       <dl>
         <dt>{{ level_label }}</dt><dd>{{ level }}</dd>
         <dt>{{ vocation_label }}</dt><dd>{{ vocation }}</dd>
