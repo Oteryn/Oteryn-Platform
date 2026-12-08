@@ -435,3 +435,40 @@ async fn disabled_one_world_and_failed_reserve_leave_no_writes() {
     assert_eq!(f.counts().await, (1, 1, 0));
     f.close().await;
 }
+
+#[test]
+fn optional_receipts_map_all_outcomes() {
+    let cases = [
+        (
+            Some(
+                include_bytes!("../commands/fixtures-v2/world-transfer-committed.json").as_slice(),
+            ),
+            ServiceOutcome::Committed {
+                character_revision: 18,
+            },
+        ),
+        (
+            Some(
+                include_bytes!("../commands/fixtures-v2/world-transfer-world-not-accepted.json")
+                    .as_slice(),
+            ),
+            ServiceOutcome::Refused {
+                code: "CHAR_CMD_WORLD_NOT_ACCEPTED".into(),
+            },
+        ),
+        (
+            Some(
+                include_bytes!("../commands/fixtures-v2/world-transfer-operation-conflict.json")
+                    .as_slice(),
+            ),
+            ServiceOutcome::Conflict,
+        ),
+        (None, ServiceOutcome::Pending),
+    ];
+    for (raw, expected) in cases {
+        let receipt =
+            OptionalReceipt::decode(codec_capabilities(), OptionalCommand::WorldTransfer, raw)
+                .unwrap();
+        assert_eq!(ServiceOutcome::try_from(receipt).unwrap(), expected);
+    }
+}

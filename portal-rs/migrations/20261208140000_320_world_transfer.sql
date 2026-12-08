@@ -1,3 +1,8 @@
+ALTER TABLE character_commands DROP CONSTRAINT character_commands_command_check;
+ALTER TABLE character_commands ADD CONSTRAINT character_commands_command_check CHECK
+    (command IN ('CreateCharacter', 'TransferCharacterOwnership', 'ScheduleCharacterDeletion',
+                 'CancelCharacterDeletion', 'RenameCharacter', 'TransferCharacterWorld', 'ChangeCharacterSex'));
+
 ALTER TABLE world_status ADD COLUMN world_transfer_eligible boolean NOT NULL DEFAULT false;
 
 CREATE TABLE character_placement_requests (

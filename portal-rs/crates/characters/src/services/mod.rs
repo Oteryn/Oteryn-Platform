@@ -27,6 +27,7 @@ pub struct Settings {
     pub schedule_deletion: bool,
     pub cancel_deletion: bool,
     pub rename: bool,
+    pub placement: world_transfer::Flags,
     pub projection_enabled: bool,
     /// Keep exchange enabled to drain outstanding commands when submissions stop.
     pub exchange_enabled: bool,
@@ -301,6 +302,11 @@ impl Services {
         if !self.settings.exchange_enabled {
             return Err(Error::Unavailable);
         }
+        let envelope = wire::parse(raw, "PublishCharacterCommandReceiptV2", 1024)?;
+        if let Some(command) = wire::OptionalCommand::from_wire(wire::string(&envelope, "command")?)
+        {
+            return self.receive_placement(command, raw).await;
+        }
         let v = wire::receipt(raw)?;
         source(&v, &self.settings.command_authority)?;
         let id = wire::identifier(wire::string(&v, "operation_id")?)?;
@@ -557,12 +563,13 @@ async fn has_conflicting_operation(
 ) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM character_commands c
-         WHERE binding_json::jsonb->>'character_id'=$1
+         WHERE binding_json::jsonb->>'character_id'=$1::uuid::text
            AND (state='PENDING' OR EXISTS(SELECT 1 FROM character_restore_queue q
                 WHERE q.operation_id=c.id AND q.reason='character_authority.operation_conflict'
-                  AND q.resolved_at IS NULL)))",
+                  AND q.resolved_at IS NULL)))
+         OR EXISTS(SELECT 1 FROM character_placement_orders o WHERE o.character_id=$1 AND o.fenced)",
     )
-    .bind(character.to_string())
+    .bind(character)
     .fetch_one(&mut **tx)
     .await?)
 }

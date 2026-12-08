@@ -34,6 +34,8 @@ composition. Browser configuration reads:
 - `OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED`
 - `OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED`
 - `OTERYN_CHARACTER_SERVICES_RENAME_ENABLED`
+- `OTERYN_CHARACTER_SERVICES_WORLD_TRANSFER_ENABLED` and `PORTAL_CHARACTER_SERVICES_WORLD_TRANSFER_CAPABILITY`
+- `OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED` and `PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY`
 - `OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED`
 - `OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED`
 - `OTERYN_WALLET_ENABLED`
@@ -44,8 +46,14 @@ composition. Browser configuration reads:
 - `OTERYN_CHARACTER_RENAME_PRODUCT_VERSION`
 - `OTERYN_CHARACTER_RENAME_PRICE` (positive integer coin units)
 
-No price is invented. The browser quote must match the transaction's configured
-price; a stale quote refuses. Browser freshness is qualified only in `OTERYN_ENV`
+Each placement service requires both its submission flag and its selected Game
+capability. World transfer requires an eligible source and at least one distinct
+eligible destination, plus Wallet for the 750-Coin charge. Sex change is independent
+of World eligibility and does not reserve coins. See the [World transfer amendment](../../../../../docs/contracts/OTERYN_V2_WORLD_TRANSFER_AMENDMENT_2026-11-29.md)
+for Game rollout and restore prerequisites.
+
+The browser quote must match the transaction's service price; a stale quote
+refuses. Browser freshness is qualified only in `OTERYN_ENV`
 `testing`/`preprod`, with a 30-second bound and explicitly configured clock
 uncertainty. Production has no implicit clock/freshness allowance. Producer support,
 private listener identities, product approval, clock/retention policy and exact

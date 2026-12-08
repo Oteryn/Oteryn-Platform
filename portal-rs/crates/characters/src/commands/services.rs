@@ -4,6 +4,8 @@ use oteryn_internal_api::canonical::Value;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+type BindingFields = Vec<(&'static str, Value)>;
+
 pub const SCHEDULE: &str = "ScheduleCharacterDeletion";
 pub const CANCEL: &str = "CancelCharacterDeletion";
 pub const RENAME: &str = "RenameCharacter";
@@ -37,7 +39,7 @@ pub struct Intent<A = Action> {
     pub action: A,
 }
 impl<A> Intent<A> {
-    fn subject_fields(&self) -> Result<Vec<(&'static str, Value)>, Error> {
+    fn subject_fields(&self) -> Result<BindingFields, Error> {
         uuid(&self.character_id.to_string())?;
         uuid(&self.account_id.to_string())?;
         counter(&self.expected_character_revision.to_string(), false)?;
@@ -52,7 +54,7 @@ impl<A> Intent<A> {
     }
 }
 impl Intent {
-    fn binding(&self) -> Result<Vec<(&'static str, Value)>, Error> {
+    fn binding(&self) -> Result<BindingFields, Error> {
         let mut fields = self.subject_fields()?;
         let action_field = match &self.action {
             Action::Schedule => None,
@@ -92,47 +94,32 @@ pub async fn enqueue_in(
         if row.try_get::<String,_>("command")? != intent.action.command() || row.try_get::<String,_>("binding_json")? != binding_json || row.try_get::<Uuid,_>("issuer_decision_id")? != decision { return Err(Error::Conflict); }
         return storage::service_status(row);
     }
-    let count = storage::pending_count(tx).await?;
-    if count >= 40 {
-        return Err(Error::BacklogFull);
-    }
-    let issued: i64 =
-        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-            .fetch_one(&mut **tx)
-            .await?;
-    let expires = issued.checked_add(300).ok_or(Error::Unavailable)?;
-    if issued <= 0 {
-        return Err(Error::Unavailable);
-    }
+    let issued = issue_time(tx).await?;
     let id = Uuid::now_v7();
-    let revision:i64=sqlx::query_scalar("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json) VALUES ($1,$2,$3,$4,$5,$6,'') RETURNING source_revision")
-        .bind(id).bind(decision).bind(key).bind(intent.action.command()).bind(intent.account_id).bind(binding_json).fetch_one(&mut **tx).await?;
-    let behind: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM character_commands WHERE source_revision>$1)",
+    let revision = insert_intent_in(
+        tx,
+        id,
+        decision,
+        key,
+        intent.action.command(),
+        intent.account_id,
+        binding_json,
     )
-    .bind(revision)
-    .fetch_one(&mut **tx)
     .await?;
-    if revision <= 0 || behind {
-        return Err(Error::Unavailable);
-    }
+    let expires = issued.checked_add(300).ok_or(Error::Unavailable)?;
     let raw = encode_intent(
         intent.action.command(),
         intent.action.variant(),
         IntentEnvelope {
             issuer_decision_id: decision,
-            source_revision: u64::try_from(revision).map_err(|_| Error::Unavailable)?,
+            source_revision: revision,
             operation_id: id,
-            issued_at_source: u64::try_from(issued).map_err(|_| Error::Unavailable)?,
-            expires_at_source: u64::try_from(expires).map_err(|_| Error::Unavailable)?,
+            issued_at_source: issued,
+            expires_at_source: expires,
         },
         binding,
     )?;
-    sqlx::query("UPDATE character_commands SET intent_json=$2 WHERE id=$1")
-        .bind(id)
-        .bind(&raw)
-        .execute(&mut **tx)
-        .await?;
+    save_intent_in(tx, id, &raw).await?;
     Ok(super::CommandStatus {
         operation_id: id,
         command: intent.action.command().into(),
@@ -140,6 +127,61 @@ pub async fn enqueue_in(
         receipt_json: None,
     })
 }
+async fn issue_time(tx: &mut Transaction<'_, Postgres>) -> Result<u64, Error> {
+    let issued: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&mut **tx)
+            .await?;
+    u64::try_from(issued)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or(Error::Unavailable)
+}
+
+/// The caller holds the publication lock through commit.
+async fn insert_intent_in(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    decision: Uuid,
+    key: &str,
+    command: &str,
+    account: Uuid,
+    binding: String,
+) -> Result<u64, Error> {
+    if storage::pending_count(tx).await? >= 40 {
+        return Err(Error::BacklogFull);
+    }
+    let revision: i64 = sqlx::query_scalar(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+         VALUES ($1,$2,$3,$4,$5,$6,'') RETURNING source_revision",
+    )
+    .bind(id).bind(decision).bind(key).bind(command).bind(account).bind(binding)
+    .fetch_one(&mut **tx).await?;
+    let behind: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM character_commands WHERE source_revision > $1)",
+    )
+    .bind(revision)
+    .fetch_one(&mut **tx)
+    .await?;
+    if behind || revision <= 0 {
+        return Err(Error::Unavailable);
+    }
+    u64::try_from(revision).map_err(|_| Error::Unavailable)
+}
+
+async fn save_intent_in(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    raw: &str,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE character_commands SET intent_json=$2 WHERE id=$1")
+        .bind(id)
+        .bind(raw)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub const WORLD_TRANSFER: &str = "TransferCharacterWorld";
 pub const SEX_CHANGE: &str = "ChangeCharacterSex";
 pub const WORLD_TRANSFER_CAPABILITY: &str = "oteryn.character-authority.world-transfer.v2";
@@ -151,6 +193,14 @@ pub enum OptionalCommand {
     SexChange,
 }
 impl OptionalCommand {
+    pub(crate) fn from_wire(command: &str) -> Option<Self> {
+        match command {
+            WORLD_TRANSFER => Some(Self::WorldTransfer),
+            SEX_CHANGE => Some(Self::SexChange),
+            _ => None,
+        }
+    }
+
     pub fn command(self) -> &'static str {
         match self {
             Self::WorldTransfer => WORLD_TRANSFER,
@@ -234,6 +284,11 @@ impl Intent<OptionalAction> {
         {
             return Err(Error::BadInput);
         }
+        let (variant, fields) = self.optional_binding()?;
+        encode_intent(command.command(), variant, envelope, fields)
+    }
+
+    fn optional_binding(&self) -> Result<(&'static str, BindingFields), Error> {
         let mut fields = self.subject_fields()?;
         let variant = match self.action {
             OptionalAction::WorldTransfer {
@@ -256,8 +311,44 @@ impl Intent<OptionalAction> {
                 "PLATFORM_USER_SEX_CHANGE"
             }
         };
-        encode_intent(command.command(), variant, envelope, fields)
+        Ok((variant, fields))
     }
+}
+
+/// Publish an already-bound optional operation in the shared rev 2 outbox.
+pub(crate) async fn enqueue_optional_in(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    request: Uuid,
+    expires_at: u64,
+    intent: &Intent<OptionalAction>,
+    capabilities: OptionalCapabilities,
+) -> Result<(), Error> {
+    let issued_at_source = issue_time(tx).await?;
+    let issuer_decision_id = Uuid::now_v7();
+    let key = format!("character-placement:{}:{request}", intent.account_id);
+    let (_, binding) = intent.optional_binding()?;
+    let source_revision = insert_intent_in(
+        tx,
+        operation,
+        issuer_decision_id,
+        &key,
+        intent.action.command().command(),
+        intent.account_id,
+        encode(&object(binding))?,
+    )
+    .await?;
+    let raw = intent.encode(
+        capabilities,
+        IntentEnvelope {
+            issuer_decision_id,
+            source_revision,
+            operation_id: operation,
+            issued_at_source,
+            expires_at_source: expires_at,
+        },
+    )?;
+    save_intent_in(tx, operation, &raw).await
 }
 
 fn encode_intent(
