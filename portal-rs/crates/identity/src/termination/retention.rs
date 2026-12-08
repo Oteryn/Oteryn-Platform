@@ -65,10 +65,13 @@ impl Retention {
         failure.map_or(Ok(()), |error| Err(error.into()))
     }
     async fn dispose(&self, closure: Uuid) -> sqlx::Result<()> {
+        let mut tx = self.0.begin().await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         sqlx::query("SELECT platform_dispose_account($1)")
             .bind(closure)
-            .execute(&self.0)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

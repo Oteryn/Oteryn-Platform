@@ -605,6 +605,28 @@ mod flag_boundary {
             ("PORTAL_WORLD_ENABLED", "1"),
         ]);
         let verification_key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]).verifying_key();
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        command
+            .env(
+                "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON",
+                serde_json::json!([{
+                    "environment": "test",
+                    "key_id": "boundary-control",
+                    "purpose": "control_evidence",
+                    "public_key": URL_SAFE_NO_PAD.encode(verification_key.as_bytes()),
+                    "not_before": 0,
+                    "not_after": 4_102_444_800_i64,
+                    "retired_at": null,
+                    "revoked_at": null,
+                    "agent_id": null,
+                    "epochs": []
+                }])
+                .to_string(),
+            )
+            .env(
+                "PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON",
+                r#"[{"environment":"test","san":"flag-boundary-evidence"}]"#,
+            );
         let key_hex = verification_key
             .as_bytes()
             .iter()
@@ -1911,6 +1933,7 @@ mod flag_boundary {
         "PORTAL_ACCOUNT_CLOSURE_ENABLED",
         "PORTAL_ACCOUNT_TERMINATION_ENABLED",
         "PORTAL_ADMIN_CONTROL_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED",
         "PORTAL_ATLAS_DELIVERY_ENABLED",
         "PORTAL_CALCULATORS_ENABLED",
         "PORTAL_CHARACTER_COMMANDS_ENABLED",

@@ -989,6 +989,8 @@ async fn multi_world_player_search(
     Ok(())
 }
 
+const STORED_CONSOLE_AGENT_SEED: [u8; 32] = [23; 32];
+
 struct StoredConsoleFixture {
     root: PgPool,
     schema: String,
@@ -1004,6 +1006,13 @@ struct StoredConsoleFixture {
 }
 
 async fn stored_console_fixture() -> Result<StoredConsoleFixture, Box<dyn std::error::Error>> {
+    stored_console_fixture_for_world("world-a", vec![]).await
+}
+
+async fn stored_console_fixture_for_world(
+    world: &str,
+    allowed_nodes: Vec<String>,
+) -> Result<StoredConsoleFixture, Box<dyn std::error::Error>> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("a2_console_{}", Uuid::now_v7().simple());
@@ -1027,14 +1036,14 @@ async fn stored_console_fixture() -> Result<StoredConsoleFixture, Box<dyn std::e
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,'console@example.test','test-only','active',now(),'en')").bind(actor).execute(&pool).await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&pool).await?;
     sqlx::query("INSERT INTO role_permissions(role_id,permission) SELECT id,unnest(ARRAY['game.world.read','game.player.read','game.sanction.read','game.audit.read','game.ops.read','game.node.read','game.db.read']) FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING").execute(&pool).await?;
-    let agent_key = SigningKey::from_bytes(&[23; 32]);
+    let agent_key = SigningKey::from_bytes(&STORED_CONSOLE_AGENT_SEED);
     let validity = signer::Validity {
         not_before: 0,
         not_after: i64::MAX,
     };
     let binding = crate::control_http::AgentBinding {
-        allowed_worlds: vec!["world-a".into(), "world-b".into()],
-        allowed_nodes: vec![],
+        allowed_worlds: vec![world.into(), "world-b".into()],
+        allowed_nodes,
         agent_id: "agent-a".into(),
         identity: oteryn_internal_api::guard::Identity::san("agent-a.internal")?,
         result_key: Some((agent_key.verifying_key(), validity)),
@@ -1076,7 +1085,7 @@ async fn stored_console_fixture() -> Result<StoredConsoleFixture, Box<dyn std::e
     .collect();
     let internal = crate::control_http::router(pool.clone(), true, vec![binding])?;
     let response = internal.clone().oneshot(agent_request("hello", json!({"agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
-        "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":1,
+        "operations":advertised,"worlds":[world],"nodes":[],"owner_epoch":1,
         "clock":OffsetDateTime::now_utc().format(&Rfc3339)?}))?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let app = web::guarded(
@@ -1652,6 +1661,172 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     .fetch_one(&pool)
     .await?;
     assert_eq!(admissions, 2);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn negotiated_player_search_selects_a_world() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_NEGOTIATED_PLAYER_SEARCH_TEST_CHILD";
+    const DISPATCH: &str = "oteryn.admin-dispatch.v1";
+    const REGISTRY_ENV: &str = "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON";
+    if std::env::var_os(CHILD).is_none() {
+        let key = SigningKey::from_bytes(&STORED_CONSOLE_AGENT_SEED);
+        let public_key = URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes());
+        let registry = json!([{
+            "environment":"staging","key_id":"result-agent-a","purpose":"result",
+            "agent_id":"agent-a","epochs":[2],"public_key":public_key,
+            "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null
+        }]);
+        let module = module_path!().split_once("::").ok_or_else(missing)?.1;
+        let test = format!("{module}::negotiated_player_search_selects_a_world");
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", "true")
+            .env("PORTAL_ADMIN_CONTROL_ENABLED", "true")
+            .env(REGISTRY_ENV, registry.to_string())
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&[output.stdout, output.stderr].concat())
+        );
+        return Ok(());
+    }
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        mut channel,
+        cookie,
+        ..
+    } = stored_console_fixture().await?;
+    let worlds = [Uuid::now_v7().to_string(), Uuid::now_v7().to_string()];
+    channel.bindings[0].allowed_worlds = worlds.to_vec();
+    let internal = crate::control_http::router_with_dispatch(
+        pool.clone(),
+        true,
+        vec![channel.bindings[0].clone()],
+        control::Phase2Allowlist::default(),
+        Some(Arc::new(control::dispatch::Registry::parse(
+            &std::env::var(REGISTRY_ENV)?,
+        )?)),
+    )?;
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,true)")
+        .execute(&pool)
+        .await?;
+    for world in &worlds {
+        sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',2)")
+            .bind(format!("world/{world}"))
+            .execute(&pool)
+            .await?;
+    }
+    let mut hello = agent_request(
+        "hello",
+        json!({
+            "agent_id":"agent-a","build_revision":"test-build",
+            "catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+            "operations":[{"operation":"player.search","version":1}],
+            "worlds":worlds,"nodes":[],"owner_epoch":2,
+            "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+        }),
+    )?;
+    hello
+        .headers_mut()
+        .insert("oteryn-admin-dispatch", DISPATCH.parse()?);
+    let response = internal.clone().oneshot(hello).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["oteryn-admin-dispatch"], DISPATCH);
+
+    let reads = reads_router(&pool, actor, &channel);
+    let form = browser_get(&reads, &cookie, "/admin/console/players?lang=en").await?;
+    let csrf = form
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or_else(missing)?;
+    let search = |world: &str| {
+        Request::post("/admin/console/players")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={csrf}&q=Ranger&lang=en{world}")))
+    };
+    let response = reads.clone().oneshot(search("")?).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    for world in &worlds {
+        assert!(form.contains(&format!("<option value=\"{world}\">")));
+        let response = reads
+            .clone()
+            .oneshot(search(&format!("&world={world}"))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let search_path = response.headers()["location"].to_str()?;
+        let mut poll = agent_request(
+            "channel",
+            json!({
+                "agent_id":"agent-a","owner_epoch":2,"wait_seconds":0,"limit":32
+            }),
+        )?;
+        poll.headers_mut()
+            .insert("oteryn-admin-dispatch", DISPATCH.parse()?);
+        let response = internal.clone().oneshot(poll).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let items: Vec<Value> =
+            serde_json::from_slice(&to_bytes(response.into_body(), 100000).await?)?;
+        assert_eq!(
+            items.len(),
+            1,
+            "search should dispatch on the selected World"
+        );
+        let assignment = &items[0]["assignment"];
+        let route = format!("world/{world}");
+        assert_eq!(assignment["route"], route);
+        let request: signer::RequestEnvelope = serde_json::from_value(items[0]["request"].clone())?;
+        assert_eq!(request.operation, "player.search");
+        assert_eq!(request.target.world_id.as_deref(), Some(world.as_str()));
+        let receipt = signed_result(
+            &agent_key,
+            &request,
+            json!({
+                "players":[{"character_id":Uuid::now_v7(),"name":"Verified Ranger","world_id":world,"level":10,"online":false}],
+                "next_cursor":null
+            }),
+        )?;
+        let receipt = serde_json::to_value(receipt)?;
+        let mut proof = json!({
+            "body_sha256":URL_SAFE_NO_PAD.encode(Sha256::digest(control::canonical::encode_wire(&receipt)?)),
+            "signature":"",
+            "contract":"oteryn.admin-publication.v1","dispatch_ref":assignment["dispatch_ref"],
+            "publisher_agent_id":"agent-a","publishing_epoch":2,"purpose":"result",
+            "request_fingerprint":assignment["request_fingerprint"],"route":route
+        });
+        let signature = agent_key.sign(&signer::adm_x1_signing_bytes(&proof)?);
+        proof["signature"] = json!(URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+        let mut result = agent_request("results", receipt)?;
+        result.headers_mut().insert(
+            "oteryn-admin-publication",
+            URL_SAFE_NO_PAD
+                .encode(control::canonical::encode_wire(&proof)?)
+                .parse()?,
+        );
+        let response = internal.clone().oneshot(result).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            browser_get(&reads, &cookie, search_path)
+                .await?
+                .contains("Verified Ranger")
+        );
+    }
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -2391,4 +2566,219 @@ async fn postgres_adm3_node_post_rechecks_grant_after_route_authorization()
         .execute(&root)
         .await?;
     outcome
+}
+
+#[tokio::test]
+async fn negotiated_node_query_is_visible_in_staff_and_live_worlds()
+-> Result<(), Box<dyn std::error::Error>> {
+    negotiated_console_query(
+        true,
+        "negotiated_node_query_is_visible_in_staff_and_live_worlds",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn negotiated_world_query_uses_registry_result_key() -> Result<(), Box<dyn std::error::Error>>
+{
+    negotiated_console_query(false, "negotiated_world_query_uses_registry_result_key").await
+}
+
+async fn negotiated_console_query(
+    node: bool,
+    test: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::Digest;
+    let legacy_key = SigningKey::from_bytes(&STORED_CONSOLE_AGENT_SEED);
+    let result_key = if node {
+        legacy_key.clone()
+    } else {
+        SigningKey::from_bytes(&[9; 32])
+    };
+    let child = "OTERYN_NEGOTIATED_CONSOLE_TEST_CHILD";
+    if std::env::var(child).as_deref() != Ok(test) {
+        let world = Uuid::now_v7();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &format!("console::stored::tests::{test}"), "--nocapture"])
+            .env(child, test)
+            .env("OTERYN_NEGOTIATED_CONSOLE_TEST_WORLD", world.to_string())
+            .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", "true")
+            .env("PORTAL_ADMIN_CONTROL_ENABLED", "true")
+            .env("PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON", r#"[{"environment":"staging","san":"evidence.test"}]"#)
+            .env("PORTAL_ADMIN_CONTROL_AGENTS_JSON", json!([{
+                "cn":"oteryn-admin-agent/agent-a", "identity":{"san":"agent-a.internal"},
+                "allowed_worlds":[world], "allowed_nodes":["node-a"],
+                "result_key":{"public_key":URL_SAFE_NO_PAD.encode(legacy_key.verifying_key().as_bytes()),
+                    "not_before":0, "not_after":i64::MAX}
+            }]).to_string())
+            .env("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON", json!([{
+                "environment":"staging", "key_id":"result-key", "purpose":"result", "agent_id":"agent-a",
+                "epochs":[2], "public_key":URL_SAFE_NO_PAD.encode(result_key.verifying_key().as_bytes()),
+                "not_before":0, "not_after":i64::MAX, "retired_at":null, "revoked_at":null
+            }]).to_string())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let world: Uuid = std::env::var("OTERYN_NEGOTIATED_CONSOLE_TEST_WORLD")?.parse()?;
+    let world_id = world.to_string();
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        app,
+        cookie,
+        csrf,
+        ..
+    } = stored_console_fixture_for_world(&world_id, vec!["node-a".into()]).await?;
+    let internal = crate::control_http::configured_router(pool.clone())?;
+    let route = format!("world/{world}");
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging', 7, false, true)")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging', $1, 'agent-a', 2)")
+        .bind(&route)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO admin_control_node_worlds VALUES ('staging', 'node-a', $1)")
+        .bind(world)
+        .execute(&pool)
+        .await?;
+
+    let (operation, page, target, payload) = if node {
+        (
+            "node.get",
+            "nodes",
+            "node-a",
+            json!({
+                "node_id":"node-a", "ready":true, "build":"observed-test-build",
+                "host":"node-a.internal", "uptime_seconds":10,
+                "cpu_percent":17, "memory_bytes":"1024", "worlds":[world]
+            }),
+        )
+    } else {
+        (
+            "world.get",
+            "worlds",
+            world_id.as_str(),
+            json!({
+                "world_id":world, "name":"Negotiated Test World", "state":"online",
+                "map_revision":"42", "content_revision":"1", "ruleset_revision":"1",
+                "policy_revision":"1", "channels":[]
+            }),
+        )
+    };
+    let send = |mut req: Request<Body>| {
+        req.headers_mut().insert(
+            "oteryn-admin-dispatch",
+            axum::http::HeaderValue::from_static("oteryn.admin-dispatch.v1"),
+        );
+        internal.clone().oneshot(req)
+    };
+    let response = send(agent_request("hello", json!({
+        "agent_id":"agent-a", "build_revision":"test-build", "catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+        "operations":[{"operation":operation,"version":1}], "worlds":[world],
+        "nodes":if node { vec!["node-a"] } else { vec![] },
+        "owner_epoch":2, "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+    }))?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/console/{page}"))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&agent=agent-a&operation={operation}&target={target}&lang=en"
+                )))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()["location"].to_str()?.to_owned();
+
+    let response = send(agent_request(
+        "channel",
+        json!({
+            "agent_id":"agent-a", "owner_epoch":2, "wait_seconds":0, "limit":32
+        }),
+    )?)
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let batch: Value = serde_json::from_slice(&to_bytes(response.into_body(), 100000).await?)?;
+    let request: signer::RequestEnvelope = serde_json::from_value(batch[0]["request"].clone())?;
+    assert_eq!(request.target.world_id.as_deref(), Some(world_id.as_str()));
+    if node {
+        assert_eq!(request.target.node_id.as_deref(), Some("node-a"));
+    }
+    let result = serde_json::to_value(signed_result(&result_key, &request, payload)?)?;
+    let assignment = &batch[0]["assignment"];
+    let mut proof = json!({
+        "contract":"oteryn.admin-publication.v1", "purpose":"result",
+        "dispatch_ref":assignment["dispatch_ref"], "route":route,
+        "request_fingerprint":assignment["request_fingerprint"],
+        "body_sha256":URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(control::canonical::encode_wire(&result)?)),
+        "publisher_agent_id":"agent-a", "publishing_epoch":2, "signature":"",
+    });
+    proof["signature"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            result_key
+                .sign(&signer::adm_x1_signing_bytes(&proof)?)
+                .to_bytes()
+        )
+    );
+    let mut post = agent_request("results", result)?;
+    post.headers_mut().insert(
+        "oteryn-admin-publication",
+        URL_SAFE_NO_PAD
+            .encode(control::canonical::encode_wire(&proof)?)
+            .parse()?,
+    );
+    let response = send(post).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut pages = vec![location];
+    if node {
+        pages.push(format!(
+            "/en/admin/console/worlds?agent=agent-a&node=node-a&nodes_request={}",
+            request.request_id
+        ));
+    }
+    let mut missing = Vec::new();
+    for path in pages {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("host", "staff.test")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        if !html.contains(if node {
+            "observed-test-build"
+        } else {
+            "Negotiated Test World"
+        }) {
+            missing.push(path);
+        }
+    }
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    assert!(
+        missing.is_empty(),
+        "completed query missing from {missing:?}"
+    );
+    Ok(())
 }

@@ -878,15 +878,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
     }
-    if oteryn_admin::control::Config::from_env().enabled {
+    let admin_control = oteryn_admin::control::Config::from_env();
+    if admin_control.enabled {
         registry.cleanup(
             "admin.control.expire",
             10,
             Arc::new(oteryn_admin::control::ExpiryJob(
-                oteryn_admin::control::Store::new(
-                    pool.clone(),
-                    oteryn_admin::control::Config::from_env(),
-                ),
+                oteryn_admin::control::Store::new(pool.clone(), admin_control),
             )),
         )?;
     }
@@ -1205,6 +1203,43 @@ mod tests {
             }
             db.close().await
         })
+    }
+
+    #[tokio::test]
+    async fn admin_control_expiry_registration_follows_admin_control() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_ADMIN_CONTROL_EXPIRY_CHILD";
+        const JOB: &str = "admin.control.expire";
+        let test = "worker::tests::admin_control_expiry_registration_follows_admin_control";
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        if std::env::var_os(CHILD).is_some() {
+            let enabled = std::env::var("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() == Ok("true");
+            let pool = outbox::PgPoolOptions::new().connect_lazy(&url)?;
+            let registry = configured(pool).await?;
+            assert_eq!(registry.handlers.contains_key(JOB), enabled);
+            assert_eq!(registry.schedules.get(JOB), enabled.then_some(&10));
+            assert_eq!(registry.disabled.iter().any(|kind| kind == JOB), !enabled);
+            return Ok(());
+        }
+
+        for enabled in ["false", "true"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", test, "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("OTERYN_ENV", "testing")
+                .env("PORTAL_TEST_DATABASE_URL", &url)
+                .env("PORTAL_ADMIN_CONTROL_ENABLED", enabled)
+                .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", "false")
+                .output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "admin control {enabled}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+        Ok(())
     }
 
     #[test]

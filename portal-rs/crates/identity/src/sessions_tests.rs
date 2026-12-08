@@ -18,6 +18,7 @@ async fn browser(pool: &PgPool, account: AccountId, agent: &str) -> Actor {
 }
 #[tokio::test]
 async fn postgres_owner_revocation_history_and_expiry() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = database::Database::open()
         .await
         .map_err(|e| e.to_string())?
@@ -42,7 +43,12 @@ async fn postgres_owner_revocation_history_and_expiry() -> TestResult {
     );
     assert_eq!(service.list(&foreign).await?.0.len(), 1);
     assert_eq!(
-        service.revoke(&current, Revocation::Others).await?,
+        oteryn_db::test_support::contend_authority_writer(
+            &db.pool,
+            &current.hash,
+            service.revoke(&current, Revocation::Others),
+        )
+        .await??,
         Outcome::Revoked
     );
     assert!(service.list(&sibling).await.is_err());

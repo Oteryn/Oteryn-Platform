@@ -209,6 +209,11 @@ impl BrowserSession {
         };
         let id_hash = hash(&record.id);
         let browser_hash = self.presented_hash.as_ref().unwrap_or(&id_hash);
+        drop(inner);
+        let mut tx = self.pool.begin().await?;
+        if record.account_id.is_some() {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         sqlx::query(
             "WITH revoked AS (DELETE FROM web_sessions WHERE id_hash=$1 RETURNING session_id)
              INSERT INTO web_session_cookie_history (id_hash,data,expires_at)
@@ -224,8 +229,9 @@ impl BrowserSession {
         .bind(data)
         .bind(f64::from(self.config.idle_seconds.min(self.config.absolute_seconds)))
         .bind(browser_hash)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -557,7 +563,10 @@ impl BrowserSession {
         let Some(record) = &inner.record else {
             return Ok(None);
         };
-        let value: Option<String> = sqlx::query_scalar(
+        let id_hash = hash(&record.id);
+        let authority_write =
+            record.account_id.is_some() && key.name == oteryn_identity::mfa::SESSION_GRANT_KEY;
+        let take = sqlx::query_scalar(
             "WITH previous AS (
                  SELECT data->$2 AS value FROM web_sessions WHERE id_hash=$1
                    AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
@@ -566,10 +575,18 @@ impl BrowserSession {
              UPDATE web_sessions SET data=data-$2,updated_at=clock_timestamp()
              FROM previous WHERE id_hash=$1 RETURNING previous.value::text",
         )
-        .bind(hash(&record.id))
-        .bind(key.name)
-        .fetch_optional(&self.pool)
-        .await?;
+        .bind(id_hash)
+        .bind(key.name);
+        let value: Option<String> = if authority_write {
+            drop(inner);
+            let mut tx = self.pool.begin().await?;
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+            let value = take.fetch_optional(&mut *tx).await?;
+            tx.commit().await?;
+            value
+        } else {
+            take.fetch_optional(&self.pool).await?
+        };
         value
             .map(|v| serde_json::from_str(&v).map_err(|e| sqlx::Error::Decode(Box::new(e))))
             .transpose()
@@ -610,8 +627,21 @@ impl BrowserSession {
         let mut inner = self.inner.lock().await;
         self.ensure(&mut inner).await?;
         let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
-        let result = sqlx::query("UPDATE web_sessions SET data=jsonb_set(data,ARRAY[$2],$3::text::jsonb), updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-            .bind(hash(&record.id)).bind(key.name).bind(value).execute(&self.pool).await?;
+        let id_hash = hash(&record.id);
+        let authority_write =
+            record.account_id.is_some() && key.name == oteryn_identity::mfa::SESSION_GRANT_KEY;
+        let write = sqlx::query("UPDATE web_sessions SET data=jsonb_set(data,ARRAY[$2],$3::text::jsonb), updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
+            .bind(id_hash).bind(key.name).bind(value);
+        let result = if authority_write {
+            drop(inner);
+            let mut tx = self.pool.begin().await?;
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+            let result = write.execute(&mut *tx).await?;
+            tx.commit().await?;
+            result
+        } else {
+            write.execute(&self.pool).await?
+        };
         if result.rows_affected() != 1 {
             return Err(sqlx::Error::RowNotFound);
         }
@@ -647,6 +677,23 @@ pub async fn rotate_for_mfa(
     if record.account_id.is_some() && record.account_id != step_up {
         return Err(sqlx::Error::RowNotFound);
     }
+    let previous_id = record.id.clone();
+    let previous_account = record.account_id;
+    drop(inner);
+    let mut tx = session.pool.begin().await?;
+    if let Some(account) = previous_account {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut inner = session.inner.lock().await;
+    let record = inner
+        .record
+        .as_ref()
+        .filter(|record| record.id == previous_id && record.account_id == previous_account)
+        .ok_or(sqlx::Error::RowNotFound)?;
     let id = random_token()?;
     let csrf = random_token()?;
     let changed = sqlx::query(
@@ -665,12 +712,13 @@ pub async fn rotate_for_mfa(
     .bind(hash(&id))
     .bind(&csrf)
     .bind(sqlx::types::Json(data))
-    .bind(record.account_id)
-    .execute(&session.pool)
+    .bind(previous_account)
+    .execute(&mut *tx)
     .await?;
     if changed.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
     }
+    tx.commit().await?;
     inner.record = Some(Record {
         session_id: record.session_id,
         id: id.clone(),
@@ -722,7 +770,8 @@ impl CommittedRotation {
     }
 }
 
-/// The caller holds the account lock acquired while validating the MFA factor.
+/// The caller acquires the delivery authority writer prefix before the account
+/// lock used to validate the MFA factor.
 /// Install the grant and rotate the exact anonymous challenge on that transaction.
 pub async fn finish_mfa_in(
     session: &BrowserSession,
@@ -788,6 +837,8 @@ pub async fn rotate_in_transaction(
 }
 
 /// Reissue a locked authenticated session and retain its validated session data.
+/// The caller acquires the delivery authority writer prefix before account or
+/// session locks.
 /// A missing sudo deadline clears prior step-up authority.
 pub async fn reissue_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -851,13 +902,28 @@ pub(crate) async fn logout_for_verification(
     verified_account: Uuid,
     replace_legacy_session: bool,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, sqlx::Error> {
-    let mut inner = session.inner.lock().await;
+    let inner = session.inner.lock().await;
     let Some(record) = &inner.record else {
         return Ok(None);
     };
     if record.account_id.is_some_and(|id| id != verified_account) {
         return Ok(None);
     }
+    let previous_id = record.id.clone();
+    let previous_account = record.account_id;
+    drop(inner);
+    let mut tx = session.pool.begin().await?;
+    if previous_account.is_some() {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+    }
+    let mut inner = session.inner.lock().await;
+    let Some(record) = inner
+        .record
+        .as_ref()
+        .filter(|record| record.id == previous_id && record.account_id == previous_account)
+    else {
+        return Ok(None);
+    };
     if record.account_id.is_none() || replace_legacy_session {
         let id = random_token()?;
         let csrf = random_token()?;
@@ -896,8 +962,9 @@ pub(crate) async fn logout_for_verification(
             .bind(f64::from(session.config.absolute_seconds))
             .bind(record.account_id)
             .bind(record.session_id)
-            .fetch_optional(&session.pool)
+            .fetch_optional(&mut *tx)
             .await?;
+        tx.commit().await?;
         let Some((session_id, previous)) = previous else {
             return Ok(None);
         };
@@ -918,8 +985,9 @@ pub(crate) async fn logout_for_verification(
         )
         .bind(hash(&record.id))
         .bind(verified_account)
-        .fetch_optional(&session.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+    tx.commit().await?;
     // Verification can already have revoked the session when it activated the
     // account. An existing row with the stable ID means the session survived.
     if deleted.is_none()
@@ -946,9 +1014,26 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         // error so the browser can retry the same revocation.
         if let Some(previous) = &inner.record {
             let previous_hash = hash(&previous.id);
+            let previous_session = previous.session_id;
+            let previous_account = previous.account_id;
+            drop(inner);
+            let mut tx = session.pool.begin().await?;
+            if let Some(account) = previous_account {
+                oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(account)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            inner = session.inner.lock().await;
+            if !inner.record.as_ref().is_some_and(|current| {
+                current.session_id == previous_session && hash(&current.id) == previous_hash
+            }) {
+                return Err(sqlx::Error::RowNotFound);
+            }
             let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
                 .bind(&previous_hash)
-                .execute(&session.pool)
+                .execute(&mut *tx)
                 .await?;
             // A fresh snapshot sees a rotation that committed while DELETE waited.
             if matches!(change, PrivilegeChange::LogoutUnlessRotated)
@@ -957,14 +1042,15 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
                 let replaced = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1 AND id_hash<>$2)",
                 )
-                .bind(previous.session_id)
+                .bind(previous_session)
                 .bind(previous_hash)
-                .fetch_one(&session.pool)
+                .fetch_one(&mut *tx)
                 .await?;
                 if replaced {
                     return Err(sqlx::Error::RowNotFound);
                 }
             }
+            tx.commit().await?;
         }
         inner.record = None;
         inner.cookie = Some(format!(
@@ -997,6 +1083,9 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let mut tx = session.pool.begin().await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     let accounts: Vec<Uuid> = previous_account.into_iter().chain(account).collect();
+    if !accounts.is_empty() {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+    }
     sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE")
         .bind(&accounts)
         .execute(&mut *tx)
@@ -1649,6 +1738,8 @@ impl SessionCleanup {
             .fetch_one(&self.pool)
             .await?;
         loop {
+            let mut tx = self.pool.begin().await?;
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
             let deleted = sqlx::query(
                 "DELETE FROM web_sessions WHERE id_hash IN (
                      SELECT id_hash FROM web_sessions
@@ -1657,8 +1748,9 @@ impl SessionCleanup {
                  )",
             )
             .bind(cutoff)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             if deleted.rows_affected() < 1000 {
                 break;
             }

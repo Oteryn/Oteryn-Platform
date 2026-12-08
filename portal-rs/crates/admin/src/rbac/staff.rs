@@ -110,6 +110,7 @@ pub async fn operator_grant(pool: &PgPool, email: &str, role: &str) -> Result<bo
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     lock_accounts_and_mutation(&mut tx, &[account]).await?;
     let eligible: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM accounts
@@ -364,6 +365,7 @@ pub(crate) async fn accept(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(InviteError::Unavailable)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     lock_accounts_and_mutation(&mut tx, &[inviter, account]).await?;
 
     // The session and verified primary email both belong to the same account.

@@ -6,6 +6,7 @@ pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres
     let mut tx = pool.begin().await?;
     sqlx::query(
         "SELECT set_config('lock_timeout','50ms',true),
+                        set_config('oteryn.mutation_lock_cap_ms','50',true),
                         set_config('statement_timeout','3s',true)",
     )
     .execute(&mut *tx)

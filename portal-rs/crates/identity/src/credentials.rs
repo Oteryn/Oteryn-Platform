@@ -105,6 +105,7 @@ impl Credentials {
             Err(crate::breach::BreachError::Unavailable) => return Ok(Outcome::Unavailable),
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let Some((account, hash)) = authenticated(&mut tx, session_hash).await? else {
             return Ok(Outcome::Refused);
         };

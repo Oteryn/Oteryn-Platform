@@ -142,6 +142,9 @@ impl<A: AccountStateReader> Authorizer<A> {
         self.validate_account(context).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        if !matches!(change, Change::CreateRole { .. }) {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         let members = match &change {
             Change::SetPermissions { role, .. } => role_holders(&mut tx, *role).await?,
             Change::Grant { account, .. } | Change::Revoke { account, .. } => vec![*account],

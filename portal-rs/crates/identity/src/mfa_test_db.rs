@@ -4,6 +4,7 @@ pub struct Database {
     pub pool: PgPool,
     admin: PgPool,
     schema: String,
+    pub observer: PgPool,
 }
 impl Database {
     pub async fn open() -> Result<Option<Self>, Box<dyn std::error::Error>> {
@@ -16,9 +17,19 @@ impl Database {
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
-        let path = schema.clone();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            // A session call cannot borrow another connection while authorization holds one.
+        let pool = Self::schema_pool(&url, &schema)?;
+        oteryn_db::migrate(&pool).await?;
+        crate::rate_clock::install(&pool).await?;
+        Ok(Some(Self {
+            pool,
+            admin,
+            observer: Self::schema_pool(&url, &schema)?,
+            schema,
+        }))
+    }
+    fn schema_pool(url: &str, schema: &str) -> Result<PgPool, sqlx::Error> {
+        let path = schema.to_owned();
+        sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .after_connect(move |conn, _| {
@@ -31,18 +42,11 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
-            .await?;
-        oteryn_db::migrate(&pool).await?;
-        crate::rate_clock::install(&pool).await?;
-        Ok(Some(Self {
-            pool,
-            admin,
-            schema,
-        }))
+            .connect_lazy(url)
     }
     pub async fn close(self) -> Result<(), Box<dyn std::error::Error>> {
         self.pool.close().await;
+        self.observer.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema

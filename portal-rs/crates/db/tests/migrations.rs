@@ -721,3 +721,22 @@ async fn assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(pool: &PgP
     assert!(outbox::finish(pool, &current, None, false).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn delivery_dispatch_migration_rerun() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        migrate(&pool).await?;
+        migrate(&pool).await?;
+        let installed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM _sqlx_migrations WHERE version=20261208120000 AND success",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(installed, 1);
+        Ok(())
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}

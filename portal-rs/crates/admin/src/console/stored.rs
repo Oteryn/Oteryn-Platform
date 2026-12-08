@@ -247,7 +247,7 @@ impl StoredChannel {
             operation,
             permission,
             grants,
-            target,
+            mut target,
             params,
             risk,
             admission,
@@ -265,6 +265,25 @@ impl StoredChannel {
         let stamp = now.format(&Rfc3339).map_err(|_| Error::Unavailable)?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        let negotiated_search = operation == "player.search" && control::dispatch::enabled();
+        if negotiated_search {
+            control::store::ownership_lock(&mut tx, true)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            control::dispatch::ingress_lock(&mut tx, true).await?;
+            if let Some(worlds) = control::dispatch::player_search_worlds(
+                &mut *tx,
+                Some((&agent.agent_id, agent.owner_epoch)),
+            )
+            .await?
+                && !target
+                    .world_id
+                    .as_ref()
+                    .is_some_and(|world| worlds.contains(world))
+            {
+                return Err(Error::Read(GameReadError::InvalidTarget));
+            }
+        }
         let auth = rbac::Authorizer::new(
             self.pool.clone(),
             web::PortalIdentity::configured(self.pool.clone()),
@@ -280,9 +299,18 @@ impl StoredChannel {
                 rbac::Error::Storage(_) => Error::Unavailable,
                 _ => Error::Denied,
             })?;
-        control::store::ownership_lock(&mut tx, true)
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        if !negotiated_search {
+            control::store::ownership_lock(&mut tx, true)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
+        control::dispatch::bind_node_world(
+            &mut tx,
+            target.node_id.as_deref(),
+            &mut target.world_id,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
         if !matches!(admission, QueryAdmission::Explicit)
             && !self
                 .store
@@ -549,8 +577,25 @@ impl StoredChannel {
         params: Option<&Value>,
         request_id: Option<Uuid>,
     ) -> Result<Option<control::Request>, Error> {
+        let mut lookup = target.clone();
+        if lookup.node_id.is_some() && control::dispatch::enabled() {
+            let mut connection = self.pool.acquire().await?;
+            match control::dispatch::bind_node_world(
+                &mut connection,
+                lookup.node_id.as_deref(),
+                &mut lookup.world_id,
+            )
+            .await
+            {
+                // A previously admitted node-only query can predate provisioning.
+                Ok(()) => {}
+                Err(control::Error::DispatchForbidden) if target.world_id.is_none() => {}
+                Err(_) => return Err(Error::Unavailable),
+            }
+        }
+        let legacy_target = (lookup != *target).then_some(sqlx::types::Json(target));
         let owns: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM admin_control_agents WHERE agent_id<>$1 AND owner_epoch>=$2 AND ($3::text=ANY(served_worlds) OR $4::text=ANY(served_nodes)))")
-            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&target.world_id).bind(&target.node_id).fetch_one(&self.pool).await?;
+            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&lookup.world_id).bind(&lookup.node_id).fetch_one(&self.pool).await?;
         if !owns {
             return Err(Error::Unavailable);
         }
@@ -565,7 +610,7 @@ impl StoredChannel {
                  AND g.last_seen_at<=clock_timestamp()
                  AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds))
                  AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes))
-             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3
+             WHERE r.actor=$1 AND r.operation=$2 AND r.target IN ($3,$9)
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
                  AND (r.operation NOT IN ('player.search','ops.alerts.list')
@@ -589,12 +634,13 @@ impl StoredChannel {
         )
         .bind(actor)
         .bind(operation)
-        .bind(sqlx::types::Json(target))
+        .bind(sqlx::types::Json(&lookup))
         .bind(params)
         .bind(request_id)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
         .bind(self.phase2_enabled(operation))
+        .bind(legacy_target)
         .fetch_optional(&self.pool)
         .await?;
         Ok(request)
@@ -648,10 +694,21 @@ impl StoredChannel {
         else {
             return Ok(None);
         };
-        let Some((key, validity)) = self
+        let Some(binding) = self
             .agent_binding(agent)
             .filter(|binding| binding.allows_target(&request.target.0))
-            .and_then(|binding| binding.current_result_key(now.unix_timestamp()))
+        else {
+            return Ok(None);
+        };
+        let Some((key, validity)) = control::dispatch::query_result_key(
+            &mut *connection,
+            request.request_id,
+            agent,
+            now.unix_timestamp(),
+            binding.current_result_key(now.unix_timestamp()),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?
         else {
             return Ok(None);
         };
@@ -765,9 +822,12 @@ impl StoredChannel {
         mut params: Value,
     ) -> Result<Option<(Uuid, String, Value)>, Error> {
         let world = input.and_then(|input| input.world.as_deref());
+        let scoped_search = operation == "player.search" && control::dispatch::enabled();
         let agent = self.owner(None, operation, None).await?;
         let target = if control::catalog::GLOBAL_READS.contains(&operation)
-            || (operation == "player.search" && agent.served_worlds.len() > 1)
+            || (operation == "player.search"
+                && (!scoped_search || world.is_none())
+                && agent.served_worlds.len() > 1)
         {
             control::Target::default()
         } else {
@@ -841,7 +901,9 @@ impl StoredChannel {
                         && !result.result.0["players"].as_array().is_some_and(|rows| {
                             rows.iter().all(|row| {
                                 row["world_id"].as_str().is_some_and(|world| {
-                                    agent.served_worlds.iter().any(|served| served == world)
+                                    (!scoped_search
+                                        || target.world_id.as_deref().is_none_or(|id| id == world))
+                                        && agent.served_worlds.iter().any(|served| served == world)
                                 })
                             })
                         })

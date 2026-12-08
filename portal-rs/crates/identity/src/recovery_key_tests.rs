@@ -565,6 +565,7 @@ async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Res
     )? {
         return Ok(());
     }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -587,10 +588,17 @@ async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Res
     assert!(!html.contains(NEW));
     assert!(!html.contains("owner@example.test"));
     let form = form.replace("different", "replacement+test+password");
-    let response = db
-        .app()
-        .oneshot(post("/en/recovery-key", &cookie, &form)?)
-        .await?;
+    let session: Vec<u8> =
+        sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    let response = oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &session,
+        db.app().oneshot(post("/en/recovery-key", &cookie, &form)?),
+    )
+    .await??;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/login");
     assert!(!response.headers().contains_key(header::SET_COOKIE));

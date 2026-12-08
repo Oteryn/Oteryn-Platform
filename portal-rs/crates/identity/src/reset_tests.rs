@@ -356,16 +356,23 @@ async fn replacement_and_concurrent_use() -> Result<(), Box<dyn std::error::Erro
 #[tokio::test]
 async fn login_started_before_reset_cannot_restore_session()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = open().await? else {
         return Ok(());
     };
     let p = &db.pool;
     let id = account(p).await?;
+    let session = oteryn_db::test_support::authority_session_fixture(p, id).await?;
     sqlx::query("INSERT INTO web_sessions(id_hash,last_seen_at,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES (decode(repeat('cd',32),'hex'),now()-interval '1 second',now()+interval '1 hour',now()+interval '1 day','test',repeat('c',64))").execute(p).await?;
     request(p, "reset@example.test", &key()).await?;
     let t = token(p).await?;
     assert_eq!(
-        complete(p, input("reset@example.test", &t)).await?,
+        oteryn_db::test_support::contend_authority_writer(
+            p,
+            &session,
+            complete(p, input("reset@example.test", &t))
+        )
+        .await??,
         Completion::Completed
     );
     let result = sqlx::query(
@@ -891,6 +898,7 @@ async fn r2_backup_reissue_waits_for_crypto_outside_writer()
 #[tokio::test]
 async fn forgot_password_preserves_live_backup_reissue_grant()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = open().await?.ok_or("PostgreSQL required")?;
     let id = account(&db.pool).await?;
     let current = "original account password";
@@ -926,15 +934,20 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         .await,
         Err(Error::Rejected)
     ));
-    confirm_key_reissue(
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+    oteryn_db::test_support::contend_authority_writer(
         &db.pool,
-        Enabled(true),
-        &grant.grant,
-        &grant.recovery_key,
-        current,
-        browser,
+        &session,
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            current,
+            browser,
+        ),
     )
-    .await?;
+    .await??;
     assert!(matches!(
         confirm_key_reissue(
             &db.pool,

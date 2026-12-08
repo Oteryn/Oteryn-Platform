@@ -308,6 +308,7 @@ pub(super) async fn confirm<I: StaffSession, A: AccountStateReader>(
     let proof = context.session_proof.ok_or(Error::Denied)?;
     let mut tx = s.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let Some((actor, hash)) = credentials::authenticated(&mut tx, &proof.session_hash).await?
     else {
         return Err(Error::Denied);

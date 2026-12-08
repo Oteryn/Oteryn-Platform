@@ -275,6 +275,12 @@ where
     let (accounts, input) = validate()?;
     let mut tx = pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
+    if matches!(
+        action.permission,
+        Permission::ManageRoles | Permission::GrantRoles | Permission::EditAccountStatus
+    ) {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+    }
     let permissions = [Permission::Access, action.permission];
     rbac::authorize_mutation(
         &mut tx,

@@ -98,7 +98,7 @@ async fn bootstrap(pool: &PgPool, email: &str) -> Result<(), Error> {
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    rbac::mutation_budget(&mut tx).await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let account: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1")
         .bind(email)
         .fetch_optional(&mut *tx)

@@ -19,7 +19,9 @@ pub(super) fn routes(enabled: bool, channel: &StoredChannel) -> Router {
         return Router::new();
     }
     let state = channel.commands(enabled);
-    super::character_actions::routes(&state).merge(
+    let character_actions =
+        super::character_actions::routes(&state).merge(control::recovery::routes(state.clone()));
+    character_actions.merge(
         Router::new()
             .merge(typed::routes())
             .route(HISTORY, get(super::command_history::page))
@@ -1299,6 +1301,9 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     rbac::mutation_budget(&mut tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let authority = state.authorizer();

@@ -66,6 +66,7 @@ fn authorize_return_also_accepts_the_native_login_challenge_page() {
 }
 #[tokio::test]
 async fn postgres_login_rehash_refusals_and_bad_input() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(database) = database::Database::open().await? else {
         return Ok(());
     };
@@ -82,8 +83,14 @@ async fn postgres_login_rehash_refusals_and_bad_input() -> Result<(), Box<dyn st
         email: email.into(),
         password: pass.into(),
     };
+    let session = oteryn_db::test_support::authority_session_fixture(&pool, id).await?;
     assert_eq!(
-        authenticate(&pool, credentials(&email.to_uppercase(), "test password")).await?,
+        oteryn_db::test_support::contend_authority_writer(
+            &pool,
+            &session,
+            authenticate(&pool, credentials(&email.to_uppercase(), "test password")),
+        )
+        .await??,
         Some(id)
     );
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")

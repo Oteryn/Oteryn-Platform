@@ -627,6 +627,9 @@ async fn correct_pending_email(
     };
 
     let mut tx = pool.begin().await?;
+    if std::env::var("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED").as_deref() == Ok("true") {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+    }
     claim_lock(&mut tx, new_email).await?;
     if !address_available(&mut tx, None, new_email).await? {
         return Ok(false);

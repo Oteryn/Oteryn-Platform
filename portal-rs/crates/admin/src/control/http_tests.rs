@@ -8,13 +8,86 @@ use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use store::*;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
-struct Database {
-    pool: PgPool,
+
+#[tokio::test]
+async fn configured_router_preserves_legacy_admin_control_without_delivery_configuration() {
+    const CASE: &str = "PORTAL_ADMIN_CONTROL_STARTUP_TEST_CASE";
+    const FLAG: &str = "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED";
+    const KEYS: &str = "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON";
+    const PEERS: &str = "PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON";
+    const TEST: &str = "control::control_http::tests::configured_router_preserves_legacy_admin_control_without_delivery_configuration";
+    if let Ok(case) = std::env::var(CASE) {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let app = configured_router(pool);
+        if case == "invalid" {
+            assert!(app.unwrap_err().is::<guard::ConfigError>());
+            return;
+        }
+        let app = app.unwrap();
+        let hello = post(app.clone(), "hello", json!({}), true).await;
+        assert_eq!(hello.status(), StatusCode::BAD_REQUEST);
+        for endpoint in ["delivery-dispositions", "delivery-evidence"] {
+            let response = post(app.clone(), endpoint, json!({}), true).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                r#"{"error":{"code":"ADM_CONTROL_MISSING","retryable":false}}"#
+            );
+        }
+        return;
+    }
+
+    let (key, _) = result_key();
+    let agents = json!([{
+        "cn": "oteryn-admin-agent/agent-a",
+        "identity": {"san": "urn:test:agent-a"},
+        "allowed_worlds": [],
+        "allowed_nodes": [],
+        "result_key": {
+            "public_key": URL_SAFE_NO_PAD.encode(key.to_bytes()),
+            "not_before": 0,
+            "not_after": i64::MAX,
+        },
+    }]);
+    for (flag, keys, peers, case) in [
+        (None, None, None, "legacy"),
+        (Some("true"), None, None, "legacy"),
+        (Some("false"), Some("bad"), Some("bad"), "legacy"),
+        (Some("true"), Some("[]"), None, "invalid"),
+        (Some("true"), None, Some("[]"), "invalid"),
+        (Some("true"), Some("bad"), Some("bad"), "invalid"),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", TEST])
+            .env_clear()
+            .env(CASE, case)
+            .env("PORTAL_ADMIN_CONTROL_ENABLED", "true")
+            .env("PORTAL_ADMIN_CONTROL_AGENTS_JSON", agents.to_string());
+        for (name, value) in [(FLAG, flag), (KEYS, keys), (PEERS, peers)] {
+            if let Some(value) = value {
+                child.env(name, value);
+            }
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "flag={flag:?}, keys={keys:?}, peers={peers:?}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+pub(in crate::control) struct Database {
+    pub(in crate::control) pool: PgPool,
     root: PgPool,
     schema: String,
 }
 impl Database {
-    async fn open() -> Option<Self> {
+    pub(in crate::control) async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("skipping admin-control PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -50,7 +123,7 @@ impl Database {
     fn store(&self) -> Store {
         Store::new(self.pool.clone(), Config { enabled: true })
     }
-    async fn close(self) {
+    pub(in crate::control) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -67,6 +140,10 @@ fn request() -> NewRequest {
 }
 /// A signed request for a catalogued operation; queries reuse the request id.
 fn request_for(operation: &str, kind: Kind) -> NewRequest {
+    request_for_target(operation, kind, None)
+}
+
+fn request_for_target(operation: &str, kind: Kind, world: Option<String>) -> NewRequest {
     let now = OffsetDateTime::now_utc();
     let request_id = Uuid::now_v7();
     let mut input = NewRequest {
@@ -86,7 +163,7 @@ fn request_for(operation: &str, kind: Kind) -> NewRequest {
             },
             _ if catalog::GLOBAL_READS.contains(&operation) => Target::default(),
             _ => Target {
-                world_id: Some("world-a".into()),
+                world_id: world.or_else(|| Some("world-a".into())),
                 ..Target::default()
             },
         },
@@ -202,10 +279,26 @@ pub(in crate::control) async fn post(
     value: Value,
     identity: bool,
 ) -> Response {
+    post_dispatch(app, path, value, identity, None).await
+}
+
+pub(in crate::control) async fn post_dispatch(
+    app: Router,
+    path: &str,
+    value: Value,
+    identity: bool,
+    extra_header: Option<(&str, &str)>,
+) -> Response {
     let mut request = Request::post(format!("/internal/v1/admin-control/{path}"))
         .header("content-type", "application/json")
         .body(Body::from(value.to_string()))
         .unwrap();
+    if let Some((name, value)) = extra_header {
+        request.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
     request
         .extensions_mut()
         .insert(VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/agent-a").unwrap());
@@ -224,7 +317,7 @@ pub(in crate::control) async fn post(
 /// Game agent hello framing, transcribed from Oteryn-Game
 /// `crates/admin/agent/src/channel.rs` L120-129 at
 /// 3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa (framing ratified 2026-11-19).
-fn game_hello(epoch: i64, operations: Value) -> Value {
+pub(in crate::control) fn game_hello(epoch: i64, operations: Value) -> Value {
     json!({"agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),"operations":operations,"worlds":["world-a"],"nodes":[],"owner_epoch":epoch,"clock":"2026-11-05T23:00:00Z"})
 }
 fn hello_body(epoch: i64) -> Value {
@@ -234,7 +327,7 @@ fn hello_body(epoch: i64) -> Value {
     )
 }
 /// Game poll framing (`channel.rs` L329 at the same commit).
-fn game_poll(epoch: i64, wait_seconds: u8) -> Value {
+pub(in crate::control) fn game_poll(epoch: i64, wait_seconds: u8) -> Value {
     json!({"agent_id":"agent-a","owner_epoch":epoch,"wait_seconds":wait_seconds,"limit":32})
 }
 /// Game heartbeat framing (`channel.rs` L131 and L322 at the same commit).
@@ -2114,5 +2207,1697 @@ async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
     let response = post(app, "channel", game_poll(2, 0), true).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json_body(response).await, json!([]));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_dispatch_delivers_global_alerts() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let allowlist =
+        Phase2Allowlist::new(vec!["ops.alerts.ack".into(), "ops.alerts.list".into()]).unwrap();
+    let app = bare_mapping_router(&db, true, allowlist.clone());
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,true)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging','global','agent-a',2)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let hello = game_hello(
+        2,
+        json!([
+            {"operation":"ops.alerts.ack","version":1},
+            {"operation":"ops.alerts.list","version":1},
+        ]),
+    );
+    let response = post_dispatch(app.clone(), "hello", hello, true, offer).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    let store = db.store().with_phase2_allowlist(allowlist);
+    let mut keys = signer::KeyRing::new(true);
+    let key_id = "platform-admin-signer-3";
+    keys.add(
+        signer::AdminKey::new(
+            key_id.into(),
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            result_key().1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut requests = Vec::new();
+    for fixture in [
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.ack-valid.json"),
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.list-valid.json"),
+    ] {
+        let vector: Value = serde_json::from_str(fixture).unwrap();
+        let mut envelope: signer::RequestEnvelope =
+            serde_json::from_value(vector["request"].clone()).unwrap();
+        envelope.actor.admin_id = Uuid::now_v7().to_string();
+        requests.push(
+            store
+                .enqueue_phase2(envelope, vec![], &keys, key_id)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let response = post_dispatch(app, "channel", game_poll(2, 0), true, offer).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+    let batch = json_body(response).await;
+    let items = batch.as_array().unwrap();
+    assert_eq!(items.len(), requests.len());
+    for request in requests {
+        let item = items
+            .iter()
+            .find(|item| item["request"]["request_id"] == json!(request.request_id))
+            .unwrap();
+        assert_eq!(item["request"]["operation"], request.operation);
+        assert_eq!(item["assignment"]["route"], "global");
+        assert_eq!(item["assignment"]["agent_id"], "agent-a");
+        assert_eq!(item["assignment"]["owner_epoch"], 2);
+        let reference = item["assignment"]["dispatch_ref"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let delivery = dispatch::delivery(&db.pool, "staging", reference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.logical_request_id, request.request_id);
+        assert_eq!(delivery.route, "global");
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delivery_dispatch_flag_off_hello_accepts_legacy_max_epoch() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let epoch = 9_007_199_254_740_992;
+    let response = post_dispatch(
+        app(db.pool.clone(), true),
+        "hello",
+        hello_body(epoch),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert!(!response.headers().contains_key("oteryn-admin-dispatch"));
+    assert_bare_ack(response, r#"{"status":"registered"}"#).await;
+    let registered: i64 =
+        sqlx::query_scalar("SELECT owner_epoch FROM admin_control_agents WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(registered, epoch);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delivery_dispatch_epoch_boundary() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let router = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    assert_eq!(
+        post(
+            router.clone(),
+            "hello",
+            hello_body(9_007_199_254_740_991),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let legacy_max = 9_007_199_254_740_992;
+    disposition_error(
+        post_dispatch(
+            router.clone(),
+            "hello",
+            hello_body(legacy_max),
+            true,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+        )
+        .await,
+        400,
+        "ADM_INVALID_PARAMS",
+        false,
+    )
+    .await;
+    let response = post(router, "hello", hello_body(legacy_max), true).await;
+    assert!(!response.headers().contains_key("oteryn-admin-dispatch"));
+    assert_bare_ack(response, r#"{"status":"registered"}"#).await;
+    let registered: i64 =
+        sqlx::query_scalar("SELECT owner_epoch FROM admin_control_agents WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(registered, legacy_max);
+    db.close().await;
+}
+
+pub(in crate::control) const DISPATCH_V1: &str = "oteryn.admin-dispatch.v1";
+
+pub(in crate::control) fn registry_fixture() -> Value {
+    json!([
+        {"environment":"staging","key_id":"result-agent-a","purpose":"result",
+         "agent_id":"agent-a","epochs":[2],"public_key":URL_SAFE_NO_PAD.encode(result_key().0.as_bytes()),
+         "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null},
+        {"environment":"staging","key_id":"control-staging","purpose":"control_evidence",
+         "agent_id":null,"epochs":[],"public_key":URL_SAFE_NO_PAD.encode(ed25519_dalek::SigningKey::from_bytes(&[44;32]).verifying_key().as_bytes()),
+         "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null}
+    ])
+}
+
+#[test]
+fn delivery_dispatch_registry_rejects_invalid_configuration() {
+    let valid = registry_fixture();
+    assert!(dispatch::Registry::parse(&valid.to_string()).is_ok());
+    for (field, value) in [
+        ("public_key", json!("invalid")),
+        ("public_key", json!(URL_SAFE_NO_PAD.encode([0; 32]))),
+        ("epochs", json!([2, 2])),
+        ("epochs", json!([9_007_199_254_740_992_i64])),
+        ("environment", json!("production")),
+        ("not_after", json!(0)),
+        ("key_id", json!(".invalid")),
+        ("retired_at", json!(-1)),
+        ("purpose", json!("request")),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[0][field] = value;
+        assert!(
+            dispatch::Registry::parse(&invalid.to_string()).is_err(),
+            "{field}"
+        );
+    }
+    let mut conflicting = valid.clone();
+    conflicting.as_array_mut().unwrap().push(valid[0].clone());
+    assert!(dispatch::Registry::parse(&conflicting.to_string()).is_err());
+    conflicting[2]["key_id"] = json!("result-rotated");
+    conflicting[2]["public_key"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[33; 32])
+                .verifying_key()
+                .as_bytes()
+        )
+    );
+    assert!(dispatch::Registry::parse(&conflicting.to_string()).is_err());
+    assert!(
+        dispatch::Registry::parse(
+            &valid
+                .to_string()
+                .replace("\"epochs\":[2]", "\"epochs\":[2],\"epochs\":[2]")
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn delivery_dispatch_flag_off_keeps_bare_wire_bytes() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let app = app(db.pool.clone(), true);
+    let hello = post_dispatch(
+        app.clone(),
+        "hello",
+        hello_body(2),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(hello.status(), StatusCode::OK);
+    assert!(!hello.headers().contains_key("oteryn-admin-dispatch"));
+    assert_eq!(
+        to_bytes(hello.into_body(), MIB).await.unwrap(),
+        r#"{"status":"registered"}"#
+    );
+    let r = request();
+    db.store().enqueue(&r).await.unwrap();
+    let mut envelope: Value = serde_json::from_slice(&r.canonical_envelope).unwrap();
+    envelope["signature"] = json!(URL_SAFE_NO_PAD.encode(&r.signature));
+    let poll = post_dispatch(
+        app,
+        "channel",
+        game_poll(2, 0),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    assert!(!poll.headers().contains_key("oteryn-admin-dispatch"));
+    assert_eq!(
+        to_bytes(poll.into_body(), MIB).await.unwrap(),
+        json!([envelope]).to_string()
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_deliveries")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn negotiated_telemetry_and_stream_accept_overlapping_advertisements() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let first = Uuid::now_v7().to_string();
+    let second = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO admin_control_admission(environment, admission_generation, draining, activation_confirmed)
+        VALUES ('staging', 7, false, true)").execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging',$1,'agent-a',2), ('staging',$2,'agent-b',2)",
+    )
+    .bind(format!("world/{first}"))
+    .bind(format!("world/{second}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut keys = registry_fixture();
+    let mut second_key = keys[0].clone();
+    second_key["key_id"] = json!("result-agent-b");
+    second_key["agent_id"] = json!("agent-b");
+    second_key["public_key"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[33; 32])
+                .verifying_key()
+                .as_bytes()
+        )
+    );
+    keys.as_array_mut().unwrap().push(second_key);
+    let bindings: Vec<_> = ["agent-a", "agent-b"]
+        .into_iter()
+        .map(|agent| AgentBinding {
+            agent_id: agent.into(),
+            identity: Identity::san(&format!("urn:test:{agent}")).unwrap(),
+            allowed_worlds: vec![first.clone(), second.clone()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        })
+        .collect();
+    let legacy = router(db.pool.clone(), true, bindings.clone()).unwrap();
+    let app = router_with_dispatch(
+        db.pool.clone(),
+        true,
+        bindings,
+        Phase2Allowlist::default(),
+        Some(Arc::new(
+            dispatch::Registry::parse(&keys.to_string()).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
+    hello["worlds"] = json!([first, second]);
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let a = post_dispatch(app.clone(), "hello", hello.clone(), true, offer).await;
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(a.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    hello["agent_id"] = json!("agent-b");
+    let mut b = Request::post("/internal/v1/admin-control/hello")
+        .header("content-type", "application/json")
+        .header("oteryn-admin-dispatch", DISPATCH_V1)
+        .body(Body::from(hello.to_string()))
+        .unwrap();
+    b.extensions_mut()
+        .insert(VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/agent-b").unwrap());
+    b.extensions_mut()
+        .insert(guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san("urn:test:agent-b").unwrap(),
+        ));
+    let b = app.clone().oneshot(b).await.unwrap();
+    assert_eq!(b.status(), StatusCode::OK);
+    assert_eq!(b.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    let request = request_for_target("world.get", Kind::Query, Some(first.clone()));
+    db.store().enqueue(&request).await.unwrap();
+    let poll = post_dispatch(app.clone(), "channel", game_poll(2, 0), true, offer).await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    let poll: Value =
+        serde_json::from_slice(&to_bytes(poll.into_body(), MIB).await.unwrap()).unwrap();
+    assert_eq!(poll[0]["assignment"]["route"], format!("world/{first}"));
+
+    let heartbeat = json!({"agent_id":"agent-a","owner_epoch":2,
+        "clock":"2026-11-05T23:00:00Z","health":{"online":4}});
+    let rollup =
+        json!({"agent_id":"agent-a","owner_epoch":2,"key":"population","payload":{"online":4}});
+    let stream = json!({"agent_id":"agent-a","owner_epoch":2,"request_id":request.request_id,
+        "chunks":[{"index":0,"data":URL_SAFE_NO_PAD.encode(b"chunk")}]});
+    let health_reply = post(app.clone(), "heartbeat", heartbeat.clone(), true).await;
+    let rollup_reply = post(app.clone(), "rollups", rollup.clone(), true).await;
+    let stream_reply = post(app.clone(), "stream", stream.clone(), true).await;
+    assert_eq!(
+        [
+            health_reply.status(),
+            rollup_reply.status(),
+            stream_reply.status()
+        ],
+        [StatusCode::OK; 3],
+        "heartbeat, rollups, stream",
+    );
+    assert_bare_ack(health_reply, r#"{"status":"recorded"}"#).await;
+    assert_bare_ack(rollup_reply, r#"{"status":"stored"}"#).await;
+    assert_bare_ack(stream_reply, r#"{"status":"stored"}"#).await;
+    let health: Value =
+        sqlx::query_scalar("SELECT payload FROM admin_control_health WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let analytics: Value = sqlx::query_scalar(
+        "SELECT payload FROM analytics_cache WHERE agent_id='agent-a' AND cache_key='population'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let chunk: Vec<u8> =
+        sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1")
+            .bind(request.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(health, heartbeat["health"]);
+    assert_eq!(analytics, rollup["payload"]);
+    assert_eq!(chunk, b"chunk");
+
+    for (endpoint, body) in [
+        ("heartbeat", heartbeat.clone()),
+        ("rollups", rollup),
+        ("stream", stream.clone()),
+    ] {
+        disposition_error(
+            post(legacy.clone(), endpoint, body, true).await,
+            409,
+            "ADM_AGENT_SUPERSEDED",
+            false,
+        )
+        .await;
+    }
+
+    // Keep A's session eligible on another route after B takes the delivered route.
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging','global','agent-a',2)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE admin_control_route_owners SET agent_id='agent-b',owner_epoch=3
+        WHERE environment='staging' AND route=$1",
+    )
+    .bind(format!("world/{first}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_bare_ack(
+        post(app.clone(), "heartbeat", heartbeat, true).await,
+        r#"{"status":"recorded"}"#,
+    )
+    .await;
+    disposition_error(
+        post(app, "stream", stream, true).await,
+        409,
+        "ADM_AGENT_SUPERSEDED",
+        false,
+    )
+    .await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let first = Uuid::now_v7().to_string();
+    let second = Uuid::now_v7().to_string();
+    let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
+    hello["worlds"] = json!([first, second]);
+    let router = |registry: Value| {
+        router_with_dispatch(
+            db.pool.clone(),
+            true,
+            vec![AgentBinding {
+                agent_id: "agent-a".into(),
+                identity: Identity::san("urn:test:agent-a").unwrap(),
+                allowed_worlds: vec![first.clone(), second.clone()],
+                allowed_nodes: vec![],
+                result_key: Some(result_key()),
+            }],
+            Phase2Allowlist::default(),
+            Some(Arc::new(
+                dispatch::Registry::parse(&registry.to_string()).unwrap(),
+            )),
+        )
+        .unwrap()
+    };
+    let app = router(registry_fixture());
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "hello",
+            hello.clone(),
+            false,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "hello",
+            hello.clone(),
+            true,
+            Some(("oteryn-admin-dispatch", "invalid"))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "hello",
+            hello.clone(),
+            true,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO admin_control_admission(environment, admission_generation, draining, activation_confirmed)
+        VALUES ('staging', 7, false, true)").execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging',$1,'agent-a',2), ('staging',$2,'agent-b',2)",
+    )
+    .bind(format!("world/{first}"))
+    .bind(format!("world/{second}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let reply = post_dispatch(
+        app.clone(),
+        "hello",
+        hello,
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    let own = request_for_target("world.get", Kind::Query, Some(first.clone()));
+    let other = request_for_target("world.get", Kind::Query, Some(second.clone()));
+    db.store().enqueue(&own).await.unwrap();
+    db.store().enqueue(&other).await.unwrap();
+    assert_eq!(
+        post(app.clone(), "channel", game_poll(2, 0), true)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "channel",
+            game_poll(2, 0),
+            true,
+            Some(("oteryn-admin-dispatch", "invalid"))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Bare issuance takes this advisory lock before reading the request row.
+    // A negotiated channel must skip the contended request without an abort.
+    let mut issuance = db.pool.begin().await.unwrap();
+    dispatch::lock_request(&mut issuance, own.request_id)
+        .await
+        .unwrap();
+    let contended = post_dispatch(
+        app.clone(),
+        "channel",
+        game_poll(2, 0),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(contended.status(), StatusCode::OK);
+    assert_eq!(to_bytes(contended.into_body(), MIB).await.unwrap(), "[]");
+    sqlx::query(
+        "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE NOWAIT",
+    )
+    .bind(own.request_id)
+    .fetch_one(&mut *issuance)
+    .await
+    .unwrap();
+    issuance.commit().await.unwrap();
+    let poll = post_dispatch(
+        app.clone(),
+        "channel",
+        game_poll(2, 0),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    assert_eq!(poll.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+    let poll_bytes = to_bytes(poll.into_body(), MIB).await.unwrap();
+    let batch: Value = serde_json::from_slice(&poll_bytes).unwrap();
+    assert_eq!(canonical::encode_wire(&batch).unwrap(), poll_bytes);
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    let item = &batch[0];
+    let reference = item["assignment"]["dispatch_ref"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let row = dispatch::delivery(&db.pool, "staging", reference)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = dispatch::route_owner(&db.pool, "staging", &format!("world/{first}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.agent_id, "agent-a");
+    assert_eq!(owner.owner_epoch, 2);
+    let mut request: Value = serde_json::from_slice(&own.canonical_envelope).unwrap();
+    request["signature"] = json!(URL_SAFE_NO_PAD.encode(&own.signature));
+    let exact = canonical::encode_wire(&request).unwrap();
+    assert_eq!(row.signed_request.as_deref(), Some(exact.as_slice()));
+    assert_eq!(row.logical_request_id, own.request_id);
+    assert_eq!(row.delivery_id, own.request_id);
+    let event_request: Uuid = sqlx::query_scalar(
+        "SELECT request_id FROM audit_log WHERE id=$1 AND action='admin.control.transition'
+            AND after->>'status'='delivered' AND after->>'owner_epoch'='2'",
+    )
+    .bind(row.delivered_event_id.unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(event_request, own.request_id);
+    assert_eq!(row.admin_operation_id, own.admin_operation_id);
+    assert_eq!(
+        item,
+        &json!({"assignment":{
+        "contract":DISPATCH_V1,"dispatch_ref":reference.to_string(),
+        "request_fingerprint":URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(&exact)),
+        "route":format!("world/{first}"),"agent_id":"agent-a","owner_epoch":2,
+        "admission_generation":7,"mode":"execute","history_ref":null
+    },"request":request,"history":null})
+    );
+    let receipt = signed_result(
+        &own,
+        "rejected",
+        Value::Null,
+        json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+    );
+    assert_eq!(
+        post(app.clone(), "results", receipt.clone(), true)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let publication = |reference: String, receipt: &Value| {
+        use ed25519_dalek::Signer;
+        let mut proof = json!({
+            "contract":"oteryn.admin-publication.v1","purpose":"result",
+            "dispatch_ref":reference,"route":format!("world/{first}"),
+            "request_fingerprint":row.request_fingerprint,
+            "body_sha256":URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(canonical::encode_wire(receipt).unwrap())),
+            "publisher_agent_id":"agent-a","publishing_epoch":2,"signature":""
+        });
+        proof["signature"] = json!(
+            URL_SAFE_NO_PAD.encode(
+                ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                    .sign(&signer::adm_x1_signing_bytes(&proof).unwrap())
+                    .to_bytes()
+            )
+        );
+        URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
+    };
+    // delivery-dispositions.md:220 requires an inactive or revoked key to
+    // return ADM_SIGNER_UNTRUSTED even when the negotiated session still exists.
+    let mut readiness = Vec::new();
+    for field in ["not_after", "revoked_at"] {
+        let mut registry = registry_fixture();
+        registry[0][field] = json!(OffsetDateTime::now_utc().unix_timestamp() - 1);
+        let response = post_dispatch(
+            router(registry),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string(), &receipt),
+            )),
+        )
+        .await;
+        readiness.push((response.status(), json_body(response).await));
+    }
+    // delivery-dispositions.md:228 assigns 422 ADM_PRECONDITION_FAILED
+    // to an illegal transition. Delivered cannot jump directly to InProgress.
+    let progress = signed_result(&own, "in_progress", Value::Null, Value::Null);
+    let illegal = post_dispatch(
+        app.clone(),
+        "results",
+        progress.clone(),
+        true,
+        Some((
+            "oteryn-admin-publication",
+            &publication(reference.to_string(), &progress),
+        )),
+    )
+    .await;
+    assert_eq!(illegal.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (readiness, json_body(illegal).await),
+        (
+            vec![
+                (
+                    StatusCode::FORBIDDEN,
+                    json!({"error":{"code":"ADM_SIGNER_UNTRUSTED","retryable":false}})
+                );
+                2
+            ],
+            json!({"error":{"code":"ADM_PRECONDITION_FAILED","retryable":false}})
+        ),
+    );
+    // Contract line 229 treats both storage and audit failures as retryable.
+    for table in ["admin_control_results", "audit_log"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD CONSTRAINT reject_test_write CHECK (false) NOT VALID"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let failed = post_dispatch(
+            app.clone(),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string(), &receipt),
+            )),
+        )
+        .await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(failed).await,
+            json!({"error":{"code":"ADM_TARGET_UNAVAILABLE","retryable":true}})
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP CONSTRAINT reject_test_write"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let delivery = dispatch::delivery(&db.pool, "staging", reference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivery.outcome.is_none());
+    }
+    for (header, expected) in [
+        ("invalid".into(), StatusCode::BAD_REQUEST),
+        (
+            publication(i64::MAX.to_string(), &receipt),
+            StatusCode::NOT_FOUND,
+        ),
+        (publication(reference.to_string(), &receipt), StatusCode::OK),
+        (publication(reference.to_string(), &receipt), StatusCode::OK),
+    ] {
+        assert_eq!(
+            post_dispatch(
+                app.clone(),
+                "results",
+                receipt.clone(),
+                true,
+                Some(("oteryn-admin-publication", &header))
+            )
+            .await
+            .status(),
+            expected
+        );
+    }
+    let settled = dispatch::delivery(&db.pool, "staging", reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.outcome.as_deref(), Some("ordinary_result"));
+
+    // Age the committed fixture without waiting for the cleanup worker.
+    let mut fixture = db.pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE admin_control_deliveries DISABLE TRIGGER admin_control_preserve_dispatch_assignment")
+        .execute(&mut *fixture).await.unwrap();
+    sqlx::query("UPDATE admin_control_deliveries SET recorded_at=clock_timestamp()-interval '721 hours' WHERE dispatch_ref=$1")
+        .bind(reference).execute(&mut *fixture).await.unwrap();
+    sqlx::query("ALTER TABLE admin_control_deliveries ENABLE TRIGGER admin_control_preserve_dispatch_assignment")
+        .execute(&mut *fixture).await.unwrap();
+    fixture.commit().await.unwrap();
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string(), &receipt)
+            )),
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let result_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
+            .bind(own.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(result_count, 1);
+    assert!(
+        sqlx::query("UPDATE admin_control_deliveries SET agent_id='agent-b' WHERE dispatch_ref=$1")
+            .bind(reference)
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE admin_control_route_owners SET agent_id='agent-b' WHERE route=$1")
+            .bind(format!("world/{first}"))
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE admin_control_admission SET admission_generation=9007199254740992")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+
+    sqlx::query("UPDATE admin_control_admission SET admission_generation=8")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_dispatch(
+            app,
+            "channel",
+            game_poll(2, 0),
+            true,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    db.close().await;
+}
+
+const DISPOSITION_ENDPOINT: &str = "delivery-dispositions";
+
+async fn disposition_post(app: Router, body: Vec<u8>, proof: &str, trusted: bool) -> Response {
+    let mut request = Request::post(format!("/internal/v1/admin-control/{DISPOSITION_ENDPOINT}"))
+        .header("content-type", "application/json")
+        .header("oteryn-admin-publication", proof)
+        .body(Body::from(body))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/agent-a").unwrap());
+    request
+        .extensions_mut()
+        .insert(guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san(if trusted {
+                "urn:test:agent-a"
+            } else {
+                "urn:test:unlisted"
+            })
+            .unwrap(),
+        ));
+    app.oneshot(request).await.unwrap()
+}
+
+async fn disposition_error(response: Response, status: u16, code: &str, retryable: bool) {
+    assert_eq!(response.status().as_u16(), status);
+    assert_eq!(
+        to_bytes(response.into_body(), MIB).await.unwrap(),
+        format!(r#"{{"error":{{"code":"{code}","retryable":{retryable}}}}}"#),
+    );
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    for enabled in [false, true] {
+        disposition_error(
+            disposition_post(
+                app(pool.clone(), enabled),
+                b"invalid".to_vec(),
+                "invalid",
+                false,
+            )
+            .await,
+            404,
+            "ADM_CONTROL_MISSING",
+            false,
+        )
+        .await;
+    }
+}
+
+fn disposition_proof(
+    body: &Value,
+    reference: &str,
+    fingerprint: &str,
+    route: &str,
+    purpose: &str,
+) -> String {
+    use ed25519_dalek::Signer;
+    let mut proof = json!({
+        "contract":"oteryn.admin-publication.v1", "purpose":purpose,
+        "dispatch_ref":reference, "route":route, "request_fingerprint":fingerprint,
+        "body_sha256":dispatch::fingerprint(&canonical::encode_wire(body).unwrap()),
+        "publisher_agent_id":"agent-a", "publishing_epoch":2, "signature":"",
+    });
+    proof["signature"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .sign(&signer::adm_x1_signing_bytes(&proof).unwrap())
+                .to_bytes()
+        )
+    );
+    URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
+}
+
+#[tokio::test]
+async fn disposition_endpoint_original_acceptance() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let world = Uuid::now_v7().to_string();
+    let route = format!("world/{world}");
+    let app = router_with_dispatch(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec![world.clone()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        Phase2Allowlist::default(),
+        Some(Arc::new(
+            dispatch::Registry::parse(&registry_fixture().to_string()).unwrap(),
+        )),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,true)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',2)")
+        .bind(&route)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
+    hello["worlds"] = json!([world]);
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    assert_eq!(
+        post_dispatch(app.clone(), "hello", hello, true, offer)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    for race in [false, true] {
+        let request = request_for_target("world.get", Kind::Query, Some(world.clone()));
+        db.store().enqueue(&request).await.unwrap();
+        let poll = post_dispatch(app.clone(), "channel", game_poll(2, 0), true, offer).await;
+        assert_eq!(poll.status(), StatusCode::OK);
+        let assignment = &json_body(poll).await[0]["assignment"];
+        let reference = assignment["dispatch_ref"].as_str().unwrap();
+        let fingerprint = assignment["request_fingerprint"].as_str().unwrap();
+        let mut frame = json!({
+            "contract":"oteryn.admin-delivery-disposition.v1",
+            "dispatch_ref":reference, "request_fingerprint":fingerprint,
+            "disposition_id": Uuid::now_v7(),
+            "request_id":request.request_id, "admin_operation_id":request.admin_operation_id,
+            "route":route, "kind":"binding_conflict", "recorded_at":"2026-11-05T12:00:10Z",
+            "payload":{"code":"ADM_IDEMPOTENCY_CONFLICT"},
+        });
+        let bytes = canonical::encode_wire(&frame).unwrap();
+        let proof = disposition_proof(&frame, reference, fingerprint, &route, "disposition");
+        let post_frame =
+            |bytes, proof, trusted| disposition_post(app.clone(), bytes, proof, trusted);
+        if race {
+            let receipt = signed_result(
+                &request,
+                "rejected",
+                Value::Null,
+                json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+            );
+            let result_proof =
+                disposition_proof(&receipt, reference, fingerprint, &route, "result");
+            let (disposition, result) = tokio::join!(
+                post_frame(bytes, &proof, true),
+                post_dispatch(
+                    app.clone(),
+                    "results",
+                    receipt,
+                    true,
+                    Some(("oteryn-admin-publication", &result_proof))
+                ),
+            );
+            let mut statuses = [disposition.status().as_u16(), result.status().as_u16()];
+            statuses.sort_unstable();
+            assert_eq!(statuses, [200, 422]);
+            let row = dispatch::delivery(&db.pool, "staging", reference.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let results: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM admin_control_results WHERE request_id=$1",
+            )
+            .bind(request.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            let dispositions: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM admin_control_dispositions WHERE environment=$1 AND dispatch_ref=$2",
+            )
+            .bind(&row.environment).bind(row.dispatch_ref)
+            .fetch_one(&db.pool).await.unwrap();
+            assert_eq!(dispositions + results, 1);
+            assert_eq!(
+                results,
+                i64::from(row.outcome.as_deref() == Some("ordinary_result"))
+            );
+            continue;
+        }
+
+        disposition_error(
+            post_frame(bytes.clone(), &proof, false).await,
+            403,
+            "ADM_FORBIDDEN",
+            false,
+        )
+        .await;
+        disposition_error(
+            post_frame(bytes.clone(), "invalid", true).await,
+            400,
+            "ADM_INVALID_PARAMS",
+            false,
+        )
+        .await;
+        let oversized_header = "a".repeat(2049);
+        disposition_error(
+            post_frame(bytes.clone(), &oversized_header, true).await,
+            413,
+            "ADM_LIMIT_EXCEEDED",
+            false,
+        )
+        .await;
+        disposition_error(
+            post_frame(vec![b' '; MIB + 1], &proof, true).await,
+            413,
+            "ADM_LIMIT_EXCEEDED",
+            false,
+        )
+        .await;
+        let mut spaced = bytes.clone();
+        spaced.push(b'\n');
+        let duplicate = format!(
+            r#"{{"kind":"binding_conflict",{}"#,
+            std::str::from_utf8(&bytes[1..]).unwrap()
+        );
+        for malformed in [spaced, duplicate.into_bytes(), vec![0xff], b"{}".to_vec()] {
+            disposition_error(
+                post_frame(malformed, &proof, true).await,
+                400,
+                "ADM_INVALID_PARAMS",
+                false,
+            )
+            .await;
+        }
+        let mut foreign = frame.clone();
+        foreign["dispatch_ref"] = json!(i64::MAX.to_string());
+        let unknown_proof = disposition_proof(
+            &foreign,
+            &i64::MAX.to_string(),
+            fingerprint,
+            &route,
+            "disposition",
+        );
+        disposition_error(
+            post_frame(
+                canonical::encode_wire(&foreign).unwrap(),
+                &unknown_proof,
+                true,
+            )
+            .await,
+            404,
+            "ADM_TARGET_NOT_FOUND",
+            false,
+        )
+        .await;
+        let mut mismatch = frame.clone();
+        mismatch["request_id"] = json!(Uuid::now_v7());
+        let mismatched_proof =
+            disposition_proof(&mismatch, reference, fingerprint, &route, "disposition");
+        disposition_error(
+            post_frame(
+                canonical::encode_wire(&mismatch).unwrap(),
+                &mismatched_proof,
+                true,
+            )
+            .await,
+            422,
+            "ADM_IDEMPOTENCY_CONFLICT",
+            false,
+        )
+        .await;
+        let ack = canonical::encode_wire(&json!({
+            "status":"recorded", "dispatch_ref":reference, "disposition_id":frame["disposition_id"],
+            "body_sha256":dispatch::fingerprint(&bytes),
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            let response = post_frame(bytes.clone(), &proof, true).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(to_bytes(response.into_body(), MIB).await.unwrap(), ack);
+        }
+        let flag_off = app_with_scope(db.pool.clone(), true, vec![world.clone()], vec![]);
+        disposition_error(
+            post(flag_off, "results", rejected_receipt(&request), true).await,
+            409,
+            "ADM_PRECONDITION_FAILED",
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.store()
+                .get(request.request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Delivered
+        );
+        let persisted: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT frame, publication_proof FROM admin_control_dispositions WHERE disposition_id=$1",
+        )
+        .bind(frame["disposition_id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(persisted, (bytes, URL_SAFE_NO_PAD.decode(&proof).unwrap()));
+        frame["recorded_at"] = json!("2026-11-05T12:00:11Z");
+        let changed = canonical::encode_wire(&frame).unwrap();
+        disposition_error(
+            post_frame(changed.clone(), &proof, true).await,
+            403,
+            "ADM_BAD_SIGNATURE",
+            false,
+        )
+        .await;
+        let changed_proof =
+            disposition_proof(&frame, reference, fingerprint, &route, "disposition");
+        disposition_error(
+            post_frame(changed, &changed_proof, true).await,
+            422,
+            "ADM_IDEMPOTENCY_CONFLICT",
+            false,
+        )
+        .await;
+    }
+    sqlx::query("UPDATE admin_control_route_owners SET owner_epoch=3 WHERE route=$1")
+        .bind(&route)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let reference: i64 =
+        sqlx::query_scalar("SELECT dispatch_ref FROM admin_control_dispositions LIMIT 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT frame FROM admin_control_dispositions WHERE dispatch_ref=$1")
+            .bind(reference)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let frame: Value = serde_json::from_slice(&bytes).unwrap();
+    let proof = disposition_proof(
+        &frame,
+        &reference.to_string(),
+        frame["request_fingerprint"].as_str().unwrap(),
+        &route,
+        "disposition",
+    );
+    disposition_error(
+        disposition_post(app, bytes, &proof, true).await,
+        409,
+        "ADM_AGENT_SUPERSEDED",
+        false,
+    )
+    .await;
+    db.close().await;
+}
+
+fn bare_mapping_router(db: &Database, enabled: bool, allowlist: Phase2Allowlist) -> Router {
+    router_with_dispatch(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec!["world-a".into()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        allowlist,
+        enabled
+            .then(|| Arc::new(dispatch::Registry::parse(&registry_fixture().to_string()).unwrap())),
+    )
+    .unwrap()
+}
+
+fn rejected_receipt(request: &NewRequest) -> Value {
+    signed_result(
+        request,
+        "rejected",
+        Value::Null,
+        json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+    )
+}
+
+async fn bare_mapping_setup(db: &Database, app: &Router, hello: Value, route: &str) {
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,false)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',2)")
+        .bind(route)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post(app.clone(), "hello", hello, true).await.status(),
+        StatusCode::OK
+    );
+}
+
+async fn prepare_bare_mapping(db: &Database, ids: (Uuid, Uuid), receipt: &Value) {
+    let request = db.store().get(ids.0).await.unwrap().unwrap();
+    let signed = dispatch::signed_request(&request.canonical_envelope, &request.signature).unwrap();
+    let signed = dispatch::exact_bytes(&signed).unwrap();
+    let reference: i64 = sqlx::query_scalar(
+        "INSERT INTO admin_control_deliveries
+         (environment, delivery_id, logical_request_id, admin_operation_id, signed_request,
+          request_fingerprint, mode, route, agent_id, owner_epoch, delivered_event_id)
+         SELECT 'staging',$1,$1,$2,$3,$4,'execute',o.route,'agent-a',2,a.id
+         FROM audit_log a CROSS JOIN admin_control_route_owners o
+         WHERE a.request_id=$1 AND a.action='admin.control.transition'
+         AND a.after->>'status'='delivered' RETURNING dispatch_ref",
+    )
+    .bind(ids.0)
+    .bind(ids.1)
+    .bind(&signed)
+    .bind(dispatch::fingerprint(&signed))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let bytes = canonical::encode_wire(receipt).unwrap();
+    sqlx::query("INSERT INTO admin_control_bare_receipts VALUES ('staging',$1,$2,$3,NULL)")
+        .bind(reference)
+        .bind(&bytes)
+        .bind(dispatch::fingerprint(&bytes))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+async fn poll_bare(app: &Router) {
+    let response = post(app.clone(), "channel", game_poll(2, 0), true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await.as_array().unwrap().len(), 1);
+}
+
+async fn assert_bare_ack(response: Response, ack: &str) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(to_bytes(response.into_body(), MIB).await.unwrap(), ack);
+}
+
+#[tokio::test]
+async fn disposition_endpoint_mapped_bare_receipt_matches_and_links() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    let off = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    for already_recorded in [false, true] {
+        let request = request();
+        db.store().enqueue(&request).await.unwrap();
+        poll_bare(&app).await;
+        let result = rejected_receipt(&request);
+        if already_recorded {
+            assert_bare_ack(
+                post(app.clone(), "results", result.clone(), true).await,
+                r#"{"status":"recorded"}"#,
+            )
+            .await;
+        }
+        prepare_bare_mapping(
+            &db,
+            (request.request_id, request.admin_operation_id),
+            &result,
+        )
+        .await;
+        // Game delivery-dispositions.md at c25678410377a033cf3d61633f0f19c95eee7e9e,
+        // lines 144–150: prepared mismatches conflict and matching posts settle or recover the ack.
+        let mut mismatch = result.clone();
+        mismatch["game_ledger_id"] = json!("other-ledger");
+        for router in [&app, &off] {
+            disposition_error(
+                post(
+                    router.clone(),
+                    "results",
+                    sign_envelope(mismatch.clone()),
+                    true,
+                )
+                .await,
+                409,
+                "ADM_IDEMPOTENCY_CONFLICT",
+                false,
+            )
+            .await;
+        }
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT outcome FROM admin_control_deliveries WHERE logical_request_id=$1",
+        )
+        .bind(request.request_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(outcome, None);
+        for router in [&app, &off] {
+            assert_bare_ack(
+                post(router.clone(), "results", result.clone(), true).await,
+                r#"{"status":"recorded"}"#,
+            )
+            .await;
+        }
+        let (recorded, outcome): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM admin_control_results WHERE request_id=$1), outcome
+             FROM admin_control_deliveries WHERE logical_request_id=$1",
+        )
+        .bind(request.request_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!((recorded, outcome.as_str()), (1, "ordinary_result"));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_prepared_mapping_fences_flag_off_progress() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&app).await;
+    prepare_bare_mapping(
+        &db,
+        (request.request_id, request.admin_operation_id),
+        &rejected_receipt(&request),
+    )
+    .await;
+    for router in [
+        app,
+        bare_mapping_router(&db, true, Phase2Allowlist::default()),
+    ] {
+        for status in ["accepted", "in_progress"] {
+            let progress = signed_result(&request, status, Value::Null, Value::Null);
+            disposition_error(
+                post(router.clone(), "results", progress, true).await,
+                409,
+                "ADM_PRECONDITION_FAILED",
+                false,
+            )
+            .await;
+        }
+    }
+    assert_eq!(
+        db.store()
+            .get(request.request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Delivered
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_flag_off_unmapped_stream_retry_survives_request_row_contention() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&app).await;
+    let stream = json!({"agent_id":"agent-a","owner_epoch":2,
+        "request_id":request.request_id,
+        "chunks":[{"index":0,"data":URL_SAFE_NO_PAD.encode(b"original")}]});
+    assert_bare_ack(
+        post(app.clone(), "stream", stream.clone(), true).await,
+        r#"{"status":"stored"}"#,
+    )
+    .await;
+
+    // Hold the same request-row lock as expire_due for the entire retry.
+    let mut expiry = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
+        .bind(request.request_id)
+        .fetch_one(&mut *expiry)
+        .await
+        .unwrap();
+    let response = post(app, "stream", stream, true).await;
+    expiry.rollback().await.unwrap();
+    assert_bare_ack(response, r#"{"status":"stored"}"#).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_prepared_mapping_fences_novel_stream_chunks() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let off = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    let on = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &off, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&off).await;
+    let chunk = |index, bytes: &[u8]| {
+        json!({"agent_id":"agent-a","owner_epoch":2,
+        "request_id":request.request_id,"chunks":[{"index":index,"data":URL_SAFE_NO_PAD.encode(bytes)}]})
+    };
+    assert_bare_ack(
+        post(off.clone(), "stream", chunk(0, b"original"), true).await,
+        r#"{"status":"stored"}"#,
+    )
+    .await;
+    prepare_bare_mapping(
+        &db,
+        (request.request_id, request.admin_operation_id),
+        &rejected_receipt(&request),
+    )
+    .await;
+    for router in [on, off] {
+        assert_bare_ack(
+            post(router.clone(), "stream", chunk(0, b"original"), true).await,
+            r#"{"status":"stored"}"#,
+        )
+        .await;
+        disposition_error(
+            post(router.clone(), "stream", chunk(0, b"changed"), true).await,
+            409,
+            "ADM_IDEMPOTENCY_CONFLICT",
+            false,
+        )
+        .await;
+        disposition_error(
+            post(router, "stream", chunk(1, b"novel"), true).await,
+            409,
+            "ADM_PRECONDITION_FAILED",
+            false,
+        )
+        .await;
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_control_stream_chunks WHERE request_id=$1")
+            .bind(request.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_phase2_validation_precedes_mapping_guard() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let allowlist = Phase2Allowlist::new(vec!["world.broadcast".into()]).unwrap();
+    let app = bare_mapping_router(&db, true, allowlist.clone());
+    let off = bare_mapping_router(&db, false, allowlist.clone());
+    let key_id = "platform-admin-signer-1";
+    let mut keys = signer::KeyRing::new(true);
+    keys.add(
+        signer::AdminKey::new(
+            key_id.into(),
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            signer::Validity {
+                not_before: 0,
+                not_after: i64::MAX,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/world.broadcast-valid.json"
+    ))
+    .unwrap();
+    let mut envelope: signer::RequestEnvelope =
+        serde_json::from_value(fixture["request"].clone()).unwrap();
+    envelope.request_id = Uuid::now_v7();
+    envelope.admin_operation_id = envelope.request_id;
+    envelope.target.world_id = Some("world-a".into());
+    envelope.actor.admin_id = Uuid::now_v7().to_string();
+    let row = db
+        .store()
+        .with_phase2_allowlist(allowlist)
+        .enqueue_phase2(envelope, vec![], &keys, key_id)
+        .await
+        .unwrap();
+    // The legacy fixture route only provides the persisted original audit binding.
+    bare_mapping_setup(
+        &db,
+        &app,
+        game_hello(2, json!([{"operation":"world.broadcast","version":1}])),
+        "global",
+    )
+    .await;
+    poll_bare(&app).await;
+    let valid = signed_result_for(
+        row.request_id,
+        row.admin_operation_id,
+        "expired",
+        Value::Null,
+        Value::Null,
+    );
+    prepare_bare_mapping(&db, (row.request_id, row.admin_operation_id), &valid).await;
+    let invalid = signed_result_for(
+        row.request_id,
+        Uuid::now_v7(),
+        "expired",
+        Value::Null,
+        Value::Null,
+    );
+    disposition_error(
+        post(app, "results", invalid, true).await,
+        400,
+        "ADM_INVALID_PARAMS",
+        false,
+    )
+    .await;
+    assert_eq!(
+        db.store()
+            .get(row.request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Delivered
+    );
+    assert_bare_ack(
+        post(off.clone(), "results", valid.clone(), true).await,
+        r#"{"status":"recorded"}"#,
+    )
+    .await;
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM admin_control_deliveries WHERE logical_request_id=$1",
+    )
+    .bind(row.request_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, "ordinary_result");
+    let error = json!({"code":"ADM_INTERNAL","message":"Command failed","retryable":false});
+    for (result, status, code) in [
+        (json!({"unexpected":true}), 400, "ADM_INVALID_PARAMS"),
+        (Value::Null, 409, "ADM_IDEMPOTENCY_CONFLICT"),
+    ] {
+        let failed = signed_result_for(
+            row.request_id,
+            row.admin_operation_id,
+            "failed",
+            result,
+            error.clone(),
+        );
+        disposition_error(
+            post(off.clone(), "results", failed, true).await,
+            status,
+            code,
+            false,
+        )
+        .await;
+    }
+    assert_bare_ack(
+        post(off, "results", valid, true).await,
+        r#"{"status":"recorded"}"#,
+    )
+    .await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off_keeps_legacy_response_bytes() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    assert_bare_ack(
+        post(app.clone(), "hello", hello_body(2), true).await,
+        r#"{"status":"registered"}"#,
+    )
+    .await;
+    assert_bare_ack(
+        post(app.clone(), "channel", game_poll(2, 0), true).await,
+        "[]",
+    )
+    .await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&app).await;
+    let result = rejected_receipt(&request);
+    let chunk = json!({"agent_id":"agent-a","owner_epoch":2,"request_id":request.request_id,
+        "chunks":[{"index":0,"data":URL_SAFE_NO_PAD.encode(b"legacy")}]});
+    for _ in 0..2 {
+        assert_bare_ack(
+            post(app.clone(), "stream", chunk.clone(), true).await,
+            r#"{"status":"stored"}"#,
+        )
+        .await;
+        assert_bare_ack(
+            post(app.clone(), "results", result.clone(), true).await,
+            r#"{"status":"recorded"}"#,
+        )
+        .await;
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off_channel_observes_admission_fence() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    for (draining, confirmed) in [(true, false), (false, true)] {
+        sqlx::query(
+            "UPDATE admin_control_admission SET draining=$1,activation_confirmed=$2,
+             admission_generation=admission_generation+1",
+        )
+        .bind(draining)
+        .bind(confirmed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        disposition_error(
+            post(app.clone(), "channel", game_poll(2, 0), true).await,
+            403,
+            "ADM_FORBIDDEN",
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.store()
+                .get(request.request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off_hello_revokes_persisted_negotiation() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let on = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    let off = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &off, hello_body(2), "global").await;
+    sqlx::query("UPDATE admin_control_admission SET activation_confirmed=true")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let response = post_dispatch(on.clone(), "hello", hello_body(2), true, offer).await;
+    assert_eq!(
+        response.headers().get("oteryn-admin-dispatch").unwrap(),
+        DISPATCH_V1
+    );
+    assert_bare_ack(
+        post(off, "hello", hello_body(2), true).await,
+        r#"{"status":"registered"}"#,
+    )
+    .await;
+    disposition_error(
+        post_dispatch(on, "channel", game_poll(2, 0), true, offer).await,
+        403,
+        "ADM_FORBIDDEN",
+        false,
+    )
+    .await;
     db.close().await;
 }

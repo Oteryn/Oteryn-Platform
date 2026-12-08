@@ -636,6 +636,7 @@ impl<A: AccountStateReader> Invites<A> {
         }
         let mut accounts = vec![inviter, actor.account];
         accounts.extend(approver);
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         rbac::lock_accounts_and_mutation(&mut tx, &accounts).await?;
         self.auth.session_in(&mut tx, actor).await?;
         let invite = Pending::by_id(&mut tx, id).await?;

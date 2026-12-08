@@ -543,6 +543,7 @@ async fn superseded_oauth_authorization_can_be_reloaded_with_successor_cookie() 
 
 #[tokio::test]
 async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -587,7 +588,13 @@ async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
                 .await
                 .is_err()
         );
-        oteryn_db::outbox::Cleanup::clean(&SessionCleanup { pool: pool.clone() }).await?;
+        let cleanup = SessionCleanup { pool: pool.clone() };
+        oteryn_db::test_support::contend_authority_writer(
+            &pool,
+            &hash(&id),
+            oteryn_db::outbox::Cleanup::clean(&cleanup),
+        )
+        .await??;
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE id_hash=$1")
             .bind(hash(&id))
             .fetch_one(&pool)
@@ -1294,5 +1301,56 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> T
         Some("pending fixture")
     );
     assert_eq!(mfa.get(SessionKey::<bool>::new("discard")).await?, None);
+    db.close().await
+}
+
+#[tokio::test]
+async fn authenticated_data_changes_and_retirement_wait_for_ingress() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('logout-authority@example.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+    rotate(&session, PrivilegeChange::Login(account)).await?;
+    let hash = session.identity_hash().await.ok_or("missing session")?;
+    let grant = || SessionKey::<String>::new(oteryn_identity::mfa::SESSION_GRANT_KEY);
+    let value = "fixture grant".to_owned();
+    oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &hash,
+        session.set(grant(), &value),
+    )
+    .await??;
+    assert_eq!(
+        oteryn_db::test_support::contend_authority_writer(&db.pool, &hash, session.take(grant()))
+            .await??,
+        Some(value)
+    );
+
+    for verification in [None, Some(false), Some(true)] {
+        let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+        rotate(&session, PrivilegeChange::Login(account)).await?;
+        let hash = session.identity_hash().await.ok_or("missing session")?;
+        let retire = async {
+            if let Some(replace) = verification {
+                let data = logout_for_verification(&session, account, replace).await?;
+                assert!(data.is_some());
+                Ok(())
+            } else {
+                session.retire(None).await
+            }
+        };
+        oteryn_db::test_support::contend_authority_writer(&db.pool, &hash, retire).await??;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+                .bind(&hash)
+                .fetch_one(&db.pool)
+                .await?;
+        assert!(!exists);
+    }
     db.close().await
 }

@@ -158,8 +158,14 @@ async fn verify_authorized(
     // Compare-and-swap prevents a concurrent password change from being overwritten.
     // Recheck authorization after hashing, including the explicit MFA import guard.
     let row: Option<(AccountId, i64)> = if upgrade_hash {
-        sqlx::query_as("UPDATE accounts SET password_hash=COALESCE($3,password_hash), updated_at=CASE WHEN $3::text IS NULL THEN updated_at ELSE now() END WHERE id=$1 AND password_hash=$2 AND native_security_generation=$4 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false RETURNING id,native_security_generation")
-        .bind(account.id).bind(original).bind(replacement).bind(account.native_security_generation).fetch_optional(pool).await?
+        let mut tx = pool.begin().await?;
+        if replacement.is_some() {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
+        let updated = sqlx::query_as("UPDATE accounts SET password_hash=COALESCE($3,password_hash), updated_at=CASE WHEN $3::text IS NULL THEN updated_at ELSE now() END WHERE id=$1 AND password_hash=$2 AND native_security_generation=$4 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false RETURNING id,native_security_generation")
+        .bind(account.id).bind(original).bind(replacement).bind(account.native_security_generation).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        updated
     } else {
         sqlx::query_as("SELECT id,native_security_generation FROM accounts WHERE id=$1 AND password_hash=$2 AND native_security_generation=$3 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false")
             .bind(account.id).bind(original).bind(account.native_security_generation).fetch_optional(pool).await?

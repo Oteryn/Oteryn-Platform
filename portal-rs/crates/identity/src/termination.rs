@@ -268,7 +268,7 @@ impl Terminations {
         verify_password(current_password, password_hash.clone()).await?;
 
         let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let locked = lock(&mut tx, account).await?.ok_or(Error::Unavailable)?;
         if locked.status != "active" || locked.password_hash != password_hash {
             return Err(Error::Unavailable);
@@ -359,6 +359,7 @@ impl Terminations {
             tx.commit().await?;
         }
         let mut tx = crate::account_sweep::begin(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let Some(locked) = lock_for_sweep(&mut tx, account).await? else {
             return Ok(false);
         };

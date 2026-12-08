@@ -90,6 +90,42 @@ them for consumption through their respective projections.
 Tests use `PORTAL_TEST_DATABASE_URL`; when unset each database test prints a
 skip notice. PostgreSQL tests create isolated schemas and run migrations there.
 
+## Negotiated delivery dispatch
+
+`PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED` defaults to off. With the flag set
+to `true`, startup uses the legacy transport when both
+`PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON` and
+`PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON` are unset. If either is set, startup
+requires and validates both before enabling dispatch negotiation. Game control provisions
+one `admin_control_admission` row for this database and the corresponding
+`admin_control_route_owners` rows. A route is `global` or `world/<UUIDv7>`.
+Game control also provisions `admin_control_node_worlds` for Node targets.
+Served World and Node arrays constrain scope. Route-owner rows determine who
+can claim each request. A drain seals the current admission generation.
+
+With the flag enabled, configure `PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON` as a
+JSON array of closed objects with these fields.
+
+| Field | Value |
+| --- | --- |
+| `environment` | `test`, `pre-production`, or `staging` |
+| `key_id` | Case-sensitive key ID, unique within the environment |
+| `purpose` | `result` or `control_evidence` |
+| `public_key` | Unpadded base64url encoding of the Ed25519 public key |
+| `not_before`, `not_after` | Unix seconds defining a half-open validity interval |
+| `retired_at`, `revoked_at` | Unix seconds or null |
+| `agent_id`, `epochs` | For a result key, the agent ID and its assigned epochs. For a control key, null and an empty array. |
+
+An agent opts in on hello with
+`Oteryn-Admin-Dispatch: oteryn.admin-dispatch.v1` and repeats the header on
+polls. A negotiated poll echoes the header and returns items with
+`assignment`, `request`, and `history`. Each assignment includes the immutable
+`dispatch_ref`. Ordinary negotiated results carry an
+`Oteryn-Admin-Publication` proof bound to that reference and the signed result.
+A change to the active result key, owner epoch or admission generation requires
+a fresh hello. The contract is pinned to
+[Oteryn/Oteryn-Game c25678410377a033cf3d61633f0f19c95eee7e9e](https://github.com/Oteryn/Oteryn-Game/blob/c25678410377a033cf3d61633f0f19c95eee7e9e/docs/contracts/admin-control/v1/delivery-dispositions.md).
+
 ## Phase-2 transport
 
 Set `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` to a JSON array of exact catalog
