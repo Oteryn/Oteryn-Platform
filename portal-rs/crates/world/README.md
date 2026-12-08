@@ -203,3 +203,21 @@ The real-tree database test uses `PORTAL_TEST_GAME_DIR` (default
 the exact commit and clean content/schema paths, imports the configured surface
 from the complete tree, and checks that a secret achievement stays hidden even
 after an allow decision. It never fetches or changes the reference repository.
+
+## Private G-4 achievement catalogue
+
+The G-4 operator endpoint is enabled only with `OTERYN_WORLD_ADMIN=true` and
+`OTERYN_G4_ACHIEVEMENT_CATALOG_ADMIN=true`. Configure the readable artifact path
+with `OTERYN_G4_ACHIEVEMENT_CATALOG_FILE` and its independent pins with
+`OTERYN_G4_ACHIEVEMENT_CATALOG_SOURCE_REVISION` and
+`OTERYN_G4_ACHIEVEMENT_CATALOG_SHA256`. The adjacent `.sha256` file must contain
+the lowercase digest and a single LF.
+
+Use the existing staff session, MFA and CSRF flow to POST a URL-encoded form
+to `/admin/world/achievement-catalogue`. Send `action=import` with catalogue
+import permission to stage the pinned revision. Send `action=activate` and the
+exact `catalogue_revision` with catalogue activation permission to switch to a
+staged revision. To roll back, first configure the retained revision's original
+file and pins, then explicitly activate that revision. Each cutover requires
+new V2 achievement heads for the selected digest. The catalogue stays private
+and independent of the Wiki's publication pointer.

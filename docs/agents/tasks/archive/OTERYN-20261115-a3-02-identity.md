@@ -24,17 +24,18 @@ Validation is complete: 418 tests executed and passed (identity 170, portal 189,
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:41:22Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-02-identity
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/identity
   - portal-rs/crates/web/src/lib.rs
   - portal-rs/crates/web/src/routes/verify.rs
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - All four findings and every listed additional mutation path are present on the admitted base
   - Every finding has an executed before-fix PostgreSQL failure and a passing focused regression
   - All eleven browser mutations check live session ownership and both expiries under the account lock
@@ -97,7 +98,7 @@ validation:
     result: PASS
     evidence: Real browser-session and CSRF dispatch with PostgreSQL covers the blocked confirmation race, proxy budget, English refusal, existing recovery/MFA/privacy/consent/email/verification flows; Chromium exercises both existing browser cases
 blockers: []
-next_action: Publish the requested source branch for coordinator review; no PR or merge authorized
+next_action: none, delivered by PR #1890 and archived
 ```
 
 The checkpoint head records the admitted base; validation covers the final candidate. Publication reports the resulting SHA without a self-referential packet SHA. The owner requests a branch push without a PR, so no PR exact-head CI or merge readiness is claimed. Account-only service calls retain their trusted internal API; every listed browser caller supplies the session binding. PostgreSQL fixture suites run serially to fit the local lock table; concurrency scenarios inside individual tests remain enabled.
@@ -106,8 +107,8 @@ The checkpoint head records the admitted base; validation covers the final candi
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Owner-requested branch for coordinator review; no PR or merge requested
-source_branch_evidence: Publication SHA and push result are provided in the final task receipt; no PR requested
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-02-identity resolves to d38cafa221244d3ae311a8d24dc2e3e6f46f53bd. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```
 
 Browser validation reused installed native Node and Chromium plus prepared Playwright. Missing real axe JavaScript test libraries (4.14.0) were integrity-verified and staged only under /tmp; no tool was reinstalled and no repository dependency or lock changed.

@@ -15,7 +15,7 @@ pub(super) const EQUIPMENT_SLOTS: [&str; 10] = [
     "Ring",
     "Ammo",
 ];
-const ACHIEVEMENTS: usize = 1024;
+pub(super) const ACHIEVEMENTS: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +158,7 @@ fn revision_key(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
-fn achievement_key(s: &str) -> bool {
+pub(super) fn achievement_key(s: &str) -> bool {
     s.strip_prefix("oteryn:achievement/").is_some_and(|rest| {
         (1..=141).contains(&rest.len())
             && rest

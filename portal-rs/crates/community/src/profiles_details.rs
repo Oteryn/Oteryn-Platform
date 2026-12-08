@@ -1,7 +1,7 @@
 //! Narrow read interface for accepted G-4 families. No identity is a public URL.
 use super::Unavailable;
 use crate::world_directories::world_id as valid_id;
-use oteryn_characters::badges::{Evidence, Service};
+use oteryn_characters::badges::{Evidence, PublicView, Service};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use std::{future::Future, pin::Pin, time::Duration};
@@ -153,24 +153,17 @@ impl Config {
     }
 }
 
-type BadgeValues = Vec<(String, i64)>;
-
 /// The account id is resolved internally. The concrete reader is also used by
 /// the account badges page, so serving follows its current evidence policy.
 pub(super) trait Selections: Send + Sync {
-    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, BadgeValues>;
+    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, PublicView>;
     fn loyalty_character(&self, owner: Uuid) -> SelectionFuture<'_, Option<Uuid>>;
 }
 type SelectionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl<E: Evidence> Selections for Service<E> {
-    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, BadgeValues> {
-        Box::pin(async move {
-            self.public(owner, profile)
-                .await
-                .map(|public| public.badges)
-                .unwrap_or_default()
-        })
+    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, PublicView> {
+        Box::pin(async move { self.public(owner, profile).await.unwrap_or_default() })
     }
 
     fn loyalty_character(&self, owner: Uuid) -> SelectionFuture<'_, Option<Uuid>> {
@@ -180,7 +173,7 @@ impl<E: Evidence> Selections for Service<E> {
 
 /// A candidate selection is never itself permission to publish. Its row
 /// version lets the final profile fence discard changes during revalidation.
-pub(super) type BadgeCandidate = (Uuid, String, String);
+pub(super) type BadgeCandidate = (Uuid, String, String, Option<i64>);
 
 pub(super) async fn badge_candidate(
     db: &mut PgConnection,
@@ -189,7 +182,10 @@ pub(super) async fn badge_candidate(
     name: &str,
 ) -> Result<Option<BadgeCandidate>, sqlx::Error> {
     let rows = sqlx::query_as(
-        "SELECT s.account_id,s.xmin::text,owner_snapshot.xmin::text
+        "SELECT s.account_id,s.xmin::text,owner_snapshot.xmin::text,
+             CASE WHEN cardinality(s.achievement_keys)>0 THEN
+                 (SELECT activation_id FROM achievement_catalogue_revisions WHERE activated_at IS NOT NULL)
+             END
          FROM account_characters c
          JOIN account_badge_selections s ON s.account_id=c.account_id AND s.profile_id=c.character_id
          JOIN account_character_snapshots owner_snapshot ON owner_snapshot.account_id=c.account_id
@@ -199,7 +195,7 @@ pub(super) async fn badge_candidate(
              AND f.complete_through BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
                                        AND floor(extract(epoch FROM statement_timestamp()))::bigint+1
          WHERE c.character_id=$1 AND c.world_id::text=$2 AND c.name=$3
-           AND c.availability='AVAILABLE' AND cardinality(s.badge_keys)>0
+           AND c.availability='AVAILABLE' AND (cardinality(s.badge_keys)>0 OR cardinality(s.achievement_keys)>0)
          LIMIT 2",
     )
     .bind(profile)
@@ -212,23 +208,81 @@ pub(super) async fn badge_candidate(
     Ok(first.filter(|_| rows.next().is_none()))
 }
 
+#[derive(PartialEq, Eq, sqlx::FromRow)]
+pub(super) struct AchievementCut {
+    authority: String,
+    epoch: String,
+    revision: String,
+    head_version: String,
+    watermark_version: String,
+    pub complete_through: i64,
+}
+
+/// Capture the covered head before reading the names and compare it under the
+/// final projection lock. Both subject suppression and watermark expiry fail closed.
+pub(super) async fn achievement_cut(
+    db: &mut PgConnection,
+    character: Uuid,
+) -> Result<Option<AchievementCut>, sqlx::Error> {
+    let cut: Option<AchievementCut> = sqlx::query_as(
+        "SELECT h.source_authority AS authority, h.epoch::text AS epoch,
+                h.revision::text AS revision, h.xmin::text AS head_version,
+                w.xmin::text AS watermark_version, w.complete_through
+         FROM achievement_feed_heads h
+         JOIN public_character_families_v2_watermarks w
+           ON w.family='character_achievements' AND w.source_authority=h.source_authority
+           AND w.epoch=h.epoch
+         JOIN public_projection_state p ON p.id=1 AND p.highest_epoch=h.epoch
+         JOIN achievement_catalogue_revisions r ON r.activated_at IS NOT NULL
+           AND r.activation_id=h.activation_id AND r.catalogue_revision=(h.body->0->>'catalogue_revision')
+         WHERE h.character_id=$1 AND h.observed BETWEEN 1 AND w.complete_through
+           AND NOT public_projection_conflicted(w.family,h.character_id::text)",
+    )
+    .bind(character)
+    .fetch_optional(db)
+    .await?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Ok(cut.filter(|cut| fresh(cut.complete_through, now)))
+}
+
+pub(super) struct ProfileBadges {
+    pub profile: Uuid,
+    pub selection: BadgeCandidate,
+    pub achievements: Option<AchievementCut>,
+    pub values: PublicView,
+}
+
 pub(super) async fn profile_badges(
     db: &PgPool,
     selections: &dyn Selections,
     id: &str,
     world: &str,
     name: &str,
-) -> Option<(Uuid, BadgeCandidate, BadgeValues)> {
+) -> Option<ProfileBadges> {
     let profile = Uuid::parse_str(id).ok()?;
     tokio::time::timeout(Duration::from_secs(1), async {
-        let candidate = {
+        let (selection, achievements) = {
             let mut connection = db.acquire().await.ok()?;
-            badge_candidate(&mut connection, profile, world, name)
+            let selection = badge_candidate(&mut connection, profile, world, name)
                 .await
-                .ok()??
+                .ok()??;
+            let achievements = if selection.3.is_some() {
+                achievement_cut(&mut connection, profile)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            (selection, achievements)
         };
-        let values = selections.public_badges(candidate.0, profile).await;
-        (!values.is_empty()).then_some((profile, candidate, values))
+        let values = selections.public_badges(selection.0, profile).await;
+        (values != PublicView::default()).then_some(ProfileBadges {
+            profile,
+            selection,
+            achievements,
+            values,
+        })
     })
     .await
     .ok()

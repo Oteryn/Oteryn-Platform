@@ -78,11 +78,11 @@ owner/coordinator review; no PR or merge requested.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-16T01:27:09Z
+updated_at: 2026-12-08T16:05:58Z
 head: f7773311523833657505c60974fe2270befa40c2
 branch: claude/happy-davinci-ijz3wy-fix-a3-dra
 pr: none
-status: waiting
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/admin/src/bazaar.rs
@@ -95,6 +95,7 @@ owned_paths:
   - portal-rs/bin/oteryn-portal/src/catalog_cli_tests.rs
   - docs/agents/tasks/active/OTERYN-20261116-pr-a-delta.md
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - PostgreSQL 18.6 red regressions for all three P1 findings
   - Focused green regressions and valid-session positive control
   - Workspace formatting and Clippy all-targets passed
@@ -131,9 +132,8 @@ validation:
   - command: cargo test --locked -p oteryn-portal --no-fail-fast -- --include-ignored --nocapture --test-threads=1
     result: PASS
     evidence: /tmp/delta-portal-isolated-harness.log; all 187 unit and 4 integration tests, including Chromium; one harness worker
-blockers:
-  - Default parallel portal suite still has an unchanged large-league 503; full one-worker suite passed
-next_action: Publish the authorized P1 commit; owner reviews it with the parallel-suite limitation retained; no merge authorized
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Local PostgreSQL capacity correction
@@ -227,4 +227,12 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.55s
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
 duration=461.689 seconds
+```
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-dra resolves to 256a5f42e5367c049dc6b2ee7e1250b13fed9ed0. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```

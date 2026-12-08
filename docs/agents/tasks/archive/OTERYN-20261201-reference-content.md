@@ -47,11 +47,11 @@ cross_repository_tasks: []
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-12-01T09:55:38Z
+updated_at: 2026-12-08T16:05:58Z
 head: UNKNOWN
 branch: codex/ref-content
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/reference-content/**
@@ -59,6 +59,7 @@ owned_paths:
   - portal-rs/Cargo.lock
   - docs/agents/tasks/active/OTERYN-20261201-reference-content.md
 proven:
+  - Delivery merged into Platform main in PR #2076 at 98c48ce3f7c66a98c86bb9407eb397960ffd7786. This packet releases ownership while governing issue #1115 remains open.
   - Synthetic fixtures validate numeric field normalization, artifact pinning, archive and XML bounds, and profile-specific snapshot identity.
   - The extractor emits private JSON without a GameCatalog activation or public consumer path.
 derived: []
@@ -92,15 +93,15 @@ validation:
     result: NOT_APPLICABLE
     evidence: The tool reads a local archive and writes a JSON document to stdout with no DB or portal path.
 blockers: []
-next_action: Verify private extraction against the pinned owner-supplied archive when available.
+next_action: none, delivered by PR #2076 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: The owner requested branch-only delivery for issue 1115.
-source_branch_evidence: Reconcile the branch when the owner schedules integration.
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/codex/ref-content resolves to 3d57713885f90e1f772b75dffd26f01a632a743b. PR #2076 integrated the delivery at 98c48ce3f7c66a98c86bb9407eb397960ffd7786.
 ```
 
 ## Notes
