@@ -48,11 +48,20 @@ pub(super) async fn snapshot(db: &PgPool, p: &Publication<'_>) -> Result<&'stati
     if !fence(&mut tx, p.epoch).await? {
         return Ok("superseded");
     }
-    let old = sqlx::query("SELECT epoch::text AS epoch,revision::text AS revision,body FROM public_character_families_v2 WHERE family=$1 AND character_id=$2 FOR UPDATE")
-        .bind(p.family.name())
+    let old = if p.family == Family::Achievements {
+        sqlx::query(
+            "SELECT epoch::text AS epoch,revision::text AS revision,body
+                     FROM achievement_feed_heads WHERE source_authority=$1 AND character_id=$2",
+        )
+        .bind(p.authority)
         .bind(p.character)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await?
+    } else {
+        sqlx::query("SELECT epoch::text AS epoch,revision::text AS revision,body
+                     FROM public_character_families_v2 WHERE family=$1 AND character_id=$2 FOR UPDATE")
+            .bind(p.family.name()).bind(p.character).fetch_optional(&mut *tx).await?
+    };
     if let Some(old) = old {
         let epoch: String = old.try_get("epoch")?;
         let revision: String = old.try_get("revision")?;
@@ -77,6 +86,22 @@ pub(super) async fn snapshot(db: &PgPool, p: &Publication<'_>) -> Result<&'stati
                 Err(Error::Conflict)
             };
         }
+    }
+    if p.family == Family::Achievements {
+        sqlx::query(
+            "INSERT INTO achievement_feed_heads(source_authority,character_id,epoch,revision,observed,body,activation_id,bound_world,bound_character_revision)
+             VALUES($1,$2,$3::numeric,$4::numeric,$5,$6,
+                (SELECT activation_id FROM achievement_catalogue_revisions
+                 WHERE activated_at IS NOT NULL AND catalogue_revision=$6::jsonb->0->>'catalogue_revision'),
+                $6::jsonb->0->>'world_id',$6::jsonb->0->>'character_revision')
+             ON CONFLICT (source_authority,character_id) DO UPDATE SET epoch=EXCLUDED.epoch,
+                revision=EXCLUDED.revision,observed=EXCLUDED.observed,body=EXCLUDED.body,
+                activation_id=EXCLUDED.activation_id,
+                bound_world=COALESCE(EXCLUDED.bound_world,achievement_feed_heads.bound_world),
+                bound_character_revision=COALESCE(EXCLUDED.bound_character_revision,achievement_feed_heads.bound_character_revision)",
+        )
+        .bind(p.authority).bind(p.character).bind(p.epoch).bind(p.revision).bind(p.observed)
+        .bind(&p.body).execute(&mut *tx).await?;
     }
     sqlx::query("INSERT INTO public_character_families_v2 (family,character_id,source_authority,epoch,revision,observed,body) VALUES ($1,$2,$3,$4::numeric,$5::numeric,$6,$7) ON CONFLICT (family,character_id) DO UPDATE SET source_authority=EXCLUDED.source_authority,epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,observed=EXCLUDED.observed,body=EXCLUDED.body")
         .bind(p.family.name())
@@ -157,6 +182,7 @@ pub(super) async fn fresh(
         .ok_or(Unavailable)?;
     let through: i64 = row.try_get("complete_through")?;
     let through = u64::try_from(through).map_err(|_| Unavailable)?;
+    let now = now.max(super::now());
     if through > now.saturating_add(1) || now.saturating_sub(through).saturating_add(1) > 30 {
         return Err(Unavailable);
     }

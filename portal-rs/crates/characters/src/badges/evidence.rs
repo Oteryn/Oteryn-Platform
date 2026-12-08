@@ -1,13 +1,24 @@
+use super::feed::AchievementFeed;
 use super::{Character, Error, Evidence, Facts, valid_id};
 use crate::{lcfa::Settings, overview::configured_projection};
 use oteryn_core::Environment;
 use sqlx::PgConnection;
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LocalEvidence {
     projection: Option<Settings>,
+    feed: Option<Arc<dyn AchievementFeed>>,
+}
+
+impl std::fmt::Debug for LocalEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalEvidence")
+            .field("projection_enabled", &self.projection.is_some())
+            .field("achievement_feed_enabled", &self.feed.is_some())
+            .finish()
+    }
 }
 
 impl LocalEvidence {
@@ -26,7 +37,13 @@ impl LocalEvidence {
                 .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b));
         Self {
             projection: enabled.then_some(projection),
+            feed: None,
         }
+    }
+
+    pub fn with_achievement_feed(mut self, feed: Arc<dyn AchievementFeed>) -> Self {
+        self.feed = Some(feed);
+        self
     }
 
     async fn characters(
@@ -142,6 +159,10 @@ impl LocalEvidence {
 }
 
 impl Evidence for LocalEvidence {
+    fn achievement_feed(&self) -> Option<&dyn AchievementFeed> {
+        self.feed.as_deref()
+    }
+
     fn load<'a>(
         &'a self,
         account: Uuid,
@@ -169,7 +190,6 @@ impl Evidence for LocalEvidence {
             Ok(Facts {
                 badges: vec![("account-age".into(), years), ("loyalty".into(), days)],
                 characters: self.characters(account, connection).await?,
-                ..Facts::default()
             })
         })
     }
