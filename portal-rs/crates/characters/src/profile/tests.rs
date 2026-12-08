@@ -729,6 +729,85 @@ async fn profile_form(
 }
 
 #[tokio::test]
+async fn postgres_owner_form_round_trips_profile_fields_and_refuses_foreign_edit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(ProfileFixture {
+        admin,
+        schema,
+        pool,
+        account,
+        other,
+        settings,
+        ..
+    }) = profile_fixture().await?
+    else {
+        return Ok(());
+    };
+    let service = Service::new(pool.clone(), settings, true);
+    let fields = "comment=Owner+comment&show_guild=1&is_main_character=1&show_account=1&show_status=1&show_house=1&show_skills=1&show_deaths=1&show_kills=1&show_online_time=1";
+    let form = profile_form(&service, account, "Aldric", fields).await?;
+    assert_eq!(
+        http::save_form(
+            &service,
+            account,
+            "Aldric",
+            form.as_bytes(),
+            1000,
+            &test_session(account)
+        )
+        .await,
+        Ok(())
+    );
+    let expected = Preferences {
+        comment: "Owner comment".into(),
+        hidden: false,
+        show_guild: true,
+        is_main_character: true,
+        show_account: true,
+        show_status: true,
+        show_house: true,
+        show_skills: true,
+        show_deaths: true,
+        show_kills: true,
+        show_online_time: true,
+        hide_all_characters: false,
+    };
+    assert_eq!(
+        service.edit(account, "Aldric", 1000).await,
+        Ok(("Aldric".into(), expected.clone()))
+    );
+    let forged = profile_form(
+        &service,
+        account,
+        "Aldric",
+        "hidden=1&comment=Foreign+comment",
+    )
+    .await?;
+    assert_eq!(
+        http::save_form(
+            &service,
+            other,
+            "Aldric",
+            forged.as_bytes(),
+            1000,
+            &test_session(other)
+        )
+        .await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(
+        service.edit(account, "Aldric", 1000).await,
+        Ok(("Aldric".into(), expected))
+    );
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_profile_waits_for_restore_before_account_and_issuance()
 -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;

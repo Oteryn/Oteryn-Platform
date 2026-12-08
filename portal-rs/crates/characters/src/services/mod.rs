@@ -1,6 +1,6 @@
 //! Owner-only character services. Game remains the lifecycle and name authority.
 mod browser;
-pub(crate) use browser::browser_enabled;
+pub(crate) use browser::{DeletionOutcome, browser_enabled, text as browser_text};
 pub(crate) mod operator;
 mod projection;
 #[cfg(test)]

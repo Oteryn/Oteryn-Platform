@@ -60,3 +60,5 @@ choose-sex = Wybierz płeć
 female = Kobieta
 male = Mężczyzna
 confirm-sex-change = Potwierdzam zmianę płci postaci.
+
+deletion-finalized = Usuwanie zakończone

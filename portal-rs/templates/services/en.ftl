@@ -60,3 +60,5 @@ choose-sex = Choose a sex
 female = Female
 male = Male
 confirm-sex-change = I confirm the sex change.
+
+deletion-finalized = Deletion finalized
