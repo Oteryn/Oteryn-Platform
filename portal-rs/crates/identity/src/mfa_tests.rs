@@ -102,6 +102,7 @@ async fn postgres_credential_changes_retain_and_retire_admission_bindings()
 
 #[tokio::test]
 async fn postgres_mfa_enrollment_and_refusals() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
@@ -131,10 +132,14 @@ async fn postgres_mfa_enrollment_and_refusals() -> Result<(), Box<dyn std::error
     assert_eq!(open_codes().await?, 1);
     // Reuse the confirmed step's code: a fresh one could fall in the next 30 s window.
     let confirmed = code(&enrollment.secret, 0)?;
-    let codes = mfa
-        .confirm(id, "test password", &confirmed)
-        .await?
-        .ok_or("confirm")?;
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+    let codes = oteryn_db::test_support::contend_authority_writer(
+        &db.observer,
+        &session,
+        mfa.confirm(id, "test password", &confirmed),
+    )
+    .await??
+    .ok_or("confirm")?;
     assert_eq!(codes.len(), 8);
     // Turning MFA on ends the account's native recovery handles.
     assert!(crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
@@ -956,5 +961,68 @@ async fn concurrent_mfa_emails_survive_out_of_order_acceptance()
             .await?
             .is_none()
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_management_revocation_waits_for_ingress()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "management-lock@example.test").await?;
+    let password = "test password";
+    for action in [
+        ManagementAction::Remove,
+        ManagementAction::RotateCodes,
+        ManagementAction::Replace,
+    ] {
+        let enrollment = mfa.enroll(id, password).await?.ok_or("enrollment")?;
+        mfa.confirm(id, password, &code(&enrollment.secret, 0)?)
+            .await?
+            .ok_or("confirmation")?;
+        let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+        let actor = || crate::mutation_actor::MutationActor::browser(id, "a".repeat(64));
+        let fresh = code(&enrollment.secret, 30)?;
+        let replacing = matches!(action, ManagementAction::Replace);
+        let change = mfa.manage(actor(), password, &fresh, action);
+        let result = if replacing {
+            change.await?
+        } else {
+            oteryn_db::test_support::contend_authority_writer(&db.observer, &session, change)
+                .await??
+        };
+        if let Some(ManagementResult::Replacement(secret)) = result {
+            let fresh = code(&secret, 0)?;
+            assert!(
+                oteryn_db::test_support::contend_authority_writer(
+                    &db.observer,
+                    &session,
+                    mfa.confirm_replacement(actor(), password, &fresh),
+                )
+                .await??
+                .is_some()
+            );
+        } else {
+            assert!(result.is_some());
+        }
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+                .bind(&session)
+                .fetch_one(&db.pool)
+                .await?;
+        assert!(!exists);
+        // Establish an independent enrollment before testing the next action.
+        sqlx::query("UPDATE accounts SET login_mfa_required=false WHERE id=$1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+    }
     db.close().await
 }

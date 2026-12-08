@@ -1104,6 +1104,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
 #[tokio::test]
 async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
@@ -1219,7 +1220,14 @@ async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
     sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_mfa_recovery")
         .execute(pool)
         .await?;
-    let success = app.clone().oneshot(submit(&key, csrf)?).await?;
+    let session = oteryn_db::test_support::authority_session_fixture(pool, id).await?;
+    let success = oteryn_db::test_support::contend_authority_writer(
+        &db.observer,
+        &session,
+        app.clone().oneshot(submit(&key, csrf)?),
+    )
+    .await??;
+    assert_eq!(success.status(), StatusCode::FOUND);
     assert_eq!(success.headers()[header::LOCATION], "/en/login");
     assert_eq!(state().await?, (true, false, true));
     assert!(!mfa.enrolled(id).await?);
@@ -1717,7 +1725,7 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
     use axum::{body::Body, http::Request};
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    let db = database::Database::open_with_connections(2)
+    let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
@@ -1808,7 +1816,7 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
     assert_eq!(refused.headers()[header::LOCATION], login);
     // Hold the ingress fence used by replay readers. Rotation must wait here
     // while the reader is still free to lock the authenticated session.
-    let mut reader = db.pool.begin().await?;
+    let mut reader = db.observer.begin().await?;
     sqlx::query(
         "SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-ownership',0))",
     )

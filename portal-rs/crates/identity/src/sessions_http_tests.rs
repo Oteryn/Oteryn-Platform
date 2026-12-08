@@ -506,3 +506,52 @@ async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails
     assert!(signed_in.headers().contains_key(header::SET_COOKIE));
     db.close().await
 }
+
+#[tokio::test]
+async fn failed_login_observer_revokes_session_after_waiting_for_ingress() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, cookie, _, _) = fixture(&db.pool, "Observer browser").await;
+    // Leave a valid persisted session, then force its audit to fail.
+    sqlx::query(
+        "ALTER TABLE security_events ADD CONSTRAINT refuse_login_event
+         CHECK (kind <> 'login_succeeded') NOT VALID",
+    )
+    .execute(&db.pool)
+    .await?;
+    let hash: Vec<u8> = sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    let cookie = axum::http::HeaderValue::from_str(&cookie)?;
+    let app = Router::new()
+        .route(
+            "/en/login",
+            axum::routing::post(move || async move {
+                let mut response = redirect("/en/");
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+                response
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            db.pool.clone(),
+            observe_login,
+        ));
+    let response = oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &hash,
+        app.oneshot(Request::post("/en/login").body(Body::empty())?),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+            .bind(hash)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!exists);
+    db.close().await
+}

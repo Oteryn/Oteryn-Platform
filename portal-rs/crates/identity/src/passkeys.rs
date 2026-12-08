@@ -302,6 +302,7 @@ impl Passkeys {
     ) -> Result<(), Error> {
         let account = proof.account;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
         let deleted = sqlx::query("DELETE FROM account_passkeys WHERE account_id=$1 AND id=$2")

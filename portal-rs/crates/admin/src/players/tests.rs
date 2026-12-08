@@ -232,7 +232,25 @@ async fn postgres_read_note_and_logout_success_refusal_bad_input() {
         s.account(c, Uuid::now_v7()).await,
         Err(Error::NotFound)
     ));
-    s.logout_all(c, db.target, "Support request").await.unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'target@example.invalid','unused','active','en',now())",
+    )
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, db.target)
+        .await
+        .unwrap();
+    oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &session,
+        s.logout_all(c, db.target, "Support request"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let revoked: bool = sqlx::query_scalar("SELECT revoked FROM test_security")
         .fetch_one(&db.pool)
         .await
@@ -300,9 +318,25 @@ async fn postgres_reset_requires_two_current_staff_and_is_single_use() {
             .await
             .is_err()
     );
-    s.approve_reset(context(db.approver), db.target, request)
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'target@example.invalid','unused','active','en',now())",
+    )
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, db.target)
         .await
         .unwrap();
+    oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &session,
+        s.approve_reset(context(db.approver), db.target, request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(
         s.approve_reset(context(db.approver), db.target, request)
             .await
@@ -3041,17 +3075,24 @@ async fn postgres_targeted_search_and_account_field_edits() {
             .await
             .unwrap()
     );
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, db.target)
+        .await
+        .unwrap();
     assert!(
-        players
-            .edit(
+        oteryn_db::test_support::contend_authority_writer(
+            &db.pool,
+            &session,
+            players.edit(
                 admin,
                 db.target,
                 Field::Email,
                 " corrected@EXAMPLE.invalid ",
                 "ticket review"
-            )
-            .await
-            .unwrap()
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     );
     let state: (String, String, String, bool, i64, i64) = sqlx::query_as(
         "SELECT email,display_name,status,email_verified_at IS NOT NULL,privacy_revision,native_security_generation FROM accounts WHERE id=$1",

@@ -201,12 +201,19 @@ async fn postgres_bad_password_never_reaches_sudo_authorization() -> TestResult 
 
 #[tokio::test]
 async fn postgres_request_cancel_reschedule_and_finalize() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
     let account = db.account().await?;
     let service = service(&db, Arc::new(BoundaryFixture::default()))?;
-    let first = request(&service, account).await?;
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, account).await?;
+    let first = oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &session,
+        request(&service, account),
+    )
+    .await??;
     let days:i64 = sqlx::query_scalar("SELECT extract(epoch FROM (scheduled_for-created_at))::bigint/86400 FROM account_terminations WHERE id=$1").bind(first.id).fetch_one(&db.pool).await?;
     assert_eq!(days, 14);
     assert_eq!(request(&service, account).await?.id, first.id);
@@ -255,7 +262,17 @@ async fn postgres_request_cancel_reschedule_and_finalize() -> TestResult {
     let second = request(&service, account).await?;
     assert_ne!(first.id, second.id);
     db.due(second.id).await?;
-    assert_eq!(service.run_worker(100).await?.finalized, 1);
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, account).await?;
+    assert_eq!(
+        oteryn_db::test_support::contend_authority_writer(
+            &db.pool,
+            &session,
+            service.run_worker(100)
+        )
+        .await??
+        .finalized,
+        1
+    );
     assert!(!service.finalize(account).await?);
     assert!(matches!(
         service
@@ -822,6 +839,7 @@ async fn postgres_closure_status_follows_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required for the retention test")?;
@@ -972,7 +990,12 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     sqlx::query("DROP TRIGGER refuse_fixture_disposal_audit ON audit_log")
         .execute(&db.pool)
         .await?;
-    let (first, second) = tokio::join!(retention.run(10), retention.run(10));
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, account).await?;
+    let (first, second) =
+        oteryn_db::test_support::contend_authority_writer(&db.pool, &session, async {
+            tokio::join!(retention.run(10), retention.run(10))
+        })
+        .await?;
     first?;
     second?;
     retention.run(10).await?;

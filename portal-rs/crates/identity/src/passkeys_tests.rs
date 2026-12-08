@@ -540,6 +540,7 @@ async fn postgres_account_rechecked_and_removed_credential_denied() {
 #[tokio::test]
 async fn audit02_completed_passkey_proof_refuses_removed_key()
 -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = database::Database::open()
         .await
         .map_err(|_| "passkey regression")?
@@ -562,10 +563,14 @@ async fn audit02_completed_passkey_proof_refuses_removed_key()
             .map_err(|_| "passkey regression")?
     );
     let key = service.list(id).await.map_err(|_| "passkey regression")?[0];
-    service
-        .remove(id, key)
-        .await
-        .map_err(|_| "passkey regression")?;
+    let actor = service.fixture_proof(BINDING, id).await;
+    oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &hash(BINDING),
+        service.remove_authorized(BINDING, actor, key),
+    )
+    .await?
+    .map_err(|_| "passkey regression")?;
     assert!(
         !service
             .authentication_current(&proof)

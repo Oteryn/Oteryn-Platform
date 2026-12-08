@@ -954,6 +954,96 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         submit(router.clone(), exchange.clone()).await?,
         (200, json!({"status":"recorded"}))
     );
+    // A just-expired session is still present. Hold its row as an expiry
+    // transaction would, then let the exact poll reach its durable-session check.
+    let session_hash: Vec<u8> = sqlx::query_scalar(
+        "UPDATE web_sessions s SET idle_expires_at=clock_timestamp()
+         FROM admin_control_replay_grants g WHERE g.session_hash=s.id_hash AND g.dispatch_ref=$1
+         RETURNING s.id_hash",
+    )
+    .bind(continuation_ref)
+    .fetch_one(pool)
+    .await?;
+    let mut expiry = pool.begin().await?;
+    sqlx::query("SELECT id_hash FROM web_sessions WHERE id_hash=$1 FOR UPDATE")
+        .bind(&session_hash)
+        .fetch_one(&mut *expiry)
+        .await?;
+    let expiry_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *expiry)
+        .await?;
+    let mut channel = std::pin::pin!(poll_over_http());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                response = &mut channel => {
+                    return Err(format!("exact poll finished before reaching the session lock: {}", response?.0).into());
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *expiry)
+                .await?;
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                  WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT s.id_hash FROM web_sessions%')",
+            )
+            .bind(expiry_pid)
+            .fetch_one(&mut *expiry)
+            .await?;
+            if waiting {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+    })
+    .await.map_err(|_| "exact poll did not wait for the expired session")??;
+    // With the old order the waiting poll retained this grant and the
+    // session revocation trigger could not invalidate it.
+    sqlx::query("SELECT dispatch_ref FROM admin_control_replay_grants WHERE dispatch_ref=$1 FOR UPDATE NOWAIT")
+        .bind(continuation_ref)
+        .fetch_one(&mut *expiry)
+        .await?;
+    let cleanup = oteryn_web::session::SessionCleanup { pool: pool.clone() };
+    let mut cleanup = std::pin::pin!(cleanup.clean());
+    // The poll holds shared ingress while it waits for the session row.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                result = &mut cleanup => {
+                    result?;
+                    return Err("session cleanup bypassed the ingress fence".into());
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *expiry)
+                .await?;
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                 WHERE wait_event='advisory' AND query=$1 AND cardinality(pg_blocking_pids(pid))>0)",
+            )
+            .bind("SELECT pg_advisory_xact_lock(hashtextextended('admin-control-http',0))")
+            .fetch_one(&mut *expiry)
+            .await?;
+            if waiting {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+        }
+    })
+    .await.map_err(|_| "session cleanup did not wait for ingress")??;
+    expiry.commit().await?;
+    let (response, deleted) = tokio::join!(channel, cleanup);
+    let (status, body) = response?;
+    assert_eq!(status, 200);
+    assert_eq!(body.as_ref(), b"[]");
+    deleted?;
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM admin_control_replay_grants WHERE dispatch_ref=$1",
+    )
+    .bind(continuation_ref)
+    .fetch_one(pool)
+    .await?;
+    assert!(revoked);
     sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
         .bind(reader.account)
         .execute(pool)

@@ -628,6 +628,7 @@ async fn correct_pending_email(
 
     let mut tx = pool.begin().await?;
     claim_lock(&mut tx, new_email).await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     if !address_available(&mut tx, None, new_email).await? {
         return Ok(false);
     }

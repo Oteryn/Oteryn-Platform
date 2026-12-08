@@ -61,6 +61,7 @@ fn validates_password_change() {
 }
 #[tokio::test]
 async fn postgres_change_revocation_rollback_and_sudo() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
@@ -191,9 +192,12 @@ async fn postgres_change_revocation_rollback_and_sudo() -> Result<(), Box<dyn st
         .execute(&pool)
         .await?;
     assert_eq!(
-        service
-            .change(&token, input("old password", "new password"))
-            .await?,
+        oteryn_db::test_support::contend_authority_writer(
+            &pool,
+            &token,
+            service.change(&token, input("old password", "new password")),
+        )
+        .await??,
         Outcome::Changed
     );
     let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")

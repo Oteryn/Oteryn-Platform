@@ -43,6 +43,85 @@ async fn fixture_schema_ddl(
     Ok(())
 }
 
+/// Create a live browser session for an authority-lock test.
+pub async fn authority_session_fixture(
+    pool: &PgPool,
+    account: sqlx::types::Uuid,
+) -> Result<Vec<u8>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES (sha256(uuid_send(uuidv7())),$1,repeat('a',64),'authority test',
+                 now()+interval '1 hour',now()+interval '1 day') RETURNING id_hash",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await
+}
+
+/// Let an authority writer reach the ingress fence while a reader owns it.
+pub async fn contend_authority_writer<T>(
+    pool: &PgPool,
+    session_hash: &[u8],
+    writer: impl std::future::Future<Output = T>,
+) -> Result<T, sqlx::Error> {
+    let mut reader = pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-ownership',0))",
+    )
+    .execute(&mut *reader)
+    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-http',0))")
+        .execute(&mut *reader)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader)
+        .await?;
+    let mut writer = std::pin::pin!(writer);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut writer => {
+                    return Err(sqlx::Error::Protocol("writer completed while ingress was held".into()));
+                }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            // PostgreSQL otherwise caches pg_stat_activity for this transaction.
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *reader)
+                .await?;
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM pg_stat_activity
+                    WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event='advisory'
+                      AND query=$2
+                 )",
+            )
+            .bind(pid)
+            .bind("SELECT pg_advisory_xact_lock(hashtextextended('admin-control-http',0))")
+            .fetch_one(&mut *reader)
+            .await?;
+            if waiting {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| sqlx::Error::Protocol("writer did not wait for ingress".into()))??;
+    sqlx::query(
+        "SELECT a.id FROM accounts a JOIN web_sessions s ON s.account_id=a.id
+                 WHERE s.id_hash=$1 FOR UPDATE OF a NOWAIT",
+    )
+    .bind(session_hash)
+    .fetch_optional(&mut *reader)
+    .await?;
+    sqlx::query("SELECT id_hash FROM web_sessions WHERE id_hash=$1 FOR UPDATE NOWAIT")
+        .bind(session_hash)
+        .fetch_one(&mut *reader)
+        .await?;
+    reader.commit().await?;
+    Ok(writer.await)
+}
+
 /// Retains test ownership independently of fixture pools and mutation budgets.
 #[derive(Debug)]
 pub struct GlobalLockGuard {

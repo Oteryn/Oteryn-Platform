@@ -546,6 +546,7 @@ async fn pending_signup_email_correction_replaces_the_link()
 -> Result<(), Box<dyn std::error::Error>> {
     use oteryn_identity::accounts::Accounts;
 
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -635,7 +636,13 @@ async fn pending_signup_email_correction_replaces_the_link()
         .execute(&db.pool)
         .await?;
 
-    let success = app.clone().oneshot(request()?).await?;
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, account.id).await?;
+    let success = oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &session,
+        app.clone().oneshot(request()?),
+    )
+    .await??;
     assert_eq!(success.status(), StatusCode::SEE_OTHER);
     assert_eq!(success.headers()["location"], "/en/register/check-inbox");
     assert!(!success.headers().contains_key("set-cookie"));
@@ -650,19 +657,23 @@ async fn pending_signup_email_correction_replaces_the_link()
     assert!(!reset_is_live().await?);
 
     let new_token = latest_verification_token(&db, account.id).await?;
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, account.id).await?;
     for (token, status) in [
         (old_token, StatusCode::UNPROCESSABLE_ENTITY),
         (new_token, StatusCode::OK),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::post(format!("/en/verify-email?token={token}"))
-                    .header("cookie", &cookie)
-                    .header("x-csrf-token", &csrf)
-                    .body(Body::empty())?,
-            )
-            .await?;
+        let verification = app.clone().oneshot(
+            Request::post(format!("/en/verify-email?token={token}"))
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())?,
+        );
+        let response = if status == StatusCode::OK {
+            oteryn_db::test_support::contend_authority_writer(&db.pool, &session, verification)
+                .await??
+        } else {
+            verification.await?
+        };
         assert_eq!(response.status(), status);
     }
     let (cookie, csrf) = correction_form(&app).await?;

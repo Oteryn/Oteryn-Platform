@@ -381,6 +381,7 @@ pub async fn complete_with(
         .map_err(|_| unavailable())?
         .map_err(sqlx::Error::Protocol)?;
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let id = lock_reset_owner(&mut tx, &normalize_email(&input.email)).await?;
     let mut accepted = false;
     if let Some(id) = id {
@@ -585,6 +586,7 @@ pub async fn confirm_key_reissue(
     }
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     claim_lock(&mut tx, &email).await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     // Recheck the verified password and MFA policy under the account lock.
     let locked_hash: Option<String> =
         sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1 FOR UPDATE")

@@ -418,6 +418,9 @@ impl Service {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         // The address claim precedes the account row, as on registration.
         crate::accounts::claim_lock(&mut tx, &new).await?;
+        if input.recovery {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
             "SELECT id,email,password_hash,locale FROM accounts
              WHERE (id=$1 OR lower(email)=$2) AND status='active' AND email_verified_at IS NOT NULL
@@ -593,13 +596,16 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        let id: Option<(Uuid, String)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
-        let Some((account, address)) = id else {
+        let id: Option<(Uuid, String, bool)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END,kind='primary' FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
+        let Some((account, address, primary)) = id else {
             return Ok(Outcome::Refused);
         };
         // The immutable target address is claimed before the account row; the
         // claims taken below reacquire this same lock.
         crate::accounts::claim_lock(&mut tx, &address).await?;
+        if primary {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         // Every path locks account first, then the change, including the worker.
         let active: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
             "SELECT email,email_verified_at,
@@ -903,6 +909,7 @@ impl Service {
         let mut tx = crate::account_sweep::begin(&self.pool).await?;
         // Address claim before the account row, as in request and confirmation.
         crate::accounts::claim_lock(&mut tx, address).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let current: Option<String> = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND email_change_blocked_until<=clock_timestamp() FOR UPDATE").bind(account).fetch_optional(&mut *tx).await?;
         let c: Option<Change> =
             sqlx::query_as("SELECT * FROM account_email_changes WHERE id=$1 FOR UPDATE")

@@ -269,3 +269,26 @@ async fn audit_failure_rolls_back_the_grant() -> TestResult {
     assert_eq!(db.counts().await?, (1, 1));
     db.close().await
 }
+
+#[tokio::test]
+async fn first_admin_session_revocation_waits_for_ingress() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let email = "bootstrap-authority@example.invalid";
+    let account = db.account(email, true).await?;
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, account).await?;
+    oteryn_db::test_support::contend_authority_writer(
+        &db.pool,
+        &session,
+        bootstrap(&db.pool, email),
+    )
+    .await??;
+    assert_eq!(db.counts().await?, (1, 1));
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+            .bind(session)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!exists);
+    db.close().await
+}

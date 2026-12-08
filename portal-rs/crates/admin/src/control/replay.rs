@@ -983,37 +983,53 @@ pub(super) async fn live_bundle_with_expiry(
             .bind(delivery.logical_request_id)
             .fetch_one(&mut **tx)
             .await?;
-    let Some(principal) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT principal FROM admin_control_replay_grants WHERE environment=$1 AND dispatch_ref=$2",
-    ).bind(env).bind(reference).fetch_optional(&mut **tx).await? else {
+    // Discover the session witness without locking the grant. Session revocation
+    // holds the session row before invalidating its grant.
+    let Some((principal, session_hash, mfa_hash)) = sqlx::query_as::<_, (Uuid, Vec<u8>, Vec<u8>)>(
+        "SELECT principal,session_hash,mfa_hash FROM admin_control_replay_grants
+             WHERE environment=$1 AND dispatch_ref=$2 AND revoked_at IS NULL",
+    )
+    .bind(env)
+    .bind(reference)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
         return Ok(None);
     };
     rbac::lock_accounts_and_mutation(tx, &[principal]).await?;
-    let grant: Grant = sqlx::query_as(
-        "SELECT * FROM admin_control_replay_grants WHERE environment=$1 AND dispatch_ref=$2 FOR UPDATE",
-    ).bind(env).bind(reference).fetch_one(&mut **tx).await?;
-    if super::retention::compacted(&grant.item) {
-        return Ok(None);
-    }
-    if principal != grant.principal
-        || grant.revoked_at.is_some()
-        || delivery.history_ref.as_ref() != Some(&grant.history_ref)
-    {
-        return Ok(None);
-    }
+    let proof = SessionProof {
+        session_hash: session_hash.try_into().map_err(|_| Error::Conflict)?,
+        grant_hash: mfa_hash.try_into().map_err(|_| Error::Conflict)?,
+    };
     let reader = CheckContext {
         account: principal,
         require_staff_mfa: true,
         mfa_verified: true,
-        session_proof: Some(SessionProof {
-            session_hash: grant.session_hash.try_into().map_err(|_| Error::Conflict)?,
-            grant_hash: grant.mfa_hash.try_into().map_err(|_| Error::Conflict)?,
-        }),
+        session_proof: Some(proof),
     };
     let permissions = scope(operation(&work)?, &work.target.0)?;
     match check_reader(pool, tx, reader, &permissions).await {
         Err(Error::Forbidden) => return Ok(None),
         result => result?,
+    }
+    let Some(grant) = sqlx::query_as::<_, Grant>(
+        "SELECT * FROM admin_control_replay_grants WHERE environment=$1 AND dispatch_ref=$2 FOR UPDATE",
+    )
+    .bind(env)
+    .bind(reference)
+    .fetch_optional(&mut **tx)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if super::retention::compacted(&grant.item)
+        || principal != grant.principal
+        || grant.session_hash != proof.session_hash
+        || grant.mfa_hash != proof.grant_hash
+        || grant.revoked_at.is_some()
+        || delivery.history_ref.as_ref() != Some(&grant.history_ref)
+    {
+        return Ok(None);
     }
     let now = match checked_at {
         Some(now) => now,
@@ -1040,7 +1056,6 @@ pub(super) async fn live_bundle_with_expiry(
         result => result?,
     }
     let item: Value = serde_json::from_slice(&grant.item).map_err(|_| Error::Conflict)?;
-    let proof = reader.session_proof.ok_or(Error::Conflict)?;
     if item["history"]["grant"]
         != json!({
             "dispatch_ref": reference.to_string(),

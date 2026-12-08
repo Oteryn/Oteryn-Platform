@@ -287,6 +287,7 @@ impl RecoveryKeys {
             return Err(Error::Rejected);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let locked_id: Option<AccountId> =
             sqlx::query_scalar("SELECT id FROM accounts WHERE lower(email)=$1 FOR UPDATE")
                 .bind(email)

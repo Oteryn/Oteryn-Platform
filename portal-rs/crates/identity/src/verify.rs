@@ -67,6 +67,7 @@ pub async fn consume(pool: &PgPool, token: &str) -> Result<Option<AccountId>, sq
     }
     let hash = token_hash(token);
     let mut tx = pool.begin().await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let id:Option<AccountId>=sqlx::query_scalar("SELECT account_id FROM account_email_tokens WHERE token_hash=$1 AND purpose='verify_email'").bind(&hash).fetch_optional(&mut *tx).await?;
     let Some(id) = id else {
         return Ok(None);

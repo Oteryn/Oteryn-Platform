@@ -87,6 +87,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
         edit.lock_address(&mut tx).await?;
+        if matches!(field, Field::Email) {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         crate::rbac::authorize_mutation(
             &mut tx,
             &[id],

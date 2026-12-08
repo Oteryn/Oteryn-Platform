@@ -183,6 +183,7 @@ impl Sessions {
     }
     pub async fn revoke(&self, actor: &Actor, selection: Revocation) -> Result<Outcome> {
         let mut tx = self.pool.begin().await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let current = self.authorize(&mut tx, actor).await?;
         let (target, others, all, kind) = match selection {
             Revocation::One(id) => (Some(id), false, false, "session_revoked"),

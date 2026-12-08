@@ -108,23 +108,43 @@ fn validation_and_translations() {
 }
 #[tokio::test]
 async fn immediate_change_revert_and_cooldown() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some((db, s, id)) = setup().await? else {
         return Ok(());
     };
     let handle = crate::native_recovery_test_support::handle(&db.pool, id).await?;
     assert!(!crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
-    assert_eq!(s.request(id, input(true, false)).await?, Outcome::Requested);
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+    assert_eq!(
+        oteryn_db::test_support::contend_authority_writer(
+            &db.pool,
+            &session,
+            s.request(id, input(true, false))
+        )
+        .await??,
+        Outcome::Requested
+    );
     let (confirm, revert) = tokens(&db.pool).await?;
     assert_eq!(s.confirm("not-a-token").await?, Outcome::Refused);
     assert!(crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
-    assert_eq!(s.confirm(&confirm).await?, Outcome::Changed);
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+    assert_eq!(
+        oteryn_db::test_support::contend_authority_writer(&db.pool, &session, s.confirm(&confirm))
+            .await??,
+        Outcome::Changed
+    );
     assert!(crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
     assert_eq!(s.confirm(&confirm).await?, Outcome::Refused);
     let mut tx = db.pool.begin().await?;
     assert!(!trade_allowed(&mut tx, id).await?);
     tx.rollback().await?;
     assert_eq!(s.request(id, input(true, false)).await?, Outcome::Refused);
-    assert_eq!(s.revert(&revert).await?, Outcome::Reverted);
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+    assert_eq!(
+        oteryn_db::test_support::contend_authority_writer(&db.pool, &session, s.revert(&revert))
+            .await??,
+        Outcome::Reverted
+    );
     assert_eq!(s.revert(&revert).await?, Outcome::Refused);
     let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
         .bind(id)
@@ -136,6 +156,7 @@ async fn immediate_change_revert_and_cooldown() -> TestResult {
 }
 #[tokio::test]
 async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some((db, s, id)) = setup().await? else {
         return Ok(());
     };
@@ -150,7 +171,12 @@ async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
     sqlx::query("UPDATE account_email_changes SET apply_after=now()-interval '1 second'")
         .execute(&db.pool)
         .await?;
-    assert_eq!(s.apply_due().await?, 1);
+    let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+    assert_eq!(
+        oteryn_db::test_support::contend_authority_writer(&db.pool, &session, s.apply_due())
+            .await??,
+        1
+    );
     assert_eq!(s.apply_due().await?, 0);
     db.close().await?;
     Ok(())

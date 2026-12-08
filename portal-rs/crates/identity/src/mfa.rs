@@ -370,6 +370,7 @@ impl Mfa {
         let actor = id.into();
         let id = actor.account;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let hash = Self::lock(&mut tx, id).await?;
         if !actor.live(&mut tx).await? {
             return Ok(None);
@@ -453,6 +454,9 @@ impl Mfa {
     ) -> Result<Option<ManagementResult>, sqlx::Error> {
         let id = actor.account;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        if !matches!(action, ManagementAction::Replace) {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         let hash = Self::lock(&mut tx, id).await?;
         if !actor.live(&mut tx).await? {
             return Ok(None);
@@ -523,6 +527,7 @@ impl Mfa {
     ) -> Result<Option<Vec<String>>, sqlx::Error> {
         let id = actor.account;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let hash = Self::lock(&mut tx, id).await?;
         let Some(binding) = Self::replacement_binding(&mut tx, &actor).await? else {
             return Ok(None);
@@ -591,6 +596,7 @@ impl Mfa {
         }
         let permit = RECOVERY_HASH_SLOTS.acquire().await.map_err(|_| error())?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let account: Option<AccountId> = sqlx::query_scalar(
             "SELECT id FROM accounts WHERE lower(email)=$1 AND status='active'
              AND email_verified_at IS NOT NULL AND login_mfa_required FOR UPDATE",

@@ -440,10 +440,16 @@ async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next)
     };
     if result.is_err() {
         // Never release a successful cookie when its security record could not commit.
-        let _ = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
-            .bind(hash)
-            .execute(&pool)
-            .await;
+        let _ = async {
+            let mut tx = pool.begin().await?;
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        }
+        .await;
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     response
