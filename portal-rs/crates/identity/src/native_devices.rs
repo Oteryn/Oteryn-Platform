@@ -139,8 +139,7 @@ pub async fn revoke(
                   AND sudo_until <= clock_timestamp() + interval '15 minutes', false)
          FROM web_sessions
          WHERE id_hash=$1 AND account_id=$2
-           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
-         FOR UPDATE",
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
     )
     .bind(session_hash)
     .bind(owner)
@@ -185,6 +184,10 @@ pub async fn revoke(
         .await?;
     }
     expire_unused_tickets(&mut tx, owner, family).await?;
+    if !oteryn_db::live_browser_session(&mut tx, owner, session_hash).await? {
+        tx.rollback().await?;
+        return Ok(Revocation::Denied);
+    }
     tx.commit().await?;
     Ok(Revocation::Revoked)
 }
