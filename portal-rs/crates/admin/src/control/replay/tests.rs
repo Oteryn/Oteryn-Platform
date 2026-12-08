@@ -385,20 +385,54 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     .bind(renewed_actor_hash.as_slice())
     .execute(pool)
     .await?;
+    let session_ref = commands::session_ref(&renewed_actor_hash);
+    // Put the cutoff in the last millisecond of the second and straddle it at database precision.
+    let confirmation_cutoff = now.replace_nanosecond(999_500_000)?;
+    for (created_at, eligible) in [
+        (confirmation_cutoff - Duration::microseconds(1), true),
+        (confirmation_cutoff + Duration::microseconds(1), false),
+    ] {
+        let mut tx = pool.begin().await?;
+        let (saved_work, _) = original(&mut tx, "staging", work, &parsed).await?;
+        sqlx::query(
+            "INSERT INTO audit_log(request_id,actor,action,target,before,after,created_at)
+             VALUES($1,$2,$3,$4,'null',$5,$6)",
+        )
+        .bind(work)
+        .bind(actor.account)
+        .bind(ACTOR_CONFIRMED)
+        .bind(&session_ref)
+        .bind(json!({"history_ref":hash}))
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await?;
+        let confirmation =
+            confirmed_actor(pool, &mut tx, &saved_work, &hash, confirmation_cutoff).await;
+        if eligible {
+            let signer = confirmation?;
+            assert_eq!(signer.session_ref, session_ref);
+            assert_eq!(signer.step_up_at, Some(signing_time(created_at)?));
+        } else {
+            assert!(matches!(confirmation, Err(Error::Forbidden)));
+        }
+        tx.rollback().await?;
+    }
     let confirm_history = |history_ref: &str| {
-        let history_ref = history_ref.to_owned();
+        let entry = audit::Entry {
+            context: audit::AuditContext {
+                actor: Some(actor.account),
+                request_id: work,
+            },
+            action: ACTOR_CONFIRMED,
+            target: &session_ref,
+            before: Value::Null,
+            after: json!({"history_ref":history_ref}),
+        };
         async move {
-            sqlx::query(
-                "INSERT INTO audit_log(request_id,actor,action,target,before,after,created_at)
-                 VALUES($1,$2,$3,$4,'null',$5,date_trunc('second',clock_timestamp()))",
-            )
-            .bind(work)
-            .bind(actor.account)
-            .bind(ACTOR_CONFIRMED)
-            .bind(commands::session_ref(&renewed_actor_hash))
-            .bind(json!({"history_ref":history_ref}))
-            .execute(pool)
-            .await
+            let mut tx = pool.begin().await?;
+            audit::append(&mut tx, entry).await?;
+            tx.commit().await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
         }
     };
     confirm_history(&hash).await?;

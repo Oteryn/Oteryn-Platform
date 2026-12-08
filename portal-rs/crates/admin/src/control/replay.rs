@@ -555,7 +555,7 @@ async fn confirmed_actor(
     tx: &mut Transaction<'_, Postgres>,
     work: &store::Request,
     history_ref: &str,
-    issued_at: OffsetDateTime,
+    now: OffsetDateTime,
 ) -> Result<signer::Actor, Error> {
     let confirmation: ActorConfirmation = sqlx::query_as(
         "SELECT s.id_hash,sha256(convert_to(s.data->>'mfa_grant','UTF8')) AS mfa_hash,
@@ -572,7 +572,7 @@ async fn confirmed_actor(
     .bind(work.request_id)
     .bind(ACTOR_CONFIRMED)
     .bind(history_ref)
-    .bind(issued_at + Duration::milliseconds(999))
+    .bind(now)
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(Error::Forbidden)?;
@@ -777,7 +777,8 @@ async fn issue(
         return Err(Error::Forbidden);
     }
     if request.risk_class >= signer::RiskClass::R3 {
-        request.actor = confirmed_actor(pool, &mut tx, &work, input.history_ref, issued_at).await?;
+        // Audit timestamps retain database precision while signed timestamps use whole seconds.
+        request.actor = confirmed_actor(pool, &mut tx, &work, input.history_ref, now).await?;
     } else {
         request.actor.step_up_at = None;
     }
