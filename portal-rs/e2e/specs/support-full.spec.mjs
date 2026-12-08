@@ -348,9 +348,11 @@ test('support searches players, adds notes, revokes sessions and requests a two-
       await search.getByRole('button', { name: p.search }).click();
       await expect(staff.locator(`main a[href="${path}"]`)).toHaveCount(1);
       await staff.locator(`main a[href="${path}"]`).click();
+      await expect(staff).toHaveURL(new RegExp(`${path}$`));
       await labels(staff, [account.id, p.status, p['status-active'], p.locale, p.verified, p.yes,
         p.sessions, p.characters, p.notes, p['add-note'], p.logout, p.reason,
-        p.reset, p.approve, p.evidence, p.request]);
+        p.reset, p.evidence]);
+      await expect(playerForm(staff, 'approve-reset')).toHaveCount(0);
       await expect(staff.getByRole('heading', { name: p.characters }).locator('..')).toContainText(p.unavailable);
       await expect(staff.getByRole('heading', { name: p.sessions }).locator('..').getByRole('listitem'))
         .toHaveCount(1);
@@ -398,7 +400,10 @@ test('support searches players, adds notes, revokes sessions and requests a two-
 
       await actor(browser, info, 'platform_admin', async approver => {
         await open(approver, path);
-        await submitForm(playerForm(approver, 'approve-reset'), { request }, { bad: { request: randomUUID(), expected: 403 } });
+        const approval = playerForm(approver, 'approve-reset');
+        await expect(approval.getByRole('button', { name: p.approve, exact: true })).toBeVisible();
+        await expect(approval.getByLabel(p.request, { exact: true })).toBeVisible();
+        await submitForm(approval, { request }, { bad: { request: randomUUID(), expected: 403 } });
         await expect(approver).toHaveURL(new RegExp(`${path}$`));
         const [row] = await query('SELECT confirmed FROM account_mfa_totp WHERE account_id=$1', [account.id]);
         expect(row).toBeUndefined();

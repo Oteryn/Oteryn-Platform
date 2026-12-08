@@ -2173,6 +2173,17 @@ mod flag_boundary {
                 }
             }
         }
+        // These GM catalog routes share the OTERYN_ADMIN_CONSOLE gate with the dashboard.
+        for path in ["/console/agents", "/console/analytics-catalog"] {
+            probes.extend(['G', 'P'].map(|method| Probe {
+                listener: Listener::Public,
+                method,
+                path: path.into(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }));
+        }
         // Staff invitations use the existing admin host guard. Public
         // confirmation with a missing token also returns 404.
         for (method, path) in [
