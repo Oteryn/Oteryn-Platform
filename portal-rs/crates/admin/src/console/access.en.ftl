@@ -14,6 +14,7 @@ effects-unavailable = Effects unavailable
 submit = View
 query = Character name prefix
 character = Character ID
+search-world = World
 character-world = World (optional when only one is served)
 request = Request ID (UUID)
 admin = Admin ID (UUID)

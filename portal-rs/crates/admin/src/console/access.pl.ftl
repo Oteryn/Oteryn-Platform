@@ -14,6 +14,7 @@ effects-unavailable = Efekty niedostępne
 submit = Wyświetl
 query = Początek nazwy postaci
 character = Identyfikator postaci
+search-world = Świat
 character-world = Świat (opcjonalny przy jednym świecie)
 request = Identyfikator żądania (UUID)
 admin = Identyfikator administratora (UUID)

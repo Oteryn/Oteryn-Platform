@@ -74,14 +74,6 @@ impl Input {
         {
             return Err(Error::BadInput);
         }
-        if let Some(world) = &self.world
-            && (self.character.is_none()
-                || world.trim().is_empty()
-                || world.len() > 256
-                || world.chars().any(char::is_control))
-        {
-            return Err(Error::BadInput);
-        }
         if let Some(q) = &self.q
             && (!(2..=64).contains(&q.chars().count())
                 || !q
@@ -98,7 +90,8 @@ impl Input {
             return Err(Error::BadInput);
         }
         if let Some(world) = &self.world
-            && (self.character.is_none()
+            && ((self.character.is_none()
+                && !(self.q.is_some() && crate::control::dispatch::enabled()))
                 || world.trim().is_empty()
                 || world.len() > 256
                 || world.chars().any(char::is_control))
@@ -578,7 +571,15 @@ pub(crate) async fn page<B: Backend>(
         }
     }
     if page.search && state.backend.advertised("player.search").await {
-        page.csrf = session.csrf_token().await?;
+        page.search_worlds =
+            crate::control::dispatch::player_search_worlds(&state.pool, None).await?;
+        if page
+            .search_worlds
+            .as_ref()
+            .is_none_or(|worlds| !worlds.is_empty())
+        {
+            page.csrf = session.csrf_token().await?;
+        }
     }
     if !page.retries.is_empty() {
         page.retry_csrf = session.csrf_token().await?;
@@ -587,11 +588,36 @@ pub(crate) async fn page<B: Backend>(
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(super) struct SearchForm {
     q: String,
     lang: Option<String>,
     _csrf: String,
+    world: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SearchForm {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::control::dispatch::enabled() {
+            return Self::deserialize(deserializer);
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Legacy {
+            q: String,
+            lang: Option<String>,
+            _csrf: String,
+        }
+
+        let Legacy { q, lang, _csrf } = Legacy::deserialize(deserializer)?;
+        Ok(Self {
+            q,
+            lang,
+            _csrf,
+            world: None,
+        })
+    }
 }
 
 pub(super) async fn search<B: Backend>(
@@ -603,6 +629,7 @@ pub(super) async fn search<B: Backend>(
 ) -> Result<axum::response::Redirect, Error> {
     let input = Input {
         q: Some(form.q),
+        world: form.world,
         lang: Some(
             super::locale::select(form.lang.as_deref(), &headers)
                 .ok_or(Error::BadInput)?

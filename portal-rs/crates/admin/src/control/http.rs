@@ -207,7 +207,7 @@ pub fn router_with_phase2(
         .merge(super::recovery::disabled_router()))
 }
 
-pub(super) fn router_with_dispatch(
+pub(crate) fn router_with_dispatch(
     pool: PgPool,
     enabled: bool,
     bindings: Vec<AgentBinding>,
