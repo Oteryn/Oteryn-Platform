@@ -94,7 +94,7 @@ async function withEditorialPages(editor, slug, use) {
     const [response] = await Promise.all([
       editor.waitForResponse(reply => reply.request().isNavigationRequest()
         && reply.request().method() === 'POST' && new URL(reply.url()).pathname === path),
-      submit(editor, 'main form', { ...values, body }),
+      submit(editor, 'main form', { ...values, body, reason: 'Publish public page fixture' }),
     ]);
     return response.status();
   };
@@ -118,13 +118,16 @@ async function withEditorialPages(editor, slug, use) {
                     SELECT 1 FROM audit_log a
                      WHERE a.xmin=e.xmin AND a.action='cms.page.saved' AND a.target=p.slug
                        AND a.before='null'::jsonb AND a.after->>'locale'=e.locale
-                       AND a.after->>'body'=e.body
+                       AND a.after->>'revision'=e.revision::text
+                       AND a.after->>'reason'='Publish public page fixture'
+                       AND NOT (a.after ? 'body')
                   )`,
               [slug, locale, `<!-- ${marker} -->`],
             );
             if (!created) continue;
             await visit(cleanup, path, 200, { noStore: false });
             await expect(cleanup.locator('input[name=expected_revision]'), path).toHaveValue(created.revision);
+            await cleanup.locator('main input[name=reason]').first().fill('Remove public page fixture');
             const [response] = await Promise.all([
               cleanup.waitForResponse(reply => reply.request().isNavigationRequest()
                 && reply.request().method() === 'POST' && new URL(reply.url()).pathname === path),
@@ -158,7 +161,7 @@ async function withPublishedPages(editor, slug, exercise) {
     const [result] = await Promise.all([
       editor.waitForResponse(reply => reply.request().isNavigationRequest()
         && reply.request().method() === 'POST' && new URL(reply.url()).pathname === path),
-      submit(editor, 'main form', fields),
+      submit(editor, 'main form', { ...fields, reason: 'Update public page fixture' }),
     ]);
     expect(result.status(), path).toBe(303);
   };
@@ -357,14 +360,14 @@ test('wiki editorial article link renders only the reviewed publication', async 
     });
     await expect(editor.page).toHaveURL(/\/admin\/wiki\/articles\/[\da-f-]+\/edit$/);
     await visit(page, article, 404, { noStore: false });
-    await submit(editor.page, 'main form[action$="/submit-review"]');
+    await submit(editor.page, 'main form[action$="/submit-review"]', { reason: 'Exercise wiki review workflow' });
     await visit(page, article, 404, { noStore: false });
-    await submit(editor.page, 'main form[action$="/publish"]');
+    await submit(editor.page, 'main form[action$="/publish"]', { reason: 'Exercise wiki review workflow' });
     await visit(page, article, 200, { lang, noStore: false });
     await expect(page.locator('main h1')).toHaveText(title[lang]);
     await page.locator('main').getByRole('link', { name: link[lang], exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/${lang}/wiki/calculators$`));
-    await submit(editor.page, 'main form[action$="/unpublish"]');
+    await submit(editor.page, 'main form[action$="/unpublish"]', { reason: 'Exercise wiki review workflow' });
     await visit(page, article, 404, { noStore: false });
   } finally {
     await editor.context.close();

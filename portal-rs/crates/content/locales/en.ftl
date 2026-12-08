@@ -26,3 +26,5 @@ media-upload-timeout-description = The file did not upload before the deadline.
 media-upload-conflict = This form was already used
 media-upload-conflict-description = Open the media form again to upload a different image.
 media-upload-back = Back to the media form
+
+reason = Reason for change

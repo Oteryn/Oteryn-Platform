@@ -66,7 +66,7 @@ test('staff sees saved editorial previews in both languages', async ({ page, pla
   try {
     await openEditor('news');
     await submit(page, 'main form', {
-      slug, title: title.en, body: `${body.en} ${unsafe}`,
+      reason: 'Save editorial preview fixture', slug, title: title.en, body: `${body.en} ${unsafe}`,
       title_pl: title.pl, body_pl: `${body.pl} ${unsafe}`,
     });
     await expect(page).toHaveURL(/\/admin\/news\/[\da-f-]+\/edit\?lang=(?:pl|en)$/);
@@ -77,14 +77,14 @@ test('staff sees saved editorial previews in both languages', async ({ page, pla
       expect((await anonymous.get(`/${locale}/news/${slug}`)).status()).toBe(404);
     }
     await page.goto(newsEdit);
-    await submit(page, 'main form:not([action$="/delete"])', { title: `Updated ${title.en}` });
+    await submit(page, 'main form:not([action$="/delete"])', { reason: 'Edit news preview fixture', title: `Updated ${title.en}` });
     expect((await page.request.get(previewPaths[0])).status()).toBe(404);
 
     for (const locale of ['en', 'pl']) {
       await openEditor('pages', locale);
       const edit = new URL(page.url()).pathname;
       await submit(page, 'main form[method=post]', {
-        title: title[locale], body: `**${body[locale]}**\n\n${unsafe}`,
+        reason: 'Save page preview fixture', title: title[locale], body: `**${body[locale]}**\n\n${unsafe}`,
       });
       await expect(page).toHaveURL(/\/admin\/pages$/);
       await page.goto(edit);

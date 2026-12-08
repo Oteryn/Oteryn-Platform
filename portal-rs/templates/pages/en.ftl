@@ -100,3 +100,5 @@ start-without-login = Before choosing a world, check [server information](/en/se
 server-without-worlds = For planned maintenance and service announcements, see [News](/en/news).
 faq-mfa-recovery = If you use two-factor authentication and have lost your authenticator, use one of the recovery codes you saved when setting it up.
 faq-tickets-unavailable = Support tickets are currently unavailable in the portal.
+
+reason = Reason for change

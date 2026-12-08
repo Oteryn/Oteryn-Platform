@@ -1211,6 +1211,7 @@
         "legal_version",
         "legal_effective_date",
         "final_approved",
+        "reason",
         "action"
       ],
       "submits": [
@@ -1225,7 +1226,7 @@
       ]
     },
     {
-      "source": "templates/admin/pages/edit.html:37",
+      "source": "templates/admin/pages/edit.html:38",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -1235,6 +1236,7 @@
         "translation_revision",
         "schedule_at",
         "schedule_until",
+        "reason",
         "action"
       ],
       "submits": [
@@ -1566,7 +1568,8 @@
       ],
       "fields": [
         "_csrf",
-        "lock_version"
+        "lock_version",
+        "reason"
       ],
       "submits": [
         {}
@@ -1603,7 +1606,8 @@
         "_csrf",
         "lock_version",
         "historical_entity_key",
-        "confirm_binding"
+        "confirm_binding",
+        "reason"
       ],
       "submits": [
         {}
@@ -2742,14 +2746,15 @@
         "upload_key",
         "lang",
         "image",
-        "alt_text"
+        "alt_text",
+        "reason"
       ],
       "submits": [
         {}
       ]
     },
     {
-      "source": "templates/content/media.html:37",
+      "source": "templates/content/media.html:38",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}",
       "actionVariants": [],
@@ -2757,20 +2762,22 @@
         "_csrf",
         "lang",
         "revision",
-        "alt_text"
+        "alt_text",
+        "reason"
       ],
       "submits": [
         {}
       ]
     },
     {
-      "source": "templates/content/media.html:68",
+      "source": "templates/content/media.html:70",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}/delete?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
         "lang",
+        "reason",
         "replacement_id"
       ],
       "submits": [
@@ -2786,7 +2793,8 @@
       "fields": [
         "_csrf",
         "expected_revision",
-        "reviewed_source_revision"
+        "reviewed_source_revision",
+        "reason"
       ],
       "submits": [
         {}
@@ -4714,7 +4722,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:766",
+      "source": "crates/content/src/news.rs:768",
       "ordinal": 1,
       "action": "{action}?lang={lang}",
       "actionVariants": [],
@@ -4728,7 +4736,8 @@
         "media_id",
         "action",
         "schedule_at",
-        "schedule_until"
+        "schedule_until",
+        "reason"
       ],
       "submits": [
         {
@@ -4750,13 +4759,14 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:865",
+      "source": "crates/content/src/news.rs:868",
       "ordinal": 1,
       "action": "/admin/news/{id}/delete",
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "expected_revision"
+        "expected_revision",
+        "reason"
       ],
       "submits": [
         {}
@@ -5440,7 +5450,7 @@
       "route": "/admin/news/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:274",
+          "source": "crates/content/src/news.rs:276",
           "handler": "delete"
         }
       ]
@@ -6040,7 +6050,7 @@
       "route": "/admin/news",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:265",
+          "source": "crates/content/src/news.rs:267",
           "handler": "create"
         }
       ]
@@ -6060,7 +6070,7 @@
       "route": "/admin/news/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:274",
+          "source": "crates/content/src/news.rs:276",
           "handler": "update"
         }
       ]
@@ -6070,7 +6080,7 @@
       "route": "/admin/news/{id}/delete",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:281",
+          "source": "crates/content/src/news.rs:283",
           "handler": "delete"
         }
       ]
@@ -6080,7 +6090,7 @@
       "route": "/admin/news/{id}/revisions/{source}/restore",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:272",
+          "source": "crates/content/src/news.rs:274",
           "handler": "restore"
         }
       ]
@@ -8412,7 +8422,7 @@
       "route": "/admin/news/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:274",
+          "source": "crates/content/src/news.rs:276",
           "handler": "update"
         }
       ]

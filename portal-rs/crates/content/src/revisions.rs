@@ -41,6 +41,8 @@ pub(crate) enum Edit<T, V> {
 pub(crate) struct Restore<V> {
     pub(crate) expected_revision: V,
     #[serde(default)]
+    pub(crate) reason: String,
+    #[serde(default)]
     pub(crate) reviewed_source_revision: i64,
 }
 
@@ -358,6 +360,7 @@ struct History<'a> {
     history_path: String,
     back_path: String,
     back_label: &'static str,
+    reason_required: bool,
     locale: &'a str,
     csrf: String,
     restore: Option<Current>,
@@ -463,6 +466,7 @@ pub(crate) async fn history(
         history_path: target.history_path(),
         back_path,
         back_label,
+        reason_required: !matches!(target, Target::Announcement(_)),
         locale,
         csrf,
         restore,

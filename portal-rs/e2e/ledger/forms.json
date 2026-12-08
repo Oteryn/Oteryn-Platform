@@ -3051,6 +3051,7 @@
       "legal_effective_date",
       "legal_version",
       "published_at",
+      "reason",
       "reviewed_source_revision",
       "title"
     ],
@@ -3067,7 +3068,7 @@
   },
   {
     "template": "templates/admin/pages/edit.html",
-    "line": 37,
+    "line": 38,
     "action": "/admin/pages/{slug}/{lang}",
     "method": "POST",
     "route_pattern": "/admin/pages/{slug}/{lang}",
@@ -3075,6 +3076,7 @@
     "fields": [
       "_csrf",
       "action",
+      "reason",
       "schedule_at",
       "schedule_revision",
       "schedule_until",
@@ -3458,7 +3460,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
-      "lock_version"
+      "lock_version",
+      "reason"
     ],
     "buttons": [
       null
@@ -3473,7 +3476,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
-      "lock_version"
+      "lock_version",
+      "reason"
     ],
     "buttons": [
       null
@@ -3488,7 +3492,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
-      "lock_version"
+      "lock_version",
+      "reason"
     ],
     "buttons": [
       null
@@ -3503,7 +3508,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
-      "lock_version"
+      "lock_version",
+      "reason"
     ],
     "buttons": [
       null
@@ -3518,7 +3524,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
-      "lock_version"
+      "lock_version",
+      "reason"
     ],
     "buttons": [
       null
@@ -3577,7 +3584,8 @@
       "_csrf",
       "confirm_binding",
       "historical_entity_key",
-      "lock_version"
+      "lock_version",
+      "reason"
     ],
     "buttons": [
       null
@@ -5033,6 +5041,7 @@
       "alt_text",
       "image",
       "lang",
+      "reason",
       "upload_key"
     ],
     "buttons": [
@@ -5041,7 +5050,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 24,
+    "line": 25,
     "action": "/admin/media",
     "method": "GET",
     "route_pattern": "/admin/media",
@@ -5056,7 +5065,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 37,
+    "line": 38,
     "action": "/admin/media/{id}",
     "method": "POST",
     "route_pattern": "/admin/media/{id}",
@@ -5065,6 +5074,7 @@
       "_csrf",
       "alt_text",
       "lang",
+      "reason",
       "revision"
     ],
     "buttons": [
@@ -5073,7 +5083,7 @@
   },
   {
     "template": "templates/content/media.html",
-    "line": 68,
+    "line": 70,
     "action": "/admin/media/{id}/delete",
     "method": "POST",
     "route_pattern": "/admin/media/{id}/delete",
@@ -5081,6 +5091,7 @@
     "fields": [
       "_csrf",
       "lang",
+      "reason",
       "replacement_id"
     ],
     "buttons": [
@@ -5162,6 +5173,7 @@
     "fields": [
       "_csrf",
       "expected_revision",
+      "reason",
       "reviewed_source_revision"
     ],
     "buttons": [
@@ -5178,6 +5190,7 @@
     "fields": [
       "_csrf",
       "expected_revision",
+      "reason",
       "reviewed_source_revision"
     ],
     "buttons": [
@@ -5194,6 +5207,7 @@
     "fields": [
       "_csrf",
       "expected_revision",
+      "reason",
       "reviewed_source_revision"
     ],
     "buttons": [

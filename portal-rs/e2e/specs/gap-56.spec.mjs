@@ -19,6 +19,7 @@ test('article replies go from reader submission through review and removal', asy
     const discussion = `${article}/discussion`;
     await editor.goto('/admin/news/create');
     await submit(editor, 'main form', {
+      reason: 'Publish news fixture',
       slug, title: 'Discussion article', body: 'Article to discuss.', published_at: published,
       title_pl: 'Artykuł do dyskusji', body_pl: 'Artykuł do omówienia.', translation_published_at: published,
     });

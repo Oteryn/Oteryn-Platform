@@ -89,7 +89,7 @@ test.describe('wiki authorization', () => {
           });
         }
 
-        const draft = {};
+        const draft = { note: 'Exercise wiki editorial authorization' };
         for (const lang of ['pl', 'en']) {
           draft[`${lang}_slug`] = slug;
           draft[`${lang}_title`] = 'Local wiki draft';
@@ -108,11 +108,11 @@ test.describe('wiki authorization', () => {
         await checked('POST', guide, target, { ...draft, lock_version: await version() });
         await checked('GET', `${guide}/revisions`, `${target}/revisions`);
         await checked('POST', `${guide}/revisions/{source}/restore`, `${target}/revisions/1/restore`, {
-          lock_version: await version(),
+          reason: 'Exercise wiki restoration or status authorization', lock_version: await version(),
         });
         for (const [action, permission] of [['submit-review', 'editor'], ['publish', 'publisher']]) {
           const changed = await checked('POST', `${guide}/{action}`, `${target}/${action}`, {
-            lock_version: await version(),
+            reason: 'Exercise wiki restoration or status authorization', lock_version: await version(),
           }, permission);
           if (changed) expect((await query('SELECT status FROM wiki_guides WHERE id=$1', [id]))[0].status)
             .toBe(action === 'publish' ? 'published' : 'in_review');

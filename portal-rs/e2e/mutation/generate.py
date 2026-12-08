@@ -358,6 +358,11 @@ def forms(path, source, all_sources):
     for start, form in form_blocks(source):
         if path == COLLECTION_PVP:
             form = collection_pvp_form(source, form)
+        if path == "crates/content/src/news.rs":
+            # The delete markup formats the helper after the closing form tag.
+            end = start + len(form)
+            if "reason_field(lang)" in (form + source[end:].split("\n", 1)[0]):
+                form += section(source, r'fn reason_field\(lang: &str\) -> String \{.*?(<input[^>]+>)')
         tags = list(TAG.finditer(form))
         if not tags:
             continue

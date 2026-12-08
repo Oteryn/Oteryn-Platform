@@ -18,15 +18,17 @@ test('staff creates a page through the finder, publishes it and deletes it', asy
     await finder.locator('[name=locale]').selectOption('en');
     await finder.getByRole('button').click();
     await expect(page).toHaveURL(new RegExp(`${escapeRegex(edit)}$`));
-    const form = page.locator('main form[method=post]');
+    const form = page.locator('main form[method=post]:has(button[value=save])');
     await form.locator('[name=title]').fill(title);
     await form.locator('[name=body]').fill('Published through the editorial browser.');
     await form.locator('[name=published_at]').fill(new Date(Date.now() - 60_000).toISOString());
+    await form.locator('[name=reason]').fill('Exercise custom page lifecycle');
     await form.locator('button[value=save]').click();
     expect((await page.goto(publicPage)).status()).toBe(200);
     await expect(page.locator('main h1')).toHaveText(title);
 
     expect((await page.goto(edit)).status()).toBe(200);
+    await form.locator('[name=reason]').fill('Exercise custom page lifecycle');
     await form.locator('button[value=delete]').click();
     expect((await page.goto(publicPage)).status()).toBe(404);
   } finally {
@@ -76,8 +78,8 @@ test('staff returns an article from review to draft', async ({browser}, info) =>
       note: 'Local coverage qualification',
     });
     await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
-    await submit(page, 'main form[action$="/submit-review"]');
-    await submit(page, 'main form[action$="/return-draft"]');
+    await submit(page, 'main form[action$="/submit-review"]', { reason: 'Exercise wiki review workflow' });
+    await submit(page, 'main form[action$="/return-draft"]', { reason: 'Exercise wiki review workflow' });
     await expect(page.locator('main form[action$="/submit-review"]')).toBeVisible();
     expect((await page.request.get(`/en/wiki/articles/${slug}`)).status()).toBe(404);
   } finally {
@@ -109,7 +111,7 @@ test('staff uses the editorial PUT endpoints to edit news and publish an event',
     const published = new Date(Date.now() - 60_000).toISOString();
     expect((await page.goto(`/admin/news/create?lang=${lang}`)).status()).toBe(200);
     await submit(page, 'main form', {
-      slug, title: 'Ledger news', body: 'Original news text.', published_at: published,
+      reason: 'Create news fixture', slug, title: 'Ledger news', body: 'Original news text.', published_at: published,
       title_pl: 'Wiadomość redakcyjna', body_pl: 'Treść wiadomości.',
       translation_published_at: published,
     });
@@ -119,7 +121,7 @@ test('staff uses the editorial PUT endpoints to edit news and publish an event',
     const newsPath = await news.getAttribute('action');
     const headers = {origin: new URL(page.url()).origin};
     const updatedNews = await page.request.put(newsPath, {
-      form: {...newsData, body: 'News updated with PUT.'}, headers, maxRedirects: 0,
+      form: {...newsData, reason: 'Update article through the PUT endpoint', body: 'News updated with PUT.'}, headers, maxRedirects: 0,
     });
     expect(updatedNews.status()).toBe(303);
     expect((await page.goto(`/en/news/${slug}`)).status()).toBe(200);

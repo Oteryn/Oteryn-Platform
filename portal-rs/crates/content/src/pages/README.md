@@ -89,7 +89,7 @@ actor in `cms.page.saved`.
 oteryn-portal publish-legal-edition --actor "$actor" \
   --slug terms-of-service --locale en --title 'Terms of Service' \
   --body-file ./terms.en.md --version "$version" \
-  --effective "$effective" --final-approved
+  --effective "$effective" --reason "$reason" --final-approved
 ```
 
 Supported slugs are `terms-of-service`, `privacy-policy`, and `cookie-policy`.

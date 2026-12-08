@@ -256,12 +256,18 @@ async fn postgres_entity_editorial_publication_and_locales() {
     let (status, body) = db.get(url, true).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!body.contains("Published prose"));
-    repo.transition(context, id, 1, domain::Action::Submit)
+    repo.transition_with_reason(context, id, 1, domain::Action::Submit, "Review wiki change")
         .await
         .unwrap();
-    repo.transition(context, id, 2, domain::Action::Publish)
-        .await
-        .unwrap();
+    repo.transition_with_reason(
+        context,
+        id,
+        2,
+        domain::Action::Publish,
+        "Review wiki change",
+    )
+    .await
+    .unwrap();
     let (status, body) = db.get(url, true).await;
     assert_eq!(status, StatusCode::OK);
     for text in [
@@ -283,9 +289,15 @@ async fn postgres_entity_editorial_publication_and_locales() {
             .1
             .contains("quest-description")
     );
-    repo.transition(context, id, 3, domain::Action::Unpublish)
-        .await
-        .unwrap();
+    repo.transition_with_reason(
+        context,
+        id,
+        3,
+        domain::Action::Unpublish,
+        "Review wiki change",
+    )
+    .await
+    .unwrap();
     assert!(!db.get(url, true).await.1.contains("Published prose"));
     db.close().await;
 }
@@ -328,17 +340,35 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
         });
         let id = repo.create(context, &translations, None, "").await.unwrap();
         if state != "draft" {
-            repo.transition(context, id, 1, domain::Action::Submit)
-                .await
-                .unwrap();
-            repo.transition(context, id, 2, domain::Action::Publish)
-                .await
-                .unwrap();
+            repo.transition_with_reason(
+                context,
+                id,
+                1,
+                domain::Action::Submit,
+                "Review wiki change",
+            )
+            .await
+            .unwrap();
+            repo.transition_with_reason(
+                context,
+                id,
+                2,
+                domain::Action::Publish,
+                "Review wiki change",
+            )
+            .await
+            .unwrap();
         }
         if state == "withdrawn" {
-            repo.transition(context, id, 3, domain::Action::Unpublish)
-                .await
-                .unwrap();
+            repo.transition_with_reason(
+                context,
+                id,
+                3,
+                domain::Action::Unpublish,
+                "Review wiki change",
+            )
+            .await
+            .unwrap();
         }
     }
 
@@ -370,12 +400,18 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
         .create(context, &bound, Some(&format!("items:{key}")), "")
         .await
         .unwrap();
-    repo.transition(context, id, 1, domain::Action::Submit)
+    repo.transition_with_reason(context, id, 1, domain::Action::Submit, "Review wiki change")
         .await
         .unwrap();
-    repo.transition(context, id, 2, domain::Action::Publish)
-        .await
-        .unwrap();
+    repo.transition_with_reason(
+        context,
+        id,
+        2,
+        domain::Action::Publish,
+        "Review wiki change",
+    )
+    .await
+    .unwrap();
     for (facets, matches) in [
         ("kind=items&category=tools&classification=crafting", true),
         ("kind=creatures&category=tools", false),
@@ -718,14 +754,26 @@ async fn postgres_ambiguous_editorial_binding_denies() {
             .create(context, &translations, Some("items:test"), "")
             .await
             .unwrap();
-        repo.transition(context, id, 1, domain::Action::Submit)
+        repo.transition_with_reason(context, id, 1, domain::Action::Submit, "Review wiki change")
             .await
             .unwrap();
         ids.push(id);
     }
     let (left, right) = tokio::join!(
-        repo.transition(context, ids[0], 2, domain::Action::Publish),
-        repo.transition(second, ids[1], 2, domain::Action::Publish),
+        repo.transition_with_reason(
+            context,
+            ids[0],
+            2,
+            domain::Action::Publish,
+            "Review wiki change"
+        ),
+        repo.transition_with_reason(
+            second,
+            ids[1],
+            2,
+            domain::Action::Publish,
+            "Review wiki change"
+        ),
     );
     let loser = match (left, right) {
         (Ok(()), Err(domain::Error::Conflict)) => ids[1],

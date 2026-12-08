@@ -371,6 +371,7 @@ async fn postgres_pages_publication_and_legal_history() -> Result<(), Box<dyn st
         ),
     ));
     let mut form = PageForm {
+        reason: "Review page change".into(),
         title: "Safe title".into(),
         body: "# Hello\n<script>alert(1)</script>".into(),
         published_at: "2020-01-01T00:00:00Z".into(),
@@ -378,7 +379,14 @@ async fn postgres_pages_publication_and_legal_history() -> Result<(), Box<dyn st
         ..Default::default()
     };
     let missing = format!("missing-{slug}");
+    let mut missing_reason = form.clone();
+    missing_reason.reason.clear();
+    assert!(matches!(
+        persist(&pool, &auth, ctx, &slug, "en", &missing_reason).await,
+        Err(oteryn_admin::rbac::Error::InvalidInput)
+    ));
     let delete = PageForm {
+        reason: "Review page change".into(),
         action: "delete".into(),
         ..form.clone()
     };
@@ -635,8 +643,12 @@ Updated English source",
     .bind(&slug)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(before["title"], "Safe title");
-    assert_eq!(after, serde_json::Value::Null);
+    assert_eq!(before["locale"], "en");
+    assert!(before.get("title").is_none() && before.get("body").is_none());
+    assert_eq!(
+        after,
+        serde_json::json!({"locale":"en","reason":"Review page change"})
+    );
     form.action = "save".into();
     form.published_at = "2020-01-01T00:00:00Z".into();
     persist_current(&pool, &auth, ctx, &slug, "en", &form).await?;
@@ -830,7 +842,7 @@ Updated English source",
                     .header(header::ORIGIN, "https://staff.test")
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "_csrf={token}&title=Hello&body=Content&action=save&{field}"
+                        "_csrf={token}&reason=Review+page+change&title=Hello&body=Content&action=save&{field}"
                     )))?,
             )
             .await?;
@@ -860,7 +872,7 @@ Updated English source",
                     .header(header::ORIGIN, "https://staff.test")
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "_csrf={csrf}&title=Hello&body=Content&action=save"
+                        "_csrf={csrf}&reason=Review+page+change&title=Hello&body=Content&action=save"
                     )))?,
             )
             .await?;
@@ -956,7 +968,7 @@ Updated English source",
                 .header(header::ORIGIN, "https://staff.test")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .body(Body::from(format!(
-                    "_csrf={token}&expected_revision={version}&reviewed_source_revision=0&title=Title&body=Content&action=delete"
+                    "_csrf={token}&reason=Review+page+change&expected_revision={version}&reviewed_source_revision=0&title=Title&body=Content&action=delete"
                 )))?,
         ).await?.status())
     };
@@ -1114,7 +1126,7 @@ async fn browser_page_submit(
 ) -> Result<StatusCode, Box<dyn std::error::Error>> {
     let version = version.replace('+', "%2B").replace(' ', "%20");
     Ok(app.oneshot(Request::post(format!("/admin/pages/new-page/{locale}")).header("host","staff.test").header("origin","https://staff.test").header("cookie",cookie).header("content-type","application/x-www-form-urlencoded")
-        .body(Body::from(format!("_csrf={csrf}&expected_revision={version}&reviewed_source_revision={source}&title={title}&body={title}&action=save&published_at=2020-01-01T00:00:00Z")))?).await?.status())
+        .body(Body::from(format!("_csrf={csrf}&reason=Review+page+change&expected_revision={version}&reviewed_source_revision={source}&title={title}&body={title}&action=save&published_at=2020-01-01T00:00:00Z")))?).await?.status())
 }
 
 async fn legal_operator(pool: &PgPool, role: &str) -> Result<Uuid, sqlx::Error> {
@@ -1139,6 +1151,7 @@ async fn legal_operator(pool: &PgPool, role: &str) -> Result<Uuid, sqlx::Error> 
 
 fn legal_edition(slug: &str, locale: &str, version: &str) -> LegalEdition {
     LegalEdition {
+        reason: "Publish approved legal fixture".into(),
         slug: slug.into(),
         locale: locale.into(),
         title: if locale == "en" {
@@ -1500,7 +1513,7 @@ async fn operator_save_audits_actor_and_publication_time() -> Result<(), Box<dyn
     let edition = legal_edition("cookie-policy", "en", "cookies-test-edition");
     publish_legal_edition(&pool, actor, edition).await?;
     let audit: (Option<Uuid>, bool, bool) = sqlx::query_as(
-        "SELECT a.actor, a.after @> '{\"locale\":\"en\",\"final_approved\":true}'::jsonb,
+        "SELECT a.actor, a.after @> '{\"locale\":\"en\",\"final_approved\":true,\"reason\":\"Publish approved legal fixture\"}'::jsonb,
                 e.published_at = a.created_at AND e.published_at = (a.after->>'published_at')::timestamptz
          FROM audit_log a JOIN pages p ON p.slug=a.target JOIN editorial_pages e ON e.page_id=p.id
          WHERE a.action='cms.page.saved' AND a.target='cookie-policy'",
@@ -1528,6 +1541,7 @@ async fn paired_page_window_requires_current_editions_and_editor_permission()
     ));
     let slug = "scheduled-launch";
     let draft = PageForm {
+        reason: "Review page change".into(),
         title: "Launch".into(),
         body: "Launch information".into(),
         action: "save".into(),
@@ -1546,6 +1560,7 @@ async fn paired_page_window_requires_current_editions_and_editor_permission()
         .await
     };
     let mut form = PageForm {
+        reason: "Review page change".into(),
         schedule_revision: revision().await?.0,
         schedule_at: "2030-05-10T12:00:00+02:00".into(),
         schedule_until: "2030-05-10T13:00:00+02:00".into(),
@@ -1741,6 +1756,7 @@ async fn seeded_editorial_editions_can_be_restored_as_drafts()
         ),
     ));
     let replacement = PageForm {
+        reason: "Review page change".into(),
         title: "Replacement".into(),
         body: "Replacement body".into(),
         action: "save".into(),
@@ -1795,7 +1811,7 @@ async fn seeded_editorial_editions_can_be_restored_as_drafts()
                 .header(header::ORIGIN, "https://staff.test")
                 .header(header::COOKIE, &cookie)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={token}&expected_revision={revision}&reviewed_source_revision={reviewed}")))?).await?;
+                .body(Body::from(format!("_csrf={token}&reason=Review+page+change&expected_revision={revision}&reviewed_source_revision={reviewed}")))?).await?;
             assert_eq!(response.status(), expected);
         }
         let (title, body, _, published) = current().await?;
@@ -1841,12 +1857,23 @@ async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
         ),
     ));
     let replacement = PageForm {
+        reason: "Review page change".into(),
         title: "Replacement".into(),
         body: "Replacement body".into(),
         action: "save".into(),
         ..Default::default()
     };
-    for (locale, _) in &originals {
+    for (locale, original) in &originals {
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             VALUES($1,'cms.page.saved',$2,$3,jsonb_build_object('locale',$4::text),uuidv7())",
+        )
+        .bind(actor)
+        .bind(slug)
+        .bind(original)
+        .bind(locale)
+        .execute(&pool)
+        .await?;
         persist_current(&pool, &auth, context, slug, locale, &replacement).await?;
     }
     let baselines = || async {
@@ -1871,6 +1898,22 @@ async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
     .await?;
     assert_eq!(still_live, 2);
     drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+// Older binaries recorded the full seed in the first schedule audit. Recreate
+// that entry explicitly when exercising the historical backfill migrations.
+async fn legacy_schedule_audit(pool: &PgPool, actor: Uuid, slug: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         SELECT $1,'cms.page.scheduled',p.slug,jsonb_object_agg(e.locale,to_jsonb(e)), '{}',uuidv7()
+         FROM pages p JOIN editorial_pages e ON e.page_id=p.id
+         WHERE p.slug=$2 GROUP BY p.slug",
+    )
+    .bind(actor)
+    .bind(slug)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1911,6 +1954,7 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
 
     let slug = "getting-started";
     let scheduled_seed = snapshots(slug).await?;
+    legacy_schedule_audit(&pool, actor, slug).await?;
     let revisions: (String, String) = sqlx::query_as(
         "SELECT en.updated_at::text,pl.updated_at::text FROM pages p
          JOIN editorial_pages en ON en.page_id=p.id AND en.locale='en'
@@ -1921,6 +1965,7 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     .fetch_one(&pool)
     .await?;
     let schedule = PageForm {
+        reason: "Review page change".into(),
         action: "schedule".into(),
         schedule_revision: revisions.0,
         translation_revision: revisions.1,
@@ -1960,6 +2005,7 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
         legacy_seed.push((locale.to_owned(), snapshot));
         if action == "saved" {
             let form = PageForm {
+                reason: "Review page change".into(),
                 action: "save".into(),
                 title: "Replacement".into(),
                 body: "Replacement body".into(),
@@ -1989,6 +2035,7 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     .execute(&pool)
     .await?;
     let replacement = PageForm {
+        reason: "Review page change".into(),
         action: "save".into(),
         title: "Updated bug guide".into(),
         body: "Updated bug guide body".into(),

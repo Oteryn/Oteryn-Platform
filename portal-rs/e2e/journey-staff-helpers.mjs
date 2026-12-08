@@ -190,6 +190,7 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
   await open(editor, '/admin/news');
   await editor.locator('main a[href^="/admin/news/create"]').click();
   const news = {
+    reason: 'Publish staff journey news',
     slug: key, title: en.news, body: en.body, published_at: date,
     title_pl: pl.news, body_pl: pl.body, translation_published_at: date,
   };
@@ -233,8 +234,8 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
   await submit(editor, 'main form', wiki);
   await expect(editor).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
   const guide = new URL(editor.url()).pathname.split('/')[4];
-  await submit(editor, 'main form[action$="/submit-review"]');
-  await submit(editor, 'main form[action$="/publish"]');
+  await submit(editor, 'main form[action$="/submit-review"]', { reason: 'Review staff journey guide' });
+  await submit(editor, 'main form[action$="/publish"]', { reason: 'Publish staff journey guide' });
   await expect(editor.locator('main form[action$="/unpublish"]')).toBeVisible();
   evidence.push(['wiki.created', guide], ['wiki.submit-review', guide], ['wiki.publish', guide]);
 
@@ -248,6 +249,7 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
       await expect(editor).toHaveURL(new RegExp(`/admin/pages/${slug}/${locale}$`));
       const edit = editor.locator('main form[method=post]');
       const fields = {
+        reason: 'Publish staff journey legal fixture',
         title, body: translated[locale].body, published_at: date,
         legal_version: key, legal_effective_date: date.slice(0, 10),
       };

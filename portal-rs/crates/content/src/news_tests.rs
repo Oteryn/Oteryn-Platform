@@ -8,6 +8,7 @@ use tower::ServiceExt;
 #[test]
 fn validation_and_escaping() {
     let mut input = Input {
+        reason: "Review news change".into(),
         slug: "valid-news".into(),
         title: "Title".into(),
         body: "Body".into(),
@@ -93,12 +94,21 @@ async fn postgres_news_lifecycle() {
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
         )));
     let make = || Input {
+        reason: "Review news change".into(),
         slug: slug.clone(),
         title: "<script>Title</script>".into(),
         body: "<img src=x onerror=alert(1)>".into(),
         published_at: "2020-01-01T00:00:00Z".into(),
         ..Input::default()
     };
+    let mut missing_reason = make();
+    missing_reason.reason.clear();
+    assert_eq!(
+        save(&pool, &auth, context, None, missing_reason)
+            .await
+            .unwrap_err(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let mut invalid_tags = make();
     invalid_tags.tags = Some("release,,fixes".into());
     assert_eq!(
@@ -359,6 +369,7 @@ async fn postgres_news_lifecycle() {
     let attempted = Edit::Restore {
         source,
         form: revisions::Restore {
+            reason: "Review news change".into(),
             expected_revision: current,
             reviewed_source_revision: 0,
         },
@@ -391,6 +402,7 @@ async fn postgres_news_lifecycle() {
     let restore = |source| Edit::Restore {
         source,
         form: revisions::Restore {
+            reason: "Review news change".into(),
             expected_revision: expected_revision.clone(),
             reviewed_source_revision: 0,
         },
@@ -490,6 +502,7 @@ async fn postgres_news_lifecycle() {
         Method::POST,
         HeaderMap::new(),
         Form(Revision {
+            reason: "Review news change".into(),
             expected_revision: sqlx::query_scalar("SELECT updated_at::text FROM news WHERE id=$1")
                 .bind(id)
                 .fetch_one(&pool)
@@ -512,12 +525,33 @@ async fn postgres_news_lifecycle() {
             Method::POST,
             HeaderMap::new(),
             Form(Revision {
+                reason: "Review news change".into(),
                 expected_revision: String::new()
             })
         )
         .await
         .unwrap_err(),
         StatusCode::NOT_FOUND
+    );
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT action FROM audit_log WHERE target=$1
+           AND after->>'reason'='Review news change'
+           AND NOT (before ?| ARRAY['title','body','title_pl','body_pl'])
+           AND NOT (after ?| ARRAY['title','body','title_pl','body_pl'])
+           ORDER BY action",
+    )
+    .bind(id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actions,
+        [
+            "cms.news_created",
+            "cms.news_deleted",
+            "cms.news_restored",
+            "cms.news_updated"
+        ]
     );
     let response = app
         .oneshot(
@@ -634,7 +668,7 @@ async fn postgres_news_lifecycle() {
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "_csrf={token}&request_key={key}&slug=browser-news&title={title}&body=Body&published_at="
+                "_csrf={token}&reason=Review+news+change&request_key={key}&slug=browser-news&title={title}&body=Body&published_at="
             )))
             .unwrap()
     };
@@ -652,7 +686,7 @@ async fn postgres_news_lifecycle() {
             .parse()
             .unwrap();
         *request.body_mut() = Body::from(format!(
-            "_csrf={token}&request_key={request_key}&slug=browser-news&title=&body=Body&published_at="
+            "_csrf={token}&reason=Review+news+change&request_key={request_key}&slug=browser-news&title=&body=Body&published_at="
         ));
         let refused = guarded().oneshot(request).await.unwrap();
         assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -759,7 +793,9 @@ async fn postgres_news_lifecycle() {
                 .header("cookie", &cookie)
                 .header("accept-language", "en")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={token}&expected_revision=old")))
+                .body(Body::from(format!(
+                    "_csrf={token}&reason=Review+news+change&expected_revision=old"
+                )))
                 .unwrap(),
         )
         .await
@@ -820,6 +856,7 @@ async fn postgres_news_lifecycle() {
     .unwrap();
     for (image, title) in [(image_a, "Earlier cover"), (image_b, "Newer cover")] {
         let input = Input {
+            reason: "Review news change".into(),
             slug: "browser-news".into(),
             title: title.into(),
             body: title.into(),
@@ -851,7 +888,7 @@ async fn postgres_news_lifecycle() {
                     .header("accept-language", "en")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "_csrf={token}&expected_revision={version}"
+                        "_csrf={token}&reason=Review+news+change&expected_revision={version}"
                     )))
                     .unwrap(),
             )
@@ -967,7 +1004,7 @@ async fn postgres_news_lifecycle() {
     assert_eq!(
         submit(
             "/admin/news",
-            format!("_csrf={token}&{large_fields}&action=save")
+            format!("_csrf={token}&reason=Review+news+change&{large_fields}&action=save")
         )
         .await,
         StatusCode::FOUND,
@@ -984,7 +1021,7 @@ async fn postgres_news_lifecycle() {
         .unwrap();
     let revision = revision.replace('+', "%2B").replace(' ', "%20");
     let schedule = format!(
-        "{large_fields}&expected_revision={revision}&action=schedule&schedule_at=2099-01-01T00:00:00Z"
+        "{large_fields}&reason=Review+news+change&expected_revision={revision}&action=schedule&schedule_at=2099-01-01T00:00:00Z"
     );
     assert_eq!(
         submit(
@@ -1341,7 +1378,7 @@ async fn browser_news_submit(
 ) -> StatusCode {
     let version = version.replace('+', "%2B").replace(' ', "%20");
     app.oneshot(Request::builder().method(method).uri(path).header("host","staff.test").header("origin","https://staff.test").header("cookie",cookie).header("content-type","application/x-www-form-urlencoded")
-        .body(Body::from(format!("_csrf={csrf}&expected_revision={version}&slug=browser-news&title={title}&body=Reviewed+body&published_at="))).unwrap()).await.unwrap().status()
+        .body(Body::from(format!("_csrf={csrf}&reason=Review+news+change&expected_revision={version}&slug=browser-news&title={title}&body=Reviewed+body&published_at="))).unwrap()).await.unwrap().status()
 }
 
 #[tokio::test]

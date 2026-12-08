@@ -75,3 +75,5 @@ invalid-archive-query = Check the values in the form.
 archive-unavailable = The archive is currently unavailable.
 
 news-edit-conflict = The news entry changed after you opened the form. Reload and try again.
+
+reason = Reason for change

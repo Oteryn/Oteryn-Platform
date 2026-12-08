@@ -23,6 +23,7 @@ test('staff publications reach the localized news archive, feed and changelog', 
     const editorForm = editor.page.locator('main form').first();
     await editorForm.locator('[name=kind]').selectOption(release ? 'changelog' : 'news');
     await submit(editor.page, 'main form', {
+      reason: 'Publish news fixture',
       slug: slug(kind),
       title: title(kind, 'en'),
       title_pl: title(kind, 'pl'),
@@ -98,7 +99,7 @@ test('staff publications reach the localized news archive, feed and changelog', 
     try {
       for (const path of edits.reverse()) {
         await editor.page.goto(path);
-        await submit(editor.page, 'main form[action$="/delete"]');
+        await submit(editor.page, 'main form[action$="/delete"]', { reason: 'Remove news fixture' });
         await expect(editor.page).toHaveURL(/\/admin\/news$/);
       }
     } finally {
