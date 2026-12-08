@@ -2124,3 +2124,77 @@ async fn postgres_weekly_email_consent_without_a_readable_report() -> TestResult
     assert_eq!(state.revision, 2);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_weekly_note_quota_rolls_back_if_session_expires_during_write() -> TestResult {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let (service, _) = db.service();
+    let app = http::router(service);
+    let path = "/en/account/journal/reports/weekly-note";
+    let form = format!("_csrf={}&revision=0&body=Private+note", "c".repeat(64));
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_note_quota() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_advisory_xact_lock(1888000001); RETURN NULL; END $$;
+         CREATE TRIGGER wait_for_note_quota BEFORE INSERT ON web_rate_limits
+         FOR EACH STATEMENT EXECUTE FUNCTION wait_for_note_quota()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let mut blocker = db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(1888000001)")
+        .execute(&mut *blocker)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let hash = Sha256::digest("a".repeat(64).as_bytes()).to_vec();
+    let (response, release) = tokio::join!(journal_request(&app, path, "a", Some(&form)), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(pid)
+                    .fetch_one(&db.pool)
+                    .await?;
+                    if waiting {
+                        break Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await??;
+        sqlx::query("UPDATE web_sessions SET idle_expires_at=clock_timestamp() WHERE id_hash=$1")
+            .bind(&hash)
+            .execute(&mut *blocker)
+            .await?;
+        blocker.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    });
+    release?;
+    let written = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM web_rate_limits WHERE limiter_name='journal-weekly-note-save'),
+                    (SELECT count(*) FROM pd_weekly_notes)",
+        )
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(written().await?, (0, 0));
+    assert_eq!(response?.0, StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE web_sessions SET idle_expires_at=clock_timestamp()+interval '1 hour' WHERE id_hash=$1")
+        .bind(hash)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        journal_request(&app, path, "a", Some(&form)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(written().await?, (1, 1));
+    db.close().await
+}

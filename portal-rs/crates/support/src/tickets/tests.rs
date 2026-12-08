@@ -2313,3 +2313,120 @@ async fn postgres_owner_ticket_request_requires_live_session_after_account_lock(
     assert_eq!(count().await?, 1);
     db.finish().await
 }
+
+#[tokio::test]
+async fn postgres_ticket_draft_save_requires_live_session_after_write_wait() -> TestResult {
+    draft_requires_live_session_after_write_wait(false).await
+}
+
+#[tokio::test]
+async fn postgres_ticket_draft_clear_requires_live_session_after_write_wait() -> TestResult {
+    draft_requires_live_session_after_write_wait(true).await
+}
+
+async fn draft_requires_live_session_after_write_wait(clear: bool) -> TestResult {
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let owner = db.account("en").await?;
+    let tickets = db.tickets(1)?;
+    let original = Uuid::now_v7();
+    tickets
+        .create(owner, original, "other", "Help", "Question")
+        .await?;
+    let origin = "https://portal.example.test";
+    let app = router(tickets, origin);
+
+    // Intercept the draft write after session middleware and ticket processing.
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_draft_write() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN PERFORM pg_advisory_xact_lock(1888000002); RETURN NULL; END $$;
+         CREATE TRIGGER wait_for_draft_write BEFORE UPDATE OF data ON web_sessions
+         FOR EACH STATEMENT EXECUTE FUNCTION wait_for_draft_write()",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let key = if clear { original } else { Uuid::now_v7() };
+    let (cookie, csrf) = db.cookie(owner).await?;
+    let bearer = cookie.split_once('=').ok_or("missing token")?.1;
+    let hash = Sha256::digest(bearer.as_bytes()).to_vec();
+    let request = || {
+        Request::post("/en/support/tickets")
+            .header("origin", origin)
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40000,
+            ))))
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_key={key}&category=other&subject=Help&body=Question"
+            )))
+    };
+    if clear {
+        sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_build_object('support.ticket.draft',
+               jsonb_build_object('request_key',$2::text)) WHERE id_hash=$1",
+        )
+        .bind(&hash)
+        .bind(key.to_string())
+        .execute(&db.pool)
+        .await?;
+    }
+
+    let mut blocker = db.pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM pg_advisory_xact_lock(1888000002)")
+            .fetch_one(&mut *blocker)
+            .await?;
+    let pending = tokio::spawn(app.clone().oneshot(request()?));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE application_name=$1 AND $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&db.schema)
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+
+    sqlx::query("UPDATE web_sessions SET authorization_generation=authorization_generation+1 WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&mut *blocker)
+        .await?;
+    blocker.commit().await?;
+    let response = pending.await??;
+    let draft_key = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT data #>> '{support.ticket.draft,request_key}' FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(&hash)
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert_eq!(draft_key().await?, clear.then(|| key.to_string()));
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE web_sessions SET authorization_generation=authorization_generation-1 WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        app.clone().oneshot(request()?).await?.status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(draft_key().await?, (!clear).then(|| key.to_string()));
+    db.finish().await
+}

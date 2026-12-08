@@ -540,7 +540,17 @@ async fn mutate(
         if !model::live_account(&state.pool, account, &hash).await? {
             return Err(Error::SignIn);
         }
-        model::charge_mutation(&state.pool, account).await?;
+        let mut tx = state.pool.begin().await?;
+        // Lock the account before updating its attempt counter.
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+        model::charge_mutation(&mut *tx, account).await?;
+        if !session.live_in(&mut tx).await? {
+            return Err(Error::SignIn);
+        }
+        tx.commit().await?;
     }
     let mut tx = state.pool.begin().await?;
     model::player_account(&mut tx, account, &hash, action == "edit").await?;

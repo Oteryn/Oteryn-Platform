@@ -8,6 +8,7 @@ pub(crate) use native::cutover_tests::Host as TestCoinHost;
 pub use native::*;
 
 use native::CoinProvider;
+use oteryn_web::session::BrowserSession;
 
 use crate::{
     Error, PaymentProvider, TestProvider, WebhookOutcome,
@@ -245,6 +246,18 @@ impl CoinPurchases {
         request_id: Uuid,
         coins: i64,
     ) -> Result<crate::refund_policy::Refund, crate::refund_policy::Refusal> {
+        self.refund_order_with_session(payer, order, request_id, coins, None)
+            .await
+    }
+
+    pub(crate) async fn refund_order_with_session(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        request_id: Uuid,
+        coins: i64,
+        session: Option<&BrowserSession>,
+    ) -> Result<crate::refund_policy::Refund, crate::refund_policy::Refusal> {
         use crate::refund_policy::Refusal;
         let refunds = self.refunds.as_ref().ok_or(Refusal::Disabled)?;
         let mut tx = self.pool.begin().await?;
@@ -262,6 +275,11 @@ impl CoinPurchases {
         let refund = refunds
             .queue_in(&mut tx, intent, request_id, Some(coins), payer, Some(payer))
             .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Refusal::SessionExpired);
+        }
         tx.commit().await?;
         Ok(refund)
     }

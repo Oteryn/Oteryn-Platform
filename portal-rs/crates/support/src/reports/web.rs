@@ -322,12 +322,16 @@ async fn store(
     };
     match result {
         Ok(report) => {
-            sqlx::query("UPDATE web_sessions SET data=data-'support.reports.flash' WHERE id_hash=$1 AND data #>> '{support.reports.flash,input,request_key}'=$2")
-                .bind(session.identity_hash().await)
-                .bind(&input.request_key)
-                .execute(&service.pool)
-                .await
-                .map_err(|_| Rejection::new(StatusCode::SERVICE_UNAVAILABLE))?;
+            crate::form_draft::clear(
+                &service.pool,
+                &session,
+                owner,
+                FLASH_KEY,
+                &["input", "request_key"],
+                &input.request_key,
+            )
+            .await
+            .map_err(|error| draft_refusal(error, StatusCode::SERVICE_UNAVAILABLE))?;
             Ok(redirect(&format!(
                 "/{}/support/reports/{}",
                 locale.0, report.id
@@ -388,12 +392,19 @@ async fn store(
                 },
             )
             .await
-            .map_err(|_| Rejection::new(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .map_err(|error| draft_refusal(error, StatusCode::INTERNAL_SERVER_ERROR))?;
             Ok(redirect(&format!("/{}/support/reports/create", locale.0)))
         }
         Err(e) => Err(Rejection::new(status(e))),
     }
 }
+fn draft_refusal(error: sqlx::Error, storage_status: StatusCode) -> Rejection {
+    Rejection::new(match error {
+        sqlx::Error::RowNotFound => status(Error::Forbidden),
+        _ => storage_status,
+    })
+}
+
 async fn show(
     State(service): State<Reports>,
     Path((lang, id)): Path<(String, String)>,

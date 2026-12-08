@@ -340,6 +340,11 @@ async fn approve_inner(
         mfa
     };
     let Some((stamp, native_generation)) = step_up(&mut tx, account, mfa).await? else {
+        if let Some(proof) = proof
+            && !proof.live_in(&mut tx, account).await?
+        {
+            return Err(Error::InvalidGrant);
+        }
         tx.commit().await?;
         return Ok(None);
     };
@@ -350,6 +355,11 @@ async fn approve_inner(
     sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash,scope,native_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(hash(&code)).bind(account).bind(&request.client_id).bind(&request.redirect_uri).bind(&request.code_challenge).bind(stamp).bind(scope).bind(native_generation).execute(&mut *tx).await?;
     event(&mut tx, Some(account), "authorization_approved").await?;
+    if let Some(proof) = proof
+        && !proof.live_in(&mut tx, account).await?
+    {
+        return Err(Error::InvalidGrant);
+    }
     tx.commit().await?;
     Ok(Some(code))
 }

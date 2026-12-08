@@ -24,7 +24,7 @@ async fn remembered_device_review_and_revocation() -> Result<(), Box<dyn std::er
     let owner = account(pool, "owner").await?;
     let other = account(pool, "other").await?;
     let sid = [1u8; 32];
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(&sid[..]).bind(owner).bind("a".repeat(64)).execute(pool).await?;
     let current = family(pool, owner, true).await?;
     let expired = family(pool, owner, false).await?;
@@ -155,4 +155,53 @@ async fn ticket(
     sqlx::query("INSERT INTO game_login_tickets(ticket_hash,account_id,game_generation,native_generation,audience,expires_at,device_family_id) SELECT $1,id,game_auth_generation::text,native_security_generation::text,'oteryn-native-game-gateway',now()+interval '1 minute',$3 FROM accounts WHERE id=$2")
         .bind(&hash[..]).bind(owner).bind(family).execute(pool).await?;
     Ok(hash)
+}
+
+#[tokio::test]
+async fn postgres_native_device_revocation_rechecks_session_after_family_wait()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let owner = account(pool, "native-wait").await?;
+    let family = family(pool, owner, true).await?;
+    for stale in [true, false] {
+        let token = oteryn_db::test_support::authority_session_fixture(pool, owner).await?;
+        sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '10 minutes',
+                       authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1)
+                     WHERE id_hash=$2")
+            .bind(owner).bind(&token).execute(pool).await?;
+        let mut blocker = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM device_sessions WHERE id=$1 FOR UPDATE",
+        )
+        .bind(family)
+        .fetch_one(&mut *blocker)
+        .await?;
+        let worker = pool.clone();
+        let worker_token = token.clone();
+        let task = tokio::spawn(async move { revoke(&worker, owner, &worker_token, family).await });
+        crate::last_wait_tests::wait_for_blocker(pool, pid).await?;
+        if stale {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(token)
+                .execute(pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        assert_eq!(
+            task.await??,
+            if stale {
+                Revocation::Denied
+            } else {
+                Revocation::Revoked
+            }
+        );
+        let revoked: bool =
+            sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM device_sessions WHERE id=$1")
+                .bind(family)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(revoked, !stale);
+    }
+    db.close().await
 }

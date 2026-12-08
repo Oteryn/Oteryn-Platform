@@ -15,7 +15,7 @@ async fn account(pool: &PgPool) -> Uuid {
 }
 impl Passkeys {
     async fn fixture_proof(&self, binding: &str, account: Uuid) -> crate::login::Authorization {
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day') ON CONFLICT(id_hash) DO UPDATE SET account_id=EXCLUDED.account_id,csrf_token=EXCLUDED.csrf_token")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2)) ON CONFLICT(id_hash) DO UPDATE SET account_id=EXCLUDED.account_id,csrf_token=EXCLUDED.csrf_token,authorization_generation=EXCLUDED.authorization_generation")
             .bind(hash(binding)).bind(account).bind(binding).execute(&self.pool).await.unwrap();
         let generation =
             sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
@@ -158,7 +158,7 @@ async fn postgres_registration_login_removal_and_replay() {
     let service = service(db.pool.clone());
     let id = account(&db.pool).await;
     let mut auth = SoftPasskey::new(true);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(hash(OTHER)).bind(id).bind(BINDING).execute(&db.pool).await.unwrap();
     let before = crate::native_recovery_test_support::handle(&db.pool, id)
         .await
@@ -865,4 +865,60 @@ async fn d3_registration_ceremony_expires_while_waiting_for_account_lock() {
         "expired registration ceremony accepted after the account lock wait"
     );
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_passkey_registration_rechecks_session_after_ceremony_wait()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let service = service(pool.clone());
+    let account = account(pool).await;
+    service
+        .begin_registration(BINDING, account)
+        .await
+        .map_err(|_| "fixture registration refused")?;
+    let initial: Vec<u8> =
+        sqlx::query_scalar("SELECT token_hash FROM passkey_ceremonies WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    for revoke in [true, false] {
+        let proof = service.fixture_proof(BINDING, account).await;
+        let mut blocker = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM passkey_ceremonies WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_one(&mut *blocker)
+        .await?;
+        let service = service.clone();
+        let task =
+            tokio::spawn(
+                async move { service.begin_registration_authorized(BINDING, proof).await },
+            );
+        crate::last_wait_tests::wait_for_blocker(pool, pid).await?;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(hash(BINDING))
+                .execute(pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        let result = task.await?;
+        if revoke {
+            assert!(matches!(result, Err(Error::Refused)));
+        } else {
+            assert!(result.is_ok());
+        }
+        let current: Vec<u8> =
+            sqlx::query_scalar("SELECT token_hash FROM passkey_ceremonies WHERE account_id=$1")
+                .bind(account)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(current == initial, revoke);
+    }
+    db.close().await
 }

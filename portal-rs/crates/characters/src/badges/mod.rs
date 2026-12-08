@@ -175,6 +175,8 @@ type Stored = (
     Option<Uuid>,
     Option<String>,
 );
+type SessionCheck<'a> = Pin<Box<dyn Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>;
+
 impl<E: Evidence> Service<E> {
     async fn begin(&self, account: Uuid) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
         if !self.enabled {
@@ -225,7 +227,12 @@ impl<E: Evidence> Service<E> {
         Ok(OwnerView { selection, facts })
     }
     /// Caller must authenticate the browser session and verify synchronizer CSRF before calling.
-    pub async fn save(&self, account: Uuid, selection: &Selection) -> Result<(), Error> {
+    pub async fn save(
+        &self,
+        account: Uuid,
+        selection: &Selection,
+        live_in: impl for<'a> FnOnce(&'a mut PgConnection) -> SessionCheck<'a> + Send,
+    ) -> Result<(), Error> {
         let mut tx = self.begin(account).await?;
         let facts = self.evidence.load(account, &mut tx).await?;
         if facts
@@ -238,6 +245,9 @@ impl<E: Evidence> Service<E> {
         let (profile, loyalty) = validate(selection, &facts)?;
         sqlx::query("INSERT INTO account_badge_selections(account_id,badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(account_id) DO UPDATE SET badge_keys=$2,achievement_keys=$3,profile_id=$4,profile_ownership=$5,loyalty_id=$6,loyalty_ownership=$7,updated_at=now()")
             .bind(account).bind(&selection.badges).bind(&selection.achievements).bind(selection.profile).bind(profile).bind(selection.loyalty).bind(loyalty).execute(&mut *tx).await?;
+        if !live_in(&mut tx).await? {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }

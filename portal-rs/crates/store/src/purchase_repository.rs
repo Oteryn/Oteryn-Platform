@@ -44,7 +44,10 @@ pub struct Purchases<A, B, H, C> {
 }
 enum PurchaseChannel<'a> {
     Legacy,
-    Browser(&'a dyn Access),
+    Browser {
+        access: &'a dyn Access,
+        session: Option<&'a oteryn_web::session::BrowserSession>,
+    },
     Native(native_intent::Proof<'a>),
 }
 
@@ -245,8 +248,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         &self,
         raw: &[u8],
         access: &dyn Access,
+        session: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<Vec<u8>, Error> {
-        self.purchase_legacy(raw, PurchaseChannel::Browser(access))
+        self.purchase_legacy(raw, PurchaseChannel::Browser { access, session })
             .await
     }
 
@@ -393,6 +397,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             PurchaseChannel::Native(proof) => Some(proof),
             _ => None,
         };
+        let browser_session = match channel {
+            PurchaseChannel::Browser { session, .. } => *session,
+            _ => None,
+        };
         if let Some(row) = sqlx::query(
             "SELECT account_id,request_bytes,answer_bytes,result
              FROM store_purchase_requests WHERE purchase_request_id=$1",
@@ -401,7 +409,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         .fetch_optional(&mut *tx)
         .await?
         {
-            if matches!(channel, PurchaseChannel::Browser(_))
+            if matches!(channel, PurchaseChannel::Browser { .. })
                 && row.try_get::<Uuid, _>("account_id")? != account
             {
                 return Err(Error::Unauthorized.into());
@@ -426,7 +434,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         // A committed decision needs no live roster. Only a fresh browser
         // decision reaches the ownership check under the request lock.
-        if let PurchaseChannel::Browser(access) = channel {
+        if let PurchaseChannel::Browser { access, .. } = channel {
             if !self.settings.browser_delivery_available {
                 return Err(Error::Unavailable.into());
             }
@@ -509,7 +517,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         .fetch_one(&mut *tx)
         .await?;
         if restricted || review {
-            return finish(tx, request, raw, "ACCOUNT_RESTRICTED", vec![]).await;
+            return finish(
+                tx,
+                browser_session,
+                request,
+                raw,
+                "ACCOUNT_RESTRICTED",
+                vec![],
+            )
+            .await;
         }
         // Lock the same singleton as activation, for the complete purchase decision.
         let active: Option<String> = sqlx::query_scalar(
@@ -519,7 +535,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         .await?;
         let active = active.ok_or(Error::Unavailable)?;
         if request.catalog_revision != active {
-            return finish(tx, request, raw, "STALE_QUOTE", vec![]).await;
+            return finish(tx, browser_session, request, raw, "STALE_QUOTE", vec![]).await;
         }
         let bytes: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT canonical_bytes FROM store_offers WHERE catalog_revision=$1 AND offer_key=$2",
@@ -529,22 +545,46 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         .fetch_optional(&mut *tx)
         .await?;
         let Some(bytes) = bytes else {
-            return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
+            return finish(
+                tx,
+                browser_session,
+                request,
+                raw,
+                "OFFER_UNAVAILABLE",
+                vec![],
+            )
+            .await;
         };
         let offer: Offer = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
         if !offer.purchasable || offer.units.is_empty() || !offer.has_supported_grants() {
-            return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
+            return finish(
+                tx,
+                browser_session,
+                request,
+                raw,
+                "OFFER_UNAVAILABLE",
+                vec![],
+            )
+            .await;
         }
         // Require usable fulfilment for every unit and browser eligibility for browser orders.
         let eligible = match channel {
-            PurchaseChannel::Browser(_) => self.allows_browser_offer(&offer),
+            PurchaseChannel::Browser { .. } => self.allows_browser_offer(&offer),
             _ => self.unit_kinds_enabled(&offer),
         };
         if !eligible {
-            return finish(tx, request, raw, "PURCHASE_DISABLED", vec![]).await;
+            return finish(
+                tx,
+                browser_session,
+                request,
+                raw,
+                "PURCHASE_DISABLED",
+                vec![],
+            )
+            .await;
         }
         if offer.currency != request.currency || offer.unit_price != request.unit_price {
-            return finish(tx, request, raw, "STALE_QUOTE", vec![]).await;
+            return finish(tx, browser_session, request, raw, "STALE_QUOTE", vec![]).await;
         }
         let price = offer
             .unit_price
@@ -556,7 +596,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             || total.is_none_or(|v| v <= 0)
             || offer.units.len() > 8
         {
-            return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
+            return finish(
+                tx,
+                browser_session,
+                request,
+                raw,
+                "OFFER_UNAVAILABLE",
+                vec![],
+            )
+            .await;
         }
         let total = total.ok_or(Error::Unavailable)?;
         let allows_pending = offer.allows_pending_coins();
@@ -567,16 +615,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let checkout =
             if native.is_none() && (self.native_wire || op_auth::enabled()) && !allows_pending {
-                if !matches!(channel, PurchaseChannel::Browser(_)) {
-                    return Err(Error::Unavailable.into());
-                }
-                let session = crate::web::CHECKOUT_SESSION
-                    .try_with(|(actor, operation, session)| {
-                        (*actor == account && *operation == key).then(|| session.clone())
-                    })
-                    .ok()
-                    .flatten()
+                let session = browser_session
+                    .filter(|_| op_auth::enabled())
                     .ok_or(Error::Unavailable)?;
+                let session = session.identity_hash().await.ok_or(Error::Unavailable)?;
                 Some((session, format!("{:x}", Sha256::digest(raw))))
             } else {
                 None
@@ -591,7 +633,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         for unit in &mut units {
             let quantity = u32::from(unit.quantity) * u32::from(request.quantity);
             if quantity > 65535 {
-                return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
+                return finish(
+                    tx,
+                    browser_session,
+                    request,
+                    raw,
+                    "OFFER_UNAVAILABLE",
+                    vec![],
+                )
+                .await;
             }
             unit.quantity = quantity as u16;
         }
@@ -599,7 +649,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         if pending + units.len() as i64 > i64::from(self.settings.max_pending_operations) {
             return Err(Error::Unavailable.into());
         }
-        if matches!(channel, PurchaseChannel::Browser(_))
+        if matches!(channel, PurchaseChannel::Browser { .. })
             && let Some(authority) = &self.browser_roster_authority
         {
             let character = uuid(&request.character_id)?;
@@ -622,7 +672,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .await?
                 || !transfer_cut_allows(&mut tx, account, character).await?
             {
-                return finish(tx, request, raw, "ACCOUNT_RESTRICTED", vec![]).await;
+                return finish(
+                    tx,
+                    browser_session,
+                    request,
+                    raw,
+                    "ACCOUNT_RESTRICTED",
+                    vec![],
+                )
+                .await;
             }
         }
         // A savepoint removes a first wallet row and idempotency claim on refusal.
@@ -682,7 +740,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )) => {
                 // The browser can retry a funding refusal after maturity or an
                 // account hold or pending provider loss is resolved.
-                if matches!(channel, PurchaseChannel::Browser(_))
+                if matches!(channel, PurchaseChannel::Browser { .. })
                     && (reason == Refusal::PurchaseEvidenceRequired
                         || (report_funding && reason != Refusal::DebtOutstanding))
                 {
@@ -729,7 +787,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                     .execute(&mut *tx)
                     .await?;
-                return finish(tx, request, raw, result, details).await;
+                return finish(tx, browser_session, request, raw, result, details).await;
             }
             Err(oteryn_wallet::Error::Storage(error)) => return Err(error.into()),
             Err(error) => {
@@ -857,7 +915,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                         sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                             .execute(&mut *tx)
                             .await?;
-                        return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
+                        return finish(
+                            tx,
+                            browser_session,
+                            request,
+                            raw,
+                            "OFFER_UNAVAILABLE",
+                            vec![],
+                        )
+                        .await;
                     }
                     Err(_) => return Err(Error::Unavailable.into()),
                 }
@@ -875,7 +941,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
+        commit_purchase(tx, browser_session).await?;
         Ok(answer)
     }
     pub async fn read(&self, raw: &[u8], history: bool) -> Result<Vec<u8>, Error> {
@@ -1155,6 +1221,7 @@ async fn save_answer(
 }
 async fn finish(
     mut tx: Transaction<'_, Postgres>,
+    session: Option<&oteryn_web::session::BrowserSession>,
     request: &PurchaseRequest,
     raw: &[u8],
     result: &str,
@@ -1162,6 +1229,20 @@ async fn finish(
 ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
     let bytes = answer(request, raw, result, extra)?;
     save_answer(&mut tx, request, raw, result, &bytes).await?;
-    tx.commit().await?;
+    commit_purchase(tx, session).await?;
     Ok(bytes)
+}
+
+async fn commit_purchase(
+    mut tx: Transaction<'_, Postgres>,
+    session: Option<&oteryn_web::session::BrowserSession>,
+) -> Result<(), oteryn_db::retry::TransactionError<Error>> {
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
+    {
+        tx.rollback().await?;
+        return Err(Error::Unauthorized.into());
+    }
+    tx.commit().await?;
+    Ok(())
 }

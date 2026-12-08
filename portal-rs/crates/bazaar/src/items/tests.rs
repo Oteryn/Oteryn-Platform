@@ -578,9 +578,17 @@ async fn pg_browser_authenticated_form_success_refusal_and_invalid_input() -> Re
     ))
     .execute(&h.pool)
     .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE accounts ADD COLUMN native_security_generation bigint NOT NULL DEFAULT 1;
+         ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint",
+    )
+    .execute(&h.pool)
+    .await?;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$1::text||'@example.invalid','fixture','active','en',now())")
+        .bind(h.owner).execute(&h.pool).await?;
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES ($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','test',$3,native_security_generation FROM accounts WHERE id=$2")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(h.owner).bind(&csrf).execute(&h.pool).await?;
     let api = Items::new(
         h.pool.clone(),
@@ -868,4 +876,175 @@ async fn postgres_legacy_offers_release_in_bounded_batches_without_losing_compet
         started.elapsed()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_item_bid_revoked_during_wallet_lock_rolls_back() -> Result {
+    item_last_wait(false).await
+}
+
+#[tokio::test]
+async fn postgres_item_accept_revoked_in_second_batch_rolls_back_all_batches() -> Result {
+    item_last_wait(true).await
+}
+
+async fn item_last_wait(accept: bool) -> Result {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (admin, pool, schema) = open_schema().await?.ok_or("PostgreSQL test URL required")?;
+    oteryn_db::migrate(&pool).await?;
+    sqlx::query(
+        "CREATE TABLE test_holds(id uuid,account uuid,amount bigint,PRIMARY KEY(id,account))",
+    )
+    .execute(&pool)
+    .await?;
+    let authority = TestAuthority(Arc::new(AtomicBool::new(true)));
+    let api = Items::new(
+        pool.clone(),
+        TestAccounts,
+        TestFunds,
+        authority,
+        ItemFlags { enabled: true },
+    );
+    let owner = Uuid::now_v7();
+    let buyer = Uuid::now_v7();
+    let actor = if accept { owner } else { buyer };
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$1::text||'@example.invalid','fixture','active','en',now())")
+        .bind(actor).execute(&pool).await?;
+    let mode = if accept { Mode::Fixed } else { Mode::Auction };
+    let listing = api.create(owner, input(mode)).await?;
+    api.publish(listing, owner).await?;
+    let mut offers = Vec::new();
+    if accept {
+        for _ in 0..crate::bounded::OFFER_BATCH + 2 {
+            let offer = Uuid::now_v7();
+            let contender = Uuid::now_v7();
+            sqlx::query("INSERT INTO bazaar_offers(id,listing_id,account,amount,idempotency_key) VALUES($1,$2,$3,200,$1::text)")
+                .bind(offer).bind(listing).bind(contender).execute(&pool).await?;
+            sqlx::query("INSERT INTO test_holds VALUES ($1,$2,200)")
+                .bind(offer)
+                .bind(contender)
+                .execute(&pool)
+                .await?;
+            offers.push(offer);
+        }
+    }
+    let router = super::web::router(
+        api,
+        pool.clone(),
+        oteryn_web::csrf::CsrfConfig {
+            trusted_origins: vec!["https://portal.test".into()],
+            api_allow_list: vec![],
+        },
+    );
+    let operation = Uuid::now_v7();
+    for revoke in [true, false] {
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let hash = Sha256::digest(token.as_bytes()).to_vec();
+        sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,$2,id,'fixture',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$3")
+            .bind(&hash).bind(&csrf).bind(actor).execute(&pool).await?;
+        let mut blocker = pool.begin().await?;
+        if accept {
+            sqlx::query("SELECT id FROM bazaar_offers WHERE id=$1 FOR UPDATE")
+                .bind(offers[crate::bounded::OFFER_BATCH])
+                .execute(&mut *blocker)
+                .await?;
+        } else {
+            sqlx::query("SELECT pg_advisory_xact_lock(600)")
+                .execute(&mut *blocker)
+                .await?;
+        }
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        let (action, fields) = if accept {
+            ("accept", format!("offer_id={}", offers[offers.len() - 1]))
+        } else {
+            ("bid", "amount=120".into())
+        };
+        let request = Request::post(format!("/en/bazaar/items/{listing}/{action}"))
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                1337,
+            ))))
+            .header("origin", "https://portal.test")
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_id={operation}&{fields}"
+            )))?;
+        let task = tokio::spawn(router.clone().oneshot(request));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&pool).await?;
+                if waiting {
+                    break Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(hash)
+                .execute(&pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        assert_eq!(
+            task.await??.status(),
+            if revoke {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::SEE_OTHER
+            }
+        );
+        let effect = if accept {
+            "SELECT count(*) FROM bazaar_item_sales"
+        } else {
+            "SELECT count(*) FROM bazaar_bids"
+        };
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(effect)
+                .fetch_one(&pool)
+                .await?,
+            i64::from(!revoke)
+        );
+        let expected_holds = match (accept, revoke) {
+            (true, true) => i64::try_from(offers.len())?,
+            (_, false) => 1,
+            (false, true) => 0,
+        };
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM test_holds")
+                .fetch_one(&pool)
+                .await?,
+            expected_holds
+        );
+        if accept {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM bazaar_offers WHERE state='pending'"
+                )
+                .fetch_one(&pool)
+                .await?,
+                if revoke {
+                    i64::try_from(offers.len())?
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    close_schema(admin, pool, schema).await
 }

@@ -147,6 +147,30 @@ impl Creation {
         let mut conn = self.pool.acquire().await?;
         self.limit_in(&mut conn, account, surface).await
     }
+    pub(super) async fn limit_browser_read(
+        &self,
+        account: Uuid,
+        session_hash: &[u8],
+    ) -> Result<(), Error> {
+        if !self.available() {
+            return Err(Error::Unavailable);
+        }
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+        self.eligible_in(&mut tx, account).await?;
+        let result = self.limit_in(&mut tx, account, "read").await;
+        if !matches!(result, Ok(()) | Err(Error::Limited)) {
+            return result;
+        }
+        if !oteryn_db::live_browser_session(&mut tx, account, session_hash).await? {
+            return Err(Error::Denied);
+        }
+        tx.commit().await?;
+        result
+    }
     async fn limit_in(
         &self,
         conn: &mut PgConnection,
@@ -386,6 +410,14 @@ impl Creation {
         }
         self.eligible(account).await?;
         self.limit(account, "read").await?;
+        self.status_after_limit(account, operation).await
+    }
+
+    pub(super) async fn status_after_limit(
+        &self,
+        account: Uuid,
+        operation: Uuid,
+    ) -> Result<Outcome, Error> {
         let (receipt, current): (Option<String>, bool) = sqlx::query_as(
             r#"SELECT receipt_json, starts_with(intent_json,'{"contract_version":2,')
              FROM character_commands

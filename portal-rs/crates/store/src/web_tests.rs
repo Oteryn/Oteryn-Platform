@@ -135,7 +135,7 @@ async fn session(pool: &PgPool, account: Uuid) -> Result<(String, String), sqlx:
     use sha2::{Digest, Sha256};
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
     let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
-    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$3))")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(account).execute(pool).await?;
     Ok((
         format!("{}={token}", oteryn_web::session::COOKIE_NAME),
@@ -200,6 +200,8 @@ async fn postgres_transfer_success_replay_refusal_and_bad_input() -> TestResult 
         return Ok(());
     };
     let sender = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$1::text||'@example.invalid','fixture','active','en',now())")
+        .bind(sender).execute(&db.pool).await?;
     let recipient = Uuid::now_v7();
     let d = domain(db.pool.clone());
     d.wallet
@@ -941,6 +943,15 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
         assert_eq!(wallet.balance(malformed_buyer).await?.available, 1000);
     }
 
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES
+         ($1,'order-owner@example.invalid',now(),'unused-test-hash','active','en'),
+         ($2,'order-other@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(buyer)
+    .bind(malformed_buyer)
+    .execute(&db.pool)
+    .await?;
     let (cookie, csrf) = session(&db.pool, buyer).await?;
     let key = Uuid::now_v7();
     let form = format!(
@@ -1015,15 +1026,6 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
     )
     .bind(operation)
     .fetch_one(&db.pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES
-         ($1,'order-owner@example.invalid',now(),'unused-test-hash','active','en'),
-         ($2,'order-other@example.invalid',now(),'unused-test-hash','active','en')",
-    )
-    .bind(buyer)
-    .bind(malformed_buyer)
-    .execute(&db.pool)
     .await?;
     let order_id: Uuid = sqlx::query_scalar("SELECT order_id FROM store_orders")
         .fetch_one(&db.pool)
@@ -1238,6 +1240,8 @@ async fn postgres_browser_at_360px() -> TestResult {
         return Ok(());
     };
     let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$1::text||'@example.invalid','fixture','active','en',now())")
+        .bind(account).execute(&db.pool).await?;
     let recipient = Uuid::now_v7();
     let mut d = domain(db.pool.clone());
     d.wallet
@@ -2622,4 +2626,87 @@ fn configured_purchase_router_from_lookup(
     let mut settings = crate::purchase::Settings::from_lookup(&get);
     settings.premium_snapshot_available = true;
     configured_router_with_topups_from(pool, None, settings, get)
+}
+
+#[tokio::test]
+async fn postgres_browser_purchase_revoked_during_lock_wait_rolls_back() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PostgreSQL test URL required")?;
+    let buyer = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$1::text||'@example.invalid','fixture','active','en',now())")
+        .bind(buyer).execute(&db.pool).await?;
+    let d = domain(db.pool.clone());
+    let revision = d.catalog.import(PREMIUM_CATALOG, buyer, &Policy).await?;
+    d.catalog.activate(&revision, buyer, &Policy).await?;
+    d.wallet
+        .adjust(Uuid::now_v7(), buyer, 100, Uuid::now_v7(), "fixture")
+        .await?;
+    let (character, world) = seed_checkout_roster(&db.pool, buyer, "shop-roster", "Aldric").await?;
+    let app = configured_purchase_router_from_lookup(db.pool.clone(), |key| {
+        purchase_lookup(key, r#"["PREMIUM_TIME"]"#)
+    });
+    let operation = Uuid::now_v7();
+    for revoke in [true, false] {
+        let (cookie, csrf) = session(&db.pool, buyer).await?;
+        let mut blocker = db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
+            .bind(format!("store-purchase:{operation}"))
+            .execute(&mut *blocker)
+            .await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        let form = format!(
+            "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1"
+        );
+        let task = tokio::spawn(
+            app.clone()
+                .oneshot(post_request("/en/shop", &cookie, form)?),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                    .bind(pid).fetch_one(&db.pool).await?;
+                if waiting {
+                    break Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE csrf_token=$1")
+                .bind(csrf)
+                .execute(&db.pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        assert_eq!(
+            task.await??.status(),
+            if revoke {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::SEE_OTHER
+            }
+        );
+        for statement in [
+            "SELECT count(*) FROM store_purchase_requests WHERE purchase_request_id=$1",
+            "SELECT count(*) FROM store_orders WHERE purchase_request_id=$1",
+            "SELECT count(*) FROM wallet_operations WHERE id=$1",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(statement)
+                    .bind(operation)
+                    .fetch_one(&db.pool)
+                    .await?,
+                i64::from(!revoke)
+            );
+        }
+        assert_eq!(
+            d.wallet.balance(buyer).await?.available,
+            if revoke { 100 } else { 75 }
+        );
+    }
+    db.close().await
 }

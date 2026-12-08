@@ -120,12 +120,6 @@ impl Credentials {
         // Revocation and the witness must succeed before any credential update commits.
         self.revoker.revoke(&mut tx, account).await?;
         crate::email_change::cancel_pending(&mut tx, account).await?;
-        sqlx::query("UPDATE accounts SET password_hash=$2,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
-            .bind(account).bind(hash).execute(&mut *tx).await?;
-        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
-            .bind(account)
-            .execute(&mut *tx)
-            .await?;
         self.notifications
             .enqueue(
                 &mut tx,
@@ -140,6 +134,23 @@ impl Credentials {
         .bind(account)
         .execute(&mut *tx)
         .await?;
+        crate::mutation_actor::lock_browser_sessions(&mut tx, account).await?;
+        let Some(deadline) =
+            crate::mutation_actor::SessionDeadline::lock(&mut tx, account, session_hash).await?
+        else {
+            tx.rollback().await?;
+            return Ok(Outcome::Refused);
+        };
+        sqlx::query("UPDATE accounts SET password_hash=$2,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
+            .bind(account).bind(hash).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+        if !deadline.still_live(&mut tx).await? {
+            tx.rollback().await?;
+            return Ok(Outcome::Refused);
+        }
         tx.commit().await?;
         Ok(Outcome::Changed)
     }

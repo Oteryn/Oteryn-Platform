@@ -39,6 +39,14 @@ struct Operation<'a> {
     reference: Option<Uuid>,
     reason: Option<&'a str>,
 }
+/// Browser authorization supplied by the caller and checked on the ledger transaction.
+pub trait TransferSession: Sync {
+    fn live_in<'a>(
+        &'a self,
+        tx: &'a mut PgConnection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>;
+}
+
 enum TransferChannel<'a> {
     Other,
     Legacy(&'a Call),
@@ -145,7 +153,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         recipient: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
-        self.transfer_inner(key, sender, recipient, amount, TransferChannel::Other)
+        self.transfer_inner(key, sender, recipient, amount, TransferChannel::Other, None)
             .await
     }
 
@@ -163,6 +171,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             recipient,
             amount,
             TransferChannel::Legacy(call),
+            None,
         )
         .await
     }
@@ -175,14 +184,50 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         recipient: Uuid,
         amount: i64,
     ) -> Result<Receipt, Error> {
-        self.transfer_inner(key, sender, recipient, amount, TransferChannel::Browser)
-            .await
+        self.transfer_inner(
+            key,
+            sender,
+            recipient,
+            amount,
+            TransferChannel::Browser,
+            None,
+        )
+        .await
+    }
+
+    pub async fn browser_transfer_for_session(
+        &self,
+        key: Uuid,
+        sender: Uuid,
+        recipient: Uuid,
+        amount: i64,
+        session: &dyn TransferSession,
+    ) -> Result<Receipt, Error> {
+        self.transfer_inner(
+            key,
+            sender,
+            recipient,
+            amount,
+            TransferChannel::Browser,
+            Some(session),
+        )
+        .await
     }
 
     pub async fn authorized_browser_transfer(
         &self,
         binding: &op_auth::Binding<'_>,
         session: &[u8],
+    ) -> Result<Receipt, Error> {
+        self.authorized_browser_transfer_for_session(binding, session, None)
+            .await
+    }
+
+    pub async fn authorized_browser_transfer_for_session(
+        &self,
+        binding: &op_auth::Binding<'_>,
+        session: &[u8],
+        live_session: Option<&dyn TransferSession>,
     ) -> Result<Receipt, Error> {
         if !matches!(binding.effect, op_auth::Effect::BrowserTransfer)
             || !binding.context.is_empty()
@@ -196,6 +241,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             binding.recipient,
             binding.amount,
             TransferChannel::AuthorizedBrowser { binding, session },
+            live_session,
         )
         .await
     }
@@ -207,6 +253,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         recipient: Uuid,
         amount: i64,
         channel: TransferChannel<'_>,
+        live_session: Option<&dyn TransferSession>,
     ) -> Result<Receipt, Error> {
         self.enabled()?;
         let wire = self.coin_wire_mutation.as_deref();
@@ -283,6 +330,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 op_auth::require_browser_session(&mut tx, sender, session).await?;
             }
             let result = receipt(&mut tx, key, true).await?;
+            if let Some(session) = live_session
+                && !session.live_in(&mut tx).await?
+            {
+                tx.rollback().await?;
+                return Err(Refusal::AccountDenied.into());
+            }
             tx.commit().await?;
             return Ok(result);
         }
@@ -327,6 +380,12 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             notice_outgoing(&mut tx, key).await?;
         }
         let result = receipt(&mut tx, key, false).await?;
+        if let Some(session) = live_session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Refusal::AccountDenied.into());
+        }
         tx.commit().await?;
         Ok(result)
     }
@@ -2861,6 +2920,109 @@ mod coin_wire_tests {
             })
             .await??,
         )
+    }
+
+    struct FixtureTransferSession {
+        account: Uuid,
+        hash: [u8; 32],
+    }
+
+    impl TransferSession for FixtureTransferSession {
+        fn live_in<'a>(
+            &'a self,
+            tx: &'a mut PgConnection,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'a>,
+        > {
+            Box::pin(oteryn_db::live_browser_session(
+                tx,
+                self.account,
+                &self.hash,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_transfer_revoked_during_recipient_lock_rolls_back() -> TestResult {
+        let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = Fixture::open().await?;
+        let ledger = Ledger::new(
+            db.pool.clone(),
+            WalletFlags { enabled: true },
+            DatabasePolicy,
+            DatabasePolicy,
+            DatabasePolicy,
+        );
+        let key = Uuid::now_v7();
+        for revoke in [true, false] {
+            let mut hash = [0; 32];
+            hash[0] = u8::from(revoke);
+            let session = FixtureTransferSession {
+                account: db.sender,
+                hash,
+            };
+            sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,repeat('a',64),id,'fixture',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
+                .bind(&hash[..]).bind(db.sender).execute(&db.pool).await?;
+            let mut blocker = db.pool.begin().await?;
+            lock(&mut blocker, db.buyer).await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await?;
+            let (sender, buyer) = (db.sender, db.buyer);
+            let wallet = ledger.clone();
+            let task = tokio::spawn(async move {
+                wallet
+                    .browser_transfer_for_session(key, sender, buyer, 25, &session)
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                        .bind(pid).fetch_one(&db.pool).await?;
+                    if waiting {
+                        break Ok::<_, sqlx::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await??;
+            if revoke {
+                sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                    .bind(&hash[..])
+                    .execute(&db.pool)
+                    .await?;
+            }
+            blocker.rollback().await?;
+            let result = task.await?;
+            if revoke {
+                assert!(matches!(
+                    result,
+                    Err(Error::Refused(Refusal::AccountDenied))
+                ));
+            } else {
+                assert_eq!(result?.operation_id, key);
+            }
+            for statement in [
+                "SELECT count(*) FROM wallet_operations WHERE id=$1",
+                "SELECT count(*) FROM wallet_transfers WHERE id=$1",
+            ] {
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>(statement)
+                        .bind(key)
+                        .fetch_one(&db.pool)
+                        .await?,
+                    i64::from(!revoke)
+                );
+            }
+            assert_eq!(
+                ledger.balance(sender).await?.available,
+                if revoke { 100 } else { 75 }
+            );
+            assert_eq!(
+                ledger.balance(buyer).await?.available,
+                if revoke { 0 } else { 25 }
+            );
+        }
+        db.close().await
     }
 
     #[tokio::test]

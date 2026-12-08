@@ -77,8 +77,8 @@ impl Passkeys {
             .map_err(|_| Error::Refused)?;
         Ok(Self { pool, webauthn })
     }
-    async fn save<T: Serialize>(
-        &self,
+    async fn save<'e, T: Serialize>(
+        db: impl sqlx::PgExecutor<'e>,
         binding: &str,
         account: Option<Uuid>,
         purpose: &str,
@@ -90,8 +90,7 @@ impl Passkeys {
         }
         let token = token()?;
         sqlx::query("INSERT INTO passkey_ceremonies (token_hash,session_hash,account_id,purpose,state) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (session_hash,purpose) DO UPDATE SET token_hash=EXCLUDED.token_hash,account_id=EXCLUDED.account_id,state=EXCLUDED.state,expires_at=now()+interval '5 minutes',updated_at=now()")
-            .bind(hash(&token)).bind(hash(binding)).bind(account).bind(purpose).bind(encode(state)?).execute(&self.pool).await?;
-        self.audit(account, "passkey.challenge").await?;
+            .bind(hash(&token)).bind(hash(binding)).bind(account).bind(purpose).bind(encode(state)?).execute(db).await?;
         Ok(Challenge { token, options })
     }
     /// A DELETE statement commits before parsing or verification. Even invalid proofs burn state.
@@ -169,19 +168,29 @@ impl Passkeys {
                 Some(keys.iter().map(|k| k.cred_id().clone()).collect()),
             )
             .map_err(|_| Error::Refused)?;
-        tx.commit().await?;
         let mut options = encode(&options)?;
         // Request discoverable credentials for account-free login. UV remains required by the library.
         options["publicKey"]["authenticatorSelection"]["residentKey"] = "required".into();
         options["publicKey"]["authenticatorSelection"]["requireResidentKey"] = true.into();
-        self.save(
+        let challenge = Self::save(
+            &mut *tx,
             binding,
             Some(account),
             "register",
             &(state, proof.generation),
             options,
         )
-        .await
+        .await?;
+        audit_tx(&mut tx, Some(account), "passkey.challenge").await?;
+        if !crate::mutation_actor::MutationActor::browser(account, binding.to_owned())
+            .live_before_commit(&mut tx)
+            .await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Refused);
+        }
+        tx.commit().await?;
+        Ok(challenge)
     }
     pub async fn finish_registration(
         &self,
@@ -198,6 +207,7 @@ impl Passkeys {
             .finish_passkey_registration(&response, &state)
             .map_err(|_| Error::Refused)?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         eligible(&mut tx, account).await?;
         live(&mut tx, expires_at).await?;
         mutation_authorized(&mut tx, binding, account, generation).await?;
@@ -214,8 +224,19 @@ impl Passkeys {
         if inserted.rows_affected() != 1 {
             return Err(Error::Refused);
         }
-        revoke(&mut tx, account).await?;
+        revoke_ceremonies(&mut tx, account).await?;
         audit_tx(&mut tx, Some(account), "passkey.registered").await?;
+        crate::mutation_actor::lock_browser_sessions(&mut tx, account).await?;
+        let actor = crate::mutation_actor::MutationActor::browser(account, binding.to_owned());
+        let Some(deadline) = actor.before_rotation(&mut tx).await? else {
+            tx.rollback().await?;
+            return Err(Error::Refused);
+        };
+        revoke(&mut tx, account).await?;
+        if !deadline.still_live(&mut tx).await? {
+            tx.rollback().await?;
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -224,8 +245,17 @@ impl Passkeys {
             .webauthn
             .start_discoverable_authentication()
             .map_err(|_| Error::Refused)?;
-        self.save(binding, None, "authenticate", &state, encode(&options)?)
-            .await
+        let challenge = Self::save(
+            &self.pool,
+            binding,
+            None,
+            "authenticate",
+            &state,
+            encode(&options)?,
+        )
+        .await?;
+        self.audit(None, "passkey.challenge").await?;
+        Ok(challenge)
     }
     pub async fn finish_authentication(
         &self,
@@ -313,8 +343,19 @@ impl Passkeys {
         if deleted.rows_affected() != 1 {
             return Err(Error::Refused);
         }
-        revoke(&mut tx, account).await?;
+        revoke_ceremonies(&mut tx, account).await?;
         audit_tx(&mut tx, Some(account), "passkey.removed").await?;
+        crate::mutation_actor::lock_browser_sessions(&mut tx, account).await?;
+        let actor = crate::mutation_actor::MutationActor::browser(account, binding.to_owned());
+        let Some(deadline) = actor.before_rotation(&mut tx).await? else {
+            tx.rollback().await?;
+            return Err(Error::Refused);
+        };
+        revoke(&mut tx, account).await?;
+        if !deadline.still_live(&mut tx).await? {
+            tx.rollback().await?;
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -376,6 +417,9 @@ async fn revoke(tx: &mut Transaction<'_, Postgres>, account: Uuid) -> Result<(),
         .bind(account)
         .execute(&mut **tx)
         .await?;
+    Ok(())
+}
+async fn revoke_ceremonies(tx: &mut Transaction<'_, Postgres>, account: Uuid) -> Result<(), Error> {
     sqlx::query("DELETE FROM passkey_ceremonies WHERE account_id=$1")
         .bind(account)
         .execute(&mut **tx)

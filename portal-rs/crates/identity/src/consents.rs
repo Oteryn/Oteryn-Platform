@@ -599,6 +599,16 @@ pub async fn decide(
     }
     sqlx::query("INSERT INTO account_consents(account_id,document_kind,document_version,granted,actor,source,accepted_at) VALUES ($1,$2,$3,$4,$1,'web',clock_timestamp())")
         .bind(account).bind(kind.code()).bind(configured).bind(granted).execute(&mut *tx).await.map_err(|_| DecisionError::Unavailable)?;
+    if !actor
+        .live_before_commit(&mut tx)
+        .await
+        .map_err(|_| DecisionError::Unavailable)?
+    {
+        tx.rollback()
+            .await
+            .map_err(|_| DecisionError::Unavailable)?;
+        return Err(DecisionError::Refused);
+    }
     tx.commit().await.map_err(|_| DecisionError::Unavailable)
 }
 

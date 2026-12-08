@@ -93,7 +93,7 @@ impl Database {
     }
     async fn session(&self, id: Option<AccountId>) -> Result<String> {
         let raw = "a".repeat(64);
-        sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')").bind(token_hash(&raw)).bind(id).bind("b".repeat(64)).execute(&self.pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(token_hash(&raw)).bind(id).bind("b".repeat(64)).execute(&self.pool).await?;
         Ok(format!("__Host-oteryn_session={raw}"))
     }
     /// Budgets are fixed windows on the database clock: wait for a fresh one
@@ -1187,5 +1187,51 @@ async fn browser_recovery_completes_with_login_disabled() -> Result {
     let body = String::from_utf8(to_bytes(success.into_body(), 65536).await?.to_vec())?;
     assert!(body.contains("Twoje nowe hasło jest aktywne."));
     assert!(!body.contains(&key));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_recovery_key_generation_rechecks_session_after_key_wait() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    db.keys().generate(account, CURRENT).await?;
+    let original: String =
+        sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    for revoke in [true, false] {
+        db.session(Some(account)).await?;
+        let actor = crate::mutation_actor::MutationActor::browser(account, "b".repeat(64));
+        let mut blocker = db.pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM account_recovery_keys WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_one(&mut *blocker)
+        .await?;
+        let keys = db.keys();
+        let task = tokio::spawn(async move { keys.generate(actor, CURRENT).await });
+        crate::last_wait_tests::wait_for_blocker(&db.pool, pid).await?;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+                .bind(account)
+                .execute(&db.pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        let outcome = task.await?;
+        if revoke {
+            assert!(matches!(outcome, Err(Error::Rejected)));
+        } else {
+            assert!(outcome.is_ok());
+        }
+        let current: String =
+            sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1")
+                .bind(account)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(current == original, revoke);
+    }
     db.close().await
 }

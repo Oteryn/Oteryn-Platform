@@ -984,6 +984,8 @@ async fn postgres_mfa_management_revocation_waits_for_ingress()
             .await?
             .ok_or("confirmation")?;
         let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+        sqlx::query("UPDATE web_sessions SET authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1) WHERE id_hash=$2")
+            .bind(id).bind(&session).execute(&db.pool).await?;
         let actor = || crate::mutation_actor::MutationActor::browser(id, "a".repeat(64));
         let fresh = code(&enrollment.secret, 30)?;
         let replacing = matches!(action, ManagementAction::Replace);
@@ -1023,6 +1025,75 @@ async fn postgres_mfa_management_revocation_waits_for_ingress()
             .bind(id)
             .execute(&db.pool)
             .await?;
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_mfa_enrollment_rechecks_session_after_factor_wait()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "enrollment-wait@example.test").await?;
+    mfa.enroll_with_secret(id, "test password", [3; 20])
+        .await?
+        .ok_or("fixture enrollment refused")?;
+    let original: Uuid =
+        sqlx::query_scalar("SELECT generation FROM account_mfa_totp WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    for revoke in [true, false] {
+        let hash = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
+        sqlx::query("UPDATE web_sessions SET authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1) WHERE id_hash=$2")
+            .bind(id).bind(&hash).execute(&db.pool).await?;
+        let actor = crate::mutation_actor::MutationActor::browser(id, "a".repeat(64));
+        let mut blocker = db.observer.begin().await?;
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM account_mfa_totp WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *blocker)
+        .await?;
+        let mfa = mfa.clone();
+        let task = tokio::spawn(async move {
+            mfa.enroll_with_secret(actor, "test password", [4; 20])
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                sqlx::query("SELECT pg_stat_clear_snapshot()")
+                    .execute(&mut *blocker)
+                    .await?;
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&mut *blocker)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(hash)
+                .execute(&mut *blocker)
+                .await?;
+        }
+        blocker.commit().await?;
+        assert_eq!(task.await??.is_some(), !revoke);
+        let current: Uuid =
+            sqlx::query_scalar("SELECT generation FROM account_mfa_totp WHERE account_id=$1")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(current == original, revoke);
     }
     db.close().await
 }

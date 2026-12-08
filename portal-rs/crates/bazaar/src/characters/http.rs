@@ -1,6 +1,6 @@
 //! SSR routes. A composing application must supply session authentication and synchronizer CSRF.
 use super::*;
-use crate::{Accounts, Currency, Error, Reservations};
+use crate::{Accounts, BidOutcome, Currency, Error, Reservations};
 use askama::Template;
 use axum::{
     Router,
@@ -28,16 +28,16 @@ pub trait Market: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Vec<CharacterChoice>, Error>> + Send;
     fn request(
         &self,
-        actor: Uuid,
+        actor: Actor<'_>,
         input: &ListingRequest,
     ) -> impl Future<Output = Result<Uuid, Error>> + Send;
     fn bid(
         &self,
-        actor: Uuid,
+        actor: Actor<'_>,
         id: Uuid,
         amount: &str,
         key: &str,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
+    ) -> impl Future<Output = Result<BidOutcome, Error>> + Send;
 }
 impl<A: Accounts + Clone + 'static, R: Reservations + Clone + 'static, G: CharacterEvidence> Market
     for CharacterMarket<A, R, G>
@@ -54,11 +54,11 @@ impl<A: Accounts + Clone + 'static, R: Reservations + Clone + 'static, G: Charac
     async fn choices(&self, actor: Uuid) -> Result<Vec<CharacterChoice>, Error> {
         self.choices(actor).await
     }
-    async fn request(&self, actor: Uuid, input: &ListingRequest) -> Result<Uuid, Error> {
-        self.request(actor, input).await
+    async fn request(&self, actor: Actor<'_>, input: &ListingRequest) -> Result<Uuid, Error> {
+        self.request_with_session(actor.0, input, actor.1).await
     }
-    async fn bid(&self, actor: Uuid, id: Uuid, amount: &str, key: &str) -> Result<(), Error> {
-        self.bid(actor, id, amount, key).await.map(|_| ())
+    async fn bid(&self, who: Actor<'_>, id: Uuid, amount: &str, key: &str) -> BidResult {
+        self.bid_with_session(who.0, id, amount, key, who.1).await
     }
 }
 pub struct BrowserContext {
@@ -115,6 +115,11 @@ pub fn routes<M: Market, S: BrowserSecurity>(market: M, security: S, enabled: bo
             enabled,
         })
 }
+use oteryn_web::session::BrowserSession;
+
+type Actor<'a> = (Uuid, Option<&'a BrowserSession>);
+type BidResult = Result<BidOutcome, Error>;
+
 /// Mount documented refusal pages only when explicitly enabled. Missing accepted
 /// custody/signing authority never enables a listing, bid or transfer command.
 pub fn configured_router() -> Router {
@@ -305,6 +310,7 @@ async fn create<M: Market, S: BrowserSecurity>(
         Ok(c) => c,
         Err(e) => return no_store(e),
     };
+    let session = request.extensions().get::<BrowserSession>().cloned();
     let bytes = match body(request).await {
         Ok(b) => b,
         Err(e) => return no_store(e),
@@ -321,7 +327,11 @@ async fn create<M: Market, S: BrowserSecurity>(
         request_id: form.request_id,
         publish_snapshot: form.publish_snapshot.as_deref() == Some("yes"),
     };
-    match s.market.request(context.actor, &input).await {
+    match s
+        .market
+        .request((context.actor, session.as_ref()), &input)
+        .await
+    {
         Ok(_) => no_store(Redirect::to(&format!("/{lang}/account/bazaar"))),
         Err(e) => no_store(status(e)),
     }
@@ -348,6 +358,7 @@ async fn bid<M: Market, S: BrowserSecurity>(
     let Ok(id) = super::id(&id) else {
         return no_store(StatusCode::NOT_FOUND);
     };
+    let session = request.extensions().get::<BrowserSession>().cloned();
     let bytes = match body(request).await {
         Ok(b) => b,
         Err(e) => return no_store(e),
@@ -358,10 +369,15 @@ async fn bid<M: Market, S: BrowserSecurity>(
     };
     match s
         .market
-        .bid(context.actor, id, &form.amount, &form.request_id)
+        .bid(
+            (context.actor, session.as_ref()),
+            id,
+            &form.amount,
+            &form.request_id,
+        )
         .await
     {
-        Ok(()) => no_store(Redirect::to(&format!("/{lang}/bazaar/{id}"))),
+        Ok(_) => no_store(Redirect::to(&format!("/{lang}/bazaar/{id}"))),
         Err(e) => no_store(status(e)),
     }
 }

@@ -745,3 +745,145 @@ async fn publish_death(
     tx.commit().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_watch_changes_roll_back_if_session_expires_during_row_wait() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use sqlx::{Connection, PgConnection};
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let pool = database()
+        .await?
+        .ok_or("PostgreSQL is required for session lock regression")?;
+    let schema: String = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&pool)
+        .await?;
+    let mut writer = PgConnection::connect(&url).await?;
+    sqlx::query("SELECT set_config('search_path',$1,false)")
+        .bind(schema)
+        .execute(&mut writer)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut writer)
+        .await?;
+    let mut config = web::Readiness::default();
+    config.watches = true;
+    let app = http::configured_with(pool.clone(), config);
+
+    for (action, lock_sql, check_sql, success) in [
+        (
+            "issue",
+            "SELECT requests FROM stats_watch_budgets WHERE account_id=$1 FOR UPDATE",
+            "SELECT requests::bigint FROM stats_watch_budgets WHERE account_id=$1",
+            StatusCode::OK,
+        ),
+        (
+            "revoke",
+            "SELECT w.session_id FROM stats_watch_access w JOIN web_sessions s USING(session_id) WHERE s.account_id=$1 FOR UPDATE OF w",
+            "SELECT count(*) FROM stats_watch_access w JOIN web_sessions s USING(session_id) WHERE s.account_id=$1",
+            StatusCode::SEE_OTHER,
+        ),
+        (
+            "remove_all",
+            "SELECT target_id FROM stats_watches WHERE account_id=$1 FOR UPDATE",
+            "SELECT count(*) FROM stats_watches WHERE account_id=$1",
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        for expired in [true, false] {
+            let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ($1,'fixture','en','active',now()) RETURNING id")
+                .bind(format!("{}@example.invalid", Uuid::now_v7())).fetch_one(&pool).await?;
+            let token = Uuid::now_v7().simple().to_string().repeat(2);
+            let hash = Sha256::digest(&token).to_vec();
+            let csrf = "b".repeat(64);
+            let session: Uuid = sqlx::query_scalar("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+                SELECT $1,id,$3,'test',clock_timestamp()+interval '30 minutes',clock_timestamp()+interval '1 hour',native_security_generation FROM accounts WHERE id=$2 RETURNING session_id")
+                .bind(&hash).bind(account).bind(&csrf).fetch_one(&pool).await?;
+            match action {
+                "issue" => {
+                    sqlx::query(
+                        "INSERT INTO stats_watch_budgets(account_id,requests) VALUES($1,1)",
+                    )
+                    .bind(account)
+                    .execute(&pool)
+                    .await?;
+                }
+                "revoke" => {
+                    sqlx::query("INSERT INTO stats_watch_access(session_id,session_hash,token_hash,expires_at) VALUES($1,$2,$3,clock_timestamp()+interval '1 hour')")
+                        .bind(session).bind(&hash).bind(Sha256::digest(&hash).to_vec()).execute(&pool).await?;
+                }
+                _ => {
+                    sqlx::query("INSERT INTO stats_watches(account_id,target_kind,target_id,event_kind) VALUES($1,'guild',$2,'guild_change')")
+                        .bind(account).bind(Uuid::now_v7()).execute(&pool).await?;
+                }
+            }
+            let mut blocker = writer.begin().await?;
+            sqlx::query(lock_sql)
+                .bind(account)
+                .fetch_one(&mut *blocker)
+                .await?;
+            // The request locks the session before waiting on the write. Set an
+            // absolute deadline first so it can expire without a session update.
+            let deadline: time::OffsetDateTime = sqlx::query_scalar("UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+make_interval(secs=>$2) WHERE session_id=$1 RETURNING absolute_expires_at")
+                .bind(session).bind(if expired { 1.0_f64 } else { 3600.0 }).fetch_one(&pool).await?;
+            let request = app.clone().oneshot(
+                Request::post("/en/account/stats-watches")
+                    .header(
+                        "cookie",
+                        format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                    )
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("action={action}&_csrf={csrf}")))?,
+            );
+            let release = async {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let (waiting, elapsed): (bool, bool) = sqlx::query_as("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))), clock_timestamp()>=$2")
+                            .bind(pid).bind(deadline).fetch_one(&mut *blocker).await?;
+                        if waiting && (!expired || elapsed) { return Ok::<_, sqlx::Error>(()); }
+                        tokio::task::yield_now().await;
+                    }
+                }).await??;
+                blocker.rollback().await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            };
+            let (response, released) = tokio::join!(request, release);
+            released?;
+            assert_eq!(
+                response?.status(),
+                if expired {
+                    StatusCode::FORBIDDEN
+                } else {
+                    success
+                },
+                "{action}"
+            );
+            let persisted: i64 = sqlx::query_scalar(check_sql)
+                .bind(account)
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(
+                persisted,
+                if expired {
+                    1
+                } else if action == "issue" {
+                    2
+                } else {
+                    0
+                },
+                "{action}"
+            );
+            if action == "issue" {
+                let written: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM stats_watch_access WHERE session_id=$1)",
+                )
+                .bind(session)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(written, !expired);
+            }
+        }
+    }
+    writer.close().await?;
+    dispose(pool).await
+}

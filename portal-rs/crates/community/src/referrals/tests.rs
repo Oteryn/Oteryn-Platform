@@ -3397,3 +3397,113 @@ async fn referrals_http_submission_revalidates_session_after_delivery_write_wait
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn referrals_http_link_and_accept_revalidate_after_campaign_lock() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let inviter = db.account().await;
+    let mut layer = oteryn_web::session::SessionLayer::new(db.pool.clone());
+    layer.csrf.trusted_origins = vec![db.campaign.origin.clone()];
+    let app = web::routes(db.campaign.clone())
+        .merge(
+            Router::new()
+                .route("/test-login/{account}", get(test_login))
+                .layer(Extension(db.pool.clone())),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            layer,
+            oteryn_web::session::middleware,
+        ));
+    for create_link in [true, false] {
+        let (actor, path, fields) = if create_link {
+            (inviter, "/en/account/referrals".into(), "kind=link&email=&")
+        } else {
+            let code: Uuid =
+                sqlx::query_scalar("SELECT code FROM referral_links WHERE account_id=$1")
+                    .bind(inviter)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            (db.account().await, format!("/en/referrals/{code}"), "")
+        };
+        for revoke in [true, false] {
+            let login = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/test-login/{actor}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let cookie = login.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let body = to_bytes(login.into_body(), 4096).await.unwrap();
+            let csrf = std::str::from_utf8(&body).unwrap();
+            let request = Request::post(&path)
+                .header("cookie", cookie)
+                .header("origin", &db.campaign.origin)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("{fields}_csrf={csrf}")))
+                .unwrap();
+            let mut blocker = db.pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock(5600)")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+            let pending = tokio::spawn(app.clone().oneshot(request));
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&db.root)
+                .await
+                .unwrap()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if revoke {
+                sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+                    .bind(actor)
+                    .execute(&db.pool)
+                    .await
+                    .unwrap();
+            }
+            blocker.rollback().await.unwrap();
+            let response = pending.await.unwrap().unwrap();
+            let written: bool = sqlx::query_scalar(if create_link {
+                "SELECT EXISTS(SELECT 1 FROM referral_links WHERE account_id=$1)"
+            } else {
+                "SELECT EXISTS(SELECT 1 FROM referral_campaign_invitations WHERE invitee_id=$1)"
+            })
+            .bind(actor)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(written, !revoke);
+            assert_eq!(
+                response.status(),
+                if revoke {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::SEE_OTHER
+                }
+            );
+        }
+    }
+    db.close().await;
+}

@@ -1030,7 +1030,9 @@ async fn transfer(
         };
         if form.authorize.as_deref() == Some("yes") || form.proof.is_some() {
             let challenge =
-                match confirm_operation(&s.pool, &binding, &hash, form.proof.as_deref()).await {
+                match confirm_operation(&s.pool, &session, &binding, &hash, form.proof.as_deref())
+                    .await
+                {
                     Ok(challenge) => challenge,
                     Err(error) => return funding_failure(l, error, s.coin_maturity, s.flags.shop),
                 };
@@ -1050,10 +1052,12 @@ async fn transfer(
                 );
             }
         }
-        s.backend.transfer_with_proof(&binding, &hash).await
+        s.backend
+            .transfer_with_proof(&binding, &hash, &session)
+            .await
     } else {
         s.backend
-            .transfer(a, form.operation, form.recipient, amount)
+            .transfer_for_session(a, form.operation, form.recipient, amount, &session)
             .await
     };
     match result {
@@ -1064,6 +1068,7 @@ async fn transfer(
 }
 async fn confirm_operation(
     pool: &PgPool,
+    session: &BrowserSession,
     binding: &Binding<'_>,
     hash: &[u8],
     code: Option<&str>,
@@ -1089,6 +1094,14 @@ async fn confirm_operation(
         if op_auth::approve_in(&mut tx, binding, hash, email, totp).await? {
             challenge = Challenge::Ready;
         }
+    }
+    if !session
+        .live_in(&mut tx)
+        .await
+        .map_err(|_| Error::Unavailable)?
+    {
+        tx.rollback().await.map_err(|_| Error::Unavailable)?;
+        return Err(Error::Denied);
     }
     tx.commit().await.map_err(|_| Error::Unavailable)?;
     Ok(challenge)
@@ -1219,7 +1232,8 @@ async fn authorize_auction(
         context: &context,
     };
     let challenge =
-        match confirm_operation(&shop.pool, &binding, &hash, form.proof.as_deref()).await {
+        match confirm_operation(&shop.pool, &session, &binding, &hash, form.proof.as_deref()).await
+        {
             Ok(challenge) => challenge,
             Err(error) => return failure(locale, error),
         };
@@ -1308,7 +1322,11 @@ async fn top_up(
     if !uuid7(form.operation) {
         return failure(l, Error::Invalid);
     }
-    match s.backend.top_up(a, form.operation, form.package).await {
+    match s
+        .backend
+        .top_up(a, form.operation, form.package, &session)
+        .await
+    {
         Ok(id) => {
             if s.backend.test_checkout() {
                 return Redirect::to(&format!("/{}/shop/test-checkout/{id}", l.0)).into_response();
@@ -1320,11 +1338,6 @@ async fn top_up(
         Err(e) => failure(l, e),
     }
 }
-tokio::task_local! {
-    // Preserve the browser origin across the byte-oriented Store purchase adapter.
-    pub(crate) static CHECKOUT_SESSION: (Uuid, Uuid, Vec<u8>);
-}
-
 async fn buy(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -1385,7 +1398,9 @@ async fn buy(
                 context: &context,
             };
             let challenge =
-                match confirm_operation(&s.pool, &binding, hash, form.proof.as_deref()).await {
+                match confirm_operation(&s.pool, &session, &binding, hash, form.proof.as_deref())
+                    .await
+                {
                     Ok(challenge) => challenge,
                     Err(error) => return failure(l, error),
                 };
@@ -1411,14 +1426,7 @@ async fn buy(
             }
         }
     }
-    let purchase = if let Some(hash) = checkout_session {
-        CHECKOUT_SESSION
-            .scope((a, form.operation, hash), s.backend.purchase(a, form))
-            .await
-    } else {
-        s.backend.purchase(a, form).await
-    };
-    match purchase {
+    match s.backend.purchase(a, form, &session).await {
         Ok(()) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
         Err(e) => funding_failure(l, e, s.coin_maturity, s.flags.shop),
     }
