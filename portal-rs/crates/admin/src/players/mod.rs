@@ -394,7 +394,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
             .await?;
         valid_text(reason, 500)?;
         self.target(id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         crate::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -764,7 +764,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         self.check(context, Permission::ManageRoles).await?;
         valid_id(request)?;
         self.target(id).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let requester: Uuid = sqlx::query_scalar(
             "SELECT requested_by FROM player_mfa_reset_requests WHERE id=$1 AND account_id=$2",
