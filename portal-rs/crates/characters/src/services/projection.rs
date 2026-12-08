@@ -3,6 +3,9 @@ use oteryn_internal_api::canonical::Value;
 #[derive(Debug, Clone)]
 pub(super) struct State {
     pub character_revision: u64,
+    pub epoch: u64,
+    pub revision: u64,
+    pub sex: Option<u64>,
     pub name: String,
     pub world_id: Uuid,
     pub lifecycle: String,
@@ -54,14 +57,19 @@ fn state(v: &Value) -> Result<State, Error> {
         }
         _ => return Err(Error::BadInput),
     };
-    match v.get("sex") {
-        Some(Value::Null) => {}
-        Some(Value::Unsigned(1 | 2)) if lifecycle != "REMOVED_FROM_ACCOUNT" => {}
+    let sex = match v.get("sex") {
+        Some(Value::Null) => None,
+        Some(Value::Unsigned(value @ (1 | 2))) if lifecycle != "REMOVED_FROM_ACCOUNT" => {
+            Some(*value)
+        }
         _ => return Err(Error::BadInput),
-    }
+    };
     let name = wire::string(v, "name")?;
     wire::display_name(name)?;
     Ok(State {
+        epoch: wire::number(wire::string(v, "projection_epoch")?, false)?,
+        revision: wire::number(wire::string(v, "projection_revision")?, false)?,
+        sex,
         character_revision: wire::number(wire::string(v, "character_revision")?, false)?,
         name: name.into(),
         world_id: wire::identifier(wire::string(v, "world_id")?)?,

@@ -232,7 +232,9 @@ impl Services {
             return Err(Error::NotFound);
         }
         let id = wire::identifier(wire::string(&v, "operation_id")?)?;
-        let row=sqlx::query("SELECT command,intent_json FROM character_commands WHERE id=$1 AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter','TransferCharacterWorld','ChangeCharacterSex')").bind(id).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
+        // Reopened tombstones are discoverable by operation ID for
+        // re-attestation, but must never hand Game an executable intent.
+        let row=sqlx::query("SELECT command,intent_json FROM character_commands WHERE id=$1 AND NOT EXISTS (SELECT FROM character_placement_orders o WHERE o.operation_id=character_commands.id AND o.state IN ('REFUSED','COMPENSATED')) AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter','TransferCharacterWorld','ChangeCharacterSex')").bind(id).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
         if row.try_get::<String, _>("command")? != wire::string(&v, "command")? {
             return Err(Error::Conflict);
         }

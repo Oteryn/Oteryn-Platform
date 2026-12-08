@@ -174,7 +174,7 @@ impl Restore {
             let (count, v1, v2): (i64, i64, i64) = sqlx::query_as(
                 "SELECT count(*),
                         count(*) FILTER (WHERE c.command IN ('CreateCharacter','TransferCharacterOwnership')),
-                        count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion','CancelCharacterDeletion'))
+                        count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion','CancelCharacterDeletion','TransferCharacterWorld','ChangeCharacterSex'))
                  FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id
                  WHERE r.restore_event_id=$1",
             )

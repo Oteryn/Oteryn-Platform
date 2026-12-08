@@ -59,7 +59,7 @@ CREATE TABLE character_placement_orders (
     CHECK (fenced OR state IN ('COMMITTED', 'REFUSED', 'COMPENSATED'))
 );
 
-CREATE UNIQUE INDEX character_placement_fenced
+CREATE INDEX character_placement_fenced
     ON character_placement_orders(character_id) WHERE fenced;
 CREATE INDEX character_placement_reconcile
     ON character_placement_orders(operation_id) WHERE state = 'RECONCILE';
@@ -78,8 +78,9 @@ BEGIN
     END IF;
     IF subject IS NOT NULL THEN
         PERFORM pg_advisory_xact_lock(22005160000);
-        IF EXISTS (SELECT 1 FROM character_placement_orders
-                   WHERE character_id = subject AND fenced) THEN
+        IF EXISTS (SELECT 1 FROM character_placement_orders o
+                   LEFT JOIN character_commands c ON c.id = o.operation_id
+                   WHERE o.character_id = subject AND (o.fenced OR c.state = 'PENDING')) THEN
             RAISE EXCEPTION 'character service fence is active' USING ERRCODE = '23514';
         END IF;
     END IF;

@@ -142,7 +142,8 @@ pub(super) async fn show_with(
         let state = services.owner_view(&mut tx, actor, character).await?;
         let current = services.latest_game_time(&mut tx).await?;
         let waiting = awaiting_projection(&mut tx, character, state.character_revision).await?;
-        let blocked = waiting || has_conflicting_operation(&mut tx, character).await?;
+        let clearance = services.placement_clearance(&mut tx, actor, character, &state).await?;
+        let blocked = waiting || has_conflict_after_placement(&mut tx, character, Some(actor), clearance).await?;
         let can_mutate = if sudo && services.settings.exchange_ready() && !blocked
             && oteryn_wallet::value_eligible_snapshot_in(&mut tx, actor).await?
         {

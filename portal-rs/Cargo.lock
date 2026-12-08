@@ -2830,6 +2830,7 @@ dependencies = [
  "fluent-bundle",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-gameauth",
  "oteryn-identity",
  "oteryn-internal-api",
  "oteryn-ui",

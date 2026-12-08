@@ -226,6 +226,9 @@ impl Services {
         let state = self
             .owner_state(&mut tx, actor, request.character_id)
             .await?;
+        let released_placement = self
+            .reconcile_placement_in(&mut tx, actor, request.character_id, &state)
+            .await?;
         let rapid: bool = sqlx::query_scalar("SELECT count(*) >= 10 FROM character_service_orders WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 minute'").bind(actor).fetch_one(&mut *tx).await?;
         if rapid {
             return Err(Error::BacklogFull);
@@ -291,7 +294,11 @@ impl Services {
         // Check after all issuance waits. Revocation rolls back the pending
         // wallet and command writes, and the session lock lasts through commit.
         if let Some(proof) = proof {
-            proof.revalidate(&mut tx).await?;
+            if released_placement {
+                proof.revalidate_live(&mut tx).await?;
+            } else {
+                proof.revalidate(&mut tx).await?;
+            }
         }
         tx.commit().await?;
         Ok(command)
@@ -561,15 +568,40 @@ async fn has_conflicting_operation(
     tx: &mut Transaction<'_, Postgres>,
     character: Uuid,
 ) -> Result<bool, Error> {
+    has_conflict_after_placement(
+        tx,
+        character,
+        None,
+        world_transfer::PlacementClearance::default(),
+    )
+    .await
+}
+
+async fn has_conflict_after_placement(
+    tx: &mut Transaction<'_, Postgres>,
+    character: Uuid,
+    account: Option<Uuid>,
+    clearance: world_transfer::PlacementClearance,
+) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM character_commands c
          WHERE binding_json::jsonb->>'character_id'=$1::uuid::text
            AND (state='PENDING' OR EXISTS(SELECT 1 FROM character_restore_queue q
                 WHERE q.operation_id=c.id AND q.reason='character_authority.operation_conflict'
                   AND q.resolved_at IS NULL)))
-         OR EXISTS(SELECT 1 FROM character_placement_orders o WHERE o.character_id=$1 AND o.fenced)",
+         OR EXISTS(SELECT 1 FROM character_placement_orders o
+             JOIN character_placement_requests r USING(operation_id)
+             LEFT JOIN character_commands c ON c.id=o.operation_id
+             WHERE o.character_id=$1 AND o.fenced
+               AND (o.state NOT IN ('COMMITTED','COMPENSATED') OR c.state IS DISTINCT FROM 'TERMINAL'
+                    OR r.account_id IS DISTINCT FROM $2
+                    OR c.source_revision > COALESCE(
+                        CASE WHEN r.destination_world_id IS NOT NULL THEN $3::bigint ELSE $4::bigint END, 0)))",
     )
     .bind(character)
+    .bind(account)
+    .bind(clearance.world)
+    .bind(clearance.sex)
     .fetch_one(&mut **tx)
     .await?)
 }

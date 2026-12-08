@@ -3528,6 +3528,13 @@ async fn postgres_placement_browser_to_v2_receipt() {
                 .env("OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED", "true")
                 .env("PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY", "true")
                 .env("OTERYN_WALLET_ENABLED", "true")
+                .env("GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED", "true")
+                .env(
+                    "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES",
+                    format!(
+                        r#"{{"placement.example.test":["{PLACEMENT_WORLD}/{PLACEMENT_CHANNEL}"]}}"#
+                    ),
+                )
                 .output()
                 .unwrap();
             assert!(
@@ -3553,7 +3560,7 @@ async fn postgres_placement_browser_to_v2_receipt() {
     seed(&service, account, sex_character, 0).await;
     seed(&service, foreign, Uuid::now_v7(), 0).await;
     let source: Uuid = "01934f10-7c02-7001-805b-3b1122334401".parse().unwrap();
-    let destination = Uuid::now_v7();
+    let destination: Uuid = PLACEMENT_WORLD.parse().unwrap();
     sqlx::query(
         "INSERT INTO world_status(id,name,world_transfer_eligible) VALUES($1,'Antica',true)",
     )
@@ -3731,13 +3738,13 @@ async fn postgres_placement_browser_to_v2_receipt() {
     assert_eq!(intent["source_revision"], operations[1]["source_revision"]);
     assert_eq!(intent["character_id"], character.to_string());
 
-    let receipt = format!(
-        r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"{COMMAND_AUTHORITY}","command":"{}","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","account_id":"{account}","character_revision":"9","projection_epoch":"1","projection_revision":"2","from_world_id":"{source}","world_id":"{destination}","recovery_generation":"1","decided_at":"{}"}}"#,
+    let committed = format!(
+        r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"{COMMAND_AUTHORITY}","command":"{}","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","account_id":"{account}","character_revision":"9","projection_epoch":"1","projection_revision":"2","from_world_id":"{source}","world_id":"{destination}","recovery_generation":"2","decided_at":"{}"}}"#,
         wire::WORLD_TRANSFER,
         current(&db.pool).await
     );
     let receipt_path = format!("{COMMANDS}/receipt");
-    let wrong_account = receipt.replace(&account.to_string(), &foreign.to_string());
+    let wrong_account = committed.replace(&account.to_string(), &foreign.to_string());
     assert_eq!(
         http(game.clone(), &receipt_path, &wrong_account, 1).await.0,
         StatusCode::BAD_REQUEST
@@ -3758,14 +3765,99 @@ async fn postgres_placement_browser_to_v2_receipt() {
     );
     for _ in 0..2 {
         assert_eq!(
-            http(game.clone(), &receipt_path, &receipt, 1).await.0,
+            http(game.clone(), &receipt_path, &committed, 1).await.0,
             StatusCode::OK
         );
     }
     assert_eq!(balance(&service, account).await, (750, 0));
     let page = html(browser.clone().oneshot(get(character)).await.unwrap()).await;
     assert!(page.contains("Confirmed by the game"));
+    let next_form = format!(
+        "_csrf={csrf}&request_id={}&action=sex-change&confirm=yes&source_world_id={destination}&character_revision=9&requested_sex=1",
+        Uuid::now_v7()
+    );
+    let at = current(&db.pool).await;
+    let projection = snapshot(account, character, 2, 9, "ACTIVE", None, at)
+        .replace(&source.to_string(), PLACEMENT_WORLD);
+    assert_eq!(
+        http(
+            game.clone(),
+            "/internal/v2/game-auth/character-services/state",
+            &projection,
+            2
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let watermark = format!(
+        r#"{{"contract_version":2,"operation":"PublishCharacterServiceWatermarkV2","source_authority":"{PROJECTION_AUTHORITY}","projection_epoch":"1","complete_through":"{at}","observed_at":"{at}"}}"#
+    );
+    assert_eq!(
+        http(
+            game.clone(),
+            "/internal/v2/game-auth/character-services/watermark",
+            &watermark,
+            2
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    sqlx::query(
+        "UPDATE account_characters SET world_id=$1 WHERE account_id=$2 AND character_id=$3",
+    )
+    .bind(destination)
+    .bind(account)
+    .bind(character)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE account_character_feed SET complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(i64::try_from(at).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
+    // Agreement between projections is necessary, and a live, assigned route
+    // for their destination must also exist before a fresh mutation proceeds.
+    assert_eq!(
+        browser
+            .clone()
+            .oneshot(post(character, &owner_token, next_form.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    placement_ready_route(&db.pool, destination).await;
+    let page = html(browser.clone().oneshot(get(character)).await.unwrap()).await;
+    assert!(page.contains("id=\"requested-sex\""));
+    let fenced: bool =
+        sqlx::query_scalar("SELECT fenced FROM character_placement_orders WHERE operation_id=$1")
+            .bind(Uuid::parse_str(operation).unwrap())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(fenced, "preview must not mutate the placement fence");
+
+    assert_eq!(
+        browser
+            .clone()
+            .oneshot(post(character, &owner_token, next_form))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let fenced: bool =
+        sqlx::query_scalar("SELECT fenced FROM character_placement_orders WHERE operation_id=$1")
+            .bind(Uuid::parse_str(operation).unwrap())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!fenced);
     assert_eq!(
         browser
             .clone()
@@ -3810,12 +3902,129 @@ async fn postgres_placement_browser_to_v2_receipt() {
         );
     }
     assert_eq!(balance(&service, account).await, (750, 0));
-    let page = html(browser.oneshot(get(refused_character)).await.unwrap()).await;
+    let page = html(
+        browser
+            .clone()
+            .oneshot(get(refused_character))
+            .await
+            .unwrap(),
+    )
+    .await;
     assert!(page.contains("Refused by the game"));
     let dispositions: Vec<String> = sqlx::query_scalar(
         "SELECT w.kind FROM wallet_operations w JOIN character_placement_orders o ON w.reference_id=o.reservation_id
          ORDER BY w.kind",
     ).fetch_all(&db.pool).await.unwrap();
     assert_eq!(dispositions, ["capture", "release"]);
+
+    let restore = restore_exchange(&db.pool).with_services_exchange(true);
+    let (_, notice) = restore_notice(2);
+    let pending = restore.notice(notice.as_bytes()).await.unwrap();
+    assert!(pending.contains("RECONCILING"), "{pending}");
+    assert_eq!(
+        http(game.clone(), &receipt_path, &committed, 1).await.0,
+        StatusCode::CONFLICT
+    );
+    let surviving = committed.replace(
+        r#""recovery_generation":"2""#,
+        r#""recovery_generation":"3""#,
+    );
+    assert_eq!(
+        http(game.clone(), &receipt_path, &surviving, 1).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        restore
+            .notice(notice.as_bytes())
+            .await
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+    assert_eq!(balance(&service, account).await, (750, 0));
+
+    let (_, notice) = restore_notice(1);
+    let notice = notice.replace(
+        r#""new_recovery_generation":"2""#,
+        r#""new_recovery_generation":"4""#,
+    );
+    let pending = restore.notice(notice.as_bytes()).await.unwrap();
+    assert!(pending.contains("RECONCILING"), "{pending}");
+    let (status, pending) = http(game.clone(), &format!("{COMMANDS}/pending"), &listing, 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pending.contains(&refused.to_string()));
+    let tombstone_read = read.replace(operation, &refused.to_string());
+    assert_eq!(
+        http(
+            game.clone(),
+            &format!("{COMMANDS}/read"),
+            &tombstone_read,
+            1
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, reopened) = http(game.clone(), &format!("{COMMANDS}/read"), &read, 1).await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reopened).unwrap(),
+        intent
+    );
+
+    let reaffirm = |raw: &str| {
+        raw.replace(
+            r#""recovery_generation":"1""#,
+            r#""recovery_generation":"4""#,
+        )
+    };
+    let lost_commit = reaffirm(&receipt).replace(&refused.to_string(), operation);
+    for result in [
+        reaffirm(&receipt),
+        reaffirm(&sex_receipt),
+        lost_commit.clone(),
+        lost_commit,
+    ] {
+        assert_eq!(
+            http(game.clone(), &receipt_path, &result, 1).await.0,
+            StatusCode::OK
+        );
+    }
+    assert!(
+        restore
+            .notice(notice.as_bytes())
+            .await
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+    assert_eq!(balance(&service, account).await, (1500, 0));
     db.close().await;
+}
+
+const PLACEMENT_WORLD: &str = "019c0000-0000-7000-8000-000000000001";
+const PLACEMENT_CHANNEL: &str = "019c0000-0000-7000-8000-000000000002";
+
+async fn placement_ready_route(pool: &PgPool, world: Uuid) {
+    use oteryn_gameauth::{admission::route_revision, runtime};
+
+    let channel: Uuid = PLACEMENT_CHANNEL.parse().unwrap();
+    let host = "placement.example.test";
+    let revision = route_revision(1, world, channel, host, 7172, host).unwrap();
+    sqlx::query(
+        "INSERT INTO game_channels(world_id,channel_id,channel_key,native_login_enabled,
+         native_route_host,native_route_port,native_route_tls_server_name,native_route_version,native_route_revision)
+         VALUES($1,$2,'alpha',true,$3,7172,$3,1,$4)",
+    ).bind(world).bind(channel).bind(host).bind(&revision).execute(pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO native_scope_assignments(world_id,channel_id,assignment_epoch,ownership_generation,node_identity,assigned_at)
+         VALUES($1,$2,1,1,$3,0)",
+    ).bind(world).bind(channel).bind(host).execute(pool).await.unwrap();
+    let at = current(pool).await;
+    let raw = format!(
+        r#"{{"contract_version":1,"operation":"ReportRuntimeStatusV1","source_authority":"game","world_id":"{world}","channel_id":"{channel}","node_id":"019c0000-0000-4000-8000-000000000004","assignment_epoch":"1","scope_ownership_generation":"1","source_revision":"1","decision_identity":"publication","ready":true,"published_at":"{at}","protocol_major":1,"transport_profile":1,"route_revision":"{revision}","runtime_observation_revision":"r1","ruleset_revision":"r1","content_revision":"r1","map_revision":"r1","world_policy_revision":"r1","offer_revision":"r1","observed_at":"{at}"}}"#,
+    );
+    let value = oteryn_internal_api::canonical::decode(raw.as_bytes(), 2048, 2).unwrap();
+    let report = runtime::Report::decode(&value).unwrap();
+    assert_eq!(
+        runtime::ingest(pool, host, &report).await.unwrap(),
+        "accepted"
+    );
 }

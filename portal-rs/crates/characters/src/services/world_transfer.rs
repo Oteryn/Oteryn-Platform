@@ -246,6 +246,9 @@ impl Store {
                 .services
                 .owner_state(&mut tx, account, request.character_id)
                 .await?;
+            self.services
+                .reconcile_placement_in(&mut tx, account, request.character_id, &state)
+                .await?;
             if state.lifecycle != "ACTIVE" {
                 return Err(Error::Denied);
             }
@@ -500,14 +503,24 @@ impl Store {
         lock_payer(&mut tx, operation_id)
             .await?
             .ok_or(Error::NotFound)?;
-        let row = lock_record(&mut tx, operation_id).await?;
+        let record = self.compensate_in(&mut tx, operation_id, code).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn compensate_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        operation_id: Uuid,
+        code: String,
+    ) -> Result<Record, Error> {
+        let row = lock_record(tx, operation_id).await?;
         let mut record = decode(&row)?;
         if !valid_refusal(record.request.change, &code) {
             return Err(Error::BadInput);
         }
         let character_revision = match &record.state {
             State::Compensated { .. } => {
-                tx.commit().await?;
                 return Ok(record);
             }
             State::Committed { character_revision } if record.reservation_id.is_some() => {
@@ -518,20 +531,20 @@ impl Store {
         let compensation_id: Uuid = row.try_get("compensate_id")?;
         let capture_id: Uuid = row.try_get("capture_id")?;
         let amount: i64 = row.try_get("amount")?;
-        if !oteryn_wallet::safe_return_in(&mut tx, record.account_id).await? {
+        if !oteryn_wallet::safe_return_in(tx, record.account_id).await? {
             return Err(Error::Denied);
         }
         // Lock the existing Wallet row before consuming its incoming capacity.
         sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
             .bind(record.account_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let tracked: bool = sqlx::query_scalar(
             "SELECT reason IS NOT DISTINCT FROM 'same-account-service'
              FROM wallet_operations WHERE id=$1 AND kind='reserve'",
         )
         .bind(record.reservation_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if tracked {
             let capacity = sqlx::query(
@@ -540,7 +553,7 @@ impl Store {
             .bind(operation_id)
             .bind(record.account_id)
             .bind(amount)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             if capacity.rows_affected() != 1 {
                 return Err(Error::Unavailable);
@@ -548,13 +561,7 @@ impl Store {
             // Return the original allocations so the refund preserves lot provenance.
             self.services
                 .wallet()
-                .refund_own_use_in(
-                    &mut tx,
-                    compensation_id,
-                    record.account_id,
-                    capture_id,
-                    amount,
-                )
+                .refund_own_use_in(tx, compensation_id, record.account_id, capture_id, amount)
                 .await
                 .map_err(wallet_error)?;
         } else {
@@ -567,10 +574,10 @@ impl Store {
             .bind(amount)
             .bind(capture_id)
             .bind(format!("world-transfer:compensate:{operation_id}"))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             oteryn_wallet::credit_reserved_payout_in(
-                &mut tx,
+                tx,
                 compensation_id,
                 operation_id,
                 record.account_id,
@@ -585,15 +592,60 @@ impl Store {
         )
         .bind(operation_id)
         .bind(&code)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         record.state = State::Compensated {
             character_revision,
             code,
         };
         record.fenced = true;
         Ok(record)
+    }
+
+    async fn reconcile_reopened(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        operation: Uuid,
+        outcome: ServiceOutcome,
+    ) -> Result<Record, Error> {
+        let row = lock_record(tx, operation).await?;
+        let mut record = decode(&row)?;
+        match (&record.state, outcome) {
+            // Current-generation evidence for a reopened operation can only
+            // reaffirm a no-commit tombstone. The original hold stays settled.
+            (State::Refused { .. } | State::Compensated { .. }, ServiceOutcome::Refused { .. }) => {
+                Ok(record)
+            }
+            (State::Committed { .. }, ServiceOutcome::Committed { character_revision }) => {
+                sqlx::query(
+                    "UPDATE character_placement_orders SET character_revision=$2::text::numeric,
+                     fenced=true WHERE operation_id=$1",
+                )
+                .bind(operation)
+                .bind(character_revision.to_string())
+                .execute(&mut **tx)
+                .await?;
+                record.state = State::Committed { character_revision };
+                record.fenced = true;
+                Ok(record)
+            }
+            (State::Committed { .. }, ServiceOutcome::Refused { code }) => {
+                // An authenticated terminal refusal on this explicit reopen,
+                // in the authorized generation, is Game's no-effect decision.
+                if record.reservation_id.is_some() {
+                    self.compensate_in(tx, operation, code).await
+                } else {
+                    sqlx::query(
+                        "UPDATE character_placement_orders SET state='REFUSED', character_revision=NULL,
+                         refusal_code=$2,fenced=false WHERE operation_id=$1",
+                    ).bind(operation).bind(&code).execute(&mut **tx).await?;
+                    record.state = State::Refused { code };
+                    record.fenced = false;
+                    Ok(record)
+                }
+            }
+            _ => Err(Error::Conflict),
+        }
     }
 
     /// Clear the durable service fence after the caller confirms that routing
@@ -631,6 +683,151 @@ impl Store {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PlacementClearance {
+    pub world: Option<i64>,
+    pub sex: Option<i64>,
+}
+
+impl Services {
+    /// Qualify a receipt against the two independent feeds and the current
+    /// route. The owner page can preview this result without a database write.
+    pub(super) async fn placement_clearance(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+        state: &super::projection::State,
+    ) -> Result<PlacementClearance, Error> {
+        let mut clearance = PlacementClearance::default();
+        if !placement_fence_exists(tx, account, character).await? {
+            return Ok(clearance);
+        }
+        let Some((world, lcfa_cut, service_cut)) = sqlx::query_as::<_, (Uuid, i64, i64)>(
+            "SELECT lc.world_id,f.complete_through,w.complete_through
+             FROM account_characters lc JOIN account_character_snapshots s USING(account_id)
+             CROSS JOIN account_character_feed f CROSS JOIN character_service_feed w
+             WHERE lc.account_id=$1 AND lc.character_id=$2 AND lc.availability='AVAILABLE'
+               AND s.projection_epoch=f.highest_epoch AND NOT s.invalid
+             FOR SHARE OF lc,s",
+        )
+        .bind(account)
+        .bind(character)
+        .fetch_optional(&mut **tx)
+        .await?
+        else {
+            return Ok(clearance);
+        };
+        if world != state.world_id {
+            return Ok(clearance);
+        }
+        // The latest accepted decision for each attribute can prove a later
+        // authorized placement after a restore has reopened older decisions.
+        let decisions = sqlx::query(
+            "SELECT DISTINCT ON (r.destination_world_id IS NOT NULL)
+                    c.source_revision,c.receipt_json,r.destination_world_id,r.source_world_id,
+                    r.requested_sex,o.state
+             FROM character_placement_requests r JOIN character_placement_orders o USING(operation_id)
+             JOIN character_commands c ON c.id=o.operation_id
+             WHERE r.account_id=$1 AND r.character_id=$2 AND c.state='TERMINAL'
+               AND o.state IN ('COMMITTED','COMPENSATED')
+             ORDER BY r.destination_world_id IS NOT NULL,c.source_revision DESC",
+        ).bind(account).bind(character).fetch_all(&mut **tx).await?;
+        for row in decisions {
+            let raw: String = row.try_get("receipt_json")?;
+            let receipt = wire::decode_value(raw.as_bytes(), 1024)?;
+            super::source(&receipt, &self.settings.command_authority)?;
+            let number = |key| wire::number(wire::string(&receipt, key)?, false);
+            let cut = u64::try_from(lcfa_cut.min(service_cut)).map_err(|_| Error::Unavailable)?;
+            if cut < number("decided_at")? {
+                continue;
+            }
+            let compensated = row.try_get::<String, _>("state")? == "COMPENSATED";
+            if !compensated {
+                let epoch = number("projection_epoch")?;
+                if state.epoch < epoch
+                    || (state.epoch == epoch && state.revision < number("projection_revision")?)
+                    || state.character_revision < number("character_revision")?
+                {
+                    continue;
+                }
+            }
+            let destination: Option<Uuid> = row.try_get("destination_world_id")?;
+            if let Some(destination) = destination {
+                let expected = if compensated {
+                    row.try_get("source_world_id")?
+                } else {
+                    destination
+                };
+                let now = i64::try_from(super::now(tx).await?).map_err(|_| Error::Unavailable)?;
+                if world != expected
+                    || !oteryn_gameauth::admission::has_ready_world_route(tx, world, now)
+                        .await
+                        .map_err(|_| Error::Unavailable)?
+                {
+                    continue;
+                }
+            } else {
+                let sex = row.try_get::<i16, _>("requested_sex")? as u64;
+                if state.sex != Some(sex) {
+                    continue;
+                }
+            }
+            let revision = row.try_get("source_revision")?;
+            if destination.is_some() {
+                clearance.world = Some(revision);
+            } else {
+                clearance.sex = Some(revision);
+            }
+        }
+        Ok(clearance)
+    }
+
+    /// Issuance holds restore and publication locks through the evidence
+    /// checks, fence update and publication of the next command.
+    pub(super) async fn reconcile_placement_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+        state: &super::projection::State,
+    ) -> Result<bool, Error> {
+        let clearance = self
+            .placement_clearance(tx, account, character, state)
+            .await?;
+        if clearance.world.is_none() && clearance.sex.is_none() {
+            return Ok(false);
+        }
+        let released = sqlx::query(
+            "UPDATE character_placement_orders o SET fenced=false
+             FROM character_placement_requests r,character_commands c
+             WHERE o.operation_id=r.operation_id AND c.id=o.operation_id
+               AND r.account_id=$1 AND r.character_id=$2 AND o.fenced
+               AND o.state IN ('COMMITTED','COMPENSATED') AND c.state='TERMINAL'
+               AND c.source_revision <= CASE WHEN r.destination_world_id IS NOT NULL THEN $3::bigint ELSE $4::bigint END",
+        ).bind(account).bind(character).bind(clearance.world).bind(clearance.sex)
+            .execute(&mut **tx).await?;
+        Ok(released.rows_affected() > 0)
+    }
+}
+
+async fn placement_fence_exists(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    character: Uuid,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM character_placement_requests r
+          JOIN character_placement_orders o USING(operation_id)
+          WHERE r.account_id=$1 AND r.character_id=$2 AND o.fenced
+            AND o.state IN ('COMMITTED','COMPENSATED'))",
+    )
+    .bind(account)
+    .bind(character)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 impl Services {
@@ -714,7 +911,7 @@ impl Services {
         )
         .fetch_one(&mut *tx)
         .await?;
-        if latest.is_some_and(|latest| generation < latest) {
+        if latest.as_ref().is_some_and(|latest| generation < *latest) {
             store
                 .settle_in(&mut tx, operation, ServiceOutcome::Pending)
                 .await?;
@@ -746,15 +943,34 @@ impl Services {
             .execute(&mut *tx)
             .await?;
         }
-        let record = store.settle_in(&mut tx, operation, outcome).await?;
-        if terminal
-            && matches!(
-                record.state,
-                State::Committed { .. } | State::Refused { .. }
+        if terminal {
+            let reopened: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM character_restore_reopens
+                 WHERE operation_id=$1 AND new_receipt_id IS NULL)",
             )
-        {
+            .bind(operation)
+            .fetch_one(&mut *tx)
+            .await?;
+            let record = if reopened {
+                if latest.as_deref() != Some(generation.as_str()) {
+                    return Err(Error::Conflict);
+                }
+                store
+                    .reconcile_reopened(&mut tx, operation, outcome)
+                    .await?
+            } else {
+                store.settle_in(&mut tx, operation, outcome).await?
+            };
+            if !matches!(
+                record.state,
+                State::Committed { .. } | State::Refused { .. } | State::Compensated { .. }
+            ) {
+                return Err(Error::Conflict);
+            }
             sqlx::query("UPDATE character_commands SET receipt_json=$2,state='TERMINAL',updated_at=clock_timestamp() WHERE id=$1")
                 .bind(operation).bind(raw).execute(&mut *tx).await?;
+        } else {
+            store.settle_in(&mut tx, operation, outcome).await?;
         }
         tx.commit().await?;
         Ok(())

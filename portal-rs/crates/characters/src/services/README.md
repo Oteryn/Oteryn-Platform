@@ -52,7 +52,16 @@ eligible destination, plus Wallet for the 750-Coin charge. Sex change is free
 and depends on its own capability. See the [World transfer amendment](../../../../../docs/contracts/OTERYN_V2_WORLD_TRANSFER_AMENDMENT_2026-11-29.md)
 for Game rollout and restore prerequisites. Placement decisions that require
 restore reopening still require the qualified Game recovery and Platform PITR
-procedures in that amendment.
+procedures in that amendment. A reopened refusal or compensation is listed by
+operation ID so Game can re-attest its terminal refusal in the new generation.
+Reading that operation does not return executable intent bytes. A surviving
+commit preserves its capture. A replacement terminal refusal can compensate a
+lost captured transfer only on the authorized reopen.
+
+A later submission clears a committed placement fence after the current
+service projection and LCFA agree with the receipt. World transfer also
+requires a ready, assigned destination route under admission's Registry and
+runtime checks. The owner page previews the same qualification.
 
 The transaction checks the browser quote against the current service price
 and refuses stale quotes. Browser freshness is qualified only in `OTERYN_ENV`
