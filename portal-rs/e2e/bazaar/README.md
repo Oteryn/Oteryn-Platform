@@ -42,14 +42,11 @@ cover funded bids and settlement on the live flow. [legacy.spec.mjs](legacy.spec
 
 ## Signed snapshot with items
 
-`F-bazaar-249147474695525` remains open. The existing producer signs the pinned
-`locked_character_snapshot` vector with `items: null`. Its seed endpoint accepts
-asset and character identities and cannot supply snapshot items. The Game
-runtime can render a populated item list, but the ledger's item-search GET
-form is in the older character template. Closing this row needs a harness
-publisher that provides a signed snapshot with items and a decision about
-which browser surface should expose the item search.
-[bazaar-game.mjs:77](../support/bazaar-game.mjs#L77) · [bazaar-game.mjs:234](../support/bazaar-game.mjs#L234) · [decisions.json](../../crates/bazaar/tests/fixtures/plat3/decisions.json) · [characters.html:37](../../templates/bazaar/characters.html#L37)
+`F-bazaar-249147474695525` remains open. The pinned `locked_character_snapshot`
+has `items: null`. The live signature verifier declines any non-null `items`
+value, and its approved snapshot adapter emits `items: None`. The item-search
+GET form belongs to the older character template.
+[game_snapshot.rs:160](../../crates/bazaar/src/game/game_snapshot.rs#L160) · [characters.rs:493](../../crates/bazaar/src/game/runtime/characters.rs#L493) · [characters.html:37](../../templates/bazaar/characters.html#L37)
 
 ## Run
 

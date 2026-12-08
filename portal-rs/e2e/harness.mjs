@@ -115,6 +115,24 @@ if (gameData) {
     PORTAL_PARTY_ENABLED: 'true',
   });
 }
+// The candidate-gate tests keep the default Game-data configuration.
+if (gameData && process.env.PORTAL_E2E_QUALIFIED_GAME_READS === '1') {
+  Object.assign(testEnv, {
+    PORTAL_G4_PUBLIC_SERVING_QUALIFIED: 'true',
+    PORTAL_GUILDS_ENABLED: 'true',
+    PORTAL_GUILDS_INGEST_ENABLED: 'true',
+    PORTAL_PUBLIC_RANKINGS_ENABLED: 'true',
+    PORTAL_GROWTH_RANKINGS_ENABLED: 'true',
+    PORTAL_G4_SKILLS_INGEST_ENABLED: 'true',
+    PORTAL_G4_SKILLS_SERVING_ENABLED: 'true',
+    PORTAL_STATS_ENABLED: 'true',
+    PORTAL_WIKI_ENTITIES_ENABLED: 'true',
+    OTERYN_WORLD_ADMIN: 'true',
+    OTERYN_WORLD_ENABLED: 'true',
+    OTERYN_COLLECTION_ENABLED: 'true',
+    OTERYN_COLLECTION_JOURNAL_READ_ENABLED: 'true',
+  });
+}
 // Game node-boot commerce rows (Store purchase, coin transfer quote, loyalty):
 // the Game-facing purchase and coin routes, testing only. Data comes from the
 // `store-catalog`, `coin-credit` and `loyalty` seed entities. The profile

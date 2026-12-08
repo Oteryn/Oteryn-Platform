@@ -1,6 +1,6 @@
 # Remaining browser coverage gaps
 
-The [coverage delta](DELTA.md) lists the request pattern for each row. These reasons describe the fixtures and browser actions used to produce it.
+The [coverage delta](DELTA.md) lists the request pattern for each row. The [qualified Game read capture](GAME_READS.md) records later browser submissions for this lane. The reasons below reflect the remaining gaps.
 
 The [staff control ledger](staff-control/LEDGER.md) records the nine staff control gaps and the player-search POST route across all four browser projects.
 
@@ -15,16 +15,19 @@ The [staff control ledger](staff-control/LEDGER.md) records the nine staff contr
 | Rows | Reason |
 | --- | --- |
 | `F-atlas-161391314177223` | The bestiary form requires the owner's progress. The configured Atlas source returns unavailable. |
-| `F-bazaar-249147474695525` | The filter requires a signed Game snapshot with an item list. The pinned character fixture omits items. |
-| `F-community-3881337848774`, `F-community-16287300610837`, `F-community-193593469157960`, `F-community-219222581560817`, `F-community-4730707544746`, `F-community-274165327503467`, `F-community-71546943467822` | The deaths, guild and ranking pages require fresh, complete Game projections to render their filters. The available Game fixture cannot supply those cuts. |
-| `F-minigames-114652082160743`, `F-minigames-187973382217026`, `F-minigames-280573004026262` | Collection deck controls require an admitted collection owned by a character. |
+| `F-bazaar-249147474695525` | The Game-backed listing renders the admitted signed snapshot. The receiver declines non-null snapshot items, and the legacy item-search form requires those contents. |
+| `F-community-4730707544746` | The unprefixed Guild page renders the projection and submits its filter to the localized Guild route. |
+| `F-minigames-114652082160743`, `F-minigames-187973382217026`, `F-minigames-280573004026262` | Game-confirmed ownership populates the collection selector. Deck controls still require an accepted bestiary mapping and verified private progress. |
 | `F-minigames-24012547260821`, `F-minigames-177564890723493`, `F-minigames-218934052584363`, `R-minigames-115252755875764` | Battle actions require a deck and an owned active battle from an admitted character collection. |
 | `F-minigames-58824648762686`, `F-minigames-267968195854043` | Claim and purchase controls require an admitted season and authoritative progress. |
 | `F-payments-249659384691764` | Native coin checkout requires an existing Game-authorized order for the authenticated account. |
-| `F-stats-216992143813701`, `F-stats-222324429744041` | The statistics filter is covered. Forward and back controls require multiple pages of Game rankings. |
+| `F-stats-216992143813701`, `F-stats-222324429744041` | The browser verifies that a current Game skills cut leaves growth statistics unavailable without completed UTC-day experience history. Forward and back controls still require multiple pages of historical ranks. |
 | `F-web-33906076394532`, `R-web-98846564089840` | The character rename and deletion form requires recent lifecycle evidence specific to those operations. The fixture supplies character ownership. |
-| `F-wiki-5428367139875`, `F-wiki-172496912900389`, `F-wiki-22119884537424`, `F-wiki-58594829099106`, `F-wiki-154492065254748`, `F-wiki-250551961713734` | Entity and search filters and pagination require an admitted catalogue. The pinned WorldStore candidate remains inactive. |
-| `F-world-86048466149919`, `F-world-89263600590152`, `R-world-71870839689412` | The version picker and write controls require a selectable WorldStore version. The inactive fixture candidate has no `world_versions` entry. |
+| `F-world-86048466149919`, `R-world-71870839689412` | An imported WorldStore version renders the picker and visibility controls. World writes still need passing submission evidence. |
+
+The imported Wiki fixture covers the landing, search and entity filters and
+an empty second page. A catalogue with more than 24 matching published
+entities is still needed to exercise the next-page button.
 
 ## Legacy and duplicate inventory entries
 

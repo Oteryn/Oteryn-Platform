@@ -119,7 +119,7 @@ export function registerFixtureOrigin(url, connection) {
 
 async function sessionActor(token, fixtureDatabase) {
   if (!fixtureDatabase && !database) {
-    database = pool();
+    database = pool(process.env.PORTAL_E2E_QUALIFIED_READ_DATABASE_URL);
     database.options.allowExitOnIdle = true;
     database.options.max = 2;
   }
@@ -189,7 +189,7 @@ function start(url, method) {
   if (!attempt) return null;
   const { info } = attempt;
   const target = new URL(url);
-  const origin = new URL(info.project.use.baseURL).origin;
+  const origin = new URL(process.env.PORTAL_E2E_QUALIFIED_READ_ORIGIN || info.project.use.baseURL).origin;
   const fixtureDatabase = fixtureDatabases.get(target.origin);
   const local = target.origin === origin || fixtureDatabase !== undefined;
   const row = {
