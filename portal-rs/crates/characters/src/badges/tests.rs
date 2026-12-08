@@ -9,11 +9,22 @@ impl AchievementFeed for Source {
     fn read<'a>(
         &'a self,
         _: Uuid,
-        _: Uuid,
+        character: Uuid,
         _: &'a str,
         _: &'a mut PgConnection,
     ) -> Pin<Box<dyn Future<Output = Result<FeedView, Error>> + Send + 'a>> {
         Box::pin(async move {
+            // The replacement subject has an independent, complete feed.
+            if self
+                .0
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .characters
+                .get(1)
+                .is_some_and(|row| row.id == character)
+            {
+                return Ok(test_local_feed());
+            }
             self.1
                 .lock()
                 .map(|view| view.clone())
@@ -40,6 +51,7 @@ impl Evidence for Source {
 }
 fn facts(owner: Uuid, id: Uuid) -> Facts {
     Facts {
+        roster_complete: true,
         badges: vec![
             ("account-age".into(), 3),
             ("loyalty".into(), 100),
@@ -411,6 +423,10 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     assert!(html.contains("Unavailable"));
     assert!(html.contains("1790000000"));
     assert!(!html.contains("1790000002"));
+    assert!(
+        !html.contains("<form"),
+        "saved achievements require a complete feed for edits"
+    );
     assert_eq!(
         service
             .save_versioned(
@@ -422,6 +438,52 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
             .await,
         Err(Error::Unavailable)
     );
+    let version = service.owner(account).await?.version;
+    let replacement = Uuid::now_v7();
+    let replacement_character = facts(account, replacement).characters.remove(0);
+    source
+        .0
+        .lock()
+        .map_err(|_| "lock")?
+        .characters
+        .push(replacement_character);
+    let moved = Selection {
+        profile: Some(replacement),
+        ..selection.clone()
+    };
+    assert_eq!(
+        service
+            .save_versioned(account, &moved, version, check_session(account))
+            .await,
+        Err(Error::Unavailable),
+        "a complete replacement subject cannot overwrite achievements from an unavailable feed"
+    );
+    let saved_roster = std::mem::replace(
+        &mut *source.0.lock().map_err(|_| "lock")?,
+        Facts {
+            characters: Vec::new(),
+            roster_complete: false,
+            ..facts(account, id)
+        },
+    );
+    assert!(matches!(
+        service.owner(account).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        service
+            .save_versioned(
+                account,
+                &Selection::default(),
+                version,
+                check_session(account)
+            )
+            .await,
+        Err(Error::Unavailable)
+    );
+    *source.0.lock().map_err(|_| "lock")? = saved_roster;
+    assert_eq!(service.owner(account).await?.selection, selection);
+    assert_eq!(service.owner(account).await?.version, version);
     let mut refreshed = test_local_feed();
     if let FeedView::Complete {
         catalogue_revision,
@@ -501,6 +563,9 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
             .await,
         Err(Error::Unavailable)
     );
+    service
+        .save_versioned(account, &badge_only, version + 3, check_session(account))
+        .await?;
     let local = Service {
         pool: pool.clone(),
         enabled: true,
@@ -714,10 +779,8 @@ impl Evidence for PremiumEvidence {
     }
 }
 
-#[tokio::test]
-async fn postgres_premium_badge_opt_in_expiry_privacy_and_localization()
--> Result<(), Box<dyn std::error::Error>> {
-    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+async fn premium_fixture()
+-> Result<(Service<PremiumEvidence>, PgPool, String, Uuid), Box<dyn std::error::Error>> {
     let (pool, admin, schema) = database(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
     sqlx::raw_sql(concat!(
         include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
@@ -754,10 +817,20 @@ async fn postgres_premium_badge_opt_in_expiry_privacy_and_localization()
     .execute(&pool).await?;
 
     let service = Service {
-        pool: pool.clone(),
+        pool,
         enabled: true,
         evidence: PremiumEvidence { owner, profile },
     };
+    Ok((service, admin, schema, other))
+}
+
+#[tokio::test]
+async fn postgres_premium_badge_opt_in_expiry_privacy_and_localization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (service, admin, schema, other) = premium_fixture().await?;
+    let pool = &service.pool;
+    let PremiumEvidence { owner, profile } = service.evidence;
     let mut selection = Selection {
         profile: Some(profile),
         badges: vec!["account-age".into()],
@@ -809,19 +882,24 @@ async fn postgres_premium_badge_opt_in_expiry_privacy_and_localization()
                                    effective_until=effective_until-interval '1 day';
          ALTER TABLE premium_ledger ENABLE TRIGGER premium_ledger_immutable;",
     )
-    .execute(&pool)
+    .execute(pool)
     .await?;
     assert_eq!(
         service.public(owner, profile).await?.badges,
         vec![("account-age".into(), 0)]
     );
-    assert_eq!(service.owner(owner).await?.selection, selection);
+    let expired = service.owner(owner).await?;
+    assert_eq!(expired.selection, selection);
+    assert!(
+        expired.editable,
+        "a coherent expired ledger remains editable"
+    );
     service
         .save(owner, &selection, check_session(owner))
         .await?;
 
     sqlx::query("ALTER TABLE premium_ledger RENAME TO offline_ledger")
-        .execute(&pool)
+        .execute(pool)
         .await?;
     assert_eq!(
         service.public(owner, profile).await?.badges,
@@ -837,5 +915,86 @@ async fn postgres_premium_badge_opt_in_expiry_privacy_and_localization()
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_ledger_read_failure_preserves_saved_badges()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_unavailable_ledger_preserves_choices(
+        "ALTER TABLE premium_ledger RENAME TO offline_ledger",
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_inconsistent_premium_ledger_preserves_saved_badges()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_unavailable_ledger_preserves_choices(
+        "ALTER TABLE premium_ledger DISABLE TRIGGER premium_ledger_immutable;
+         UPDATE premium_ledger SET delta_seconds=delta_seconds+1;
+         ALTER TABLE premium_ledger ENABLE TRIGGER premium_ledger_immutable;",
+        true,
+    )
+    .await
+}
+
+async fn assert_unavailable_ledger_preserves_choices(
+    outage: &'static str,
+    loyalty_available: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (service, admin, schema, _) = premium_fixture().await?;
+    let PremiumEvidence { owner, profile } = service.evidence;
+    let selection = Selection {
+        badges: vec!["loyalty".into(), "premium".into()],
+        profile: Some(profile),
+        loyalty: Some(profile),
+        ..Selection::default()
+    };
+    service
+        .save(owner, &selection, check_session(owner))
+        .await?;
+    let stored_before =
+        Service::<PremiumEvidence>::stored(&mut *service.pool.acquire().await?, owner).await?;
+    sqlx::raw_sql(outage).execute(&service.pool).await?;
+
+    let view = service.owner(owner).await?;
+    assert_eq!(view.facts.premium_active(), None);
+    assert_eq!(
+        view.facts.badges.iter().any(|(key, _)| key == "loyalty"),
+        loyalty_available
+    );
+    let page = http::show(&service, Some(owner), "en", Ok("csrf-safe".into())).await;
+    let html = to_bytes(page.into_body(), 65536).await?;
+    let attempted = http::save(
+        &service,
+        Some(owner),
+        "en",
+        vec![("version".into(), stored_before.6.to_string())],
+        check_session(owner),
+    )
+    .await;
+    let stored_after =
+        Service::<PremiumEvidence>::stored(&mut *service.pool.acquire().await?, owner).await?;
+    service.pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    assert_eq!(
+        (
+            view.selection,
+            std::str::from_utf8(&html)?.contains("<form"),
+            attempted.status(),
+            stored_after
+        ),
+        (
+            selection,
+            false,
+            StatusCode::SERVICE_UNAVAILABLE,
+            stored_before
+        ),
+    );
     Ok(())
 }

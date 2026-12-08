@@ -89,6 +89,7 @@ impl Evidence for FixtureEvidence {
             .fetch_all(connection)
             .await?;
             Ok(Facts {
+                roster_complete: true,
                 badges: vec![("account-age".into(), 7), ("premium".into(), 1)],
                 characters: rows
                     .into_iter()

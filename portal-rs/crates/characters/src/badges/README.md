@@ -31,6 +31,11 @@ The form submits ordered achievement IDs and a selection version. Under the
 account lock, a mismatched version returns HTTP 409, unless the form resubmits the
 stored selection: that replay passes the usual checks and changes nothing. A save that adds, reorders,
 or clears achievements on an eligible subject requires a complete feed.
+Saved badges and achievements whose eligibility cannot be checked make the
+owner page read-only. Saves recheck the stored choices under the account lock,
+including the old achievement subject when changing profiles. If saved
+character ownership cannot be checked, the owner and save endpoints return
+unavailable.
 Owners can clear an invalidated subject with the current selection version.
 Selection rows retain stable IDs across catalogue changes. The feed resolves the canonical display name
 and determines whether each ID is currently featureable.

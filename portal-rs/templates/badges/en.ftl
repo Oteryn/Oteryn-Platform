@@ -6,6 +6,7 @@ profile = Profile to display your selections
 ranking = Visible character for the loyalty ranking
 none = None
 save = Save selections
+read-only = Your saved selections are read-only while their data is unavailable.
 unavailable = Unavailable
 account-age = Account age (whole years)
 loyalty = Loyalty points

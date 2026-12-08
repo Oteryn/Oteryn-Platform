@@ -25,6 +25,8 @@ struct Page {
     achievement_status: String,
     last_update: String,
     achievements_enabled: bool,
+    editable: bool,
+    read_only_status: String,
     version: i64,
     badges: Vec<(String, String, String, bool, bool)>,
     characters: Vec<(String, String, bool, bool)>,
@@ -139,12 +141,7 @@ async fn show_inner<E: Evidence>(
                     !selected && active != Some(true),
                 );
             }
-            let value = view
-                .facts
-                .badges
-                .iter()
-                .find(|(k, v)| k == key && *v >= 0)
-                .map(|(_, v)| v.to_string());
+            let value = view.facts.badge_value(key).map(|value| value.to_string());
             (
                 key.into(),
                 t(key),
@@ -235,7 +232,10 @@ async fn show_inner<E: Evidence>(
         save: t("save"),
         achievement_status,
         last_update,
-        achievements_enabled: service.evidence.achievement_feed().is_some(),
+        achievements_enabled: service.evidence.achievement_feed().is_some()
+            || !view.selection.achievements.is_empty(),
+        editable: view.editable,
+        read_only_status: t("read-only"),
         version: view.version,
         badges,
         characters,

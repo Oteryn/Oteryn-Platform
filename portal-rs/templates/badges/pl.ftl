@@ -6,6 +6,7 @@ profile = Profil pokazujący wybrane odznaki i osiągnięcia
 ranking = Widoczna postać do rankingu lojalności
 none = Brak
 save = Zapisz wybór
+read-only = Zapisane wybory można edytować po przywróceniu dostępu do danych.
 unavailable = Niedostępne
 account-age = Wiek konta (pełne lata)
 loyalty = Punkty lojalności
