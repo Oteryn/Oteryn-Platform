@@ -26,3 +26,5 @@ media-upload-timeout-description = Plik nie został przesłany przed upływem li
 media-upload-conflict = Formularz został już użyty
 media-upload-conflict-description = Otwórz formularz ponownie, aby przesłać inny obraz.
 media-upload-back = Wróć do formularza multimediów
+
+reason = Powód zmiany

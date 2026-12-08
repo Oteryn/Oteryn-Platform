@@ -19,6 +19,10 @@ pub struct Guide {
 }
 
 impl Guide {
+    pub(crate) fn can_restore(&self) -> bool {
+        self.is_editable() || self.status == "archived"
+    }
+
     pub(crate) fn is_editable(&self) -> bool {
         matches!(self.status.as_str(), "draft" | "in_review")
     }
@@ -312,6 +316,11 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize_in(&mut tx, context, Permission::ManageWikiArticles)
             .await?;
         editable(&guide, expected)?;
+        let reason = if guide.status == "in_review" {
+            Some(change_reason(note)?)
+        } else {
+            None
+        };
         reserve(&mut tx, input, Some(id)).await?;
         let next = guide.version.checked_add(1).ok_or(Error::Conflict)?;
         let binding = match entity_field {
@@ -338,8 +347,8 @@ impl<A: AccountStateReader> Repository<A> {
             context,
             id,
             "wiki.updated",
-            json!({"version":expected}),
-            json!({"version":next}),
+            json!({"version":expected,"status":guide.status}),
+            json!({"version":next,"status":"draft","reason":reason}),
         )
         .await?;
         self.authorize_in(&mut tx, context, Permission::ManageWikiArticles)
@@ -354,8 +363,9 @@ impl<A: AccountStateReader> Repository<A> {
         id: Uuid,
         expected: i64,
         source: i64,
+        reason: &str,
     ) -> Result<(), Error> {
-        self.restore_with_binding(context, id, expected, source, None)
+        self.restore_with_binding(context, id, expected, source, None, reason)
             .await
     }
 
@@ -367,8 +377,10 @@ impl<A: AccountStateReader> Repository<A> {
         expected: i64,
         source: i64,
         historical_binding: Option<&str>,
+        reason: &str,
     ) -> Result<(), Error> {
         self.authorize(context, Permission::PublishWiki).await?;
+        let reason = change_reason(reason)?;
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -396,7 +408,9 @@ impl<A: AccountStateReader> Repository<A> {
         let guide = lock(&mut tx, id).await?;
         self.authorize_in(&mut tx, context, Permission::PublishWiki)
             .await?;
-        editable(&guide, expected)?;
+        if guide.version != expected || !guide.can_restore() {
+            return Err(Error::Conflict);
+        }
         let input = values(&mut tx, id, source).await?;
         domain::translations(&input, false)?;
         reserve(&mut tx, &input, Some(id)).await?;
@@ -422,7 +436,7 @@ impl<A: AccountStateReader> Repository<A> {
             &input,
             context.account,
             RevisionChange {
-                note: "",
+                note: reason,
                 source: Some(source),
                 binding,
             },
@@ -434,8 +448,8 @@ impl<A: AccountStateReader> Repository<A> {
             context,
             id,
             "wiki.restored",
-            json!({"version":expected}),
-            json!({"version":next,"source":source}),
+            json!({"status":guide.status,"version":expected}),
+            json!({"status":"draft","version":next,"source":source,"reason":reason}),
         )
         .await?;
         self.authorize_in(&mut tx, context, Permission::PublishWiki)
@@ -443,12 +457,37 @@ impl<A: AccountStateReader> Repository<A> {
         tx.commit().await?;
         Ok(())
     }
+    /// Programmatic workflow callers use the current revision's recorded change note.
     pub async fn transition(
         &self,
         context: CheckContext,
         id: Uuid,
         expected: i64,
         action: Action,
+    ) -> Result<(), Error> {
+        self.transition_status(context, id, expected, action, None)
+            .await
+    }
+
+    pub async fn transition_with_reason(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        expected: i64,
+        action: Action,
+        reason: &str,
+    ) -> Result<(), Error> {
+        self.transition_status(context, id, expected, action, Some(reason))
+            .await
+    }
+
+    async fn transition_status(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        expected: i64,
+        action: Action,
+        reason: Option<&str>,
     ) -> Result<(), Error> {
         let permission = if action.publisher() {
             Permission::PublishWiki
@@ -487,6 +526,26 @@ impl<A: AccountStateReader> Repository<A> {
             return Err(Error::Conflict);
         }
         let target = action.target(&guide.status)?;
+        let reason_source = if reason.is_some() {
+            "staff_form"
+        } else {
+            "revision_note"
+        };
+        let recorded_note: String;
+        let reason = change_reason(match reason {
+            Some(reason) => reason,
+            None => {
+                recorded_note = sqlx::query_scalar(
+                    "SELECT change_note FROM wiki_revisions WHERE guide_id=$1 AND version=$2
+                     ORDER BY locale LIMIT 1",
+                )
+                .bind(id)
+                .bind(guide.revision_version)
+                .fetch_one(&mut *tx)
+                .await?;
+                &recorded_note
+            }
+        })?;
         if action == Action::Publish {
             domain::translations(&values(&mut tx, id, guide.revision_version).await?, true)?;
             let submitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_reviews WHERE guide_id=$1 AND revision_version=$2 AND action='submit-review')").bind(id).bind(guide.revision_version).fetch_one(&mut *tx).await?;
@@ -518,7 +577,7 @@ impl<A: AccountStateReader> Repository<A> {
             id,
             &format!("wiki.{}", action.name()),
             json!({"status":guide.status,"version":guide.version}),
-            json!({"status":target,"version":guide.version+1}),
+            json!({"status":target,"version":guide.version+1,"reason":reason,"reason_source":reason_source}),
         )
         .await?;
         self.authorize_in(&mut tx, context, permission).await?;
@@ -526,6 +585,16 @@ impl<A: AccountStateReader> Repository<A> {
         Ok(())
     }
 }
+fn change_reason(reason: &str) -> Result<&str, Error> {
+    let reason = reason.trim();
+    if !(1..=domain::NOTE_CHARS).contains(&reason.chars().count())
+        || reason.chars().any(char::is_control)
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(reason)
+}
+
 const LEGACY_BINDING_BYTES: usize = 256;
 
 fn entity_columns(entity: Option<&str>) -> (Option<&str>, Option<&str>) {

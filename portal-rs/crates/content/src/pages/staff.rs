@@ -87,6 +87,8 @@ impl Editor {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub(super) struct PageForm {
     #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
     pub expected_revision: String,
     #[serde(default)]
     pub reviewed_source_revision: i64,
@@ -579,6 +581,7 @@ fn revision_target<'a>(slug: &'a str, locale: &'a str) -> Result<Target<'a>, rev
 
 #[derive(Debug)]
 pub struct LegalEdition {
+    pub reason: String,
     pub slug: String,
     pub locale: String,
     pub title: String,
@@ -591,6 +594,8 @@ pub struct LegalEdition {
 pub enum SaveError {
     #[error("final approval requires valid page fields, visible text and real operator details")]
     InvalidForm,
+    #[error("a valid reason is required")]
+    InvalidReason,
     #[error("invalid publication window")]
     InvalidWindow,
     #[error("publication requires both current editions")]
@@ -609,7 +614,7 @@ impl SaveError {
     fn status(self) -> StatusCode {
         match self {
             Self::InvalidForm => StatusCode::BAD_REQUEST,
-            Self::InvalidWindow => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::InvalidReason | Self::InvalidWindow => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ScheduleState => StatusCode::CONFLICT,
             Self::Authorization(Error::Denied) => StatusCode::FORBIDDEN,
             Self::MissingSource
@@ -669,6 +674,7 @@ pub async fn publish_legal_edition(
         ..CheckContext::new(actor)
     };
     let form = PageForm {
+        reason: edition.reason,
         title: edition.title,
         body: edition.body,
         legal_version: edition.version,
@@ -759,6 +765,7 @@ async fn save_page(
             let snapshot = target.snapshot(&mut tx, source).await?;
             (
                 PageForm {
+                    reason: form.reason,
                     expected_revision: form.expected_revision,
                     reviewed_source_revision: form.reviewed_source_revision,
                     title: revisions::value(&snapshot, "title"),
@@ -770,13 +777,14 @@ async fn save_page(
             )
         }
     };
+    let reason = editorial::reason(&form.reason).map_err(|_| SaveError::InvalidReason)?;
     if form.action == "schedule" {
         if publish_now || !valid_slug(slug) || locale != "en" || legal(slug) {
             return Err(SaveError::InvalidForm);
         }
         let window = Window::parse(&form.schedule_at, &form.schedule_until)
             .map_err(|_| SaveError::InvalidWindow)?;
-        schedule_page(&mut tx, context, slug, &form, window).await?;
+        schedule_page(&mut tx, context, slug, &form, window, reason).await?;
         crate::revalidate(
             auth,
             &mut tx,
@@ -799,12 +807,8 @@ async fn save_page(
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     }
     let id:Uuid=sqlx::query_scalar("INSERT INTO pages(id,slug) VALUES($1,$2) ON CONFLICT(slug) DO UPDATE SET updated_at=now() RETURNING id").bind(Uuid::now_v7()).bind(slug).fetch_one(&mut *tx).await?;
-    let before: Option<(serde_json::Value, bool)> = sqlx::query_as(
-        "SELECT to_jsonb(e), EXISTS (
-             SELECT FROM _sqlx_migrations m
-             WHERE m.version=20261124120002 AND m.success AND m.installed_on=e.created_at
-               AND e.updated_at=e.created_at AND e.published_at=e.created_at
-         ) FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
+    let before: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(e) - 'title' - 'body' FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
     )
     .bind(id)
     .bind(locale)
@@ -882,17 +886,24 @@ async fn save_page(
             .append(&mut tx, context.account, restored_from)
             .await?;
     }
-    let (mut before, seed_image) = before.unwrap_or((serde_json::Value::Null, false));
+    let mut before = before.unwrap_or(serde_json::Value::Null);
     let mut after = if form.action == "delete" {
-        serde_json::Value::Null
+        json!({"locale":locale})
     } else {
-        json!({"locale":locale,"title":form.title,"body":form.body,"action":form.action,"published_at":form.published_at,"legal_version":form.legal_version,"legal_effective_date":form.legal_effective_date,"final_approved":final_approved})
+        let mut saved: serde_json::Value = sqlx::query_scalar(
+            "SELECT to_jsonb(e) - 'title' - 'body' FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
+        )
+        .bind(id)
+        .bind(locale)
+        .fetch_one(&mut *tx)
+        .await?;
+        saved["final_approved"] = json!(final_approved);
+        saved
     };
-    // Seed recovery needs the original row, including its timestamp representation.
-    if !seed_image {
-        editorial::normalize_audit_timestamps(&mut before, &["published_at", "expires_at"]);
+    after["reason"] = json!(reason);
+    for snapshot in [&mut before, &mut after] {
+        editorial::normalize_audit_timestamps(snapshot, &["published_at", "expires_at"]);
     }
-    editorial::normalize_audit_timestamps(&mut after, &["published_at", "expires_at"]);
     if let Some(source) = restored_from {
         after["restored_from"] = json!(source);
     }
@@ -933,10 +944,11 @@ async fn schedule_page(
     slug: &str,
     form: &PageForm,
     window: Window,
+    reason: &str,
 ) -> Result<(), SaveError> {
     // The parent save transaction holds the slug lock shared by both editors.
     let (id, before): (Uuid, serde_json::Value) = sqlx::query_as(
-        "SELECT p.id, jsonb_build_object('en',to_jsonb(en),'pl',to_jsonb(pl))
+        "SELECT p.id, jsonb_build_object('en',to_jsonb(en) - 'title' - 'body','pl',to_jsonb(pl) - 'title' - 'body')
          FROM pages p
          JOIN editorial_pages en ON en.page_id=p.id AND en.locale='en'
          JOIN editorial_pages pl ON pl.page_id=p.id AND pl.locale='pl'
@@ -971,7 +983,7 @@ async fn schedule_page(
             action: "cms.page.scheduled",
             target: slug,
             before,
-            after: json!({"published_at":window.start,"expires_at":window.end}),
+            after: json!({"published_at":window.start,"expires_at":window.end,"reason":reason}),
         },
     )
     .await?;

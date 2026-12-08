@@ -19,6 +19,7 @@
     <input class="op-input" id="image" name="image" type="file" accept="image/jpeg,image/png,image/webp" required>
     <label for="alt">{{ self.text("media-alt") }}</label>
     <textarea class="op-input" id="alt" name="alt_text" maxlength="500" required></textarea>
+      <label>{{ self.text("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>
     <button class="op-button">{{ self.text("media-upload") }}</button>
   </form>
   <form class="op-stack" method="get" action="/admin/media" role="search">
@@ -40,6 +41,7 @@
         <input type="hidden" name="revision" value="{{ item.revision }}">
         <label for="alt-{{ item.id }}">{{ self.text("media-alt") }}</label>
         <textarea class="op-input" id="alt-{{ item.id }}" name="alt_text" maxlength="500" required>{{ item.alt }}</textarea>
+      <label>{{ self.text("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>
         <button class="op-button">{{ self.text("media-save-alt") }}</button>
       </form>
     </details>
@@ -68,6 +70,7 @@
     <form class="op-stack" method="post" action="/admin/media/{{ item.id }}/delete?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="lang" value="{{ lang }}">
+      <label>{{ self.text("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>
       {% if item.news_references == 0 %}
       <button class="op-button">{{ self.text("media-delete") }}</button>
       {% else %}

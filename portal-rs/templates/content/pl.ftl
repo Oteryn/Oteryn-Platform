@@ -77,3 +77,5 @@ invalid-archive-query = Sprawdź wartości w formularzu.
 archive-unavailable = Archiwum jest obecnie niedostępne.
 
 news-edit-conflict = Wpis zmienił się od czasu otwarcia formularza. Odśwież stronę i spróbuj ponownie.
+
+reason = Powód zmiany

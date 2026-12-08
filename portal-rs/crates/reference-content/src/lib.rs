@@ -8,10 +8,10 @@ mod tests;
 
 use std::io::Read;
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use time::{OffsetDateTime, UtcOffset};
 
 use crate::items::ItemFact;
 
@@ -76,7 +76,8 @@ pub struct Snapshot {
     #[serde(flatten)]
     provenance: Provenance,
     reference_snapshot_id: String,
-    extracted_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    extracted_at: OffsetDateTime,
     facts: Vec<ItemFact>,
 }
 
@@ -117,7 +118,7 @@ pub fn extract(
     mode: ExtractionMode,
     archive: impl Read,
     profile: SourceProfile,
-    extracted_at: DateTime<Utc>,
+    extracted_at: OffsetDateTime,
 ) -> Result<Snapshot, ExtractError> {
     if mode == ExtractionMode::Disabled {
         return Err(ExtractError::Disabled);
@@ -129,7 +130,7 @@ fn extract_pinned(
     archive: impl Read,
     expected_sha256: &str,
     profile: SourceProfile,
-    extracted_at: DateTime<Utc>,
+    extracted_at: OffsetDateTime,
 ) -> Result<Snapshot, ExtractError> {
     let bytes = archive::read_pinned(archive, expected_sha256)?;
     let (path, xml) = archive::read_item_source(&bytes, profile)?;
@@ -163,7 +164,9 @@ fn extract_pinned(
     Ok(Snapshot {
         provenance,
         reference_snapshot_id,
-        extracted_at,
+        extracted_at: extracted_at
+            .checked_to_offset(UtcOffset::UTC)
+            .ok_or(ExtractError::Serialization)?,
         facts,
     })
 }

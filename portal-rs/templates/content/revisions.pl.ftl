@@ -46,3 +46,5 @@ news-kind = Typ
 news-tags = Tagi
 news = Aktualności
 changelog = Dziennik zmian
+
+reason = Powód zmiany

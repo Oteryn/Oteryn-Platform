@@ -208,6 +208,15 @@ retained diagnostics when a migration stalls or fails, startup is interrupted,
 or PostgreSQL refuses database cleanup. The tests also verify that the harness
 and Game-data publishers reject PostgreSQL URL destination overrides.
 
+### Qualified Game read pages
+
+Run `npx playwright test --config game-reads.playwright.config.mjs` with the same
+prebuilt portal and local PostgreSQL administrator URL. This suite uses the
+four locale and viewport projects and opts its disposable Game-data harness
+into qualified G-4 serving. It submits the real read forms and imports the
+existing query catalogue through `seed query-catalog`. The candidate-gate
+suite uses its original configuration.
+
 ## Cross-repository harness (Game server + client + portal-rs + PostgreSQL)
 
 One command starts portal-rs for an external E2E harness. It needs Node 22+,

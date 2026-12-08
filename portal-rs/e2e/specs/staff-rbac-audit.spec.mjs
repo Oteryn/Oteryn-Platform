@@ -43,7 +43,7 @@ test('Platform audit shows role changes and keeps them from Game audit staff', a
     const slug = `draft-client-case-${randomUUID()}`;
     await test.step('the audit-only account can find the private page event by request ID', async () => {
       expect((await staff.page.goto(`/admin/pages/${slug}/en`)).status()).toBe(200);
-      await submit(staff.page, 'main form', { title: 'Private draft', body: 'Draft content' });
+      await submit(staff.page, 'main form', { reason: 'Save draft for audit inspection', title: 'Private draft', body: 'Draft content' });
       await expect(staff.page).toHaveURL(/\/admin\/pages$/);
       const [{ request_id }] = await query(
         "SELECT request_id FROM audit_log WHERE action='cms.page.saved' AND target=$1",

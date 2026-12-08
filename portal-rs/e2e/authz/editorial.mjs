@@ -61,7 +61,9 @@ export async function exerciseEditorial(request, locale, definition, publicRoute
     }
 
     const publication = new Date(Date.now() - 60_000).toISOString();
+    const reason = 'Exercise editorial authorization';
     const news = {
+      reason,
       slug: `matrix-news-${randomUUID()}`, title: 'Local news fixture', title_pl: 'Lokalna wiadomość',
       body: 'Local authorization matrix publication.', body_pl: 'Lokalna publikacja testowa.',
       published_at: publication, translation_published_at: publication,
@@ -78,7 +80,7 @@ export async function exerciseEditorial(request, locale, definition, publicRoute
     }
     const existing = newsAllowed ? await newsRow(news.slug) : null;
     await staffRequest('DELETE', '/admin/news/{id}', `/admin/news/${id}`, 303, {
-      form: { expected_revision: existing?.revision || publication },
+      form: { reason, expected_revision: existing?.revision || publication },
     });
     if (newsAllowed) {
       expect(Boolean(await newsRow(news.slug)), 'DELETE removes its news fixture').toBe(false);
@@ -86,12 +88,12 @@ export async function exerciseEditorial(request, locale, definition, publicRoute
     }
     const second = newsAllowed ? await newsRow(news.slug) : { id: emptyId, revision: publication };
     await staffRequest('POST', '/admin/news/{id}/delete', `/admin/news/${second.id}/delete`, 302, {
-      form: { expected_revision: second.revision },
+      form: { reason, expected_revision: second.revision },
     });
 
     const alt = `Local matrix image ${randomUUID()}`;
     const upload = () => ({
-      multipart: { _csrf: token, alt_text: alt, image: { name: 'local.png', mimeType: 'image/png', buffer: fixturePng } },
+      multipart: { _csrf: token, reason, alt_text: alt, image: { name: 'local.png', mimeType: 'image/png', buffer: fixturePng } },
     });
     const mediaAllowed = await staffRequest('POST', '/admin/media', '/admin/media', 302, upload());
     const mediaId = async () => (await query('SELECT id FROM media WHERE alt_text=$1', [alt]))[0]?.id;
@@ -99,13 +101,13 @@ export async function exerciseEditorial(request, locale, definition, publicRoute
     for (const variant of ['content', 'thumbnail']) {
       await staffRequest('GET', `/admin/media/{id}/${variant}`, `/admin/media/${image}/${variant}`, 200);
     }
-    await staffRequest('DELETE', '/admin/media/{id}', `/admin/media/${image}`, 303);
+    await staffRequest('DELETE', '/admin/media/{id}', `/admin/media/${image}`, 302, { form: { reason } });
     if (mediaAllowed) {
       expect(Boolean(await mediaId()), 'DELETE removes its image fixture').toBe(false);
       await staffRequest('POST', '/admin/media', '/admin/media', 302, upload());
     }
     const secondImage = mediaAllowed ? await mediaId() : emptyId;
-    await staffRequest('POST', '/admin/media/{id}/delete', `/admin/media/${secondImage}/delete`, 302);
+    await staffRequest('POST', '/admin/media/{id}/delete', `/admin/media/${secondImage}/delete`, 302, { form: { reason } });
   } finally {
     await db.close();
   }

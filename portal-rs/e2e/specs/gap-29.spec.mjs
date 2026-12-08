@@ -8,6 +8,7 @@ import {query, seededStaff} from '../staff-rbac-helpers.mjs';
 const schedule = 'button[value="schedule"]';
 
 async function scheduleForm(page, selector, fields, status) {
+ fields = { reason: 'Exercise bilingual publication window', ...fields };
  const form = page.locator(selector);
  const values = await form.evaluate(el => Object.fromEntries(new FormData(el)));
  const target = new URL(await form.getAttribute('action') || page.url(), page.url());
@@ -104,7 +105,7 @@ test('staff schedules bilingual news and pages through publication and expiry', 
  await expect(page).toHaveURL(/\/admin\/pages$/);
  for (const locale of ['en', 'pl']) {
    expect((await page.goto(`/admin/pages/${key}/${locale}`)).status()).toBe(200);
-   await submit(page, 'main form:has([name="title"])', {title: `${locale.toUpperCase()} pages ${key}`, body: 'Launch details'});
+   await submit(page, 'main form:has([name="title"])', {reason: 'Save publication fixture', title: `${locale.toUpperCase()} pages ${key}`, body: 'Launch details'});
    await expect(page).toHaveURL(/\/admin\/pages(?:#main)?$/);
  }
  await page.goto('/admin');
@@ -174,10 +175,10 @@ test('staff schedules bilingual news and pages through publication and expiry', 
 
  const earlier = new Date(starts - 60_000).toISOString();
  await page.goto(`${newsEdit}?lang=${lang}`);
- await submit(page, newsForm, {published_at: earlier, translation_published_at: earlier});
+ await submit(page, newsForm, {reason: 'Save publication fixture', published_at: earlier, translation_published_at: earlier});
  await expect(page).toHaveURL(new RegExp(`${newsEdit}\\?lang=${lang}$`));
  await page.goto(`/admin/pages/${key}/en`);
- await submit(page, 'main form:has([name="title"])', {published_at: earlier});
+ await submit(page, 'main form:has([name="title"])', {reason: 'Save publication fixture', published_at: earlier});
  await expect(page).toHaveURL(/\/admin\/pages(?:#main)?$/);
  await expectPublic(page, key, 404);
 });

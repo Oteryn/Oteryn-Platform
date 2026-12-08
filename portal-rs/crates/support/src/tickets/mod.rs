@@ -387,7 +387,7 @@ impl Tickets {
         if is_staff
             && session.is_some()
             && let MutationSource::Direct(reason) = source
-            && !reason.is_some_and(|reason| valid_text(reason, 500))
+            && !reason.is_some_and(oteryn_admin::support::valid_staff_reason)
         {
             return Err(Error::Invalid);
         }

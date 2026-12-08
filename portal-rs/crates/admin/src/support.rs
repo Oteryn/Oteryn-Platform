@@ -426,6 +426,12 @@ fn uuid_v7(id: Uuid) -> bool {
 fn text(value: &str, max: usize, required: bool) -> bool {
     (!required || !value.trim().is_empty()) && value.chars().count() <= max && !value.contains('\0')
 }
+/// Browser staff reasons are validated after trimming and kept separate from audit snapshots.
+pub fn valid_staff_reason(reason: &str) -> bool {
+    let reason = reason.trim();
+    reason.chars().count() >= 8 && text(reason, 500, false)
+}
+
 const TICKET_STATUSES: &[&str] = &[
     "open",
     "waiting_staff",

@@ -4,4 +4,4 @@
 <label>{{ self.t("historical-entity-key") }} <input class="op-input" name="historical_entity_key" maxlength="{{ crate::domain::ENTITY_BINDING_BYTES }}"></label>
 <label><input type="checkbox" name="confirm_binding" value="true" required> {{ self.t("confirm-historical-binding") }}</label>
 {% endif %}
-<button class="op-button" type="submit">{{ self.t("restore") }}</button></form>{% endif %}</article>{% endfor %}<nav><a href="/admin/wiki/articles/{{ id }}/revisions">{{ self.t("history") }}</a>{% if older > 0 %} <a rel="next" href="/admin/wiki/articles/{{ id }}/revisions?before={{ older }}">{{ self.t("older") }}</a>{% endif %}</nav>{% endblock %}
+<label>{{ self.t("note") }} <input class="op-input" name="reason" maxlength="500" required></label><button class="op-button" type="submit">{{ self.t("restore") }}</button></form>{% endif %}</article>{% endfor %}<nav><a href="/admin/wiki/articles/{{ id }}/revisions">{{ self.t("history") }}</a>{% if older > 0 %} <a rel="next" href="/admin/wiki/articles/{{ id }}/revisions?before={{ older }}">{{ self.t("older") }}</a>{% endif %}</nav>{% endblock %}

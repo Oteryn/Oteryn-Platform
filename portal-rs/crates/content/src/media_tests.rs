@@ -348,7 +348,10 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(auth.clone()),
             Path(id),
             (Method::POST, Query(Options::default())),
-            Ok(Form(DeleteForm::default()))
+            Ok(Form(DeleteForm {
+                reason: "Review media change".into(),
+                ..DeleteForm::default()
+            }))
         )
         .await
         .err(),
@@ -376,7 +379,10 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(auth.clone()),
             Path(id),
             (Method::POST, Query(Options::default())),
-            Ok(Form(DeleteForm::default()))
+            Ok(Form(DeleteForm {
+                reason: "Review media change".into(),
+                ..DeleteForm::default()
+            }))
         )
         .await
         .err(),
@@ -402,7 +408,10 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
             Extension(auth.clone()),
             Path(id),
             (Method::POST, Query(Options::default())),
-            Ok(Form(DeleteForm::default())),
+            Ok(Form(DeleteForm {
+                reason: "Review media change".into(),
+                ..DeleteForm::default()
+            })),
         ),
     )
     .await
@@ -412,6 +421,16 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
         read(&pool, id, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE target=$1 AND action='editorial_media.deleted'
+         AND before->>'mime_type'='image/png' AND after->>'reason'='Review media change'
+         AND NOT (before ?| ARRAY['content','original_name','alt_text']))",
+    )
+    .bind(id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(audited);
     news_replacement(&pool, &auth, context, &processed).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
@@ -457,6 +476,7 @@ async fn news_replacement(
             Path(original),
             (Method::POST, Query(Options::default())),
             Ok(Form(DeleteForm {
+                reason: "Review media change".into(),
                 replacement_id,
                 lang: None,
             })),
@@ -526,7 +546,7 @@ async fn news_replacement(
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='cms.news_media_replaced'
          AND before=jsonb_build_object('media_id', $2::uuid)
-         AND after=jsonb_build_object('media_id', $3::uuid)",
+         AND after=jsonb_build_object('media_id', $3::uuid, 'reason', 'Review media change')",
     )
     .bind(context.account)
     .bind(original)
@@ -707,7 +727,7 @@ async fn browser_lifecycle(pool: &PgPool) {
         if let Some(token) = form_token {
             body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{token}\r\n").as_bytes());
         }
-        body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\n{alt}\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
+        body.extend_from_slice(format!("--boundary\r\nContent-Disposition: form-data; name=\"reason\"\r\n\r\nReview media change\r\n--boundary\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\n{alt}\r\n--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"x.png\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes());
         body.extend(fixture(ImageFormat::Png, 640, 160));
         body.extend_from_slice(b"\r\n--boundary--\r\n");
         body
@@ -960,7 +980,9 @@ async fn browser_lifecycle(pool: &PgPool) {
                 .header("host", "staff.test")
                 .header("cookie", &cookie)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(format!("_csrf={csrf}")))
+                .body(Body::from(format!(
+                    "_csrf={csrf}&reason=Review+media+change"
+                )))
                 .unwrap(),
         )
         .await
@@ -1378,7 +1400,7 @@ fn postgres_a3_processing_releases_rbac_for_other_mutations() {
         let context=CheckContext { account:editor,require_staff_mfa:true,mfa_verified:true,session_proof:Some(crate::test_staff::proof(&pool,editor).await.unwrap()) };
         let auth=Authorizer::new(pool.clone(),reader);
         let image=fixture(ImageFormat::Png,32,32);
-        let mut body=b"--a3-image\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nQueued image\r\n--a3-image\r\nContent-Disposition: form-data; name=\"image\"; filename=\"queued.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+        let mut body=b"--a3-image\r\nContent-Disposition: form-data; name=\"reason\"\r\n\r\nReview media change\r\n--a3-image\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nQueued image\r\n--a3-image\r\nContent-Disposition: form-data; name=\"image\"; filename=\"queued.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
         body.extend(image);
         body.extend(b"\r\n--a3-image--\r\n");
         let held_decoder=DECODERS.acquire().await.unwrap();

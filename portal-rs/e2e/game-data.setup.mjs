@@ -40,8 +40,20 @@ export default async function setup(config) {
   const e2eDirectory = path.dirname(fileURLToPath(import.meta.url));
   // Nested stand-alone suites can inherit the browser config and use their own harness.
   if (config && await realpath(config.rootDir) !== e2eDirectory) return;
+  const trustReport = async report => {
+    const release = await trustGameData(report);
+    if (!config?.metadata?.qualifiedGameReads) return release;
+    const game = new GamePublishers(report);
+    process.env.PORTAL_E2E_QUALIFIED_READ_ORIGIN = game.origin;
+    process.env.PORTAL_E2E_QUALIFIED_READ_DATABASE_URL = game.env.OTERYN_DATABASE_URL;
+    return async () => {
+      delete process.env.PORTAL_E2E_QUALIFIED_READ_ORIGIN;
+      delete process.env.PORTAL_E2E_QUALIFIED_READ_DATABASE_URL;
+      await release();
+    };
+  };
   if (process.env.PORTAL_E2E_GAME_DATA_REPORT) {
-    return trustGameData(process.env.PORTAL_E2E_GAME_DATA_REPORT);
+    return trustReport(process.env.PORTAL_E2E_GAME_DATA_REPORT);
   }
 
   const binaryPath = process.env.PORTAL_E2E_BINARY;
@@ -59,6 +71,7 @@ export default async function setup(config) {
       PORTAL_E2E_BINARY: binary,
       PORTAL_E2E_OUT: output,
       PORTAL_E2E_KEEP_DATABASE: '0',
+      PORTAL_E2E_QUALIFIED_GAME_READS: config?.metadata?.qualifiedGameReads ? '1' : '0',
       // The browser CI stack already owns the default public and internal ports.
       PORTAL_E2E_HTTP_PORT: '28080',
       PORTAL_E2E_INTERNAL_PORT: '28543',
@@ -98,7 +111,7 @@ export default async function setup(config) {
       lines.once('line', onLine);
       lines.once('close', () => reject(new Error('Game-data harness closed its readiness stream')));
     });
-    releaseCa = await trustGameData(reportFile);
+    releaseCa = await trustReport(reportFile);
     process.env.PORTAL_E2E_GAME_DATA_REPORT = reportFile;
   } catch (error) {
     const { code, signal } = await stop();

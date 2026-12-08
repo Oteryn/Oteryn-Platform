@@ -7,7 +7,7 @@ use axum::{
     extract::ConnectInfo,
     http::Request,
 };
-use oteryn_admin::rbac::{AccountState, AccountStateUnavailable};
+use oteryn_admin::rbac::{AccountState, AccountStateUnavailable, Error as RbacError};
 use oteryn_admin::web::StaffIdentity;
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
@@ -466,11 +466,16 @@ async fn database_editorial_lifecycle_and_restore() {
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        repo.transition(c, id, 1, Action::Publish).await,
+        repo.transition_with_reason(c, id, 1, Action::Publish, "Review wiki change")
+            .await,
         Err(Error::Conflict)
     ));
-    repo.transition(c, id, 1, Action::Submit).await.unwrap();
-    repo.transition(c, id, 2, Action::Publish).await.unwrap();
+    repo.transition_with_reason(c, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(c, id, 2, Action::Publish, "Review wiki change")
+        .await
+        .unwrap();
     assert_eq!(
         public.article("en", "first-guide").await.unwrap().title,
         "Guide en"
@@ -483,7 +488,9 @@ async fn database_editorial_lifecycle_and_restore() {
         repo.edit(c, id, 3, &input(), "").await,
         Err(Error::Conflict)
     ));
-    repo.transition(c, id, 3, Action::Unpublish).await.unwrap();
+    repo.transition_with_reason(c, id, 3, Action::Unpublish, "Review wiki change")
+        .await
+        .unwrap();
     assert!(
         public
             .search("en", "dragon", 1, false)
@@ -494,25 +501,37 @@ async fn database_editorial_lifecycle_and_restore() {
     let mut changed = input();
     changed[0].markdown = "New revision".into();
     repo.edit(c, id, 4, &changed, "Updated").await.unwrap();
-    repo.transition(c, id, 5, Action::Submit).await.unwrap();
-    repo.restore(c, id, 6, 1).await.unwrap();
+    repo.transition_with_reason(c, id, 5, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.restore(c, id, 6, 1, "Review wiki change")
+        .await
+        .unwrap();
     let (guide, values) = repo.get(c, id).await.unwrap();
     assert_eq!(guide.status, "draft");
     assert_eq!(values[0].markdown, input()[0].markdown);
     assert!(matches!(
-        repo.transition(c, id, 7, Action::Publish).await,
+        repo.transition_with_reason(c, id, 7, Action::Publish, "Review wiki change")
+            .await,
         Err(Error::Conflict)
     ));
     assert_eq!(repo.history(c, id, None).await.unwrap().len(), 6);
-    repo.transition(c, id, 7, Action::Submit).await.unwrap();
-    repo.transition(c, id, 8, Action::Publish).await.unwrap();
-    repo.transition(c, id, 9, Action::Archive).await.unwrap();
+    repo.transition_with_reason(c, id, 7, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(c, id, 8, Action::Publish, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(c, id, 9, Action::Archive, "Review wiki change")
+        .await
+        .unwrap();
     assert!(matches!(
         public.article("pl", "first-guide").await,
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        repo.transition(c, id, 10, Action::Submit).await,
+        repo.transition_with_reason(c, id, 10, Action::Submit, "Review wiki change")
+            .await,
         Err(Error::Conflict)
     ));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE target=$1")
@@ -521,6 +540,27 @@ async fn database_editorial_lifecycle_and_restore() {
         .await
         .unwrap();
     assert_eq!(count, 10);
+    assert!(matches!(
+        repo.restore(c, id, 10, 1, " ").await,
+        Err(Error::Invalid)
+    ));
+    repo.restore(c, id, 10, 1, "Reopen archived guide")
+        .await
+        .unwrap();
+    let (guide, values) = repo.get(c, id).await.unwrap();
+    assert_eq!((guide.status.as_str(), guide.version), ("draft", 11));
+    assert_eq!(values[0].markdown, input()[0].markdown);
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE target=$1 AND action='wiki.restored'
+         AND before->>'status'='archived' AND after->>'status'='draft'
+         AND after->>'reason'='Reopen archived guide')",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(audited);
+
     db.close().await;
 }
 #[tokio::test]
@@ -540,9 +580,15 @@ async fn database_restore_recovers_entity_binding_and_requires_historical_confir
     let (cookie, token) = editor_session(&app).await;
     let restore = |version| format!("/admin/wiki/articles/{id}/revisions/{version}/restore");
     assert_eq!(
-        post(app.clone(), &restore(1), &cookie, &token, "lock_version=2")
-            .await
-            .status(),
+        post(
+            app.clone(),
+            &restore(1),
+            &cookie,
+            &token,
+            "lock_version=2&reason=Review+wiki+change"
+        )
+        .await
+        .status(),
         StatusCode::SEE_OTHER
     );
     let (guide, restored) = repo.get(context, id).await.unwrap();
@@ -561,9 +607,11 @@ async fn database_restore_recovers_entity_binding_and_requires_historical_confir
     .unwrap();
     let too_long = "x".repeat(526);
     for form in [
-        "lock_version=3&historical_entity_key=items%3A100",
-        "lock_version=3&confirm_binding=true",
-        &format!("lock_version=3&confirm_binding=true&historical_entity_key={too_long}"),
+        "lock_version=3&reason=Review+wiki+change&historical_entity_key=items%3A100",
+        "lock_version=3&reason=Review+wiki+change&confirm_binding=true",
+        &format!(
+            "lock_version=3&reason=Review+wiki+change&confirm_binding=true&historical_entity_key={too_long}"
+        ),
     ] {
         assert_eq!(
             post(app.clone(), &restore(99), &cookie, &token, form)
@@ -580,7 +628,7 @@ async fn database_restore_recovers_entity_binding_and_requires_historical_confir
             &restore(99),
             &cookie,
             &token,
-            "lock_version=3&confirm_binding=true&historical_entity_key=items%3A100",
+            "lock_version=3&reason=Review+wiki+change&confirm_binding=true&historical_entity_key=items%3A100",
         )
         .await
         .status(),
@@ -595,7 +643,7 @@ async fn database_restore_recovers_entity_binding_and_requires_historical_confir
             &restore(2),
             &cookie,
             &token,
-            "lock_version=4&confirm_binding=true&historical_entity_key=",
+            "lock_version=4&reason=Review+wiki+change&confirm_binding=true&historical_entity_key=",
         )
         .await
         .status(),
@@ -681,9 +729,12 @@ async fn database_refusals_bad_input_and_concurrent_edits() {
         Err(Error::Invalid)
     ));
     let id = repo.create(c, &input()[..1], None, "").await.unwrap();
-    repo.transition(c, id, 1, Action::Submit).await.unwrap();
+    repo.transition_with_reason(c, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
     assert!(matches!(
-        repo.transition(c, id, 2, Action::Publish).await,
+        repo.transition_with_reason(c, id, 2, Action::Publish, "Review wiki change")
+            .await,
         Err(Error::Invalid)
     ));
     let values = input();
@@ -696,7 +747,11 @@ async fn database_refusals_bad_input_and_concurrent_edits() {
         repo.create(c, &input(), None, "").await,
         Err(Error::Conflict)
     ));
-    assert!(repo.restore(c, id, 3, 999).await.is_err());
+    assert!(
+        repo.restore(c, id, 3, 999, "Review wiki change")
+            .await
+            .is_err()
+    );
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(c.account)
         .execute(&db.pool)
@@ -714,7 +769,9 @@ async fn database_history_immutable_and_audit_atomic() {
     let repo = db.repo();
     let c = db.context();
     let id = repo.create(c, &input(), None, "").await.unwrap();
-    repo.transition(c, id, 1, Action::Submit).await.unwrap();
+    repo.transition_with_reason(c, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
     for sql in [
         "UPDATE wiki_revisions SET title='changed'",
         "DELETE FROM wiki_revisions",
@@ -732,10 +789,35 @@ async fn database_history_immutable_and_audit_atomic() {
         );
     }
     sqlx::raw_sql("CREATE FUNCTION fail_wiki_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit unavailable'; END; $$; CREATE TRIGGER fail_wiki_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_wiki_audit();").execute(&db.pool).await.unwrap();
-    assert!(repo.transition(c, id, 2, Action::Publish).await.is_err());
+    let publish_error = repo
+        .transition_with_reason(c, id, 2, Action::Publish, "Review wiki change")
+        .await
+        .expect_err("the audit trigger must reject publication");
+    assert!(
+        matches!(&publish_error, Error::Authorization(RbacError::Storage(sqlx::Error::Database(error)))
+            if error.message() == "audit unavailable"),
+        "unexpected publication error: {publish_error:?}"
+    );
     assert_eq!(repo.get(c, id).await.unwrap().0.status, "in_review");
-    assert!(repo.edit(c, id, 2, &input(), "").await.is_err());
-    assert_eq!(repo.history(c, id, None).await.unwrap().len(), 2);
+    let edit_error = repo
+        .edit(c, id, 2, &input(), "Clarify the guide during review")
+        .await
+        .expect_err("the audit trigger must reject the edit");
+    assert!(
+        matches!(&edit_error, Error::Authorization(RbacError::Storage(sqlx::Error::Database(error)))
+            if error.message() == "audit unavailable"),
+        "unexpected edit error: {edit_error:?}"
+    );
+    let revision_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM wiki_revisions WHERE guide_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        revision_rows, 2,
+        "the edit must roll back its revision rows"
+    );
     db.close().await;
 }
 #[tokio::test]
@@ -787,7 +869,7 @@ async fn database_browser_create_review_publish_and_csrf() {
                 &format!("/admin/wiki/articles/{id}/{action}"),
                 &cookie,
                 token,
-                &format!("lock_version={version}")
+                &format!("lock_version={version}&reason=Review+wiki+change")
             )
             .await
             .status(),
@@ -830,7 +912,7 @@ async fn database_browser_create_review_publish_and_csrf() {
             &format!("/admin/wiki/articles/{id}/unpublish"),
             &cookie,
             token,
-            "lock_version=1"
+            "lock_version=1&reason=Review+wiki+change"
         )
         .await
         .status(),
@@ -862,8 +944,12 @@ async fn database_public_search_locale_pagination_and_throttling() {
     let repo = db.repo();
     let c = db.context();
     let id = repo.create(c, &input(), None, "").await.unwrap();
-    repo.transition(c, id, 1, Action::Submit).await.unwrap();
-    repo.transition(c, id, 2, Action::Publish).await.unwrap();
+    repo.transition_with_reason(c, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(c, id, 2, Action::Publish, "Review wiki change")
+        .await
+        .unwrap();
     let public = PublicRepository::new(db.pool.clone());
     assert_eq!(
         public.search("en", "dragon", 1, false).await.unwrap().len(),
@@ -913,8 +999,10 @@ async fn postgres_wiki_article_varies_on_saved_language() {
     let mut translations = input();
     translations[0].slug = "pierwsze-kroki".into();
     let id = repo.create(actor, &translations, None, "").await.unwrap();
-    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
-    repo.transition(actor, id, 2, Action::Publish)
+    repo.transition_with_reason(actor, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(actor, id, 2, Action::Publish, "Review wiki change")
         .await
         .unwrap();
 
@@ -1103,7 +1191,7 @@ async fn database_queued_create_edit_restore_recheck_revocation() {
                     repo.create(context, &fresh, None, "").await.map(|_| ())
                 }
                 1 => repo.edit(context, id, 1, &input(), "").await,
-                _ => repo.restore(context, id, 1, 1).await,
+                _ => repo.restore(context, id, 1, 1, "Review wiki change").await,
             }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1273,7 +1361,7 @@ async fn postgres_a3_wiki_edit_and_restore_wait_before_fence() {
         );
         let task = tokio::spawn(async move {
             if restore {
-                repo.restore(context, id, 2, 1).await
+                repo.restore(context, id, 2, 1, "Review wiki change").await
             } else {
                 repo.edit(context, id, 1, &input(), "Ordered edit").await
             }
@@ -1469,7 +1557,7 @@ async fn edit_form_saves_and_validates_entity_binding() {
         .unwrap();
     let form = "pl_title=Poradnik&pl_slug=poradnik&pl_summary=Opis&pl_markdown=Dragon&en_title=Guide&en_slug=guide&en_summary=Summary&en_markdown=Dragon";
     let binding = "creatures:dragon";
-    let bind = format!("{form}&lock_version=1&entity_key={binding}");
+    let bind = format!("{form}&lock_version=1&reason=Review+wiki+change&entity_key={binding}");
     assert_eq!(
         post(app.clone(), &path, &cookie, token, &bind)
             .await
@@ -1483,7 +1571,8 @@ async fn edit_form_saves_and_validates_entity_binding() {
     assert!(html.contains(&format!("value=\"{binding}\"")));
 
     for malformed in ["item:100", "items:", "items:%00", &"x".repeat(257)] {
-        let invalid = format!("{form}&lock_version=2&entity_key={malformed}");
+        let invalid =
+            format!("{form}&lock_version=2&reason=Review+wiki+change&entity_key={malformed}");
         let response = post(app.clone(), &path, &cookie, token, &invalid).await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let html = body(response).await;
@@ -1495,7 +1584,7 @@ async fn edit_form_saves_and_validates_entity_binding() {
     assert_eq!(guide.version, 2);
     assert_eq!(guide.entity_key.as_deref(), Some(binding));
 
-    let clear = format!("{form}&lock_version=2&entity_key=");
+    let clear = format!("{form}&lock_version=2&reason=Review+wiki+change&entity_key=");
     assert_eq!(
         post(app, &path, &cookie, token, &clear).await.status(),
         StatusCode::SEE_OTHER
@@ -1507,11 +1596,12 @@ async fn edit_form_saves_and_validates_entity_binding() {
         .execute(&db.pool)
         .await
         .unwrap();
-    repo.transition(context, id, 3, Action::Submit)
+    repo.transition_with_reason(context, id, 3, Action::Submit, "Review wiki change")
         .await
         .unwrap();
     assert!(matches!(
-        repo.transition(context, id, 4, Action::Publish).await,
+        repo.transition_with_reason(context, id, 4, Action::Publish, "Review wiki change")
+            .await,
         Err(Error::InvalidBinding)
     ));
     let (guide, _) = repo.get(context, id).await.unwrap();
@@ -1608,13 +1698,24 @@ async fn database_revision_list_only_offers_restore_for_eligible_staff_and_artic
             assert_eq!(response.status(), StatusCode::OK);
             let html = body(response).await;
             assert!(html.contains("Guide en"));
-            visible.push(html.contains(&format!("{path}/1/restore")));
+            let offers_restore = html.contains(&format!("{path}/1/restore"));
+            assert_eq!(
+                html.contains(r#"name="reason" maxlength="500" required"#),
+                offers_restore
+            );
+            visible.push(offers_restore);
         }
         visibility.push(visible);
         if let Some(action) = action {
-            repo.transition(context, id, index as i64 + 1, action)
-                .await
-                .unwrap();
+            repo.transition_with_reason(
+                context,
+                id,
+                index as i64 + 1,
+                action,
+                "Review wiki change",
+            )
+            .await
+            .unwrap();
         }
     }
     db.close().await;
@@ -1624,7 +1725,7 @@ async fn database_revision_list_only_offers_restore_for_eligible_staff_and_artic
             vec![true, false],
             vec![true, false],
             vec![false, false],
-            vec![false, false],
+            vec![true, false],
         ]
     );
 }
@@ -1724,7 +1825,7 @@ async fn staff_browser_saves_single_language_drafts_but_refuses_publication() {
         path,
         &cookie,
         token,
-        &format!("{form}&lock_version=1"),
+        &format!("{form}&lock_version=1&reason=Review+wiki+change"),
     )
     .await;
     assert_eq!(updated.status(), StatusCode::SEE_OTHER);
@@ -1733,7 +1834,7 @@ async fn staff_browser_saves_single_language_drafts_but_refuses_publication() {
         &format!("{path}/submit-review"),
         &cookie,
         token,
-        "lock_version=2",
+        "lock_version=2&reason=Review+wiki+change",
     )
     .await;
     assert_eq!(submitted.status(), StatusCode::SEE_OTHER);
@@ -1742,7 +1843,7 @@ async fn staff_browser_saves_single_language_drafts_but_refuses_publication() {
         &format!("{path}/publish"),
         &cookie,
         token,
-        "lock_version=3",
+        "lock_version=3&reason=Review+wiki+change",
     )
     .await;
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1775,9 +1876,16 @@ async fn restore_recovers_recorded_binding_and_requires_historical_choice() {
     let old_version = 2;
     let recorded = repo.get(context, id).await.unwrap().0;
     assert_eq!(recorded.entity_key.as_deref(), Some("creatures:rat"));
-    repo.restore_with_binding(context, id, old_version, 1, Some("creatures:rat"))
-        .await
-        .unwrap();
+    repo.restore_with_binding(
+        context,
+        id,
+        old_version,
+        1,
+        Some("creatures:rat"),
+        "Review wiki change",
+    )
+    .await
+    .unwrap();
     let (restored, translations) = repo.get(context, id).await.unwrap();
     assert_eq!(restored.entity_key.as_deref(), Some("creatures:dragon"));
     assert_eq!(translations[0].markdown, source[0].markdown);
@@ -1809,8 +1917,8 @@ async fn restore_recovers_recorded_binding_and_requires_historical_choice() {
         .next()
         .unwrap();
     for form in [
-        "lock_version=3",
-        "lock_version=3&confirm_binding=true&historical_entity_key=creature:rat",
+        "lock_version=3&reason=Review+wiki+change",
+        "lock_version=3&reason=Review+wiki+change&confirm_binding=true&historical_entity_key=creature:rat",
     ] {
         assert_eq!(
             post(app.clone(), &path, &cookie, token, form)
@@ -1825,7 +1933,7 @@ async fn restore_recovers_recorded_binding_and_requires_historical_choice() {
         &path,
         &cookie,
         token,
-        "lock_version=3&confirm_binding=true&historical_entity_key=",
+        "lock_version=3&reason=Review+wiki+change&confirm_binding=true&historical_entity_key=",
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -1835,7 +1943,9 @@ async fn restore_recovers_recorded_binding_and_requires_historical_choice() {
     repo.edit_with_entity(context, id, 4, &values, "", Some("creatures:rat"))
         .await
         .unwrap();
-    repo.restore(context, id, 5, 4).await.unwrap();
+    repo.restore(context, id, 5, 4, "Review wiki change")
+        .await
+        .unwrap();
     assert_eq!(repo.get(context, id).await.unwrap().0.entity_key, None);
     db.close().await;
 }
@@ -1855,8 +1965,10 @@ async fn postgres_legacy_article_alias_resolves_published_slug() {
         get(app.clone(), "/wiki/getting-started").await.status(),
         StatusCode::NOT_FOUND,
     );
-    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
-    repo.transition(actor, id, 2, Action::Publish)
+    repo.transition_with_reason(actor, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(actor, id, 2, Action::Publish, "Review wiki change")
         .await
         .unwrap();
     for (saved, slug, target) in [
@@ -1879,7 +1991,7 @@ async fn postgres_legacy_article_alias_resolves_published_slug() {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(get(app.clone(), location).await.status(), StatusCode::OK);
     }
-    repo.transition(actor, id, 3, Action::Unpublish)
+    repo.transition_with_reason(actor, id, 3, Action::Unpublish, "Review wiki change")
         .await
         .unwrap();
     for slug in ["pierwsze-kroki", "getting-started"] {
@@ -1912,8 +2024,10 @@ async fn wiki_article_footer_follows_published_translation_slug() {
     let en = "/en/wiki/articles/getting-started";
     let pl = "/pl/wiki/articles/pierwsze-kroki";
     assert_eq!(get(app.clone(), en).await.status(), StatusCode::NOT_FOUND);
-    repo.transition(actor, id, 1, Action::Submit).await.unwrap();
-    repo.transition(actor, id, 2, Action::Publish)
+    repo.transition_with_reason(actor, id, 1, Action::Submit, "Review wiki change")
+        .await
+        .unwrap();
+    repo.transition_with_reason(actor, id, 2, Action::Publish, "Review wiki change")
         .await
         .unwrap();
     for (saved, browser, slug) in [
@@ -1999,7 +2113,7 @@ async fn wiki_article_footer_follows_published_translation_slug() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    repo.transition(actor, id, 3, Action::Unpublish)
+    repo.transition_with_reason(actor, id, 3, Action::Unpublish, "Review wiki change")
         .await
         .unwrap();
     assert_eq!(get(app.clone(), pl).await.status(), StatusCode::NOT_FOUND);
@@ -2033,7 +2147,8 @@ async fn postgres_staff_refuses_second_published_binding() {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             let edit = response.headers()[header::LOCATION].to_str().unwrap();
             let article = edit.strip_suffix("/edit").unwrap().to_owned();
-            let edit = format!("{form}&lock_version=1&entity_key={binding}");
+            let edit =
+                format!("{form}&lock_version=1&reason=Review+wiki+change&entity_key={binding}");
             assert_eq!(
                 post(app.clone(), &article, &cookie, &csrf, &edit)
                     .await
@@ -2046,7 +2161,7 @@ async fn postgres_staff_refuses_second_published_binding() {
                     &format!("{article}/submit-review"),
                     &cookie,
                     &csrf,
-                    "lock_version=2"
+                    "lock_version=2&reason=Review+wiki+change"
                 )
                 .await
                 .status(),
@@ -2063,7 +2178,7 @@ async fn postgres_staff_refuses_second_published_binding() {
                     &format!("{article}/publish"),
                     &cookie,
                     &csrf,
-                    "lock_version=3"
+                    "lock_version=3&reason=Review+wiki+change"
                 )
                 .await
                 .status(),
@@ -2095,7 +2210,7 @@ async fn postgres_staff_refuses_second_published_binding() {
             &format!("{first}/unpublish"),
             &cookie,
             &csrf,
-            "lock_version=4"
+            "lock_version=4&reason=Review+wiki+change"
         )
         .await
         .status(),
@@ -2107,7 +2222,7 @@ async fn postgres_staff_refuses_second_published_binding() {
             &format!("{second}/publish"),
             &cookie,
             &csrf,
-            "lock_version=3"
+            "lock_version=3&reason=Review+wiki+change"
         )
         .await
         .status(),

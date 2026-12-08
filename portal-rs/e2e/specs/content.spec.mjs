@@ -14,18 +14,18 @@ test('editorial news: create bilingual publication, edit, read and delete',async
  expect((await page.goto('/admin/news/create')).status()).toBe(200);
  await assertShell(page);
  const date=new Date(Date.now()-60_000).toISOString();
- await submit(page,'main form',{slug:key,title:'English browser news',body:'## Editorial content\n\nPublished through the staff form.',published_at:date,title_pl:'Polskie wiadomości przeglądarkowe',body_pl:'## Treść redakcyjna\n\nPublikacja przez formularz zespołu.',translation_published_at:date});
+ await submit(page,'main form',{reason: 'Exercise bilingual news editing', slug:key,title:'English browser news',body:'## Editorial content\n\nPublished through the staff form.',published_at:date,title_pl:'Polskie wiadomości przeglądarkowe',body_pl:'## Treść redakcyjna\n\nPublikacja przez formularz zespołu.',translation_published_at:date});
  await expect(page).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit\?lang=(?:pl|en)$/);
  const edit=new URL(page.url()).pathname;
  await assertShell(page);
- await submit(page,'main form:not([action$="/delete"])',{body:'## Editorial content\n\nEdited through the staff form.',body_pl:'## Treść redakcyjna\n\nAktualizacja przez formularz zespołu.'});
+ await submit(page,'main form:not([action$="/delete"])',{reason: 'Exercise bilingual news editing', body:'## Editorial content\n\nEdited through the staff form.',body_pl:'## Treść redakcyjna\n\nAktualizacja przez formularz zespołu.'});
  for(const lang of [info.project.metadata.locale,info.project.metadata.locale==='pl'?'en':'pl']) {
    expect((await page.goto(`/${lang}/news/${key}`)).status()).toBe(200);
    await expect(page.locator('main h1')).toHaveText(lang==='pl'?'Polskie wiadomości przeglądarkowe':'English browser news');
    await expect(page.locator('main')).toContainText(lang==='pl'?'Aktualizacja przez formularz zespołu.':'Edited through the staff form.');
    await assertShell(page);
  }
- await page.goto(edit);await submit(page,'main form[action$="/delete"]');
+ await page.goto(edit);await submit(page,'main form[action$="/delete"]', { reason: 'Remove news fixture' });
  expect((await page.goto(`/${info.project.metadata.locale}/news/${key}`)).status()).toBe(404);
  await assertShell(page,{status:404});
 });
@@ -60,15 +60,15 @@ test('wiki editorial article: draft, preview, review, publish, history and unpub
    expect((await page.goto(`${base}/preview/${lang}`)).status()).toBe(200);
    await assertShell(page);
  }
- await page.goto(edit);await submit(page,'main form[action$="/submit-review"]');
- await submit(page,'main form[action$="/publish"]');
+ await page.goto(edit);await submit(page,'main form[action$="/submit-review"]', { reason: 'Exercise wiki review workflow' });
+ await submit(page,'main form[action$="/publish"]', { reason: 'Exercise wiki review workflow' });
  for(const lang of [info.project.metadata.locale,info.project.metadata.locale==='pl'?'en':'pl']) {
    expect((await page.goto(`/${lang}/wiki/articles/${key}`)).status()).toBe(200);
    await expect(page.locator('main h1')).toHaveText(lang==='pl'?'Polski poradnik przeglądarkowy':'English browser guide');
    await assertShell(page);
  }
  expect((await page.goto(`${base}/revisions`)).status()).toBe(200);await assertShell(page);
- await page.goto(edit);await submit(page,'main form[action$="/unpublish"]');
+ await page.goto(edit);await submit(page,'main form[action$="/unpublish"]', { reason: 'Exercise wiki review workflow' });
  expect((await page.request.get(`/${info.project.metadata.locale}/wiki/articles/${key}`)).status()).toBe(404);
 });
 
@@ -79,7 +79,7 @@ test('media: upload, retrieve normalized content and thumbnail, then delete',asy
  expect((await page.goto(`/admin/media${localeQuery}`)).status()).toBe(200);
  await assertShell(page);
  await page.locator(`${upload} input[type=file]`).setInputFiles({name:'local.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAAHklEQVR4nGNQzrP5T03MMGrgqIGjBo4aOGrgSDUQANpkzt/P0xIDAAAAAElFTkSuQmCC','base64')});
- await submit(page,upload,{alt_text:alt});
+ await submit(page,upload,{reason: 'Exercise media upload or description edit', alt_text:alt});
  const image=page.getByRole('img',{name:alt,exact:true});await expect(image).toBeVisible();
  const thumbnail=await image.getAttribute('src');
  const content=thumbnail.replace(/\/thumbnail$/,'/content');
@@ -89,7 +89,7 @@ test('media: upload, retrieve normalized content and thumbnail, then delete',asy
    expect((await response.body()).length).toBeGreaterThan(0);
  }
  await assertShell(page);
- await submit(page,`main form[action="${thumbnail.replace(/\/thumbnail$/,'/delete')}${localeQuery}"]`);
+ await submit(page,`main form[action="${thumbnail.replace(/\/thumbnail$/,'/delete')}${localeQuery}"]`, { reason: "Remove uploaded fixture" });
  await expect(page.getByRole('img',{name:alt,exact:true})).toHaveCount(0);
  expect((await page.request.get(content)).status()).toBe(404);
 });

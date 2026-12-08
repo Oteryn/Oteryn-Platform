@@ -844,6 +844,36 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         root.close().await;
         return Ok(());
     }
+    let ticket_audit_count = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE target=$1")
+            .bind(ticket.to_string())
+            .fetch_one(&pool)
+    };
+    let before_invalid_reasons = ticket_audit_count().await?;
+    for action in [
+        "action=reply&body=Public+reply&internal=false",
+        "action=reply&body=Private+note&internal=true",
+        "action=ticket_status&status=open",
+        "action=ticket_status&status=waiting_staff",
+        "action=ticket_status&status=waiting_user",
+        "action=ticket_status&status=resolved",
+        "action=ticket_status&status=closed",
+        "action=assign_ticket&assignee=",
+    ] {
+        for reason in ["", "&reason=++", "&reason=short", "&reason=valid%00reason"] {
+            assert_eq!(
+                post(
+                    "support/tickets",
+                    ticket,
+                    format!("lock_version=1&{action}{reason}"),
+                )
+                .await?,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{action}{reason}",
+            );
+        }
+    }
+    assert_eq!(ticket_audit_count().await?, before_invalid_reasons);
     assert_eq!(
         post(
             "support/tickets",
@@ -1249,7 +1279,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         post(
             "support/tickets",
             ticket,
-            "lock_version=4&action=ticket_status&status=closed".into()
+            "lock_version=4&action=ticket_status&status=closed&reason=Reviewed+ticket".into()
         )
         .await?,
         StatusCode::SEE_OTHER
@@ -1533,7 +1563,7 @@ async fn localized_suspended_ticket(
         .bind(owner)
         .execute(pool)
         .await?;
-    let post = |path, token, form| {
+    let post = |path, token, form: &str| {
         Ok::<_, axum::http::Error>(
             app.clone().oneshot(
                 Request::post(format!("/pl/admin/support/tickets/{ticket}/{path}"))
@@ -1549,6 +1579,21 @@ async fn localized_suspended_ticket(
             ),
         )
     };
+    for (path, form) in [
+        ("reply", "lock_version=1&body=Follow+up"),
+        ("reply", "lock_version=1&body=Private+note&internal=1"),
+        ("status", "lock_version=1&status=closed"),
+    ] {
+        for reason in ["", "&reason=++", "&reason=short", "&reason=valid%00reason"] {
+            assert_eq!(
+                post(path, csrf, format!("{form}{reason}").as_str())?
+                    .await?
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{path}: {form}{reason}",
+            );
+        }
+    }
     let reply = "lock_version=1&body=Follow+up&reason=Reviewed+ticket";
     for (path, token, form, expected) in [
         ("reply", "invalid", reply, StatusCode::FORBIDDEN),

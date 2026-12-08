@@ -151,6 +151,11 @@ test('funded character bid waits for verified unlock and credits the seller once
     await expect(card.getByText(lang === 'pl' ? 'Postać · 10000 Coiny' : 'Character · 10000 Coins', { exact: true })).toBeVisible();
 
     await buyerPage.goto(page.url());
+    // The admitted Game snapshot has public character details. Item contents
+    // are outside the signed snapshot variant accepted by the portal.
+    await expect(buyerPage.locator('main')).toContainText('Fixture Hero');
+    await expect(buyerPage.getByRole('heading', {name: lang === 'pl' ? 'Przedmioty' : 'Items', exact: true})).toHaveCount(0);
+    await expect(buyerPage.locator('input[name=item]')).toHaveCount(0);
     const bid = 'main form[action$="/bids"]';
     await submit(buyerPage, bid, { buyer_character_id: buyerCharacter, maximum: '15000' });
     expect((await db.query('SELECT amount,completed FROM bazaar_coin_holds WHERE id=$1 AND account_id=$2', [listing, buyer.id])).rows)
