@@ -485,7 +485,12 @@ async fn superseded_oauth_authorization_can_be_reloaded_with_successor_cookie() 
         .bind(account)
         .execute(&db.pool)
         .await?;
-    rotate(&session, PrivilegeChange::Login(account)).await?;
+    let generation: i64 =
+        sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    rotate(&session, PrivilegeChange::AuthorizedLogin(account, generation)).await?;
     let successor = token().await?;
     let config = oteryn_gameauth::oauth::Config {
         enabled: true,
@@ -501,6 +506,14 @@ async fn superseded_oauth_authorization_can_be_reloaded_with_successor_cookie() 
                 |Extension(session): Extension<BrowserSession>,
                  mut request: Request,
                  next: Next| async move {
+                    if let Some(session_hash) = session.identity_hash().await {
+                        request
+                            .extensions_mut()
+                            .insert(oteryn_gameauth::oauth::BrowserProof {
+                                session_hash,
+                                mfa_grant_hash: None,
+                            });
+                    }
                     request
                         .extensions_mut()
                         .insert(oteryn_gameauth::oauth::Browser {
