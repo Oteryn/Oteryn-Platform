@@ -1,5 +1,0 @@
-[advisories]
-ignore = [
-    { id = "RUSTSEC-2026-0374", reason = "No maintained basic-toml release exists. The latest Askama release uses it at compile time to read repository-controlled template configuration." },
-    { id = "RUSTSEC-2026-0543", reason = "No maintained chrono release exists. Replacing the reference-content crate's date and time dependency requires a source migration outside this dependency update." },
-]
