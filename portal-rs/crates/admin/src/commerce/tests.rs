@@ -3878,16 +3878,13 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
     )
     .unwrap();
     assert!(catalog.offers()[0].available());
-    sqlx::query(
-        "INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by)
-         VALUES ($1,$2,$3)",
-    )
-    .bind(catalog.revision())
-    .bind(catalog.canonical_bytes())
-    .bind(h.actor)
-    .execute(&h.pool)
-    .await
-    .unwrap();
+    let mut tx = h.pool.begin().await.unwrap();
+    assert!(
+        oteryn_store::catalog::insert_revision(&mut tx, &catalog, h.actor)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
     sqlx::query("UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1")
         .bind(catalog.revision())
         .execute(&h.pool)
@@ -3960,6 +3957,96 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
         };
         assert!(html.contains(expected), "{disabled_setting:?}: {html}");
     }
+    let mut sessions = Vec::new();
+    for account in [h.actor, h.target] {
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&h.pool, account)
+            .await
+            .unwrap();
+        let token: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        sessions.push((cookie, token));
+    }
+    let fields = format!(
+        "current={}&offer=premium-time&new_offer=premium-week&price=45&reason=new_offer",
+        catalog.revision()
+    );
+    for (index, account, valid_csrf, body, expected) in [
+        (1, h.target, true, fields.clone(), StatusCode::FORBIDDEN),
+        (0, h.actor, false, fields.clone(), StatusCode::FORBIDDEN),
+        (
+            0,
+            h.actor,
+            true,
+            fields.replace("new_offer=premium-week", "new_offer=INVALID"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            0,
+            h.actor,
+            true,
+            fields.replace("new_offer=premium-week", "new_offer=premium-time"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            0,
+            h.actor,
+            true,
+            fields.replace("price=45", "price=0"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            0,
+            h.actor,
+            true,
+            fields.replace("reason=new_offer", "reason="),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            0,
+            h.actor,
+            true,
+            fields.replace(catalog.revision(), &"a".repeat(64)),
+            StatusCode::CONFLICT,
+        ),
+        (0, h.actor, true, fields.clone(), StatusCode::SEE_OTHER),
+        (0, h.actor, true, fields, StatusCode::SEE_OTHER),
+    ] {
+        let (cookie, token) = &sessions[index];
+        let token = if valid_csrf { token } else { "bad" };
+        let response = app_for(account, None)
+            .oneshot(
+                HttpRequest::post(path)
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={token}&{body}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{body}");
+    }
+    let audit: Vec<(String, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+        "SELECT staff_reason,before,after FROM audit_log WHERE action='store.catalog.offer.staged' AND actor=$1"
+    )
+    .bind(h.actor)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].0, "new_offer");
+    assert_eq!(
+        audit[0].1,
+        serde_json::json!({"revision": catalog.revision(), "offer": null})
+    );
+    assert_eq!(audit[0].2["offer"], "premium-week");
+    assert_eq!(audit[0].2["unit_price"], 45);
+    assert_eq!(h.count("store_offers").await, 1);
     let forbidden = app_for(h.target, None)
         .oneshot(request(path))
         .await
