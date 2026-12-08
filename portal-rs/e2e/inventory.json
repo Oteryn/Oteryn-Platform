@@ -4753,7 +4753,7 @@
       ]
     },
     {
-      "route": "/{lang}{DISABLE_PATH}",
+      "route": "/{lang}/mfa/disable",
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
@@ -4769,7 +4769,7 @@
       ]
     },
     {
-      "route": "{DISABLE_PATH}",
+      "route": "/mfa/disable",
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
@@ -4997,7 +4997,7 @@
       ]
     },
     {
-      "route": "/{lang}{OAUTH_PATH}",
+      "route": "/{lang}/mfa/oauth",
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
@@ -5013,7 +5013,7 @@
       ]
     },
     {
-      "route": "{OAUTH_PATH}",
+      "route": "/mfa/oauth",
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
@@ -7133,7 +7133,18 @@
       ]
     },
     {
-      "route": "//{lang}{token}",
+      "route": "/email-change/confirm/{token}",
+      "crate": "web",
+      "flags": [],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/web/src/redirects.rs:206"
+      ]
+    },
+    {
+      "route": "/email-change/revert/{token}",
       "crate": "web",
       "flags": [],
       "methods": [

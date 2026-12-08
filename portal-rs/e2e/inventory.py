@@ -87,21 +87,18 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         if related.is_file() and related != file:
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
-    localized_paths = dict(re.findall(
-        r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/[^"\n]+)"\s*;', source
-    ))
+    localized_paths = dict(CONSTANT.findall(source))
     if source_path == SUPPORT_PANEL:
         bases = support_bases(source)
         ticket_flag = section(source, r'Area::Tickets => Some\("([^"]+)"\)')
-        constants = dict(CONSTANT.findall(source))
         for position, expression, handler in registrations(source):
             if expression == "base(area)":
                 selected = {"Tickets"} if "ticket_queue" in handler else bases.keys() - {"Tickets"}
                 paths = [path for area, path in bases.items() if area in selected]
             elif expression == '&format!("{}/{{id}}", base(area))':
                 paths = [path + "/{id}" for path in bases.values()]
-            elif expression in constants:
-                paths = [constants[expression]]
+            elif expression in localized_paths:
+                paths = [localized_paths[expression]]
             else:
                 paths = [json.loads(expression)]
             methods = ["GET", "POST"] if ".post(" in handler else ["GET"]
@@ -119,20 +116,34 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         for m in re.finditer(r'"(/(?:admin|console)[^"\s]*)"', source):
             if m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
                 matches.append(m)
-    handlers = {offset: handler for offset, _, handler in registrations(source)}
+    route_arguments = {offset: (expression, handler) for offset, expression, handler in registrations(source)}
     for m in matches:
         path = m[1] or localized_paths.get(m[2], '')
         if not path.startswith(('/', '{prefix}')) or path.startswith('/internal/'):
             continue
+        expression, handler = route_arguments.get(m.start(), ('', ''))
         declared_path = path
-        path = canonical(path)
+        if expression.startswith('&format!('):
+            # Rust format strings can capture path constants beside the locale prefix.
+            declared_path = re.sub(
+                r'(?<!\{)\{([A-Z][A-Z0-9_]*)\}(?!\})',
+                lambda token: localized_paths.get(token[1], token[0]), path,
+            )
+        path = canonical(declared_path)
         if crate == 'gameauth' and path == '/health':
             continue
         if path in {'/{lang}/{path}', '/{lang}/{route}'}:
             continue
-        methods = router_methods(source, handlers.get(m.start(), ''), m.start())
+        methods = router_methods(source, handler, m.start())
         patterns = [declared_path]
-        if source_path == DISCOVERY_STAFF:
+        if declared_path.startswith('/{prefix}') and (fold := re.search(
+            r'(\w+)\.iter\(\)\.fold\([^,]+,\s*\|(\w+),\s*prefix\|\s*\{\s*\2\s*$', source[:m.start()],
+        )):
+            prefixes = re.search(rf'\bconst {fold[1]}\s*:\s*&\[&str\]\s*=\s*&\[([^\]]+)\]', source)
+            if prefixes:
+                patterns = [declared_path.replace('{prefix}', prefix)
+                            for prefix in re.findall(r'"([^"]+)"', prefixes[1])]
+        elif source_path == DISCOVERY_STAFF:
             patterns = discovery_paths(source)
         elif file.name == 'web.rs' and file.parent.name == 'families' and path.endswith('/{}'):
             patterns = [declared_path.removesuffix('{}') + family

@@ -37,6 +37,18 @@ class InventoryTest(unittest.TestCase):
             with self.subTest(route=route):
                 self.assertEqual(methods[crate, route], ["GET", "POST"])
 
+    def test_resolves_formatted_route_paths(self):
+        inventory, _ = self.scan_inventory()
+        methods = {(row["crate"], row["route"]): row["methods"] for row in inventory["routes"]}
+        for prefix in ("", "/{lang}"):
+            for endpoint in ("/mfa/disable", "/mfa/oauth"):
+                with self.subTest(route=prefix + endpoint):
+                    self.assertEqual(methods["identity", prefix + endpoint], ["GET", "POST"])
+        for action in ("confirm", "revert"):
+            self.assertEqual(methods["web", f"/email-change/{action}/{{token}}"], ["GET"])
+        for _, route in methods:
+            self.assertTrue(route.startswith("/") and not route.startswith("//"), route)
+
     def test_documents_dynamic_identity_navigation(self):
         inventory, coverage = self.scan_inventory()
         identity = {

@@ -343,8 +343,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/mfa/challenge` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa/email` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/mfa/email` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
-| `/{lang}{DISABLE_PATH}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
-| `{DISABLE_PATH}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
+| `/{lang}/mfa/disable` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
+| `/mfa/disable` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/mfa` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa/enroll` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
@@ -359,8 +359,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/mfa/replace/confirm` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa/native-devices` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS, OTERYN_PANEL_NATIVE_DEVICES_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/mfa/native-devices` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS, OTERYN_PANEL_NATIVE_DEVICES_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}{OAUTH_PATH}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
-| `{OAUTH_PATH}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
+| `/{lang}/mfa/oauth` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
+| `/mfa/oauth` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/account/passkeys` | identity | OTERYN_ACCOUNT_PASSKEYS | owner | pending | NOT_RUN |
 | `/{lang}/account/passkeys/manage` | identity | OTERYN_ACCOUNT_PASSKEYS | owner | pending | NOT_RUN |
 | `/{lang}/account/passkeys/register/start` | identity | OTERYN_ACCOUNT_PASSKEYS | owner | pending | NOT_RUN |
@@ -512,7 +512,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/account/characters/{name}/profile` | web | OTERYN_CHARACTER_PROFILES_ENABLED | owner | pending | NOT_RUN |
 | `/{lang}/account/characters/{character}/services` | web | OTERYN_CHARACTER_PROFILES_ENABLED | owner | pending | NOT_RUN |
 | `/metrics` | web | OTERYN_ADMIN_CONSOLE, PORTAL_ADMIN_CONTROL_ENABLED | anonymous/player | pending | NOT_RUN |
-| `//{lang}{token}` | web | always mounted | anonymous/player | pending | NOT_RUN |
+| `/email-change/confirm/{token}` | web | always mounted | anonymous/player | pending | NOT_RUN |
+| `/email-change/revert/{token}` | web | always mounted | anonymous/player | pending | NOT_RUN |
 | `/register` | web | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/register` | web | always mounted | anonymous/player | pending | NOT_RUN |
 | `/register/check-inbox` | web | always mounted | anonymous/player | pending | NOT_RUN |
