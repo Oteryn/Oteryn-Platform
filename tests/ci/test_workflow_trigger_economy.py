@@ -286,9 +286,16 @@ for job in ("rust_heavy", "build"):
     assert "needs: scope" in portal_heavy.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
 
 portal_rust_heavy = (WORKFLOW_ROOT / "portal-rs-ci.yml").read_text(encoding="utf-8")
-assert "needs: [test, browser]" in portal_rust_heavy
+assert "needs: [build-tests, test, browser]" in portal_rust_heavy
 assert "workflow_call:" in trigger_prefix(portal_rust_heavy)
 assert "pull_request:" not in trigger_prefix(portal_rust_heavy)
+assert "cargo nextest archive --workspace --locked" in portal_rust_heavy
+assert "cargo test --doc --workspace --locked" in portal_rust_heavy
+portal_rust_shards = portal_rust_heavy.split("\n  test:\n", 1)[1].split("\n  browser:\n", 1)[0]
+assert "needs: build-tests" in portal_rust_shards
+assert "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]" in portal_rust_shards
+assert 'cargo nextest run --archive-file "$RUNNER_TEMP/portal-tests.tar.zst"' in portal_rust_shards
+assert '--partition "hash:$SHARD/9"' in portal_rust_shards
 
 ci = (WORKFLOW_ROOT / "ci.yml").read_text(encoding="utf-8")
 ci_trigger = trigger_prefix(ci)
