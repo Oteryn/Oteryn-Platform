@@ -1076,8 +1076,9 @@ async fn journal_export_router_delivers_qualified_opt_in() -> Result<(), Box<dyn
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
-         VALUES($1,$2,$3,'journal export router fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+         SELECT $1,id,$3,'journal export router fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes',native_security_generation
+         FROM accounts WHERE id=$2",
     ).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(&pool).await?;
     let app = account_export_router(pool.clone(), export::ExportConfig::configured(), false);
     let request = |method, path: &str, valid_csrf| {
