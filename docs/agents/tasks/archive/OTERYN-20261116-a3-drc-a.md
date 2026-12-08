@@ -47,11 +47,11 @@ No sleeps, ignored tests, migration edits or timeout increases were introduced.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-16T06:35:08Z
+updated_at: 2026-12-08T16:05:58Z
 head: 8dd4e622
 branch: claude/happy-davinci-ijz3wy-fix-a3-drc-a
 pr: none
-status: waiting
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/admin/src/players/
@@ -67,6 +67,7 @@ owned_paths:
   - portal-rs/Cargo.lock
   - docs/agents/tasks/active/OTERYN-20261116-a3-drc-a.md
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - All six regression tests fail on predecessor implementations and pass with fixes
   - PostgreSQL server_version_num is 180006
   - Formatting and workspace Clippy with warnings denied pass
@@ -94,9 +95,8 @@ validation:
   - command: timeout 1200 cargo test -p each requested crate -- --test-threads=1; explicit browser selections under timeout 1200
     result: PASS
     evidence: /tmp/drc-full-oteryn-*.log plus /tmp/drc-store-browser.log and /tmp/drc-portal-browser.log; 1051 distinct tests passed
-blockers:
-  - none
-next_action: Owner or coordinator reviews the delivered task branch; no merge requested
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Validation environment correction
@@ -175,6 +175,6 @@ zero axe violations. Evidence: `/tmp/drc-portal-browser.log`.
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: owner requested branch delivery for review; no merge requested
-source_branch_evidence: owner task request and final normal-push remote SHA readback
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-drc-a resolves to 2ac7b3dc7acbdd722ec881ce3634e8108f9ffe3a. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```

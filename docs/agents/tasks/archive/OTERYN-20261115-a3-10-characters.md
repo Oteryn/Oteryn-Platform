@@ -18,16 +18,17 @@ Fix CW3-01 recovery credit reuse and CW3-02 bootstrap permission serialization. 
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:08:17Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-10-characters
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/characters/
   - portal-rs/bin/oteryn-portal/src/bootstrap_intent_tests.rs
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - Both findings confirmed against the specified integration base.
   - CW3-01 regression failed before the receipt fix (1.17 seconds).
   - CW3-02 regression failed before the RBAC fence fix (0.97 seconds).
@@ -59,17 +60,16 @@ validation:
   - command: cargo test --locked -p oteryn-characters -p oteryn-portal -- --nocapture --test-threads=1
     result: PASS
     evidence: 280 passed, 0 failed; one pre-existing Chromium checkout test ignored by the standard suite. Character unit tests 92/92 (26.95s), portal unit tests 184 passed (244.94s), four portal integration tests passed. No missing-database skips. Rust 1.97.0; /tmp/cw3-tests.log. CW3-01 1.573996147s; CW3-02 1.187854649s.
-blockers:
-  - none
-next_action: Publish this reviewed candidate on the owner-specified branch for coordinator integration.
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Owner requests push without PR; coordinator owns integration and eventual deletion.
-source_branch_evidence: Current task instructions.
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-10-characters resolves to 817dae1ded2f0b68f2956375e0ed0a0eb094362a. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```
 
 ## Delivery evidence

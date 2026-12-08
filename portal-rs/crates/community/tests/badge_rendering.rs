@@ -89,7 +89,7 @@ impl Evidence for FixtureEvidence {
             .fetch_all(connection)
             .await?;
             Ok(Facts {
-                badges: vec![("account-age".into(), 7)],
+                badges: vec![("account-age".into(), 7), ("premium".into(), 1)],
                 characters: rows
                     .into_iter()
                     .map(|(id, name, ownership, public)| Character {
@@ -372,6 +372,48 @@ async fn profile_publishes_only_current_badges_on_the_selected_character() -> Re
     assert!(fixture.page(path, ok, true).await?.contains(label));
     fixture.transfer().await?;
     assert!(!fixture.page(path, ok, true).await?.contains(label));
+    fixture.finish().await
+}
+
+#[tokio::test]
+async fn profile_renders_premium_by_badge_id_in_both_locales() -> Result {
+    let fixture = Fixture::new().await?;
+    let ok = StatusCode::OK;
+    let marker = r#"class="op-badge" data-badge="premium">Premium</span>"#;
+    assert!(
+        !fixture
+            .page("/en/characters/Aldric", ok, true)
+            .await?
+            .contains(marker)
+    );
+    fixture
+        .badges(true)
+        .save_versioned(
+            fixture.owner,
+            &Selection {
+                badges: vec!["account-age".into(), "premium".into()],
+                achievements: vec![ACHIEVEMENT.into()],
+                profile: Some(fixture.selected),
+                loyalty: Some(fixture.selected),
+            },
+            1,
+            live,
+        )
+        .await?;
+
+    for lang in ["en", "pl"] {
+        let html = fixture
+            .page(&format!("/{lang}/characters/Aldric"), ok, true)
+            .await?;
+        assert!(html.contains(marker));
+        assert!(!html.contains("<dt>Premium</dt>"));
+    }
+    assert!(
+        !fixture
+            .page("/en/characters/Bernard", ok, true)
+            .await?
+            .contains(marker)
+    );
     fixture.finish().await
 }
 

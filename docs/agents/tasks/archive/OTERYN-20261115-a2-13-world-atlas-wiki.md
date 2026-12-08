@@ -22,11 +22,11 @@ Status: ready for requested branch publication; validation completed. Source bra
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T17:25:43Z
+updated_at: 2026-12-08T16:05:58Z
 head: c6fdc5438a4afa91f32d547b7cfc61f22bf21139
 branch: claude/happy-davinci-ijz3wy-fix-a2-13-world-atlas-wiki
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/world/
@@ -37,6 +37,7 @@ owned_paths:
   - portal-rs/Cargo.lock
   - docs/agents/tasks/active/OTERYN-20261115-a2-13-world-atlas-wiki.md
 proven:
+  - Delivery merged into Platform main in PR #1885 at 54ba5aaa9778a24980683221de738c517cd5e3ba. This packet releases ownership while governing issue #536 remains open.
   - Exact fetched base matches user pin
   - All seven findings confirmed against the base
   - Prepared startup completed; PostgreSQL 18.6 available
@@ -72,7 +73,7 @@ validation:
     result: PASS
     evidence: eight expected failing regressions plus corrected entity-pagination regression failed with its base continuation logic; repaired tree passes every regression
 blockers: []
-next_action: Commit the reviewed validated tree, preserve exact-candidate recovery bundle, push only the requested branch and verify its remote SHA
+next_action: none, delivered by PR #1885 and archived
 ```
 
 ## Repair and execution evidence
@@ -101,3 +102,11 @@ Final new PostgreSQL regression durations (seconds):
 All are greater than 0.05 seconds; no new PostgreSQL regression skipped. The pre-existing optional real-sprite and full-game-tree smoke checks lacked their fixtures and are not claimed as executed. No game repository was accessed. Initial parallel migrations exhausted local PostgreSQL shared locks; final validation uses one test thread and two build jobs. Final rollback regression passes with audit provenance independent of candidate-table retention.
 
 GitHub authentication briefly failed during read-only checks, then recovered before publication. Normal non-force publication follows the user's exact branch and command; no PR or other branch is authorized. The packet's head records the admitted input commit; final output SHA and push/readback evidence belong to the execution closeout.
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a2-13-world-atlas-wiki resolves to 36b8a81f8b7035cea9c5df76221f62816100a79b. PR #1885 integrated the delivery at 54ba5aaa9778a24980683221de738c517cd5e3ba.
+```

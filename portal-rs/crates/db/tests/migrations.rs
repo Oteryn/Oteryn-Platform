@@ -400,6 +400,91 @@ async fn missing_operations_indexes_allow_writes() -> TestResult {
 }
 
 #[tokio::test]
+async fn concurrent_migrators_finish_during_online_index_upgrade() -> TestResult {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let (root, pool, database) = create_migration_database().await?;
+    let sqlx_pool = PgPoolOptions::new().connect_lazy_with(
+        pool.connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", "sqlx_upgrade")]),
+    );
+    let result = async {
+        MIGRATOR.run_to(20261202101300, &pool).await?;
+        sqlx::query("CREATE SCHEMA sqlx_upgrade")
+            .execute(&pool)
+            .await?;
+        sqlx::query(INSERT_OPERATIONS_ACCOUNT)
+            .execute(&pool)
+            .await?;
+        let mut writer = pool.begin().await?;
+        sqlx::query(INSERT_OPERATIONS_LOGIN)
+            .execute(&mut *writer)
+            .await?;
+        let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await?;
+
+        timeout(Duration::from_secs(10), async {
+            tokio::try_join!(
+                async { Ok::<_, Box<dyn std::error::Error>>(migrate(&pool).await?) },
+                async { Ok::<_, Box<dyn std::error::Error>>(migrate(&pool).await?) },
+                async {
+                    while !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT FROM pg_stat_progress_create_index
+                         WHERE datname = current_database()
+                           AND command = 'CREATE INDEX CONCURRENTLY'
+                           AND $1 = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(writer_pid)
+                    .fetch_one(&pool)
+                    .await?
+                    {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    // SQLx uses a database-wide blocking advisory lock even
+                    // when migrating an independent schema. Finish that run
+                    // before allowing the online index build to continue.
+                    MIGRATOR.run_to(20261105000000, &sqlx_pool).await?;
+                    writer.commit().await?;
+                    Ok(())
+                },
+            )
+        })
+        .await??;
+
+        // Check the portal runners' work before the stock migrator can apply
+        // anything missing. The receipt primary key enforces one row per version.
+        let receipts: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await?;
+        let expected: Vec<_> = MIGRATOR
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| (migration.version, true))
+            .collect();
+        assert_eq!(receipts, expected);
+
+        let invalid_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert!(
+            invalid_indexes.is_empty(),
+            "invalid indexes: {invalid_indexes:?}"
+        );
+        assert_operations_indexes_installed(&pool).await
+    }
+    .await;
+    sqlx_pool.close().await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+#[tokio::test]
 async fn invalid_operations_index_repair_allows_writes() -> TestResult {
     let (root, pool, database) = create_migration_database().await?;
     let result = async {

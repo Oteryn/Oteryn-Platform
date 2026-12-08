@@ -56,16 +56,17 @@ Raw validation logs are retained locally at `/tmp/bazaar-final-{1,2,3,4,5}.log`,
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:26:00Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-04-bazaar
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/bazaar/
   - portal-rs/migrations/20261115214000_fix_a3-04-bazaar_reconciliation.sql
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - BZ3-001, BZ3-002, BZ3-003 and CI-02 confirmed and fixed with failing-before regressions
   - Five complete four-CPU crate runs pass with real PostgreSQL and no skips
   - Formatting and strict Clippy pass
@@ -98,5 +99,13 @@ validation:
     result: PASS
     evidence: Five complete runs, 670 passed and zero failures or skips; durations above
 blockers: []
-next_action: Publish the owner's exact task branch, retain it for coordinator review, and release worker ownership
+next_action: none, delivered by PR #1890 and archived
+```
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-04-bazaar resolves to a97ac1741118e8664910589b8e0511f8bc804e9d. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```

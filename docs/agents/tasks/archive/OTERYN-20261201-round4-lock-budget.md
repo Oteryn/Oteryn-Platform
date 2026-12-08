@@ -14,11 +14,11 @@ Carry forward the Platform class B ledger on the pinned main commit and reconcil
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-12-01T10:09:06Z
+updated_at: 2026-12-08T16:05:58Z
 head: UNKNOWN
 branch: codex/lockbudget
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/minigames/
@@ -31,6 +31,7 @@ owned_paths:
   - tools/agents/test_branch_hygiene.py
   - docs/agents/reports/OTERYN-20261201-1173-historical-branch-disposition.json
 proven:
+  - Delivery merged into Platform main in PR #2076 at 98c48ce3f7c66a98c86bb9407eb397960ffd7786. This packet releases ownership while governing issue #530 remains open.
   - Pinned main includes refund claim and finalize, retryable webhook errors, and the world and console authority error mappings.
   - The four ordinary historical refs are absent and the two PR refs and two managed recovery refs match the companion report.
 derived: []
@@ -62,13 +63,13 @@ validation:
     result: PASS
     evidence: Seven new regressions and five existing cases passed, including visibility retention, transaction cleanup and top-up refund serialization.
 blockers: []
-next_action: Reconcile the overlapping publication and browser changes in PRs 2071 and 2073 before integration.
+next_action: none, delivered by PR #2076 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Platform owner can review the requested branch-only delivery.
-source_branch_evidence: Review when the coordinator integrates or supersedes the Platform changes.
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/codex/lockbudget resolves to 0a24174f0169ff78f44ef092ddf409fcf3c30067. PR #2076 integrated the delivery at 98c48ce3f7c66a98c86bb9407eb397960ffd7786.
 ```

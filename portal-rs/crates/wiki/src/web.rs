@@ -381,21 +381,29 @@ async fn legacy_article(
     headers: HeaderMap,
 ) -> Response {
     let preferred = oteryn_web::Language::negotiate(&headers).code();
+    match legacy_article_redirect(&repo, &uri, preferred).await {
+        Ok(response) => response,
+        Err(error) => failure(error, preferred),
+    }
+}
+
+pub(crate) async fn legacy_article_redirect(
+    repo: &PublicRepository,
+    uri: &axum::http::Uri,
+    preferred: &str,
+) -> Result<Response, Error> {
     let slug = uri.path().rsplit('/').next().unwrap_or_default();
-    let edition = match repo.published_locale(slug, preferred).await {
-        Ok(edition) => edition,
-        Err(e) => return failure(e, preferred),
-    };
+    let edition = repo.published_locale(slug, preferred).await?;
     let mut location = format!("/{edition}/wiki/articles/{slug}");
-    oteryn_web::redirects::append_public_query(&uri, &mut location);
-    (
+    oteryn_web::redirects::append_public_query(uri, &mut location);
+    Ok((
         StatusCode::MOVED_PERMANENTLY,
         [
             (header::LOCATION, location),
             (header::CACHE_CONTROL, "no-store".into()),
         ],
     )
-        .into_response()
+        .into_response())
 }
 
 #[derive(Template)]

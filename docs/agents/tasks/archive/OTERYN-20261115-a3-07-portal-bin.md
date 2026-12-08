@@ -65,17 +65,18 @@ installed 1.97 pin applies; no tools were installed or pins changed.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:25:03Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-07-portal-bin
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/bin/oteryn-portal
   - portal-rs/crates/db
   - portal-rs/crates/gameauth
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - All four findings W3-001..004 confirmed on the integration base
   - Seven focused regressions pass and fail with the defective behaviour restored
   - No migration, contract or RBAC-owned file changed
@@ -108,9 +109,8 @@ validation:
   - command: cargo test --locked -p oteryn-db -p oteryn-gameauth -p oteryn-portal
     result: PASS
     evidence: RUST_TEST_THREADS=1, real local PostgreSQL; 8, 156 and 194 passed, one unchanged browser ignore
-blockers:
-  - none
-next_action: Coordinator reviews the authorized fix branch; no PR or merge requested
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Final validation and handoff
@@ -133,6 +133,6 @@ next_action: Coordinator reviews the authorized fix branch; no PR or merge reque
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: owner-assigned audit branch retained for coordinator integration
-source_branch_evidence: owner requested push only, no PR; coordinator review on delivery
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-07-portal-bin resolves to 3683e613a092266b6ee328e2a3370ff16588c955. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```

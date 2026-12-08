@@ -49,7 +49,7 @@ pub struct Character {
     /// Achievement eligibility is established exclusively by the feed.
     pub earned: Option<BTreeSet<String>>,
 }
-const PREMIUM_BADGE: &str = "premium";
+pub const PREMIUM_BADGE: &str = "premium";
 const BADGE_KEYS: [&str; 5] = [
     "account-age",
     "loyalty",
