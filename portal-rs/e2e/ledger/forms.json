@@ -2058,7 +2058,7 @@
     "line": 19,
     "action": "/admin/charts",
     "method": "GET",
-    "route_pattern": null,
+    "route_pattern": "/admin/charts",
     "crate": "admin",
     "fields": [
       "from",
