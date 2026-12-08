@@ -156,7 +156,7 @@ impl RecoveryKeys {
     // Recheck the exact password hash under the lock before acting on verification.
     async fn authorize(
         conn: &mut PgConnection,
-        actor: crate::mutation_actor::MutationActor,
+        actor: &crate::mutation_actor::MutationActor,
         hash: &str,
     ) -> Result<(), Error> {
         let account = Self::locked(conn, actor.account).await?;
@@ -178,11 +178,15 @@ impl RecoveryKeys {
         let hash = self.verify_current(id, current, &argon2).await?;
         let (raw, digest) = argon2.generate_candidate().await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        Self::authorize(&mut tx, actor, &hash).await?;
+        Self::authorize(&mut tx, &actor, &hash).await?;
         Self::verified(&mut tx, id).await?;
 
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         store_candidate(&mut tx, id, &digest).await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            tx.rollback().await?;
+            return Err(Error::Rejected);
+        }
         tx.commit().await?;
         Ok(raw)
     }
@@ -206,7 +210,7 @@ impl RecoveryKeys {
             return Err(Error::Rejected);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        Self::authorize(&mut tx, actor, &hash).await?;
+        Self::authorize(&mut tx, &actor, &hash).await?;
         Self::verified(&mut tx, id).await?;
 
         if key_digest(&mut *tx, id, false).await?.as_deref() != Some(digest.as_str()) {
@@ -214,6 +218,10 @@ impl RecoveryKeys {
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         mark_confirmed(&mut tx, id).await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            tx.rollback().await?;
+            return Err(Error::Rejected);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -230,7 +238,7 @@ impl RecoveryKeys {
         let hash = self.verify_current(id, current, &argon2).await?;
         drop(argon2);
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        Self::authorize(&mut tx, actor, &hash).await?;
+        Self::authorize(&mut tx, &actor, &hash).await?;
 
         let result=sqlx::query("UPDATE account_recovery_keys SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL").bind(id).execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
@@ -238,6 +246,10 @@ impl RecoveryKeys {
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         event(&mut tx, id, "revoked").await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            tx.rollback().await?;
+            return Err(Error::Rejected);
+        }
         tx.commit().await?;
         Ok(())
     }
