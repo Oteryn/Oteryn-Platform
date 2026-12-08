@@ -203,7 +203,7 @@ async fn browser_session(
     let Some(account) = account else {
         return Ok((app, session_hash));
     };
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'challenge test',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'challenge test',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours',native_security_generation FROM accounts WHERE id=$2")
         .bind(&session_hash)
         .bind(account)
         .bind("a".repeat(64))
@@ -2172,5 +2172,113 @@ async fn postgres_unusable_policy_still_charges_the_source() -> TestResult {
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(counts, vec![("source_attempt".to_owned(), 2)]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_browser_challenge_rechecks_session_after_last_write_wait() -> TestResult {
+    let db = Database::open().await?.ok_or("test PostgreSQL required")?;
+    let config = policy();
+    let (account, email) = db.account().await?;
+    let (_, id) = challenged(&db, &config, account, &email).await?;
+    let fields = attempt_query(&id.to_string(), RETURN, STATE);
+    for expire in [true, false] {
+        let (browser, session_hash) = browser_session(&db, Some(account), config.clone()).await?;
+        let (status, html) = get_page(&browser, &fields).await?;
+        assert_eq!(status, StatusCode::OK);
+        let body = format!(
+            "{fields}&_csrf={}&answer={}",
+            "a".repeat(64),
+            wrong_answer(&shown_code(&html))
+        );
+        let mut blocker = db.pool.begin().await?;
+        sqlx::query("SELECT id FROM native_login_challenges WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *blocker)
+            .await?;
+        if expire {
+            sqlx::query("UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '1 second' WHERE id_hash=$1")
+                .bind(&session_hash).execute(&db.pool).await?;
+        }
+        let (response, wait) = tokio::join!(post_page(&browser, body), async {
+            let result = super::oauth_tests::expire_browser_while_blocked(
+                &db.pool,
+                &mut blocker,
+                &session_hash,
+                expire,
+            )
+            .await;
+            blocker.rollback().await?;
+            result
+        });
+        wait?;
+        let (attempts, bound): (i32, bool) = sqlx::query_as(
+            "SELECT answer_attempts, return_uri IS NOT NULL FROM native_login_challenges WHERE id=$1",
+        )
+        .bind(id).fetch_one(&db.pool).await?;
+        assert_eq!((attempts, bound), (i32::from(!expire), !expire));
+        assert_eq!(
+            response?.status(),
+            if expire {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            },
+        );
+    }
+    sqlx::raw_sql(
+        "CREATE FUNCTION block_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(1889); RETURN NEW; END $$;
+         CREATE TRIGGER block_completion BEFORE INSERT ON oauth_security_events
+         FOR EACH ROW WHEN (NEW.event='native_challenge_completed')
+         EXECUTE FUNCTION block_completion()",
+    )
+    .execute(&db.pool)
+    .await?;
+    for expire in [true, false] {
+        let (browser, session_hash) = browser_session(&db, Some(account), config.clone()).await?;
+        let (status, html) = get_page(&browser, &fields).await?;
+        assert_eq!(status, StatusCode::OK);
+        let body = format!(
+            "{fields}&_csrf={}&answer={}",
+            "a".repeat(64),
+            shown_code(&html)
+        );
+        let mut blocker = db.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(1889)")
+            .execute(&mut *blocker)
+            .await?;
+        if expire {
+            sqlx::query("UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '1 second' WHERE id_hash=$1")
+                .bind(&session_hash).execute(&db.pool).await?;
+        }
+        let (response, wait) = tokio::join!(post_page(&browser, body), async {
+            let result = super::oauth_tests::expire_browser_while_blocked(
+                &db.pool,
+                &mut blocker,
+                &session_hash,
+                expire,
+            )
+            .await;
+            blocker.rollback().await?;
+            result
+        });
+        wait?;
+        let completed: bool = sqlx::query_scalar(
+            "SELECT completed_at IS NOT NULL FROM native_login_challenges WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(completed, !expire);
+        assert_eq!(
+            response?.status(),
+            if expire {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::FOUND
+            },
+        );
+    }
     db.close().await
 }

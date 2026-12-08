@@ -16,6 +16,8 @@ use uuid::Uuid;
 pub enum Refusal {
     #[error("purchase refunds are disabled")]
     Disabled,
+    #[error("browser session expired or was revoked")]
+    SessionExpired,
     #[error("refund coin amount must be positive")]
     InvalidAmount,
     #[error("purchase is unavailable for refund")]
