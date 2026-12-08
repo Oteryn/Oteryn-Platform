@@ -12,7 +12,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/analytics/web.rs:91"
+        "crates/admin/src/analytics/web.rs:94"
       ]
     },
     {
@@ -27,8 +27,8 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/analytics/web.rs:167",
-        "crates/admin/src/analytics/web.rs:465"
+        "crates/admin/src/analytics/web.rs:170",
+        "crates/admin/src/analytics/web.rs:456"
       ]
     },
     {
@@ -43,8 +43,8 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/analytics/web.rs:168",
-        "crates/admin/src/analytics/web.rs:466"
+        "crates/admin/src/analytics/web.rs:171",
+        "crates/admin/src/analytics/web.rs:457"
       ]
     },
     {
@@ -59,8 +59,8 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/analytics/web.rs:169",
-        "crates/admin/src/analytics/web.rs:467"
+        "crates/admin/src/analytics/web.rs:172",
+        "crates/admin/src/analytics/web.rs:458"
       ]
     },
     {
@@ -75,8 +75,9 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/analytics/web.rs:170",
-        "crates/admin/src/analytics/web.rs:468"
+        "crates/admin/src/analytics/web.rs:173",
+        "crates/admin/src/analytics/web.rs:321",
+        "crates/admin/src/analytics/web.rs:459"
       ]
     },
     {
@@ -91,8 +92,38 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/analytics/web.rs:171",
-        "crates/admin/src/analytics/web.rs:303"
+        "crates/admin/src/analytics/web.rs:174",
+        "crates/admin/src/analytics/web.rs:312"
+      ]
+    },
+    {
+      "route": "/admin/analytics/economy/data",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_ANALYTICS_INGEST",
+        "OTERYN_ADMIN_ANALYTICS_PRESENT",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/analytics/web.rs:312"
+      ]
+    },
+    {
+      "route": "/admin/analytics/health/data",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_ANALYTICS_INGEST",
+        "OTERYN_ADMIN_ANALYTICS_PRESENT",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/analytics/web.rs:321"
       ]
     },
     {
@@ -106,7 +137,21 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/bazaar.rs:172"
+        "crates/admin/src/bazaar.rs:187"
+      ]
+    },
+    {
+      "route": "/admin/character-cases",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/character_cases/web.rs:31"
       ]
     },
     {
@@ -120,6 +165,32 @@
       ],
       "sources": [
         "crates/admin/src/character_cases/web.rs:32"
+      ]
+    },
+    {
+      "route": "/admin/charts",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/charts/mod.rs:31"
+      ]
+    },
+    {
+      "route": "/admin/charts/charts.css",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/charts/mod.rs:32"
       ]
     },
     {
@@ -188,6 +259,23 @@
       ]
     },
     {
+      "route": "/admin/commerce/reconciliation/{id}/retry-top-up",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_PAYMENTS_ENABLED",
+        "OTERYN_PREMIUM_ENABLED",
+        "OTERYN_REFUNDS_ENABLED",
+        "OTERYN_WALLET_ENABLED"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/commerce/http.rs:96"
+      ]
+    },
+    {
       "route": "/admin/commerce",
       "crate": "admin",
       "flags": [
@@ -201,7 +289,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/commerce/http.rs:96"
+        "crates/admin/src/commerce/http.rs:102"
       ]
     },
     {
@@ -218,7 +306,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/commerce/http.rs:97"
+        "crates/admin/src/commerce/http.rs:103"
       ]
     },
     {
@@ -235,7 +323,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/commerce/http.rs:98"
+        "crates/admin/src/commerce/http.rs:104"
       ]
     },
     {
@@ -252,7 +340,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/commerce/http.rs:99"
+        "crates/admin/src/commerce/http.rs:105"
       ]
     },
     {
@@ -269,7 +357,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/commerce/http.rs:103"
+        "crates/admin/src/commerce/http.rs:109"
       ]
     },
     {
@@ -286,7 +374,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/commerce/http.rs:104"
+        "crates/admin/src/commerce/http.rs:110"
       ]
     },
     {
@@ -296,14 +384,15 @@
         "OTERYN_ADMIN_PANEL",
         "OTERYN_PANEL_PAYMENTS_ENABLED",
         "OTERYN_PANEL_STORE_CATALOG_ENABLED",
-        "OTERYN_PAYMENTS_ENABLED"
+        "OTERYN_PAYMENTS_ENABLED",
+        "OTERYN_SHOP_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/commerce/panels/catalog.rs:23"
+        "crates/admin/src/commerce/panels/catalog.rs:28"
       ]
     },
     {
@@ -313,14 +402,15 @@
         "OTERYN_ADMIN_PANEL",
         "OTERYN_PANEL_PAYMENTS_ENABLED",
         "OTERYN_PANEL_STORE_CATALOG_ENABLED",
-        "OTERYN_PAYMENTS_ENABLED"
+        "OTERYN_PAYMENTS_ENABLED",
+        "OTERYN_SHOP_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/commerce/panels/catalog.rs:29"
+        "crates/admin/src/commerce/panels/catalog.rs:35"
       ]
     },
     {
@@ -338,7 +428,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/commerce/panels/payments.rs:28"
+        "crates/admin/src/commerce/panels/payments.rs:38"
       ]
     },
     {
@@ -352,7 +442,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:555"
+        "crates/admin/src/console/access.rs:591"
       ]
     },
     {
@@ -366,7 +456,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:540"
+        "crates/admin/src/console/access.rs:576"
       ]
     },
     {
@@ -380,7 +470,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:541"
+        "crates/admin/src/console/access.rs:577"
       ]
     },
     {
@@ -394,7 +484,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:542"
+        "crates/admin/src/console/access.rs:578"
       ]
     },
     {
@@ -408,7 +498,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:544"
+        "crates/admin/src/console/access.rs:580"
       ]
     },
     {
@@ -422,136 +512,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:677"
-      ]
-    },
-    {
-      "route": "/console/commands/history",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/commands.rs:25"
-      ]
-    },
-    {
-      "route": "/denied",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/locale.rs:203"
-      ]
-    },
-    {
-      "route": "/invalid",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/locale.rs:207"
-      ]
-    },
-    {
-      "route": "/console",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/mod.rs:475"
-      ]
-    },
-    {
-      "route": "/console/dashboard",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/admin/src/console/mod.rs:476"
-      ]
-    },
-    {
-      "route": "/console/worlds",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/admin/src/console/mod.rs:480"
-      ]
-    },
-    {
-      "route": "/console/nodes",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/admin/src/console/mod.rs:484"
-      ]
-    },
-    {
-      "route": "/console/database",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/admin/src/console/mod.rs:488"
-      ]
-    },
-    {
-      "route": "/console/analytics/query-charts",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/admin/src/console/economy_query_charts.rs:312"
+        "crates/admin/src/console/access.rs:750"
       ]
     },
     {
@@ -584,6 +545,384 @@
       ]
     },
     {
+      "route": "/{lang}/admin/console/approvals",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/approvals.rs:113",
+        "crates/admin/src/console/approvals.rs:114"
+      ]
+    },
+    {
+      "route": "/admin/console/capabilities",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/capabilities.rs:11"
+      ]
+    },
+    {
+      "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/character_actions.rs:24"
+      ]
+    },
+    {
+      "route": "/console/commands/typed",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands/typed.rs:9"
+      ]
+    },
+    {
+      "route": "/console/commands/history",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:27"
+      ]
+    },
+    {
+      "route": "/console/commands",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:28"
+      ]
+    },
+    {
+      "route": "/console/integrity/commands",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:29"
+      ]
+    },
+    {
+      "route": "/console/commands/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:33"
+      ]
+    },
+    {
+      "route": "/console/commands/{id}/sudo",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:34"
+      ]
+    },
+    {
+      "route": "/console/analytics/query-charts",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/economy_query_charts.rs:312"
+      ]
+    },
+    {
+      "route": "/admin/console/enforcement",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/enforcement/mod.rs:231",
+        "crates/admin/src/console/enforcement/mod.rs:234"
+      ]
+    },
+    {
+      "route": "/admin/console/enforcement/step-up",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/enforcement/mod.rs:235"
+      ]
+    },
+    {
+      "route": "/console/integrity",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity.rs:39"
+      ]
+    },
+    {
+      "route": "/console/integrity/cases/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity.rs:40"
+      ]
+    },
+    {
+      "route": "/console/integrity/watchlist",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity.rs:41"
+      ]
+    },
+    {
+      "route": "/console/integrity/watchlist/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity.rs:45"
+      ]
+    },
+    {
+      "route": "/console/integrity/accounts/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity.rs:46"
+      ]
+    },
+    {
+      "route": "/console/integrity/rules",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity_rules.rs:38"
+      ]
+    },
+    {
+      "route": "/console/integrity/rules/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity_rules.rs:39"
+      ]
+    },
+    {
+      "route": "/console/integrity/rules/{id}/{action}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity_rules.rs:40"
+      ]
+    },
+    {
+      "route": "/console/integrity/alerts",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity_rules.rs:44"
+      ]
+    },
+    {
+      "route": "/console/integrity/alerts/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/integrity_rules.rs:45"
+      ]
+    },
+    {
+      "route": "/{lang}/admin/console/worlds",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/live_worlds.rs:30"
+      ]
+    },
+    {
+      "route": "/{lang}/admin/console/worlds/drain",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/live_worlds.rs:31"
+      ]
+    },
+    {
+      "route": "/denied",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/locale.rs:203"
+      ]
+    },
+    {
+      "route": "/invalid",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/locale.rs:207"
+      ]
+    },
+    {
       "route": "/console/monitoring/logs",
       "crate": "admin",
       "flags": [
@@ -613,6 +952,95 @@
       ]
     },
     {
+      "route": "/console",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/mod.rs:634"
+      ]
+    },
+    {
+      "route": "/console/dashboard",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/mod.rs:635"
+      ]
+    },
+    {
+      "route": "/console/worlds",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/mod.rs:639"
+      ]
+    },
+    {
+      "route": "/console/nodes",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/mod.rs:643"
+      ]
+    },
+    {
+      "route": "/console/database",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/mod.rs:647"
+      ]
+    },
+    {
+      "route": "/console/reports/{report}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/monitoring.rs:380"
+      ]
+    },
+    {
       "route": "/console/monitoring/nodes",
       "crate": "admin",
       "flags": [
@@ -625,6 +1053,63 @@
       ],
       "sources": [
         "crates/admin/src/console/node_telemetry.rs:146"
+      ]
+    },
+    {
+      "route": "/console/commands/{request_id}/authorize-recovery",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/recovery.rs:38"
+      ]
+    },
+    {
+      "route": "/console/commands/{request_id}/authorize-replay",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/recovery.rs:57"
+      ]
+    },
+    {
+      "route": "/admin/console/sanctions",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/sanctions.rs:296"
+      ]
+    },
+    {
+      "route": "/admin/console/sanctions/{id}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/sanctions.rs:297"
       ]
     },
     {
@@ -644,45 +1129,80 @@
       ]
     },
     {
-      "route": "/admin/console/sanctions/{id}",
+      "route": "/{lang}/admin/console/worlds/{id}/ops",
       "crate": "admin",
       "flags": [
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL"
       ],
       "methods": [
-        "POST"
-      ],
-      "sources": [
-        "crates/admin/src/console/sanctions.rs:283"
-      ]
-    },
-    {
-      "route": "/admin/control/step-up",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/control/controls_http.rs:42"
+        "crates/admin/src/console/world_ops.rs:49"
+      ]
+    },
+    {
+      "route": "/admin/console/world-ops.js",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/world_ops.rs:50"
       ]
     },
     {
       "route": "/admin/control/approvals/{id}",
       "crate": "admin",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_ADMIN_CONTROL_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/control/controls_http.rs:46"
+        "crates/admin/src/control/controls_http.rs:35"
+      ]
+    },
+    {
+      "route": "/admin/control/step-up",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_ADMIN_CONTROL_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/control/controls_http.rs:48"
+      ]
+    },
+    {
+      "route": "/console/commands/step-up",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_ADMIN_CONTROL_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/control/controls_http.rs:72"
       ]
     },
     {
@@ -848,7 +1368,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/operations/mod.rs:39"
+        "crates/admin/src/operations/mod.rs:46"
       ]
     },
     {
@@ -866,7 +1386,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/operations/mod.rs:42"
+        "crates/admin/src/operations/mod.rs:49"
       ]
     },
     {
@@ -884,7 +1404,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/operations/mod.rs:43"
+        "crates/admin/src/operations/mod.rs:50"
       ]
     },
     {
@@ -902,7 +1422,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/operations/mod.rs:45"
+        "crates/admin/src/operations/mod.rs:52"
       ]
     },
     {
@@ -920,7 +1440,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/operations/mod.rs:47"
+        "crates/admin/src/operations/mod.rs:54"
       ]
     },
     {
@@ -934,7 +1454,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/players/http.rs:81"
+        "crates/admin/src/players/http.rs:103"
       ]
     },
     {
@@ -949,7 +1469,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/players/http.rs:82"
+        "crates/admin/src/players/http.rs:104"
       ]
     },
     {
@@ -963,7 +1483,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:59"
+        "crates/admin/src/staff_invites/web.rs:68"
       ]
     },
     {
@@ -976,7 +1496,20 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:60"
+        "crates/admin/src/staff_invites/web.rs:69"
+      ]
+    },
+    {
+      "route": "/admin/staff-invites/{id}/retry",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/staff_invites/web.rs:70"
       ]
     },
     {
@@ -990,7 +1523,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:63"
+        "crates/admin/src/staff_invites/web.rs:73"
       ]
     },
     {
@@ -1002,7 +1535,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_web.rs:244"
+        "crates/admin/src/staff_web.rs:258"
       ]
     },
     {
@@ -1137,7 +1670,7 @@
         "OTERYN_ADMIN_PANEL"
       ],
       "sources": [
-        "crates/admin/src/support_web.rs:177"
+        "crates/admin/src/support_web.rs:180"
       ]
     },
     {
@@ -1263,6 +1796,25 @@
       ]
     },
     {
+      "route": "/{lang}/admin/character-services",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_ANALYTICS_PRESENT",
+        "OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED",
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_REPORTS_ENABLED",
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/web.rs:277"
+      ]
+    },
+    {
       "route": "/admin",
       "crate": "admin",
       "flags": [
@@ -1271,13 +1823,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:564"
+        "crates/admin/src/web.rs:648"
       ]
     },
     {
@@ -1289,14 +1842,15 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:569"
+        "crates/admin/src/web.rs:653"
       ]
     },
     {
@@ -1308,13 +1862,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:572"
+        "crates/admin/src/web.rs:656"
       ]
     },
     {
@@ -1326,13 +1881,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:573"
+        "crates/admin/src/web.rs:657"
       ]
     },
     {
@@ -1344,13 +1900,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:574"
+        "crates/admin/src/web.rs:658"
       ]
     },
     {
@@ -1362,13 +1919,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:578"
+        "crates/admin/src/web.rs:662"
       ]
     },
     {
@@ -1380,13 +1938,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:582"
+        "crates/admin/src/web.rs:666"
       ]
     },
     {
@@ -1398,13 +1957,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:590"
+        "crates/admin/src/web.rs:674"
       ]
     },
     {
@@ -1416,13 +1976,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:608"
+        "crates/admin/src/web.rs:692"
       ]
     },
     {
@@ -1434,14 +1995,15 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:609"
+        "crates/admin/src/web.rs:693"
       ]
     },
     {
@@ -1453,14 +2015,15 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:613"
+        "crates/admin/src/web.rs:697"
       ]
     },
     {
@@ -1472,13 +2035,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:617"
+        "crates/admin/src/web.rs:701"
       ]
     },
     {
@@ -1490,13 +2054,14 @@
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_REPORTS_ENABLED",
-        "OTERYN_SUPPORT_TICKETS"
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:618"
+        "crates/admin/src/web.rs:702"
       ]
     },
     {
@@ -1537,7 +2102,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/bestiary/web.rs:105"
+        "crates/atlas/src/bestiary/web.rs:120"
       ]
     },
     {
@@ -1550,7 +2115,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/bestiary/web.rs:110"
+        "crates/atlas/src/bestiary/web.rs:125"
       ]
     },
     {
@@ -1561,7 +2126,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/delivery/http.rs:48"
+        "crates/atlas/src/delivery/http.rs:73"
       ]
     },
     {
@@ -1572,7 +2137,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/delivery/http.rs:50"
+        "crates/atlas/src/delivery/http.rs:75"
       ]
     },
     {
@@ -1588,7 +2153,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/spawns.rs:61"
+        "crates/atlas/src/spawns.rs:64"
       ]
     },
     {
@@ -1604,7 +2169,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/spawns.rs:62"
+        "crates/atlas/src/spawns.rs:72"
       ]
     },
     {
@@ -1621,7 +2186,7 @@
         "POST"
       ],
       "sources": [
-        "crates/atlas/src/spawns.rs:63"
+        "crates/atlas/src/spawns.rs:73"
       ]
     },
     {
@@ -1637,7 +2202,7 @@
         "DELETE"
       ],
       "sources": [
-        "crates/atlas/src/spawns.rs:64"
+        "crates/atlas/src/spawns.rs:74"
       ]
     },
     {
@@ -1653,7 +2218,7 @@
         "POST"
       ],
       "sources": [
-        "crates/atlas/src/spawns.rs:68"
+        "crates/atlas/src/spawns.rs:78"
       ]
     },
     {
@@ -1668,7 +2233,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/web.rs:57"
+        "crates/atlas/src/web.rs:86"
       ]
     },
     {
@@ -1683,7 +2248,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/web.rs:58"
+        "crates/atlas/src/web.rs:87"
       ]
     },
     {
@@ -1698,7 +2263,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/web.rs:59"
+        "crates/atlas/src/web.rs:88"
       ]
     },
     {
@@ -1723,7 +2288,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:98",
-        "crates/bazaar/src/game/runtime/browser.rs:273"
+        "crates/bazaar/src/game/runtime/browser.rs:291"
       ]
     },
     {
@@ -1735,7 +2300,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:99",
-        "crates/bazaar/src/game/runtime/browser.rs:279"
+        "crates/bazaar/src/game/runtime/browser.rs:297"
       ]
     },
     {
@@ -1747,8 +2312,8 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:100",
-        "crates/bazaar/src/characters/http.rs:142",
-        "crates/bazaar/src/game/runtime/browser.rs:282"
+        "crates/bazaar/src/characters/http.rs:147",
+        "crates/bazaar/src/game/runtime/browser.rs:300"
       ]
     },
     {
@@ -1761,7 +2326,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:101",
-        "crates/bazaar/src/game/runtime/browser.rs:280"
+        "crates/bazaar/src/game/runtime/browser.rs:298"
       ]
     },
     {
@@ -1773,7 +2338,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:105",
-        "crates/bazaar/src/game/runtime/browser.rs:284"
+        "crates/bazaar/src/game/runtime/browser.rs:302"
       ]
     },
     {
@@ -1787,7 +2352,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:274",
+        "crates/bazaar/src/game/runtime/browser.rs:292",
         "crates/bazaar/src/items/web.rs:76",
         "crates/bazaar/src/items/web.rs:99"
       ]
@@ -1803,7 +2368,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:275"
+        "crates/bazaar/src/game/runtime/browser.rs:293"
       ]
     },
     {
@@ -1816,7 +2381,7 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:281",
+        "crates/bazaar/src/game/runtime/browser.rs:299",
         "crates/bazaar/src/items/web.rs:77",
         "crates/bazaar/src/items/web.rs:103"
       ]
@@ -1831,7 +2396,7 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:283"
+        "crates/bazaar/src/game/runtime/browser.rs:301"
       ]
     },
     {
@@ -1844,7 +2409,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:285"
+        "crates/bazaar/src/game/runtime/browser.rs:303"
       ]
     },
     {
@@ -1855,7 +2420,7 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/history/mod.rs:28"
+        "crates/bazaar/src/history/mod.rs:29"
       ]
     },
     {
@@ -1867,7 +2432,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/history/mod.rs:29"
+        "crates/bazaar/src/history/mod.rs:30"
       ]
     },
     {
@@ -1896,17 +2461,6 @@
       "notApplicable": "Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404."
     },
     {
-      "route": "/{lang}/bazaar/sellers/{seller}",
-      "crate": "bazaar",
-      "flags": [],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/bazaar/src/moderation_web.rs:86"
-      ]
-    },
-    {
       "route": "/{lang}/account/bazaar/{listing}/report",
       "crate": "bazaar",
       "flags": [],
@@ -1915,7 +2469,18 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/moderation_web.rs:87"
+        "crates/bazaar/src/moderation_web.rs:206"
+      ]
+    },
+    {
+      "route": "/{lang}/bazaar/sellers/{seller}",
+      "crate": "bazaar",
+      "flags": [],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/bazaar/src/moderation_web.rs:214"
       ]
     },
     {
@@ -1927,7 +2492,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/moderation_web.rs:93"
+        "crates/bazaar/src/moderation_web.rs:217"
       ]
     },
     {
@@ -1978,7 +2543,7 @@
         "POST"
       ],
       "sources": [
-        "crates/characters/src/create_web/http.rs:94"
+        "crates/characters/src/create_web/http.rs:98"
       ]
     },
     {
@@ -1989,7 +2554,7 @@
         "GET"
       ],
       "sources": [
-        "crates/characters/src/create_web/http.rs:98"
+        "crates/characters/src/create_web/http.rs:102"
       ]
     },
     {
@@ -2000,7 +2565,7 @@
         "GET"
       ],
       "sources": [
-        "crates/characters/src/create_web/http.rs:102"
+        "crates/characters/src/create_web/http.rs:106"
       ]
     },
     {
@@ -2012,8 +2577,7 @@
         "OTERYN_LCFA_ENABLED",
         "OTERYN_SHOP_ENABLED",
         "PANEL_PREMIUM_PAYMENTS",
-        "PORTAL_PUBLIC_PROFILES_ENABLED",
-        "PORTAL_PUBLIC_PROJECTIONS_ENABLED"
+        "PORTAL_PUBLIC_PROFILES_ENABLED"
       ],
       "methods": [
         "GET",
@@ -2787,7 +3351,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/discovery/public.rs:453"
+        "crates/content/src/discovery/public.rs:461"
       ]
     },
     {
@@ -2847,17 +3411,6 @@
       ]
     },
     {
-      "route": "/events/{slug}",
-      "crate": "content",
-      "flags": [],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/content/src/events/web.rs:45"
-      ]
-    },
-    {
       "route": "/{lang}/events/calendar/month",
       "crate": "content",
       "flags": [],
@@ -2866,7 +3419,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:46"
+        "crates/content/src/events/web.rs:45"
       ]
     },
     {
@@ -2877,7 +3430,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:54"
+        "crates/content/src/events/web.rs:53"
       ]
     },
     {
@@ -2888,7 +3441,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:55"
+        "crates/content/src/events/web.rs:54"
       ]
     },
     {
@@ -2899,11 +3452,22 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:56"
+        "crates/content/src/events/web.rs:55"
       ]
     },
     {
       "route": "/{lang}/events/{slug}",
+      "crate": "content",
+      "flags": [],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/content/src/events/web.rs:56"
+      ]
+    },
+    {
+      "route": "/events/{slug}",
       "crate": "content",
       "flags": [],
       "methods": [
@@ -2946,7 +3510,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:391"
+        "crates/content/src/events/web.rs:400"
       ]
     },
     {
@@ -2959,7 +3523,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:392"
+        "crates/content/src/events/web.rs:401"
       ]
     },
     {
@@ -2972,7 +3536,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:393"
+        "crates/content/src/events/web.rs:402"
       ]
     },
     {
@@ -2985,7 +3549,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:394"
+        "crates/content/src/events/web.rs:403"
       ]
     },
     {
@@ -2999,7 +3563,7 @@
         "PUT"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:398"
+        "crates/content/src/events/web.rs:407"
       ]
     },
     {
@@ -3013,7 +3577,7 @@
         "PUT"
       ],
       "sources": [
-        "crates/content/src/events/web.rs:402"
+        "crates/content/src/events/web.rs:411"
       ]
     },
     {
@@ -3141,7 +3705,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:210"
+        "crates/content/src/news.rs:234"
       ]
     },
     {
@@ -3152,7 +3716,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:211"
+        "crates/content/src/news.rs:235"
       ]
     },
     {
@@ -3163,7 +3727,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:212"
+        "crates/content/src/news.rs:236"
       ]
     },
     {
@@ -3174,7 +3738,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:213"
+        "crates/content/src/news.rs:237"
       ]
     },
     {
@@ -3185,7 +3749,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:219"
+        "crates/content/src/news.rs:243"
       ]
     },
     {
@@ -3196,7 +3760,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:220"
+        "crates/content/src/news.rs:244"
       ]
     },
     {
@@ -3207,7 +3771,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:221"
+        "crates/content/src/news.rs:245"
       ]
     },
     {
@@ -3221,7 +3785,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/news.rs:237"
+        "crates/content/src/news.rs:265"
       ]
     },
     {
@@ -3234,7 +3798,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:238"
+        "crates/content/src/news.rs:269"
       ]
     },
     {
@@ -3247,7 +3811,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:239"
+        "crates/content/src/news.rs:270"
       ]
     },
     {
@@ -3260,7 +3824,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:240"
+        "crates/content/src/news.rs:271"
       ]
     },
     {
@@ -3273,7 +3837,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/news.rs:241"
+        "crates/content/src/news.rs:272"
       ]
     },
     {
@@ -3286,7 +3850,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/news.rs:242"
+        "crates/content/src/news.rs:273"
       ]
     },
     {
@@ -3301,7 +3865,7 @@
         "PUT"
       ],
       "sources": [
-        "crates/content/src/news.rs:243"
+        "crates/content/src/news.rs:274"
       ]
     },
     {
@@ -3314,14 +3878,16 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/news.rs:244"
+        "crates/content/src/news.rs:281"
       ]
     },
     {
       "route": "/admin/pages",
       "crate": "content",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
       ],
       "methods": [
         "GET"
@@ -3334,7 +3900,9 @@
       "route": "/admin/pages/{slug}/{lang}",
       "crate": "content",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
       ],
       "methods": [
         "GET",
@@ -3348,7 +3916,9 @@
       "route": "/admin/pages/{slug}/{lang}/revisions",
       "crate": "content",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
       ],
       "methods": [
         "GET"
@@ -3361,7 +3931,9 @@
       "route": "/admin/pages/{slug}/{lang}/revisions/{source}/restore",
       "crate": "content",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
       ],
       "methods": [
         "POST"
@@ -3374,7 +3946,9 @@
       "route": "/admin/pages/{slug}/preview/{lang}/{revision}",
       "crate": "content",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
       ],
       "methods": [
         "GET"
@@ -3386,45 +3960,57 @@
     {
       "route": "/{lang}/pages/{slug}",
       "crate": "content",
-      "flags": [],
+      "flags": [
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
+      ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:104"
+        "crates/content/src/pages.rs:161"
       ]
     },
     {
       "route": "/{lang}/faq",
       "crate": "content",
-      "flags": [],
+      "flags": [
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
+      ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:106"
+        "crates/content/src/pages.rs:163"
       ]
     },
     {
       "route": "/{lang}/faq/{slug}",
       "crate": "content",
-      "flags": [],
+      "flags": [
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
+      ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:112"
+        "crates/content/src/pages.rs:171"
       ]
     },
     {
       "route": "/{lang}/start",
       "crate": "content",
-      "flags": [],
+      "flags": [
+        "OTERYN_SUPPORT_TICKETS",
+        "PORTAL_WORLDS_ENABLED"
+      ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:124"
+        "crates/content/src/pages.rs:184"
       ]
     },
     {
@@ -3556,7 +4142,7 @@
         "GET"
       ],
       "sources": [
-        "crates/forum/src/player.rs:66"
+        "crates/forum/src/player.rs:72"
       ]
     },
     {
@@ -3567,7 +4153,7 @@
         "POST"
       ],
       "sources": [
-        "crates/forum/src/player.rs:67"
+        "crates/forum/src/player.rs:73"
       ]
     },
     {
@@ -3578,7 +4164,7 @@
         "GET"
       ],
       "sources": [
-        "crates/forum/src/player.rs:77"
+        "crates/forum/src/player.rs:83"
       ]
     },
     {
@@ -3589,7 +4175,7 @@
         "GET"
       ],
       "sources": [
-        "crates/forum/src/player.rs:86"
+        "crates/forum/src/player.rs:92"
       ]
     },
     {
@@ -3606,6 +4192,19 @@
       ]
     },
     {
+      "route": "/api/v1/game-auth/device-sessions",
+      "crate": "gameauth",
+      "flags": [
+        "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/gameauth/src/devices_http.rs:56"
+      ]
+    },
+    {
       "route": "/oauth/authorize",
       "crate": "gameauth",
       "flags": [],
@@ -3614,7 +4213,7 @@
         "POST"
       ],
       "sources": [
-        "crates/gameauth/src/oauth/oauth_http.rs:45"
+        "crates/gameauth/src/oauth/oauth_http.rs:46"
       ]
     },
     {
@@ -3626,7 +4225,7 @@
         "POST"
       ],
       "sources": [
-        "crates/gameauth/src/oauth/oauth_http.rs:48"
+        "crates/gameauth/src/oauth/oauth_http.rs:49"
       ]
     },
     {
@@ -3637,7 +4236,7 @@
         "POST"
       ],
       "sources": [
-        "crates/gameauth/src/oauth/oauth_http.rs:67"
+        "crates/gameauth/src/oauth/oauth_http.rs:68"
       ]
     },
     {
@@ -3698,7 +4297,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:165"
+        "crates/identity/src/account_lifecycle_http.rs:164"
       ]
     },
     {
@@ -3712,7 +4311,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:166",
+        "crates/identity/src/account_lifecycle_http.rs:165",
         "crates/identity/src/account_lifecycle_http.rs:172"
       ]
     },
@@ -3726,7 +4325,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:167"
+        "crates/identity/src/account_lifecycle_http.rs:166"
       ]
     },
     {
@@ -3768,46 +4367,13 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:705"
-      ]
-    },
-    {
-      "route": "/{lang}/password/change",
-      "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
-      ],
-      "methods": [
-        "GET",
-        "POST",
-        "PUT"
-      ],
-      "sources": [
-        "crates/identity/src/credentials_http.rs:118"
-      ]
-    },
-    {
-      "route": "/password/change",
-      "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
-      ],
-      "methods": [
-        "GET",
-        "POST",
-        "PUT"
-      ],
-      "sources": [
-        "crates/identity/src/credentials_http.rs:prefix alias"
+        "crates/identity/src/account_lifecycle_http.rs:781"
       ]
     },
     {
       "route": "/{lang}/account/sudo",
       "crate": "identity",
       "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
       ],
       "methods": [
@@ -3815,19 +4381,48 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:124"
+        "crates/identity/src/credentials_http.rs:159"
       ]
     },
     {
       "route": "/account/sudo",
       "crate": "identity",
       "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
+      ],
+      "sources": [
+        "crates/identity/src/credentials_http.rs:prefix alias"
+      ]
+    },
+    {
+      "route": "/{lang}/password/change",
+      "crate": "identity",
+      "flags": [
+        "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST",
+        "PUT"
+      ],
+      "sources": [
+        "crates/identity/src/credentials_http.rs:164"
+      ]
+    },
+    {
+      "route": "/password/change",
+      "crate": "identity",
+      "flags": [
+        "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
+      ],
+      "methods": [
+        "GET",
+        "POST",
+        "PUT"
       ],
       "sources": [
         "crates/identity/src/credentials_http.rs:prefix alias"
@@ -3837,21 +4432,19 @@
       "route": "/{lang}/account/security",
       "crate": "identity",
       "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:125"
+        "crates/identity/src/credentials_http.rs:170"
       ]
     },
     {
       "route": "/account/security",
       "crate": "identity",
       "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
       ],
       "methods": [
@@ -3865,7 +4458,6 @@
       "route": "/{lang}/account/security/native-devices",
       "crate": "identity",
       "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
       ],
       "methods": [
@@ -3873,14 +4465,13 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:126"
+        "crates/identity/src/credentials_http.rs:171"
       ]
     },
     {
       "route": "/account/security/native-devices",
       "crate": "identity",
       "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED"
       ],
       "methods": [
@@ -3902,7 +4493,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:54"
+        "crates/identity/src/email_change_http.rs:58"
       ]
     },
     {
@@ -3930,7 +4521,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:58"
+        "crates/identity/src/email_change_http.rs:62"
       ]
     },
     {
@@ -3958,7 +4549,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:62"
+        "crates/identity/src/email_change_http.rs:66"
       ]
     },
     {
@@ -3986,7 +4577,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:66"
+        "crates/identity/src/email_change_http.rs:70"
       ]
     },
     {
@@ -4015,18 +4606,15 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/export_http.rs:367",
-        "crates/identity/src/export_http.rs:373"
+        "crates/identity/src/export_http.rs:357",
+        "crates/identity/src/export_http.rs:363"
       ]
     },
     {
-      "route": "/login",
+      "route": "/logout",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_LOGIN"
-      ],
+      "flags": [],
       "methods": [
-        "GET",
         "POST"
       ],
       "sources": [
@@ -4034,13 +4622,10 @@
       ]
     },
     {
-      "route": "/{lang}/login",
+      "route": "/{lang}/logout",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_LOGIN"
-      ],
+      "flags": [],
       "methods": [
-        "GET",
         "POST"
       ],
       "sources": [
@@ -4049,30 +4634,28 @@
       ]
     },
     {
-      "route": "/logout",
+      "route": "/login",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_LOGIN"
-      ],
+      "flags": [],
       "methods": [
+        "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/login_http.rs:52"
+        "crates/identity/src/login_http.rs:54"
       ]
     },
     {
-      "route": "/{lang}/logout",
+      "route": "/{lang}/login",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_LOGIN"
-      ],
+      "flags": [],
       "methods": [
+        "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/login_http.rs:53",
-        "crates/identity/src/login_http.rs:54"
+        "crates/identity/src/login_http.rs:55",
+        "crates/identity/src/login_http.rs:56"
       ]
     },
     {
@@ -4080,17 +4663,15 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:112"
+        "crates/identity/src/mfa_http.rs:134"
       ]
     },
     {
@@ -4098,10 +4679,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET",
@@ -4116,17 +4695,15 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:116"
+        "crates/identity/src/mfa_http.rs:138"
       ]
     },
     {
@@ -4134,10 +4711,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET",
@@ -4152,16 +4727,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:120"
+        "crates/identity/src/mfa_http.rs:142"
       ]
     },
     {
@@ -4169,10 +4742,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
@@ -4186,17 +4757,15 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:121"
+        "crates/identity/src/mfa_http.rs:143"
       ]
     },
     {
@@ -4204,10 +4773,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET",
@@ -4222,16 +4789,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:125"
+        "crates/identity/src/mfa_http.rs:147"
       ]
     },
     {
@@ -4239,10 +4804,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "GET"
@@ -4256,16 +4819,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:126"
+        "crates/identity/src/mfa_http.rs:148"
       ]
     },
     {
@@ -4273,10 +4834,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
@@ -4290,16 +4849,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:127"
+        "crates/identity/src/mfa_http.rs:149"
       ]
     },
     {
@@ -4307,10 +4864,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
@@ -4324,16 +4879,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:128"
+        "crates/identity/src/mfa_http.rs:150"
       ]
     },
     {
@@ -4341,10 +4894,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
@@ -4358,16 +4909,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:129"
+        "crates/identity/src/mfa_http.rs:151"
       ]
     },
     {
@@ -4375,10 +4924,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
@@ -4392,16 +4939,14 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:130"
+        "crates/identity/src/mfa_http.rs:152"
       ]
     },
     {
@@ -4409,10 +4954,8 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
       ],
       "methods": [
         "POST"
@@ -4426,17 +4969,15 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
         "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL",
         "OTERYN_PANEL_NATIVE_DEVICES_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:135"
+        "crates/identity/src/mfa_http.rs:157"
       ]
     },
     {
@@ -4444,13 +4985,43 @@
       "crate": "identity",
       "flags": [
         "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ACCOUNT_MFA",
         "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL",
         "OTERYN_PANEL_NATIVE_DEVICES_ENABLED"
       ],
       "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/mfa_http.rs:prefix alias"
+      ]
+    },
+    {
+      "route": "/{lang}{OAUTH_PATH}",
+      "crate": "identity",
+      "flags": [
+        "OTERYN_ACCOUNT_CREDENTIALS",
+        "OTERYN_ACCOUNT_MFA",
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/mfa_http.rs:160"
+      ]
+    },
+    {
+      "route": "{OAUTH_PATH}",
+      "crate": "identity",
+      "flags": [
+        "OTERYN_ACCOUNT_CREDENTIALS",
+        "OTERYN_ACCOUNT_MFA",
+        "OTERYN_ACCOUNT_RECOVERY_KEYS"
+      ],
+      "methods": [
+        "GET",
         "POST"
       ],
       "sources": [
@@ -4574,7 +5145,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/profile_http.rs:33"
+        "crates/identity/src/profile_http.rs:34"
       ]
     },
     {
@@ -4676,71 +5247,32 @@
     {
       "route": "/forgot-password",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/reset_http.rs:53",
-        "crates/identity/src/reset_http.rs:112"
+        "crates/identity/src/reset_http.rs:55",
+        "crates/identity/src/reset_http.rs:126"
       ]
     },
     {
       "route": "/reset-password",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/reset_http.rs:54"
+        "crates/identity/src/reset_http.rs:56"
       ]
     },
     {
       "route": "/{lang}/forgot-password",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/identity/src/reset_http.rs:60"
-      ]
-    },
-    {
-      "route": "/{lang}/reset-password",
-      "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "sources": [
-        "crates/identity/src/reset_http.rs:64"
-      ]
-    },
-    {
-      "route": "/{lang}/reset-password/{token}",
-      "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
+      "flags": [],
       "methods": [
         "GET"
       ],
@@ -4749,31 +5281,48 @@
       ]
     },
     {
+      "route": "/{lang}/reset-password",
+      "crate": "identity",
+      "flags": [],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/reset_http.rs:69"
+      ]
+    },
+    {
+      "route": "/{lang}/reset-password/{token}",
+      "crate": "identity",
+      "flags": [],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/identity/src/reset_http.rs:73"
+      ]
+    },
+    {
       "route": "/{lang}/reset-password/reissue/start",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
+      "flags": [],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/reset_http.rs:74"
+        "crates/identity/src/reset_http.rs:79"
       ]
     },
     {
       "route": "/{lang}/reset-password/reissue/confirm",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_PASSWORD_RESET",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
+      "flags": [],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/identity/src/reset_http.rs:78"
+        "crates/identity/src/reset_http.rs:83"
       ]
     },
     {
@@ -4803,7 +5352,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/sessions_http.rs:43"
+        "crates/identity/src/sessions_http.rs:67"
       ]
     },
     {
@@ -4836,7 +5385,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/sessions_http.rs:47"
+        "crates/identity/src/sessions_http.rs:71"
       ]
     },
     {
@@ -4868,7 +5417,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/sessions_http.rs:51"
+        "crates/identity/src/sessions_http.rs:75"
       ]
     },
     {
@@ -4901,7 +5450,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/sessions_http.rs:52"
+        "crates/identity/src/sessions_http.rs:76"
       ]
     },
     {
@@ -4932,8 +5481,23 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/staff_confirmation_http.rs:14",
-        "crates/identity/src/staff_confirmation_http.rs:15"
+        "crates/identity/src/staff_confirmation_http.rs:12",
+        "crates/identity/src/staff_confirmation_http.rs:13"
+      ]
+    },
+    {
+      "route": "/{lang}/admin/moderation/enforcement/confirm",
+      "crate": "identity",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/staff_confirmation_http.rs:22",
+        "crates/identity/src/staff_confirmation_http.rs:26"
       ]
     },
     {
@@ -5058,6 +5622,19 @@
       ]
     },
     {
+      "route": "/admin/collection/fixed-sets",
+      "crate": "minigames",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/minigames/src/collection_pvp/fixed_sets.rs:174"
+      ]
+    },
+    {
       "route": "/{lang}/collection-pvp",
       "crate": "minigames",
       "flags": [
@@ -5084,7 +5661,7 @@
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/league/web.rs:258"
+        "crates/minigames/src/league/web.rs:288"
       ]
     },
     {
@@ -5097,7 +5674,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/league/web.rs:267"
+        "crates/minigames/src/league/web.rs:297"
       ]
     },
     {
@@ -5118,7 +5695,6 @@
       "route": "/{lang}/pass",
       "crate": "minigames",
       "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED"
       ],
@@ -5126,44 +5702,13 @@
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:125"
+        "crates/minigames/src/pass/web.rs:133"
       ]
     },
     {
       "route": "/{lang}/pass/{season}/buy",
       "crate": "minigames",
       "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
-        "OTERYN_SEASON_PASS_ENABLED",
-        "OTERYN_SEASON_PASS_WALLET_ENABLED"
-      ],
-      "methods": [
-        "POST"
-      ],
-      "sources": [
-        "crates/minigames/src/pass/web.rs:134"
-      ]
-    },
-    {
-      "route": "/{lang}/pass/{season}/claim",
-      "crate": "minigames",
-      "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
-        "OTERYN_SEASON_PASS_ENABLED",
-        "OTERYN_SEASON_PASS_WALLET_ENABLED"
-      ],
-      "methods": [
-        "POST"
-      ],
-      "sources": [
-        "crates/minigames/src/pass/web.rs:138"
-      ]
-    },
-    {
-      "route": "/{lang}/pass/{season}/progress",
-      "crate": "minigames",
-      "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED"
       ],
@@ -5175,45 +5720,70 @@
       ]
     },
     {
+      "route": "/{lang}/pass/{season}/claim",
+      "crate": "minigames",
+      "flags": [
+        "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_WALLET_ENABLED"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/minigames/src/pass/web.rs:146"
+      ]
+    },
+    {
+      "route": "/{lang}/pass/{season}/progress",
+      "crate": "minigames",
+      "flags": [
+        "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_WALLET_ENABLED"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/minigames/src/pass/web.rs:150"
+      ]
+    },
+    {
       "route": "/{lang}/puzzles",
       "crate": "minigames",
       "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
-        "OTERYN_WORLD_ENABLED"
+        "OTERYN_DAILY_PUZZLES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/http.rs:34"
+        "crates/minigames/src/puzzles/http.rs:44"
       ]
     },
     {
       "route": "/{lang}/puzzles/{id}/answer",
       "crate": "minigames",
       "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
-        "OTERYN_WORLD_ENABLED"
+        "OTERYN_DAILY_PUZZLES_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/http.rs:35"
+        "crates/minigames/src/puzzles/http.rs:45"
       ]
     },
     {
       "route": "/{lang}/puzzles/{id}/image",
       "crate": "minigames",
       "flags": [
-        "OTERYN_DAILY_PUZZLES_ENABLED",
-        "OTERYN_WORLD_ENABLED"
+        "OTERYN_DAILY_PUZZLES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/http.rs:36"
+        "crates/minigames/src/puzzles/http.rs:46"
       ]
     },
     {
@@ -5233,42 +5803,53 @@
       "route": "/{lang}/panel/premium",
       "crate": "payments",
       "flags": [
-        "OTERYN_REFUNDS_ENABLED",
         "PANEL_PREMIUM_PAYMENTS"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/payments/src/account.rs:42"
+        "crates/payments/src/account.rs:61"
       ]
     },
     {
       "route": "/{lang}/panel/payments",
       "crate": "payments",
       "flags": [
-        "OTERYN_REFUNDS_ENABLED",
         "PANEL_PREMIUM_PAYMENTS"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/payments/src/account.rs:43"
+        "crates/payments/src/account.rs:62"
       ]
     },
     {
       "route": "/{lang}/panel/payments/receipts/{id}",
       "crate": "payments",
       "flags": [
-        "OTERYN_REFUNDS_ENABLED",
         "PANEL_PREMIUM_PAYMENTS"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/payments/src/account.rs:44"
+        "crates/payments/src/account.rs:66"
+      ]
+    },
+    {
+      "route": "/api/v1/payments/provider-webhook",
+      "crate": "payments",
+      "flags": [
+        "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/payments/src/provider_webhook.rs:551",
+        "crates/payments/src/provider_webhook.rs:558"
       ]
     },
     {
@@ -5279,7 +5860,7 @@
         "GET"
       ],
       "sources": [
-        "crates/player-api/src/account_feed.rs:198"
+        "crates/player-api/src/account_feed.rs:183"
       ]
     },
     {
@@ -5290,7 +5871,7 @@
         "GET"
       ],
       "sources": [
-        "crates/player-api/src/account_feed.rs:199"
+        "crates/player-api/src/account_feed.rs:184"
       ]
     },
     {
@@ -5301,33 +5882,29 @@
         "GET"
       ],
       "sources": [
-        "crates/player-api/src/directory.rs:52"
+        "crates/player-api/src/directory.rs:71"
       ]
     },
     {
       "route": "/api/v1/game-auth/tickets",
       "crate": "player-api",
-      "flags": [
-        "PORTAL_GAME_TICKETS_ENABLED"
-      ],
+      "flags": [],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/player-api/src/lib.rs:54"
+        "crates/player-api/src/lib.rs:57"
       ]
     },
     {
       "route": "/api/v1/game-auth/native-characters",
       "crate": "player-api",
-      "flags": [
-        "PORTAL_GAME_TICKETS_ENABLED"
-      ],
+      "flags": [],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/player-api/src/lib.rs:55"
+        "crates/player-api/src/lib.rs:58"
       ]
     },
     {
@@ -5356,45 +5933,35 @@
       "route": "/{lang}/account/hunts",
       "crate": "playerdata",
       "flags": [
+        "OTERYN_BAZAAR_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/hunts_web.rs:55"
+        "crates/playerdata/src/hunts_web.rs:59"
       ]
     },
     {
       "route": "/{lang}/account/hunts/compare",
       "crate": "playerdata",
       "flags": [
+        "OTERYN_BAZAAR_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/hunts_web.rs:56"
+        "crates/playerdata/src/hunts_web.rs:60"
       ]
     },
     {
       "route": "/{lang}/account/hunts/journal/{character}",
       "crate": "playerdata",
       "flags": [
-        "OTERYN_PLAYERDATA_HUNTS_READ"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/playerdata/src/hunts_web.rs:57"
-      ]
-    },
-    {
-      "route": "/{lang}/account/hunts/{id}",
-      "crate": "playerdata",
-      "flags": [
+        "OTERYN_BAZAAR_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ"
       ],
       "methods": [
@@ -5405,9 +5972,24 @@
       ]
     },
     {
+      "route": "/{lang}/account/hunts/{id}",
+      "crate": "playerdata",
+      "flags": [
+        "OTERYN_BAZAAR_ENABLED",
+        "OTERYN_PLAYERDATA_HUNTS_READ"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/playerdata/src/hunts_web.rs:65"
+      ]
+    },
+    {
       "route": "/{lang}/account/hunts/{id}/share",
       "crate": "playerdata",
       "flags": [
+        "OTERYN_BAZAAR_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ"
       ],
       "methods": [
@@ -5415,20 +5997,21 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/hunts_web.rs:62"
+        "crates/playerdata/src/hunts_web.rs:66"
       ]
     },
     {
       "route": "/static/playerdata/hunts.css",
       "crate": "playerdata",
       "flags": [
+        "OTERYN_BAZAAR_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/hunts_web.rs:89"
+        "crates/playerdata/src/hunts_web.rs:93"
       ]
     },
     {
@@ -5436,13 +6019,14 @@
       "crate": "playerdata",
       "flags": [
         "OTERYN_ADMIN_PANEL",
+        "OTERYN_BAZAAR_ENABLED",
         "OTERYN_PLAYERDATA_HUNTS_READ"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/hunts_web.rs:679"
+        "crates/playerdata/src/hunts_web.rs:808"
       ]
     },
     {
@@ -5455,7 +6039,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/items/web.rs:114"
+        "crates/playerdata/src/items/web.rs:116"
       ]
     },
     {
@@ -5468,7 +6052,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/items/web.rs:116"
+        "crates/playerdata/src/items/web.rs:118"
       ]
     },
     {
@@ -5481,7 +6065,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/items/web.rs:120"
+        "crates/playerdata/src/items/web.rs:122"
       ]
     },
     {
@@ -5494,7 +6078,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/items/web.rs:121"
+        "crates/playerdata/src/items/web.rs:123"
       ]
     },
     {
@@ -5535,8 +6119,8 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/places/http.rs:37",
-        "crates/playerdata/src/places/http.rs:49"
+        "crates/playerdata/src/places/http.rs:41",
+        "crates/playerdata/src/places/http.rs:53"
       ]
     },
     {
@@ -5548,8 +6132,8 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/places/http.rs:41",
-        "crates/playerdata/src/places/http.rs:50"
+        "crates/playerdata/src/places/http.rs:45",
+        "crates/playerdata/src/places/http.rs:54"
       ]
     },
     {
@@ -5607,7 +6191,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reminders/push.rs:68"
+        "crates/playerdata/src/reminders/push.rs:74"
       ]
     },
     {
@@ -5620,7 +6204,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reminders/push.rs:79"
+        "crates/playerdata/src/reminders/push.rs:85"
       ]
     },
     {
@@ -5633,7 +6217,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:353"
+        "crates/playerdata/src/reports/http.rs:469"
       ]
     },
     {
@@ -5647,7 +6231,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:354"
+        "crates/playerdata/src/reports/http.rs:470"
       ]
     },
     {
@@ -5660,7 +6244,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:358"
+        "crates/playerdata/src/reports/http.rs:474"
       ]
     },
     {
@@ -5673,7 +6257,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:362"
+        "crates/playerdata/src/reports/http.rs:478"
       ]
     },
     {
@@ -5687,7 +6271,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:363"
+        "crates/playerdata/src/reports/http.rs:479"
       ]
     },
     {
@@ -5700,7 +6284,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:370"
+        "crates/playerdata/src/reports/http.rs:486"
       ]
     },
     {
@@ -5855,17 +6439,20 @@
       "crate": "store",
       "flags": [
         "OTERYN_LCFA_ENABLED",
+        "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
-        "OTERYN_STORE_CODES_ENABLED"
+        "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/store/src/web.rs:210"
+        "crates/store/src/web.rs:216"
       ]
     },
     {
@@ -5873,18 +6460,21 @@
       "crate": "store",
       "flags": [
         "OTERYN_LCFA_ENABLED",
+        "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
-        "OTERYN_STORE_CODES_ENABLED"
+        "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/store/src/web.rs:215"
+        "crates/store/src/web.rs:221"
       ]
     },
     {
@@ -5892,18 +6482,21 @@
       "crate": "store",
       "flags": [
         "OTERYN_LCFA_ENABLED",
+        "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
-        "OTERYN_STORE_CODES_ENABLED"
+        "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/store/src/web.rs:222"
+        "crates/store/src/web.rs:228"
       ]
     },
     {
@@ -5911,18 +6504,21 @@
       "crate": "store",
       "flags": [
         "OTERYN_LCFA_ENABLED",
+        "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
-        "OTERYN_STORE_CODES_ENABLED"
+        "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/store/src/web.rs:223"
+        "crates/store/src/web.rs:229"
       ]
     },
     {
@@ -5930,17 +6526,20 @@
       "crate": "store",
       "flags": [
         "OTERYN_LCFA_ENABLED",
+        "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
-        "OTERYN_STORE_CODES_ENABLED"
+        "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/store/src/web.rs:224"
+        "crates/store/src/web.rs:230"
       ]
     },
     {
@@ -5948,18 +6547,21 @@
       "crate": "store",
       "flags": [
         "OTERYN_LCFA_ENABLED",
+        "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
-        "OTERYN_STORE_CODES_ENABLED"
+        "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/store/src/web.rs:225"
+        "crates/store/src/web.rs:231"
       ]
     },
     {
@@ -5993,13 +6595,16 @@
       "crate": "store",
       "flags": [
         "OTERYN_PAYMENTS_ENABLED",
-        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED"
+        "OTERYN_SHOP_ENABLED",
+        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
+        "OTERYN_SHOP_TOP_UPS_ENABLED",
+        "OTERYN_WALLET_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/store/src/web_payments.rs:398"
+        "crates/store/src/web_payments.rs:480"
       ]
     },
     {
@@ -6028,46 +6633,54 @@
     {
       "route": "/{lang}/account/sanctions",
       "crate": "support",
-      "flags": [],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/support/src/appeals/web.rs:30"
+        "crates/support/src/appeals/web.rs:44"
       ]
     },
     {
       "route": "/{lang}/account/sanctions/{id}",
       "crate": "support",
-      "flags": [],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/support/src/appeals/web.rs:31"
+        "crates/support/src/appeals/web.rs:45"
       ]
     },
     {
       "route": "/{lang}/account/sanctions/{id}/acknowledge",
       "crate": "support",
-      "flags": [],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/support/src/appeals/web.rs:32"
+        "crates/support/src/appeals/web.rs:46"
       ]
     },
     {
       "route": "/{lang}/account/sanctions/{id}/appeal",
       "crate": "support",
-      "flags": [],
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/support/src/appeals/web.rs:36"
+        "crates/support/src/appeals/web.rs:50"
       ]
     },
     {
@@ -6368,53 +6981,45 @@
       "route": "/",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:366"
+        "crates/web/src/lib.rs:388"
       ]
     },
     {
       "route": "/healthz",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:367"
+        "crates/web/src/lib.rs:389"
       ]
     },
     {
       "route": "/readyz",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:368"
+        "crates/web/src/lib.rs:390"
       ]
     },
     {
       "route": "/{lang}/account/consents",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
@@ -6422,30 +7027,26 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:373"
+        "crates/web/src/lib.rs:395"
       ]
     },
     {
       "route": "/account",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:504"
+        "crates/web/src/lib.rs:517"
       ]
     },
     {
       "route": "/account/badges",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
@@ -6453,15 +7054,13 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:528"
+        "crates/web/src/lib.rs:541"
       ]
     },
     {
       "route": "/{lang}/account/badges",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
@@ -6469,47 +7068,41 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:529",
-        "crates/web/src/lib.rs:530"
+        "crates/web/src/lib.rs:542",
+        "crates/web/src/lib.rs:543"
       ]
     },
     {
       "route": "/account/characters/{name}/profile",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:531"
+        "crates/web/src/lib.rs:544"
       ]
     },
     {
       "route": "/{lang}/account/characters/{name}/profile",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:532",
-        "crates/web/src/lib.rs:536"
+        "crates/web/src/lib.rs:545",
+        "crates/web/src/lib.rs:549"
       ]
     },
     {
       "route": "/{lang}/account/characters/{character}/services",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
@@ -6517,34 +7110,32 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:537"
+        "crates/web/src/lib.rs:550"
       ]
     },
     {
-      "route": "/{lang}/admin/character-services",
+      "route": "/metrics",
       "crate": "web",
       "flags": [
-        "OTERYN_ACCOUNT_OVERVIEW_ENABLED",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS",
-        "OTERYN_ADMIN_PANEL",
-        "OTERYN_CHARACTER_PROFILES_ENABLED"
+        "OTERYN_ADMIN_CONSOLE",
+        "PORTAL_ADMIN_CONTROL_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:538"
+        "crates/web/src/observability.rs:206"
       ]
     },
     {
-      "route": "/metrics",
+      "route": "//{lang}{token}",
       "crate": "web",
       "flags": [],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/web/src/observability.rs:164"
+        "crates/web/src/redirects.rs:206"
       ]
     },
     {
@@ -6552,11 +7143,10 @@
       "crate": "web",
       "flags": [],
       "methods": [
-        "GET",
-        "POST"
+        "GET"
       ],
       "sources": [
-        "crates/web/src/routes/register.rs:30"
+        "crates/web/src/routes/register.rs:44"
       ]
     },
     {
@@ -6564,12 +7154,11 @@
       "crate": "web",
       "flags": [],
       "methods": [
-        "GET",
-        "POST"
+        "GET"
       ],
       "sources": [
-        "crates/web/src/routes/register.rs:31",
-        "crates/web/src/routes/register.rs:32"
+        "crates/web/src/routes/register.rs:45",
+        "crates/web/src/routes/register.rs:46"
       ]
     },
     {
@@ -6580,7 +7169,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/routes/register.rs:33"
+        "crates/web/src/routes/register.rs:47"
       ]
     },
     {
@@ -6591,95 +7180,101 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/routes/register.rs:34",
-        "crates/web/src/routes/register.rs:35"
+        "crates/web/src/routes/register.rs:48",
+        "crates/web/src/routes/register.rs:49"
       ]
     },
     {
       "route": "/verify-email",
       "crate": "web",
       "flags": [
-        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED"
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/web/src/routes/verify.rs:28"
+        "crates/web/src/routes/verify.rs:45"
       ]
     },
     {
       "route": "/{lang}/verify-email",
       "crate": "web",
       "flags": [
-        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED"
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/web/src/routes/verify.rs:32",
-        "crates/web/src/routes/verify.rs:36"
+        "crates/web/src/routes/verify.rs:49",
+        "crates/web/src/routes/verify.rs:53"
       ]
     },
     {
       "route": "/verify-email/resend",
       "crate": "web",
       "flags": [
-        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED"
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/web/src/routes/verify.rs:40"
+        "crates/web/src/routes/verify.rs:57"
       ]
     },
     {
       "route": "/{lang}/verify-email/resend",
       "crate": "web",
       "flags": [
-        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED"
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/web/src/routes/verify.rs:44",
-        "crates/web/src/routes/verify.rs:48"
+        "crates/web/src/routes/verify.rs:61",
+        "crates/web/src/routes/verify.rs:65"
       ]
     },
     {
       "route": "/verify-email/correct",
       "crate": "web",
       "flags": [
-        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED"
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/web/src/routes/verify.rs:54"
+        "crates/web/src/routes/verify.rs:71"
       ]
     },
     {
       "route": "/{lang}/verify-email/correct",
       "crate": "web",
       "flags": [
-        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED"
+        "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
+        "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED"
       ],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/web/src/routes/verify.rs:58",
-        "crates/web/src/routes/verify.rs:62"
+        "crates/web/src/routes/verify.rs:75",
+        "crates/web/src/routes/verify.rs:79"
       ]
     },
     {
@@ -6713,7 +7308,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/seo.rs:195"
+        "crates/web/src/seo.rs:329"
       ]
     },
     {
@@ -6724,7 +7319,18 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/seo.rs:204"
+        "crates/web/src/seo.rs:338"
+      ]
+    },
+    {
+      "route": "/sitemap-wiki.xml",
+      "crate": "web",
+      "flags": [],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/web/src/seo.rs:339"
       ]
     },
     {
@@ -6808,7 +7414,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:114"
+        "crates/wiki/src/entities.rs:392"
       ]
     },
     {
@@ -6821,7 +7427,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:115"
+        "crates/wiki/src/entities.rs:393"
       ]
     },
     {
@@ -6834,7 +7440,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:116"
+        "crates/wiki/src/entities.rs:394"
       ]
     },
     {
@@ -6847,7 +7453,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:118"
+        "crates/wiki/src/entities.rs:396"
       ]
     },
     {
@@ -6860,7 +7466,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/places/mod.rs:132"
+        "crates/wiki/src/places/mod.rs:137"
       ]
     },
     {
@@ -6873,7 +7479,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:55"
+        "crates/wiki/src/web.rs:57"
       ]
     },
     {
@@ -6886,7 +7492,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:56"
+        "crates/wiki/src/web.rs:58"
       ]
     },
     {
@@ -6899,37 +7505,11 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:57"
-      ]
-    },
-    {
-      "route": "/{lang}/wiki",
-      "crate": "wiki",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/wiki/src/web.rs:58"
-      ]
-    },
-    {
-      "route": "/{lang}/wiki/search",
-      "crate": "wiki",
-      "flags": [
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
         "crates/wiki/src/web.rs:59"
       ]
     },
     {
-      "route": "/{lang}/wiki/articles/{slug}",
+      "route": "/wiki/{slug}",
       "crate": "wiki",
       "flags": [
         "OTERYN_ADMIN_PANEL"
@@ -6942,6 +7522,45 @@
       ]
     },
     {
+      "route": "/{lang}/wiki",
+      "crate": "wiki",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/wiki/src/web.rs:61"
+      ]
+    },
+    {
+      "route": "/{lang}/wiki/search",
+      "crate": "wiki",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/wiki/src/web.rs:62"
+      ]
+    },
+    {
+      "route": "/{lang}/wiki/articles/{slug}",
+      "crate": "wiki",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/wiki/src/web.rs:63"
+      ]
+    },
+    {
       "route": "/admin/wiki",
       "crate": "wiki",
       "flags": [
@@ -6951,7 +7570,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:93"
+        "crates/wiki/src/web.rs:96"
       ]
     },
     {
@@ -6964,7 +7583,21 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:94"
+        "crates/wiki/src/web.rs:97"
+      ]
+    },
+    {
+      "route": "/admin/wiki/articles",
+      "crate": "wiki",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/wiki/src/web.rs:98"
       ]
     },
     {
@@ -6977,7 +7610,20 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:100"
+        "crates/wiki/src/web.rs:103"
+      ]
+    },
+    {
+      "route": "/admin/wiki/articles/{id}",
+      "crate": "wiki",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/wiki/src/web.rs:104"
       ]
     },
     {
@@ -6990,7 +7636,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:105"
+        "crates/wiki/src/web.rs:108"
       ]
     },
     {
@@ -7003,7 +7649,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:106"
+        "crates/wiki/src/web.rs:109"
       ]
     },
     {
@@ -7016,7 +7662,7 @@
         "POST"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:110"
+        "crates/wiki/src/web.rs:113"
       ]
     },
     {
@@ -7029,7 +7675,7 @@
         "POST"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:114"
+        "crates/wiki/src/web.rs:117"
       ]
     },
     {
@@ -7042,7 +7688,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/web.rs:118"
+        "crates/wiki/src/web.rs:121"
       ]
     },
     {
@@ -7056,7 +7702,21 @@
         "POST"
       ],
       "sources": [
-        "crates/world/src/admin.rs:118"
+        "crates/world/src/admin.rs:135"
+      ]
+    },
+    {
+      "route": "/admin/world/import",
+      "crate": "world",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/world/src/admin.rs:141"
       ]
     },
     {
@@ -7069,7 +7729,7 @@
         "POST"
       ],
       "sources": [
-        "crates/world/src/admin.rs:120"
+        "crates/world/src/admin.rs:152"
       ]
     },
     {
@@ -7155,17 +7815,6 @@
       "flags": [],
       "methods": [
         "GET"
-      ],
-      "sources": [
-        "literal-array router"
-      ]
-    },
-    {
-      "route": "/api/v1/game-auth/device-sessions",
-      "crate": "gameauth",
-      "flags": [],
-      "methods": [
-        "POST"
       ],
       "sources": [
         "literal-array router"
@@ -7270,34 +7919,6 @@
       "sources": [
         "crates/admin/src/analytics/web.rs"
       ]
-    },
-    {
-      "route": "/admin/analytics/health/data",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_ANALYTICS_PRESENT",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/analytics/web.rs"
-      ]
-    },
-    {
-      "route": "/admin/analytics/economy/data",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_ANALYTICS_PRESENT",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/analytics/web.rs"
-      ]
     }
   ],
   "sections": [
@@ -7359,6 +7980,15 @@
       "section": "account-privacy",
       "label": "shell-account-privacy",
       "path": "account/privacy",
+      "crate": "identity",
+      "group": "Account",
+      "footer": false,
+      "source": "crates/identity/src/navigation.rs"
+    },
+    {
+      "section": "account-closure",
+      "label": "shell-account-closure",
+      "path": "account/privacy/delete",
       "crate": "identity",
       "group": "Account",
       "footer": false,
@@ -7752,15 +8382,6 @@
       "source": "crates/atlas/src/navigation.rs"
     },
     {
-      "section": "atlas-bestiary",
-      "label": "shell-atlas-bestiary",
-      "path": "atlas/bestiary",
-      "crate": "atlas",
-      "group": "World",
-      "footer": false,
-      "source": "crates/atlas/src/navigation.rs"
-    },
-    {
       "section": "league",
       "label": "shell-league",
       "path": "league",
@@ -7917,6 +8538,15 @@
       "section": "tickets",
       "label": "shell-tickets",
       "path": "support/tickets",
+      "crate": "support",
+      "group": "Account",
+      "footer": false,
+      "source": "crates/support/src/navigation.rs"
+    },
+    {
+      "section": "appeals",
+      "label": "shell-appeals",
+      "path": "support/appeals",
       "crate": "support",
       "group": "Account",
       "footer": false,
