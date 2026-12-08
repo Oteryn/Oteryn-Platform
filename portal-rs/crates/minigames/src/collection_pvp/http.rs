@@ -461,7 +461,7 @@ async fn action<C: Collection, P: SetPayment>(
     };
     let c = command;
     let result = async {
-        charge_action(&s.pool, actor).await?;
+        charge_action(&s.pool, actor, &session).await?;
         match c.op.as_str() {
             "challenge" => {
                 s.challenge_with_session(
@@ -545,7 +545,7 @@ async fn action<C: Collection, P: SetPayment>(
     }
 }
 
-async fn charge_action(pool: &PgPool, actor: Uuid) -> Result<()> {
+async fn charge_action(pool: &PgPool, actor: Uuid, session: &BrowserSession) -> Result<()> {
     let mut tx = crate::browser::begin(pool).await?;
     let key = Sha256::digest(actor.as_bytes()).to_vec();
     let (count, retry_after): (i64, i64) = sqlx::query_as(
@@ -563,6 +563,9 @@ async fn charge_action(pool: &PgPool, actor: Uuid) -> Result<()> {
     .bind(key)
     .fetch_one(&mut *tx)
     .await?;
+    if !session.live_in(&mut tx).await? {
+        return Err(Error::Refused);
+    }
     tx.commit().await?;
     if count > 60 {
         return Err(Error::Limited(retry_after));
