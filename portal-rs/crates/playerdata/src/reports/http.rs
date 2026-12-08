@@ -365,7 +365,7 @@ fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: St
 async fn save_weekly_note(
     State(service): State<Reports>,
     Path(lang): Path<String>,
-    headers: HeaderMap,
+    (Extension(session), headers): (Extension<BrowserSession>, HeaderMap),
     Query(query): Query<NoteWeek>,
     Form(form): Form<NoteForm>,
 ) -> std::result::Result<Response, StatusCode> {
@@ -376,7 +376,7 @@ async fn save_weekly_note(
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
     Action::WeeklyNoteSave
-        .charge(&service.pool, account)
+        .charge(&service.pool, account, &session)
         .await?;
     let revision = form.revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     let body = form.body.replace("\r\n", "\n");
@@ -415,7 +415,7 @@ async fn save_weekly_note(
 async fn weekly_note_export(
     State(service): State<Reports>,
     Path(lang): Path<String>,
-    headers: HeaderMap,
+    (Extension(session), headers): (Extension<BrowserSession>, HeaderMap),
     Query(query): Query<NoteExport>,
 ) -> std::result::Result<Response, StatusCode> {
     Locale::parse(&lang).map_err(status)?;
@@ -428,7 +428,7 @@ async fn weekly_note_export(
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     Action::WeeklyNoteExport
-        .charge(&service.pool, account)
+        .charge(&service.pool, account, &session)
         .await?;
     Ok((
         [(

@@ -1,4 +1,5 @@
 use axum::http::StatusCode;
+use oteryn_web::session::BrowserSession;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -12,7 +13,12 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    pub(crate) async fn charge(self, pool: &PgPool, account: Uuid) -> Result<(), StatusCode> {
+    pub(crate) async fn charge(
+        self,
+        pool: &PgPool,
+        account: Uuid,
+        session: &BrowserSession,
+    ) -> Result<(), StatusCode> {
         let (name, limit) = match self {
             Self::WeeklyNoteSave => ("journal-weekly-note-save", 30_i64),
             Self::WeeklyNoteExport => ("journal-weekly-note-export", 10),
@@ -23,6 +29,10 @@ impl Action {
             .chain_update(name.as_bytes())
             .chain_update(account.as_bytes())
             .finalize();
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         // Reuse the shared counter table and its worker cleanup.
         let count: i64 = sqlx::query_scalar(
             "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
@@ -34,9 +44,19 @@ impl Action {
         .bind(name)
         .bind(&digest[..])
         .bind(limit)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !session
+            .live_in(&mut tx)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        tx.commit()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if count > limit {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
