@@ -13,7 +13,7 @@ test('news draft, translation review, public links, update and both delete metho
  const titles = { en: `News ${slug}`, pl: `Aktualność ${slug}` };
  const create = '/admin/news';
  const save = 'button[value="save"]';
- const saveNews = values => submitForm(mainForm(page), values, save);
+ const saveNews = values => submitForm(mainForm(page), { reason: 'Save news fixture', ...values }, save);
  await refuse(content, create);
  await refuse(content, `${create}/create`);
  await refuse(content, create, 'POST', { slug, title: titles.en, body: 'English text.' });
@@ -35,7 +35,7 @@ test('news draft, translation review, public links, update and both delete metho
  await expect(mainForm(page).locator('button[value="schedule"]')).toHaveText(
   t(lang, 'Zaplanuj w obu językach', 'Schedule both languages'),
  );
- await send(mainForm(page), { slug: 'INVALID SLUG', title: titles.en, body: 'English text.' }, 422);
+ await send(mainForm(page), { reason: 'Exercise validation and revision guards', slug: 'INVALID SLUG', title: titles.en, body: 'English text.' }, 422);
  await saveNews({
   slug, title: titles.en, body: 'English text.',
   title_pl: titles.pl, body_pl: 'Polska treść.',
@@ -51,7 +51,7 @@ test('news draft, translation review, public links, update and both delete metho
  await refuse(content, `${row}/delete`, 'POST');
  await visit(page, `${create}?lang=${lang}`);
  await link(page, `${edit}?lang=${lang}`, titles[lang]);
- await send(mainForm(page), { published_at: 'bad date' }, 422);
+ await send(mainForm(page), { reason: 'Exercise validation and revision guards', published_at: 'bad date' }, 422);
  await saveNews({ published_at: stamp(-10), translation_published_at: stamp(-9) });
  for (const locale of locales) {
   await visit(anonymous.page, `/${locale}/news`);
@@ -64,8 +64,8 @@ test('news draft, translation review, public links, update and both delete metho
  await title(anonymous.page, titles[lang], lang);
  await request(page, row, 'PUT', 403, { form: {} });
  const stale = await mainForm(page).locator('[name="expected_revision"]').inputValue();
- await send(mainForm(page), { body: 'Updated English text.' }, 303, 'PUT');
- await send(mainForm(page), { expected_revision: stale, body: 'Stale editor text.' }, 409);
+ await send(mainForm(page), { reason: 'Exercise validation and revision guards', body: 'Updated English text.' }, 303, 'PUT');
+ await send(mainForm(page), { reason: 'Exercise validation and revision guards', expected_revision: stale, body: 'Stale editor text.' }, 409);
  await visit(anonymous.page, `/pl/news/${slug}`, 404);
  await visit(anonymous.page, `/en/news/${slug}`);
  await expect(anonymous.page.locator('main')).toContainText('Updated English text.');
@@ -73,13 +73,13 @@ test('news draft, translation review, public links, update and both delete metho
  await saveNews({ body_pl: 'Zaktualizowana treść.', translation_published_at: stamp(-8) });
  await visit(anonymous.page, `/pl/news/${slug}`);
  await expect(anonymous.page.locator('main')).toContainText('Zaktualizowana treść.');
- await submitForm(formFor(page, '/delete'));
+ await submitForm(formFor(page, '/delete'), { reason: 'Remove news fixture' });
  for (const locale of locales) await visit(anonymous.page, `/${locale}/news/${slug}`, 404);
  await visit(page, `${create}/create`);
  await saveNews({ slug, title: titles.en, body: 'A second draft.' });
  const second = editPath(page).slice(0, -5);
  await request(page, second, 'DELETE', 403);
- await send(formFor(page, '/delete'), {}, 303, 'DELETE', second);
+ await send(formFor(page, '/delete'), { reason: 'Remove second news fixture' }, 303, 'DELETE', second);
  await visit(page, `${second}/edit`, 404);
 });
 
@@ -216,6 +216,7 @@ for (const [slug, route] of legalPages) {
   const publicPath = locale => `/${locale}/legal/${route}`;
   const version = key('v');
   const values = {
+   reason: 'Publish legal page fixture',
    title: `English legal text ${version}`, body: '## English policy',
    published_at: stamp(-5), legal_version: version, legal_effective_date: '2026-01-01',
   };
@@ -265,27 +266,27 @@ for (const [slug, route] of legalPages) {
   const stale = mainForm(page);
   const oldSource = await stale.locator('[name="reviewed_source_revision"]').inputValue();
   await visit(admin.page, en);
-  await send(mainForm(admin.page), { body: 'Changed under the same version', action: 'save' }, 409);
+  await send(mainForm(admin.page), { reason: 'Exercise validation and revision guards', body: 'Changed under the same version', action: 'save' }, 409);
   const deletion = admin.page.waitForResponse(response => response.request().method() === 'POST'
    && new URL(response.url()).pathname === en && response.status() === 409);
   const deletedPage = admin.page.waitForEvent('framenavigated', frame => frame === admin.page.mainFrame());
-  await submitForm(mainForm(admin.page), {}, 'button[value="delete"]');
+  await submitForm(mainForm(admin.page), { reason: "Exercise page deletion" }, 'button[value="delete"]');
   expect((await deletion).status()).toBe(409);
   await deletedPage;
   await visit(admin.page, en);
   await submitForm(mainForm(admin.page), {
-   body: '## Updated policy', legal_version: `${version}-2`, legal_effective_date: '2026-02-01',
+   reason: 'Publish new legal edition', body: '## Updated policy', legal_version: `${version}-2`, legal_effective_date: '2026-02-01',
   }, save);
   await visit(anonymous.page, publicPath('pl'));
   await assertUnpublished();
   await visit(anonymous.page, publicPath('en'));
   await expect(anonymous.page.getByRole('heading', {name: 'Updated policy'})).toBeVisible();
   await expect(anonymous.page.locator('main')).toContainText(`${version}-2 2026-02-01`);
-  await send(stale, { action: 'save' }, 409);
+  await send(stale, { reason: 'Exercise validation and revision guards', action: 'save' }, 409);
   await visit(page, pl);
   await expect(mainForm(page).locator('[name="reviewed_source_revision"]')).not.toHaveValue(oldSource);
   await submitForm(mainForm(page), {
-   body: '## Zmieniona polityka', legal_version: `${version}-2`, legal_effective_date: '2026-02-01',
+   reason: 'Approve updated translation', body: '## Zmieniona polityka', legal_version: `${version}-2`, legal_effective_date: '2026-02-01',
   }, save);
   await visit(anonymous.page, publicPath('pl'));
   await title(anonymous.page, translation.title, 'pl');
@@ -301,7 +302,7 @@ test('custom page requires an English source and can be deleted through the form
  const slug = key('custom');
  const en = `/admin/pages/${slug}/en`;
  const pl = `/admin/pages/${slug}/pl`;
- const values = { title: 'Content page', body: '## Custom page', published_at: stamp(-5) };
+ const values = { reason: 'Publish custom page fixture', title: 'Content page', body: '## Custom page', published_at: stamp(-5) };
  await visit(page, '/admin/pages?slug=INVALID&locale=de', 400);
  await visit(page, `/admin/pages/${slug}/de`, 400);
  await visit(page, pl);
@@ -315,7 +316,7 @@ test('custom page requires an English source and can be deleted through the form
   await title(anonymous.page, t(locale, 'Strona', 'Content page'), locale);
  }
  await link(page, en);
- await submitForm(mainForm(page), {}, 'button[value="delete"]');
+ await submitForm(mainForm(page), { reason: "Exercise page deletion" }, 'button[value="delete"]');
  for (const locale of locales) {
   await visit(anonymous.page, `/${locale}/pages/${slug}`, 404);
   await expect(anonymous.page.locator('main h1')).toHaveText(t(locale,

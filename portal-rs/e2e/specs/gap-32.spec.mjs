@@ -155,7 +155,7 @@ test('i18n-parity for discovery controls and feedback', async ({page}, info) => 
   await seededStaff(page, locale, 'platform_admin');
   await page.goto('/admin/news/create');
   const key = `metadata-${randomUUID()}`;
-  await submit(page, 'main form', {slug: key, title: 'Metadata draft', body: 'English draft.'});
+  await submit(page, 'main form', {reason: 'Create news metadata fixture', slug: key, title: 'Metadata draft', body: 'English draft.'});
   await page.locator('main a[href^="/admin/discovery/news/"]').click();
   const settings = new URL(page.url()).pathname;
   for (const lang of ['pl', 'en']) {

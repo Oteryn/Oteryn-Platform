@@ -469,7 +469,7 @@ impl<A: AccountStateReader> Repository<A> {
             .await
     }
 
-    pub(crate) async fn transition_with_reason(
+    pub async fn transition_with_reason(
         &self,
         context: CheckContext,
         id: Uuid,

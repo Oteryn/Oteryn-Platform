@@ -88,17 +88,17 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  for (const action of ['submit-review', 'return-draft', 'publish', 'unpublish', 'archive']) {
   await refuse(content, `${row}/${action}`, 'POST', { lock_version: '1' });
  }
- await send(transition('submit-review'), { lock_version: 'bad' }, 422);
- await send(transition('submit-review'), {}, 404, 'POST', `${row}/unknown`);
- await send(transition('submit-review'), {}, 409, 'POST', `${row}/publish`);
- await submitForm(transition('submit-review'));
+ await send(transition('submit-review'), { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
+ await send(transition('submit-review'), { reason: 'Exercise guide review and revision history' }, 404, 'POST', `${row}/unknown`);
+ await send(transition('submit-review'), { reason: 'Exercise guide review and revision history' }, 409, 'POST', `${row}/publish`);
+ await submitForm(transition('submit-review'), { reason: 'Exercise guide review and revision history' });
  await expect(page.locator('main > p').first()).toContainText(t(lang, 'W przeglądzie', 'In review'));
- await send(transition('return-draft'), { lock_version: 'bad' }, 422);
- await submitForm(transition('return-draft'));
+ await send(transition('return-draft'), { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
+ await submitForm(transition('return-draft'), { reason: 'Exercise guide review and revision history' });
  await expect(page.locator('main > p').first()).toContainText(t(lang, 'Szkic', 'Draft'));
- await submitForm(transition('submit-review'));
- await send(transition('publish'), { lock_version: 'bad' }, 422);
- await submitForm(transition('publish'));
+ await submitForm(transition('submit-review'), { reason: 'Exercise guide review and revision history' });
+ await send(transition('publish'), { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
+ await submitForm(transition('publish'), { reason: 'Exercise guide review and revision history' });
  await expect(page.locator('main > p').first()).toContainText(t(lang, 'Opublikowany', 'Published'));
  const catalogEnabled = process.env.PORTAL_WIKI_ENTITIES_ENABLED === 'true';
  const unavailable = async (target, locale) => {
@@ -163,8 +163,8 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await visit(anonymous.page, '/wiki/search?q=x', 400);
  await visit(anonymous.page, `/wiki/articles/${slug}`);
  await title(anonymous.page, values[`${lang}_title`], lang);
- await send(transition('unpublish'), { lock_version: 'bad' }, 422);
- await submitForm(transition('unpublish'));
+ await send(transition('unpublish'), { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
+ await submitForm(transition('unpublish'), { reason: 'Exercise guide review and revision history' });
  for (const locale of locales) {
   await waitForWikiBudget(`/${locale}/wiki`);
   await visit(anonymous.page, `/${locale}/wiki/articles/${slug}`, 404);
@@ -180,22 +180,22 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await expect(original).toContainText('Initial revision');
  const restore = original.locator('form');
  await refuse(content, await restore.getAttribute('action'), 'POST', { lock_version: '1' });
- await send(restore, { lock_version: 'bad' }, 422);
- await send(restore, {}, 422, 'POST', `${row}/revisions/999999/restore`);
- await submitForm(restore);
+ await send(restore, { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
+ await send(restore, { reason: 'Exercise guide review and revision history' }, 422, 'POST', `${row}/revisions/999999/restore`);
+ await submitForm(restore, { reason: 'Exercise guide review and revision history' });
  await expect(mainForm(page).locator('[name="en_markdown"]')).toHaveValue(values.en_markdown);
  await expect(mainForm(page).locator('[name="pl_markdown"]')).toHaveValue(values.pl_markdown);
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('');
  await link(page, `${row}/revisions`, t(lang, 'Historia wersji', 'Revision history'));
  const historical = formFor(page, `${row}/revisions/11/restore`).first();
- await send(historical, { historical_entity_key: itemBinding }, 422);
- await submitForm(historical, { historical_entity_key: itemBinding, confirm_binding: true });
+ await send(historical, { reason: 'Exercise guide review and revision history', historical_entity_key: itemBinding }, 422);
+ await submitForm(historical, { reason: 'Exercise guide review and revision history', historical_entity_key: itemBinding, confirm_binding: true });
  await expect(mainForm(page).locator('[name="en_markdown"]')).toHaveValue('Older draft 11');
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue(itemBinding);
  await submitForm(mainForm(page), { entity_key: '' });
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('');
- await send(transition('archive'), { lock_version: 'bad' }, 422);
- await submitForm(transition('archive'));
+ await send(transition('archive'), { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
+ await submitForm(transition('archive'), { reason: 'Exercise guide review and revision history' });
  await expect(page.locator('main > p').first()).toContainText(t(lang, 'Zarchiwizowany', 'Archived'));
  await expect(page.locator('main button')).toHaveCount(0);
  for (const locale of locales) {

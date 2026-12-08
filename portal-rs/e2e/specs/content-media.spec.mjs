@@ -13,7 +13,7 @@ test('media rejects invalid uploads and serves normalized images until deletion'
  const base = '/admin/media';
  const alt = key('editorial-image');
  await refuse(content, base);
- await refuse(content, base, 'POST', {}, { alt_text: alt, image: png });
+ await refuse(content, base, 'POST', {}, { reason: 'Exercise media upload or description edit', alt_text: alt, image: png });
  await visit(page, `${base}?lang=${lang}`);
  await title(page, 'Media', lang);
  const upload = formFor(page, base, 'post');
@@ -27,12 +27,12 @@ test('media rejects invalid uploads and serves normalized images until deletion'
  const bad = page.waitForResponse(response => response.request().method() === 'POST'
   && new URL(response.url()).pathname === base && response.status() === 422);
  const failedPage = page.waitForEvent('framenavigated', frame => frame === page.mainFrame());
- await submitForm(upload, { alt_text: alt }, button);
+ await submitForm(upload, { reason: 'Exercise media upload or description edit', alt_text: alt }, button);
  expect((await bad).status()).toBe(422);
  await failedPage;
  await visit(page, `${base}?lang=${lang}`);
  await file.setInputFiles(png);
- await submitForm(upload, { alt_text: alt }, button);
+ await submitForm(upload, { reason: 'Exercise media upload or description edit', alt_text: alt }, button);
  const thumbnail = page.getByRole('img', { name: alt, exact: true });
  await expect(thumbnail).toBeVisible();
  await title(page, 'Media', lang);
@@ -53,12 +53,12 @@ test('media rejects invalid uploads and serves normalized images until deletion'
  const id = row.split('/').at(-1);
  await query('INSERT INTO media_references(media_id,consumer) VALUES($1,$2)', [id, alt]);
  try {
-  await send(remove, {}, 422);
+  await send(remove, { reason: "Check image reference guard" }, 422);
   await expect(thumbnail).toBeVisible();
  } finally {
   await query('DELETE FROM media_references WHERE media_id=$1 AND consumer=$2', [id, alt]);
  }
- await submitForm(remove);
+ await submitForm(remove, { reason: "Remove unreferenced image" });
  await expect(thumbnail).toHaveCount(0);
  await request(page, src, 'GET', 404);
  await request(page, `${row}/content`, 'GET', 404);
@@ -77,7 +77,7 @@ test('media rejects invalid uploads and serves normalized images until deletion'
   await file.setInputFiles({
    name: `wide.${extension}`, mimeType, buffer: Buffer.from(fixture.split(',')[1], 'base64'),
   });
-  await submitForm(upload, { alt_text: alt });
+  await submitForm(upload, { reason: 'Exercise media upload or description edit', alt_text: alt });
   await expect(thumbnail).toBeVisible();
   await expect.poll(() => thumbnail.evaluate(image => image.naturalWidth)).toBe(320);
   const preview = await thumbnail.getAttribute('src');
@@ -88,8 +88,8 @@ test('media rejects invalid uploads and serves normalized images until deletion'
   expect(resized.headers()['content-type']).toBe(mimeType);
   expect(await resized.body()).not.toEqual(await original.body());
   const deletion = formFor(page, `${asset}/delete`);
-  await send(deletion, {}, 302, 'DELETE', asset);
-  await send(deletion, {}, 404, 'DELETE', asset);
+  await send(deletion, { reason: "Remove resized fixture" }, 302, 'DELETE', asset);
+  await send(deletion, { reason: "Remove resized fixture" }, 404, 'DELETE', asset);
   await request(page, `${asset}/content`, 'GET', 404);
   await visit(page, base);
   await expect(thumbnail).toHaveCount(0);

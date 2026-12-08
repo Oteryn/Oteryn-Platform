@@ -1247,21 +1247,6 @@
       ]
     },
     {
-      "source": "templates/admin/pages/revisions.html:64",
-      "ordinal": 1,
-      "action": "{{ history_path }}/{{ row.id }}/restore",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "expected_revision",
-        "reviewed_source_revision",
-        "reason"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
       "source": "templates/admin/panel.html:5",
       "ordinal": 1,
       "action": "/admin/roles",
@@ -2761,14 +2746,15 @@
         "upload_key",
         "lang",
         "image",
-        "alt_text"
+        "alt_text",
+        "reason"
       ],
       "submits": [
         {}
       ]
     },
     {
-      "source": "templates/content/media.html:37",
+      "source": "templates/content/media.html:38",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}",
       "actionVariants": [],
@@ -2776,20 +2762,22 @@
         "_csrf",
         "lang",
         "revision",
-        "alt_text"
+        "alt_text",
+        "reason"
       ],
       "submits": [
         {}
       ]
     },
     {
-      "source": "templates/content/media.html:68",
+      "source": "templates/content/media.html:70",
       "ordinal": 1,
       "action": "/admin/media/{{ item.id }}/delete?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
         "lang",
+        "reason",
         "replacement_id"
       ],
       "submits": [
@@ -2805,7 +2793,8 @@
       "fields": [
         "_csrf",
         "expected_revision",
-        "reviewed_source_revision"
+        "reviewed_source_revision",
+        "reason"
       ],
       "submits": [
         {}
@@ -4718,55 +4707,6 @@
         "amount"
       ],
       "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "crates/content/src/media-staff.html:14",
-      "ordinal": 1,
-      "action": "/admin/media?lang={{ lang }}",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "upload_key",
-        "lang",
-        "image",
-        "alt_text",
-        "reason"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "crates/content/src/media-staff.html:38",
-      "ordinal": 1,
-      "action": "/admin/media/{{ item.id }}",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "lang",
-        "revision",
-        "alt_text",
-        "reason"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "crates/content/src/media-staff.html:70",
-      "ordinal": 1,
-      "action": "/admin/media/{{ item.id }}/delete?lang={{ lang }}",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "lang",
-        "reason",
-        "replacement_id"
-      ],
-      "submits": [
-        {},
         {}
       ]
     },

@@ -1151,6 +1151,7 @@ async fn legal_operator(pool: &PgPool, role: &str) -> Result<Uuid, sqlx::Error> 
 
 fn legal_edition(slug: &str, locale: &str, version: &str) -> LegalEdition {
     LegalEdition {
+        reason: "Publish approved legal fixture".into(),
         slug: slug.into(),
         locale: locale.into(),
         title: if locale == "en" {
@@ -1512,7 +1513,7 @@ async fn operator_save_audits_actor_and_publication_time() -> Result<(), Box<dyn
     let edition = legal_edition("cookie-policy", "en", "cookies-test-edition");
     publish_legal_edition(&pool, actor, edition).await?;
     let audit: (Option<Uuid>, bool, bool) = sqlx::query_as(
-        "SELECT a.actor, a.after @> '{\"locale\":\"en\",\"final_approved\":true}'::jsonb,
+        "SELECT a.actor, a.after @> '{\"locale\":\"en\",\"final_approved\":true,\"reason\":\"Publish approved legal fixture\"}'::jsonb,
                 e.published_at = a.created_at AND e.published_at = (a.after->>'published_at')::timestamptz
          FROM audit_log a JOIN pages p ON p.slug=a.target JOIN editorial_pages e ON e.page_id=p.id
          WHERE a.action='cms.page.saved' AND a.target='cookie-policy'",

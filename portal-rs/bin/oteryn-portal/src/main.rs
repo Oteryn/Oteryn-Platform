@@ -172,7 +172,7 @@ async fn main() -> ExitCode {
     }
 }
 
-const PUBLISH_LEGAL_USAGE: &str = "usage: oteryn-portal publish-legal-edition --actor <account uuid> --slug <terms-of-service|privacy-policy|cookie-policy> --locale <en|pl> --title <text> --body-file <path> --version <v> --effective <YYYY-MM-DD> --final-approved";
+const PUBLISH_LEGAL_USAGE: &str = "usage: oteryn-portal publish-legal-edition --actor <account uuid> --slug <terms-of-service|privacy-policy|cookie-policy> --locale <en|pl> --title <text> --body-file <path> --version <v> --effective <YYYY-MM-DD> --reason <text> --final-approved";
 
 fn parse_legal_edition_args(
     mut args: impl Iterator<Item = OsString>,
@@ -184,7 +184,7 @@ fn parse_legal_edition_args(
             Some("--final-approved") if !final_approved => final_approved = true,
             Some(
                 "--actor" | "--slug" | "--locale" | "--title" | "--body-file" | "--version"
-                | "--effective",
+                | "--effective" | "--reason",
             ) => {
                 let value = args.next().ok_or(PUBLISH_LEGAL_USAGE)?;
                 if values.insert(flag, value).is_some() {
@@ -208,6 +208,7 @@ fn parse_legal_edition_args(
     };
     let actor = uuid::Uuid::parse_str(&value("--actor")?)?;
     let mut edition = LegalEdition {
+        reason: value("--reason")?,
         slug: value("--slug")?,
         locale: value("--locale")?,
         title: value("--title")?,
@@ -1335,11 +1336,19 @@ mod tests {
         .collect();
         args.push(body.path().into());
         args.extend(["--actor".into(), actor.to_string().into()]);
+        let mut approved_without_reason = args.clone();
+        approved_without_reason.push("--final-approved".into());
+        assert!(parse_legal_edition_args(approved_without_reason.into_iter()).is_err());
+        args.extend([
+            "--reason".into(),
+            "Publish the approved legal edition".into(),
+        ]);
         assert!(parse_legal_edition_args(args.iter().cloned()).is_err());
         args.push("--final-approved".into());
         let (parsed_actor, edition) = parse_legal_edition_args(args.iter().cloned())?;
         assert_eq!(parsed_actor, actor);
         assert_eq!(edition.body, markdown);
+        assert_eq!(edition.reason, "Publish the approved legal edition");
         assert_eq!(edition.slug, "terms-of-service");
         assert_eq!(edition.locale, "pl");
         assert_eq!(edition.title, "Regulamin Oteryn");

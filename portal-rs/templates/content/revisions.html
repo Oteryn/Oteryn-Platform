@@ -65,6 +65,7 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="expected_revision" value="{{ current.token }}">
         <input type="hidden" name="reviewed_source_revision" value="{{ current.source_revision }}">
+        {% if reason_required %}<label>{{ self.t("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>{% endif %}
         <button class="op-button op-button--secondary" type="submit">{{ self.t("restore") }}</button>
       </form>
       {% endif %}

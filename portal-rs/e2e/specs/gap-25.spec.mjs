@@ -56,7 +56,7 @@ test('FAQ follows staff publication and ticket access stays in the account', asy
   const editor = await seedEditor(browser, info);
   const save = async (locale, body, published = '') => {
     await visit(editor.page, `/admin/pages/faq-${slug}/${locale}`, 200, { noStore: false });
-    await submit(editor.page, 'main form', { title: title[locale], body, published_at: published });
+    await submit(editor.page, 'main form', { reason: 'Publish FAQ fixture', title: title[locale], body, published_at: published });
     await expect(editor.page).toHaveURL(/\/admin\/pages$/);
   };
   try {

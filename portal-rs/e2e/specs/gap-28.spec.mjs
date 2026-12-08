@@ -32,6 +32,7 @@ for (const { kind, create, form } of entries) {
     const word = historyLabels[lang];
     const actor = await seededStaff(page, lang, 'platform_admin');
     const slug = `editorial-${randomUUID()}`;
+    const reasonFields = kind === 'announcement' ? {} : { reason: 'Exercise editorial revision history' };
     const [createUrl, fields] = create(slug);
     const original = 'Earlier draft <em>with literal markup</em> ' + 'a'.repeat(420);
     const later = 'Updated draft';
@@ -40,12 +41,12 @@ for (const { kind, create, form } of entries) {
     const editor = page.locator(form);
     const publish = kind === 'announcement' ? {} : { published_at: '2020-01-01T00:00:00Z' };
     if (kind === 'announcement') await editor.locator('[name=publication_state]').selectOption('published');
-    await submit(page, form, { ...fields, ...publish, title: slug, body: original });
+    await submit(page, form, { ...fields, ...publish, ...reasonFields, title: slug, body: original });
     if (pageEdit) await page.goto(pageEdit);
     else if (kind === 'news') await expect(page).toHaveURL(new RegExp(`/edit\\?lang=${lang}$`));
     else await expect(page).toHaveURL(/\/edit$/);
     const edit = new URL(page.url()).pathname;
-    await submit(page, form, { body: later });
+    await submit(page, form, { ...reasonFields, body: later });
     if (kind === 'news') {
       expect((await page.goto(`/admin/news?lang=${lang}`)).status()).toBe(200);
       await page.getByRole('link', { name: slug, exact: true }).click();
@@ -79,7 +80,7 @@ for (const { kind, create, form } of entries) {
     await expect(page.locator(restore).getByRole('button', { name: word.restore })).toBeVisible();
     const action = await page.locator(restore).getAttribute('action');
     const oldForm = await page.locator(restore).evaluate(element => Object.fromEntries(new FormData(element)));
-    await submit(page, restore);
+    await submit(page, restore, reasonFields);
     await expect(editor.locator('[name=body]')).toHaveValue(original);
     if (kind === 'announcement') {
       await expect(editor.locator('[name=publication_state]')).toHaveValue('draft');
@@ -92,14 +93,14 @@ for (const { kind, create, form } of entries) {
     await expect(revisions.first()).toContainText(actor);
 
     const stale = await page.request.post(action, {
-      form: oldForm,
+      form: { ...oldForm, ...reasonFields },
       headers: { origin: new URL(page.url()).origin },
       maxRedirects: 0,
     });
     expect(stale.status()).toBe(409);
     expect((await page.request.get(`${history}?from=1`)).status()).toBe(400);
     const invalid = await page.request.post(action, {
-      form: { ...oldForm, expected_revision: kind === 'announcement' ? '0' : '' },
+      form: { ...oldForm, ...reasonFields, expected_revision: kind === 'announcement' ? '0' : '' },
       headers: { origin: new URL(page.url()).origin },
       maxRedirects: 0,
     });
@@ -134,7 +135,7 @@ for (const { kind, create, form } of entries) {
       expect(new Set([...seen, ...older]).size).toBe(12);
       expect(older.every(title => Number(title.match(/^#(\d+)/)[1]) < Number(seen.at(-1).match(/^#(\d+)/)[1]))).toBe(true);
       await page.goto(edit);
-      await submit(page, 'main form[action$="/delete"]');
+      await submit(page, 'main form[action$="/delete"]', { reason: 'Clean up news fixture' });
       await expect(page).toHaveURL(/\/admin\/news$/);
       expect((await page.goto(`${history}?before=1`)).status()).toBe(200);
       await expect(page.locator('main a[href="/admin/news"]').first()).toBeVisible();
@@ -143,9 +144,10 @@ for (const { kind, create, form } of entries) {
     if (kind === 'page') {
       const translation = `${edit.slice(0, -2)}pl`;
       expect((await page.goto(translation)).status()).toBe(200);
-      await submit(page, form, { title: 'Polska wersja', body: 'Tekst tłumaczenia' });
+      await submit(page, form, { reason: 'Create translation fixture', title: 'Polska wersja', body: 'Tekst tłumaczenia' });
       await expect(page).toHaveURL(/\/admin\/pages$/);
       await page.goto(edit);
+      await editor.locator('[name=reason]').fill('Remove English page fixture');
       await page.locator(`${form} button[value=delete]`).click();
       await expect(page).toHaveURL(/\/admin\/pages$/);
       await page.goto(edit);

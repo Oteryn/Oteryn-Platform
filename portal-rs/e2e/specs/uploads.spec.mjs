@@ -86,6 +86,7 @@ function postImage(page, image, alt, csrf, uploadKey) {
     multipart: {
       ...(csrf === undefined ? {} : { _csrf: csrf }),
       ...(uploadKey === undefined ? {} : { upload_key: uploadKey }),
+      reason: 'Exercise multipart upload',
       alt_text: alt,
       image,
     },
@@ -114,7 +115,7 @@ for (const { image, width, height, thumbnailHeight, responseBudget = 30_000 } of
         response => new URL(response.url()).pathname === route && response.request().method() === 'POST',
         { timeout: responseBudget },
       ),
-      submit(page, form, { alt_text: alt }, { timeout: responseBudget }),
+      submit(page, form, { reason: 'Exercise media upload or description edit', alt_text: alt }, { timeout: responseBudget }),
     ]);
     expect(uploaded.status()).toBe(302);
     expect(uploaded.headers().location).toBe(mediaUrl(lang));
@@ -138,7 +139,7 @@ for (const { image, width, height, thumbnailHeight, responseBudget = 30_000 } of
       expect((await response.body()).length).toBeGreaterThan(0);
     }
     const localeQuery = `?lang=${lang}`;
-    await submit(page, `main form[action="${media}/delete${localeQuery}"]`);
+    await submit(page, `main form[action="${media}/delete${localeQuery}"]`, { reason: 'Remove media fixture' });
     await expect(page).toHaveURL(mediaUrl(lang));
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(thumbnail).toHaveCount(0);
@@ -156,7 +157,7 @@ test('retrying a rendered upload returns success with one media row', async ({ p
   const [first] = await Promise.all([
     page.waitForResponse(response =>
       new URL(response.url()).pathname === route && response.request().method() === 'POST'),
-    submit(page, form, { alt_text: alt }),
+    submit(page, form, { reason: 'Exercise media upload or description edit', alt_text: alt }),
   ]);
   expect(first.status()).toBe(302);
   await expect(page.getByRole('img', { name: alt, exact: true })).toBeVisible();
@@ -173,7 +174,7 @@ test('retrying a rendered upload returns success with one media row', async ({ p
   const [conflict] = await Promise.all([
     page.waitForResponse(response =>
       new URL(response.url()).pathname === route && response.request().method() === 'POST'),
-    submit(page, form, { alt_text: changed }),
+    submit(page, form, { reason: 'Exercise media upload or description edit', alt_text: changed }),
   ]);
   expect(conflict.status()).toBe(409);
   await expect(page.getByRole('heading', { name: lang === 'en' ? 'This form was already used' : 'Formularz został już użyty' })).toBeVisible();
@@ -183,7 +184,7 @@ test('retrying a rendered upload returns success with one media row', async ({ p
   await expect(back).toHaveAttribute('href', mediaUrl(lang));
   await back.click();
   await expect(page.locator(form)).toBeVisible();
-  await submit(page, `main form[action="${route}/${before[0].id}/delete${localeQuery}"]`);
+  await submit(page, `main form[action="${route}/${before[0].id}/delete${localeQuery}"]`, { reason: 'Remove media fixture' });
   await expectNoMedia(alt);
 });
 
@@ -197,6 +198,7 @@ test('a native upload timeout shows a localized link back to the form', async ({
   await openMedia(page, lang);
   await page.locator(form).locator('input[name=image]').setInputFiles(png);
   await page.locator(form).locator('[name=alt_text]').fill(alt);
+  await page.locator(form).locator('[name=reason]').fill('Exercise native image upload');
 
   const db = pool();
   const lock = await db.connect();
@@ -243,7 +245,7 @@ test('an upload filename with path segments is rejected before media is stored',
   expect(response.status()).toBe(200);
   expect(response.headers()['content-disposition']).toBe('inline');
   const localeQuery = `?lang=${lang}`;
-  await submit(page, `main form[action="${media}/delete${localeQuery}"]`);
+  await submit(page, `main form[action="${media}/delete${localeQuery}"]`, { reason: 'Remove media fixture' });
   await expectNoMedia(alt);
 });
 
@@ -300,6 +302,7 @@ test('signed-in editor submits a 7 MiB native form over a 10 Mbps uplink', async
   const image = pngOfSize(7 * 1024 * 1024);
   await page.locator(form).locator('input[name=image]').setInputFiles(image);
   await page.locator(form).locator('[name=alt_text]').fill(alt);
+  await page.locator(form).locator('[name=reason]').fill('Exercise native image upload');
 
   const cdp = await context.newCDPSession(page);
   try {
@@ -324,7 +327,7 @@ test('signed-in editor submits a 7 MiB native form over a 10 Mbps uplink', async
     await expect(page.getByRole('img', { name: alt, exact: true })).toBeVisible();
     const rows = await query('SELECT id, mime_type FROM media WHERE alt_text=$1', [alt]);
     expect(rows).toEqual([{ id: expect.any(String), mime_type: 'image/png' }]);
-    await submit(page, `main form[action="${route}/${rows[0].id}/delete${localeQuery}"]`);
+    await submit(page, `main form[action="${route}/${rows[0].id}/delete${localeQuery}"]`, { reason: 'Remove media fixture' });
     await expect(page.getByRole('img', { name: alt, exact: true })).toHaveCount(0);
   } finally {
     await cdp.detach();
@@ -428,6 +431,7 @@ test('expired MFA uses the media locale for the page and native upload refusal',
     await openMedia(page, locale);
     await page.locator(form).locator('input[name=image]').setInputFiles(png);
     await page.locator(form).locator('[name=alt_text]').fill(alt);
+    await page.locator(form).locator('[name=reason]').fill('Exercise native image upload');
     const expired = await query(
       "UPDATE account_mfa_tokens SET expires_at=clock_timestamp() WHERE account_id=$1 AND purpose='grant' RETURNING account_id",
       [account.accountId],

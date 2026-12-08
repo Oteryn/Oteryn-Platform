@@ -296,7 +296,7 @@ async fn content_mutations_recheck_after_resource_wait() -> TestResult {
                     } else {
                         format!("/admin/news/{news}/delete")
                     },
-                    b"slug=fenced-news&title=Changed&body=Changed&published_at=".to_vec(),
+                    b"reason=Check+news+authorization&slug=fenced-news&title=Changed&body=Changed&published_at=".to_vec(),
                     "application/x-www-form-urlencoded",
                 )
             }
@@ -306,7 +306,8 @@ async fn content_mutations_recheck_after_resource_wait() -> TestResult {
                     .await?;
                 (
                     "/admin/pages/fenced-page/en".into(),
-                    b"title=Changed&body=Changed&action=save".to_vec(),
+                    b"reason=Check+page+authorization&title=Changed&body=Changed&action=save"
+                        .to_vec(),
                     "application/x-www-form-urlencoded",
                 )
             }
@@ -315,7 +316,7 @@ async fn content_mutations_recheck_after_resource_wait() -> TestResult {
                     .bind(db.actor.account.to_string())
                     .execute(&mut *lock)
                     .await?;
-                let mut body = b"--audit\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nNew image\r\n--audit\r\nContent-Disposition: form-data; name=\"image\"; filename=\"new.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+                let mut body = b"--audit\r\nContent-Disposition: form-data; name=\"reason\"\r\n\r\nCheck upload authorization\r\n--audit\r\nContent-Disposition: form-data; name=\"alt_text\"\r\n\r\nNew image\r\n--audit\r\nContent-Disposition: form-data; name=\"image\"; filename=\"new.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
                 let mut image = std::io::Cursor::new(Vec::new());
                 image::DynamicImage::new_rgb8(2, 2)
                     .write_to(&mut image, image::ImageFormat::Png)?;
@@ -334,7 +335,7 @@ async fn content_mutations_recheck_after_resource_wait() -> TestResult {
                     .await?;
                 (
                     format!("/admin/media/{media}/delete"),
-                    Vec::new(),
+                    b"reason=Check+media+authorization".to_vec(),
                     "application/x-www-form-urlencoded",
                 )
             }

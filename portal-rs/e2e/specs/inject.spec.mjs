@@ -263,6 +263,7 @@ test('editorial media validates image format and size and serves safe image head
       headers: { origin },
       multipart: {
         _csrf: await form.locator('input[name=_csrf]').inputValue(),
+        reason: 'Exercise multipart upload',
         alt_text: alt,
         image: { name, mimeType, buffer },
       },
@@ -274,7 +275,7 @@ test('editorial media validates image format and size and serves safe image head
   }
 
   await input.setInputFiles({ name: 'example.png', mimeType: 'image/png', buffer: pngAtSize(maxFileSize) });
-  await submit(page, selector, { alt_text: alt });
+  await submit(page, selector, { reason: 'Exercise media upload or description edit', alt_text: alt });
   const image = page.getByRole('img', { name: alt, exact: true });
   await expect(image).toBeVisible();
   await expect(image).toHaveAttribute('alt', alt);
@@ -297,6 +298,6 @@ test('editorial media validates image format and size and serves safe image head
     expect(headers['cache-control']).toMatch(/(?:^|,\s*)no-store(?:,|$)/);
     expect((await response.body()).subarray(0, 8)).toEqual(png.subarray(0, 8));
   }
-  await submit(page, `main form[action="${thumbnail.replace(/\/thumbnail$/, '/delete')}${localeQuery}"]`);
+  await submit(page, `main form[action="${thumbnail.replace(/\/thumbnail$/, '/delete')}${localeQuery}"]`, { reason: 'Remove media fixture' });
   expect((await page.request.get(content)).status()).toBe(404);
 });

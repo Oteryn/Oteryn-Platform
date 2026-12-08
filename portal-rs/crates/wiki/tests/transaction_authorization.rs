@@ -128,7 +128,14 @@ async fn publish_refuses_permission_revoked_while_waiting_on_guide() -> TestResu
     let id = repo
         .create(db.actor, &input, None, "Initial revision")
         .await?;
-    repo.transition(db.actor, id, 1, Action::Submit).await?;
+    repo.transition_with_reason(
+        db.actor,
+        id,
+        1,
+        Action::Submit,
+        "Submit queued guide for review",
+    )
+    .await?;
     let mut blocker = db.pool.begin().await?;
     sqlx::query("SELECT id FROM wiki_guides WHERE id=$1 FOR UPDATE")
         .bind(id)
@@ -138,7 +145,10 @@ async fn publish_refuses_permission_revoked_while_waiting_on_guide() -> TestResu
         .fetch_one(&mut *blocker)
         .await?;
     let actor = db.actor;
-    let task = tokio::spawn(async move { repo.transition(actor, id, 2, Action::Publish).await });
+    let task = tokio::spawn(async move {
+        repo.transition_with_reason(actor, id, 2, Action::Publish, "Approve queued guide")
+            .await
+    });
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let waiting: bool = sqlx::query_scalar(

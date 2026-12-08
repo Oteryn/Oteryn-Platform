@@ -655,7 +655,7 @@ journal, stop, migrate, image swap and supervisor start.
         -f "$candidate_compose" run --rm -T --no-deps -e OTERYN_ENV=production \
         portal publish-legal-edition --actor "$actor" --slug "$1" --locale "$2" \
         --title "$3" --body-file /dev/stdin --version "$4" \
-        --effective "$effective" --final-approved < "$5"
+        --effective "$effective" --reason "${LEGAL_PUBLISH_REASON:?set the editorial reason}" --final-approved < "$5"
     }
     publish_edition terms-of-service en 'Terms of Service' "$terms_version" /root/legal/terms.en.md
     publish_edition terms-of-service pl 'Regulamin Oteryn' "$terms_version" /root/legal/terms.pl.md

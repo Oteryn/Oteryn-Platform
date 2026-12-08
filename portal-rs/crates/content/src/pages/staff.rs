@@ -581,6 +581,7 @@ fn revision_target<'a>(slug: &'a str, locale: &'a str) -> Result<Target<'a>, rev
 
 #[derive(Debug)]
 pub struct LegalEdition {
+    pub reason: String,
     pub slug: String,
     pub locale: String,
     pub title: String,
@@ -673,6 +674,7 @@ pub async fn publish_legal_edition(
         ..CheckContext::new(actor)
     };
     let form = PageForm {
+        reason: edition.reason,
         title: edition.title,
         body: edition.body,
         legal_version: edition.version,
@@ -775,30 +777,14 @@ async fn save_page(
             )
         }
     };
-    let reason = if publish_now {
-        None
-    } else {
-        Some(
-            editorial::reason(&form.reason)
-                .map_err(|_| SaveError::InvalidReason)?
-                .to_owned(),
-        )
-    };
+    let reason = editorial::reason(&form.reason).map_err(|_| SaveError::InvalidReason)?;
     if form.action == "schedule" {
         if publish_now || !valid_slug(slug) || locale != "en" || legal(slug) {
             return Err(SaveError::InvalidForm);
         }
         let window = Window::parse(&form.schedule_at, &form.schedule_until)
             .map_err(|_| SaveError::InvalidWindow)?;
-        schedule_page(
-            &mut tx,
-            context,
-            slug,
-            &form,
-            window,
-            reason.as_deref().ok_or(SaveError::InvalidForm)?,
-        )
-        .await?;
+        schedule_page(&mut tx, context, slug, &form, window, reason).await?;
         crate::revalidate(
             auth,
             &mut tx,
@@ -914,9 +900,7 @@ async fn save_page(
         saved["final_approved"] = json!(final_approved);
         saved
     };
-    if let Some(reason) = reason {
-        after["reason"] = json!(reason);
-    }
+    after["reason"] = json!(reason);
     for snapshot in [&mut before, &mut after] {
         editorial::normalize_audit_timestamps(snapshot, &["published_at", "expires_at"]);
     }

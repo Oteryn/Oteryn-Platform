@@ -39,7 +39,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
   async function upload(alt, filename) {
     const form = 'main form[enctype="multipart/form-data"]';
     await page.locator(`${form} input[type=file]`).setInputFiles({name: filename, mimeType: 'image/png', buffer: png});
-    await submit(page, form, {alt_text: alt});
+    await submit(page, form, {reason: 'Exercise media upload or description edit', alt_text: alt});
     const image = page.getByRole('img', {name: alt, exact: true});
     await expect(image).toBeVisible();
     return (await image.getAttribute('src')).split('/')[3];
@@ -65,6 +65,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
     await expect(page.locator('input[name=media_id]')).toHaveValue(originalId);
     const publication = new Date(Date.now() - 60_000).toISOString();
     await submit(page, 'main form', {
+      reason: 'Publish news fixture',
       slug: key,
       title: key,
       body: 'Illustrated news',
@@ -100,15 +101,15 @@ test('reuse a library image in bilingual news and replace it before removal', as
     const action = await form.getAttribute('action');
     expect((await page.request.post(action, {
       headers: {origin: new URL(page.url()).origin},
-      form: {_csrf: csrf},
+      form: {reason: "Check image replacement guard", _csrf: csrf},
       maxRedirects: 0,
     })).status()).toBe(422);
     expect((await page.request.post(action, {
       headers: {origin: new URL(page.url()).origin},
-      form: {_csrf: csrf, replacement_id: 'invalid'},
+      form: {reason: "Check image replacement guard", _csrf: csrf, replacement_id: 'invalid'},
       maxRedirects: 0,
     })).status()).toBe(422);
-    await submit(page, `main form[action="${action}"]`, {replacement_id: replacementId});
+    await submit(page, `main form[action="${action}"]`, {reason: "Replace referenced image", replacement_id: replacementId});
     await expect(page.getByRole('img', {name: original, exact: true})).toHaveCount(0);
     for (const locale of ['pl', 'en']) {
       expect((await reader.goto(`/${locale}/news/${key}`)).status()).toBe(200);
@@ -120,7 +121,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
     const altAction = `/admin/media/${replacementId}`;
     const altForm = page.locator(`main form[action="${altAction}"]`);
     const fields = await altForm.evaluate(form => Object.fromEntries(new FormData(form)));
-    await submit(page, `main form[action="${altAction}"]`, {alt_text: updated});
+    await submit(page, `main form[action="${altAction}"]`, {reason: 'Exercise media upload or description edit', alt_text: updated});
     await expect(page).toHaveURL(`${library}&q=${replacementId}`);
     await expect(page.getByRole('img', {name: updated, exact: true})).toBeVisible();
     expect((await page.request.post(altAction, {

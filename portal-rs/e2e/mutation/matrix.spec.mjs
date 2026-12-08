@@ -2186,11 +2186,12 @@ test('news aliases preserve bilingual publication, revision conflicts and scoped
         slug, title: 'Portal update', title_pl: 'Aktualizacja portalu', body: 'Initial version',
         body_pl: 'Pierwsza wersja', published_at: published, translation_published_at: published,
       };
+      const newsReason = { reason: 'Exercise article mutation authorization' };
       const creation = `/admin/news/create?lang=${lang}`;
       expect((await page.goto(creation)).status()).toBe(200);
       expect(await state()).toEqual([]);
-      await verify({ form: selector, values: initial, state, samples: invalidNews });
-      await submit(page, selector, initial);
+      await verify({ form: selector, values: { ...initial, ...newsReason }, state, samples: invalidNews });
+      await submit(page, selector, { ...initial, ...newsReason });
       await expect(page).toHaveURL(new RegExp(`/admin/news/[a-f0-9-]+/edit\\?lang=${lang}$`));
       const [record] = await state();
       expect(record).toEqual({
@@ -2206,9 +2207,9 @@ test('news aliases preserve bilingual publication, revision conflicts and scoped
       const updateMethod = deleteMethod === 'POST' ? 'POST' : 'PUT';
       const content = { body: `Revision accepted by ${updateMethod}`, body_pl: `Zapis przez ${updateMethod}` };
       const revision = await verify({
-        form: selector, method: updateMethod, values: content, state, samples: invalidNews,
+        form: selector, method: updateMethod, values: { ...content, ...newsReason }, state, samples: invalidNews,
       });
-      await useFormMethod(page, revision.url, updateMethod, () => submit(page, selector, content));
+      await useFormMethod(page, revision.url, updateMethod, () => submit(page, selector, { ...content, ...newsReason }));
       await expect(page.locator('[name=body]')).toHaveValue(content.body);
       const [revised] = await state();
       expect(revised).toEqual({ ...record, ...content, revision: expect.any(String) });
@@ -2221,11 +2222,11 @@ test('news aliases preserve bilingual publication, revision conflicts and scoped
 
       const remove = 'main form[action$="/delete"]';
       const destination = deleteMethod === 'DELETE' ? new URL(`/admin/news/${record.id}`, page.url()).href : undefined;
-      const deletion = await verify({ form: remove, target: destination, method: deleteMethod, state, samples: [
+      const deletion = await verify({ form: remove, target: destination, method: deleteMethod, values: newsReason, state, samples: [
         [{ expected_revision: '' }, 409], [{ expected_revision: 'a'.repeat(257) }, 409],
         [{ expected_revision: '1' }, 409], [{ expected_revision: record.revision }, 409],
       ] });
-      await useFormMethod(page, deletion.url, deleteMethod, () => submit(page, remove), deletion.target);
+      await useFormMethod(page, deletion.url, deleteMethod, () => submit(page, remove, newsReason), deletion.target);
       await expect(page).toHaveURL(/\/admin\/news$/);
       await expect(page.locator(`main a[href*="${record.id}"]`)).toHaveCount(0);
       expect(await state()).toEqual([]);
@@ -3334,8 +3335,9 @@ test('wiki editorial forms persist bilingual revisions and each review action un
     expect((await page.goto(edit.replace(/\/edit$/, '/revisions'))).status()).toBe(200);
     const restore = 'main form[action$="/revisions/1/restore"]';
     const first = `main article:has(h2:text-is("${content.en_title} (en) · 1")) ${restore.replace('main ', '')}`;
-    const restoring = await check(first, {}, versionSamples);
-    await submit(page, first);
+    const wikiReason = { reason: 'Exercise guide restoration and review' };
+    const restoring = await check(first, wikiReason, versionSamples);
+    await submit(page, first, wikiReason);
     await expect(page.locator(`${update} [name=en_title]`)).toHaveValue(content.en_title);
     row = { ...row, version: 3, revision_version: 3,
       revisions: [...row.revisions, ...revisions(3, content.en_title, 1)] };
@@ -3348,8 +3350,8 @@ test('wiki editorial forms persist bilingual revisions and each review action un
       ['publish', 'published'], ['unpublish', 'draft'], ['archive', 'archived'],
     ]) {
       const selector = `main form[action$="/${action}"]`;
-      const transition = await check(selector, {}, versionSamples);
-      await submit(page, selector);
+      const transition = await check(selector, wikiReason, versionSamples);
+      await submit(page, selector, wikiReason);
       await expect(page.locator('main h1 + p')).toContainText(phase[status]);
       row = { ...row, status, version: row.version + 1, reviews: [...row.reviews, action] };
       expect(await snapshot()).toEqual([row]);
@@ -3408,7 +3410,7 @@ test('editorial media forms persist verified bytes and remove one asset through 
       );
       const token = await page.locator(`${upload} [name=_csrf]`).inputValue();
       const send = (screen, csrf, multipart) => screen.request.post(target, {
-        multipart, headers: {
+        multipart: { reason: 'Exercise image validation', ...multipart }, headers: {
           origin, 'accept-language': lang, ...(csrf === undefined ? {} : { 'x-csrf-token': csrf }),
         }, maxRedirects: 0,
       });
@@ -3442,6 +3444,7 @@ test('editorial media forms persist verified bytes and remove one asset through 
 
       await page.locator(`${upload} [name=image]`).setInputFiles(image);
       await page.locator(`${upload} [name=alt_text]`).fill(alt);
+      await page.locator(`${upload} [name=reason]`).fill('Upload matrix image fixture');
       await page.locator(`${upload} button`).click();
       const visible = page.getByRole('img', { name: alt, exact: true });
       await expect(visible).toBeVisible();
@@ -3459,7 +3462,8 @@ test('editorial media forms persist verified bytes and remove one asset through 
       expect((await fetched.body()).length).toBeGreaterThan(0);
 
       const selector = `main form[action="/admin/media/${stored.id}/delete?lang=${lang}"]`;
-      const deletion = await prepare(page, selector);
+      const mediaReason = { reason: 'Delete matrix image fixture' };
+      const deletion = await prepare(page, selector, mediaReason);
       const revoke = method === 'DELETE' ? new URL(`/admin/media/${stored.id}`, origin).href : deletion.url;
       await rejected({ page, url: revoke, fields: deletion.fields, snapshot, baseline: [stored], method });
       for (const { other, token } of outsiders) {
@@ -3475,7 +3479,7 @@ test('editorial media forms persist verified bytes and remove one asset through 
         expect(await refusal.text()).toBe(invalidID);
         expect(await snapshot()).toEqual([stored]);
       }
-      await useFormMethod(page, deletion.url, method, () => submit(page, selector), revoke);
+      await useFormMethod(page, deletion.url, method, () => submit(page, selector, mediaReason), revoke);
       await expect(page).toHaveURL(new URL(`/admin/media?lang=${lang}`, origin).href);
       await expect(visible).toHaveCount(0);
       expect(await snapshot()).toEqual([]);
@@ -4194,7 +4198,8 @@ test('editorial page forms save, refresh and delete a bilingual publication with
       const path = `/admin/pages/${slug}/${locale}`;
       expect((await page.goto(path)).status()).toBe(200);
       const baseline = await snapshot();
-      const form = await prepare(page, editorial, { ...values, action: operation });
+      const pageReason = { reason: 'Exercise page revision and authorization' };
+      const form = await prepare(page, editorial, { ...values, ...pageReason, action: operation });
       await rejected({ page, ...form, snapshot, baseline });
       for (const { screen, csrf } of wrong) {
         expect((await sendForm(screen, form.url, { ...form.fields, _csrf: csrf })).status()).toBe(403);
@@ -4208,8 +4213,11 @@ test('editorial page forms save, refresh and delete a bilingual publication with
         expect(await denied.text()).toContain(error);
         expect(await snapshot()).toEqual(baseline);
       }
-      if (operation === 'save') await submit(page, editorial, values);
-      else await page.locator(`${editorial} button[value=delete]`).click();
+      if (operation === 'save') await submit(page, editorial, { ...values, ...pageReason });
+      else {
+        await page.locator(editorial).locator('[name=reason]').fill(pageReason.reason);
+        await page.locator(`${editorial} button[value=delete]`).click();
+      }
       await expect(page).toHaveURL(new URL('/admin/pages', form.url).href);
       const after = await snapshot();
       expect((await sendForm(page, form.url, form.fields)).status()).toBe(409);

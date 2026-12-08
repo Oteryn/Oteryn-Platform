@@ -353,7 +353,7 @@ fn differences(target: &Target<'_>, lang: &str, from: &Value, to: &Value) -> Vec
 }
 
 #[derive(Template)]
-#[template(path = "admin/pages/revisions.html", config = "src/pages/askama.toml")]
+#[template(path = "content/revisions.html", config = "src/pages/askama.toml")]
 struct History<'a> {
     lang: &'a str,
     bundle: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,

@@ -79,6 +79,7 @@ test('staff audit and public news forms use the selected locale through the resu
     for (const suffix of ['a', 'b']) {
       await page.goto('/admin/news/create');
       await submit(page, 'main form', {
+        reason: 'Publish news fixture',
         slug: `${marker}-${suffix}`, title: `News ${suffix} ${marker}`,
         title_pl: `Aktualności ${suffix} ${marker}`, body: 'Details', body_pl: 'Szczegóły',
         published_at: '2022-02-10T12:00:00Z', translation_published_at: '2022-02-10T12:00:00Z',
@@ -103,7 +104,7 @@ test('staff audit and public news forms use the selected locale through the resu
   } finally {
     for (const edit of edits.reverse()) {
       await page.goto(edit);
-      await submit(page, 'main form[action$="/delete"]');
+      await submit(page, 'main form[action$="/delete"]', { reason: 'Remove news fixture' });
       await expect(page).toHaveURL(/\/admin\/news$/);
     }
   }

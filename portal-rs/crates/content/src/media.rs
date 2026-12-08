@@ -613,7 +613,7 @@ struct Reference {
 }
 
 #[derive(askama::Template)]
-#[template(path = "media-staff.html", config = "src/media_askama.toml")]
+#[template(path = "content/media.html")]
 struct MediaPage {
     next: u64,
     previous: Option<u32>,
