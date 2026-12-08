@@ -989,6 +989,8 @@ async fn multi_world_player_search(
     Ok(())
 }
 
+const STORED_CONSOLE_AGENT_SEED: [u8; 32] = [23; 32];
+
 struct StoredConsoleFixture {
     root: PgPool,
     schema: String,
@@ -1034,7 +1036,7 @@ async fn stored_console_fixture_for_world(
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,'console@example.test','test-only','active',now(),'en')").bind(actor).execute(&pool).await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&pool).await?;
     sqlx::query("INSERT INTO role_permissions(role_id,permission) SELECT id,unnest(ARRAY['game.world.read','game.player.read','game.sanction.read','game.audit.read','game.ops.read','game.node.read','game.db.read']) FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING").execute(&pool).await?;
-    let agent_key = SigningKey::from_bytes(&[23; 32]);
+    let agent_key = SigningKey::from_bytes(&STORED_CONSOLE_AGENT_SEED);
     let validity = signer::Validity {
         not_before: 0,
         not_after: i64::MAX,
@@ -1670,7 +1672,15 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
 async fn negotiated_player_search_selects_a_world() -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "PORTAL_NEGOTIATED_PLAYER_SEARCH_TEST_CHILD";
     const DISPATCH: &str = "oteryn.admin-dispatch.v1";
+    const REGISTRY_ENV: &str = "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON";
     if std::env::var_os(CHILD).is_none() {
+        let key = SigningKey::from_bytes(&STORED_CONSOLE_AGENT_SEED);
+        let public_key = URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes());
+        let registry = json!([{
+            "environment":"staging","key_id":"result-agent-a","purpose":"result",
+            "agent_id":"agent-a","epochs":[2],"public_key":public_key,
+            "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null
+        }]);
         let module = module_path!().split_once("::").ok_or_else(missing)?.1;
         let test = format!("{module}::negotiated_player_search_selects_a_world");
         let output = std::process::Command::new(std::env::current_exe()?)
@@ -1678,6 +1688,7 @@ async fn negotiated_player_search_selects_a_world() -> Result<(), Box<dyn std::e
             .env(CHILD, "1")
             .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", "true")
             .env("PORTAL_ADMIN_CONTROL_ENABLED", "true")
+            .env(REGISTRY_ENV, registry.to_string())
             .output()?;
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
@@ -1700,19 +1711,13 @@ async fn negotiated_player_search_selects_a_world() -> Result<(), Box<dyn std::e
     } = stored_console_fixture().await?;
     let worlds = [Uuid::now_v7().to_string(), Uuid::now_v7().to_string()];
     channel.bindings[0].allowed_worlds = worlds.to_vec();
-    let public_key = URL_SAFE_NO_PAD.encode(agent_key.verifying_key().as_bytes());
-    let registry = json!([{
-        "environment":"staging","key_id":"result-agent-a","purpose":"result",
-        "agent_id":"agent-a","epochs":[2],"public_key":public_key,
-        "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null
-    }]);
     let internal = crate::control_http::router_with_dispatch(
         pool.clone(),
         true,
         vec![channel.bindings[0].clone()],
         control::Phase2Allowlist::default(),
         Some(Arc::new(control::dispatch::Registry::parse(
-            &registry.to_string(),
+            &std::env::var(REGISTRY_ENV)?,
         )?)),
     )?;
     sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,true)")
@@ -2584,7 +2589,7 @@ async fn negotiated_console_query(
     test: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use sha2::Digest;
-    let legacy_key = SigningKey::from_bytes(&[23; 32]);
+    let legacy_key = SigningKey::from_bytes(&STORED_CONSOLE_AGENT_SEED);
     let result_key = if node {
         legacy_key.clone()
     } else {
