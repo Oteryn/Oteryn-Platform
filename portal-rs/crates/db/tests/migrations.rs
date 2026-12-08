@@ -453,6 +453,29 @@ async fn concurrent_migrators_finish_during_online_index_upgrade() -> TestResult
             )
         })
         .await??;
+
+        // Check the portal runners' work before the stock migrator can apply
+        // anything missing. The receipt primary key enforces one row per version.
+        let receipts: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await?;
+        let expected: Vec<_> = MIGRATOR
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| (migration.version, true))
+            .collect();
+        assert_eq!(receipts, expected);
+
+        let invalid_indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert!(
+            invalid_indexes.is_empty(),
+            "invalid indexes: {invalid_indexes:?}"
+        );
         assert_operations_indexes_installed(&pool).await
     }
     .await;
