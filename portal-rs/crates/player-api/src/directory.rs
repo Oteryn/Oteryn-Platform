@@ -30,6 +30,17 @@ struct Directory {
     pool: PgPool,
 }
 
+enum DirectoryError {
+    ReadUnavailable,
+    Other(Error),
+}
+
+impl From<Error> for DirectoryError {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
+}
+
 #[derive(Serialize)]
 struct Snapshot {
     epoch: u64,
@@ -89,15 +100,24 @@ async fn get_directory(
     }
     match directory.response(&headers).await {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
-        Err(Error::RateLimited) => {
+        Err(DirectoryError::ReadUnavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::RETRY_AFTER, "60"),
+            ],
+            r#"{"error":"directory_unavailable","retryable":true}"#,
+        )
+            .into_response(),
+        Err(DirectoryError::Other(Error::RateLimited)) => {
             (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response()
         }
-        Err(error) => failure(error),
+        Err(DirectoryError::Other(error)) => failure(error),
     }
 }
 
 impl Directory {
-    async fn response(&self, headers: &HeaderMap) -> Result<Vec<u8>, Error> {
+    async fn response(&self, headers: &HeaderMap) -> Result<Vec<u8>, DirectoryError> {
         let owner = if headers.contains_key(header::AUTHORIZATION) {
             let token = bearer(headers)?;
             let principal = self.api.tickets.account(token).await?;
@@ -110,9 +130,9 @@ impl Directory {
         let (public_revision, owner_revision, mut worlds) = self
             .read_public(principal)
             .await
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| DirectoryError::ReadUnavailable)?;
         if worlds.len() > usize::from(MAX_DIRECTORY_WORLDS) {
-            return Err(Error::Unavailable);
+            return Err(Error::Unavailable.into());
         }
         for world in &worlds {
             if !display_text(&world.name, 96)
@@ -121,7 +141,7 @@ impl Directory {
                     !display_text(&channel.name, 96) || !display_text(&channel.region, 32)
                 })
             {
-                return Err(Error::Unavailable);
+                return Err(Error::Unavailable.into());
             }
         }
 
@@ -130,7 +150,7 @@ impl Directory {
                 let world_id = character.world_id.to_string();
                 if let Some(world) = worlds.iter_mut().find(|world| world.id == world_id) {
                     if !display_text(&character.name, MAX_CHARACTER_NAME) {
-                        return Err(Error::Unavailable);
+                        return Err(Error::Unavailable.into());
                     }
                     world.characters.push(Character {
                         id: character.character_id.to_string(),
@@ -146,7 +166,7 @@ impl Directory {
         let body =
             serde_json::to_vec(&Snapshot { epoch, worlds }).map_err(|_| Error::Unavailable)?;
         if body.len() > MAX_BODY {
-            return Err(Error::Unavailable);
+            return Err(Error::Unavailable.into());
         }
 
         if let Some((token, principal)) = owner {
@@ -158,10 +178,10 @@ impl Directory {
             .bind(principal.account_id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|_| Error::Unavailable)?
+            .map_err(|_| DirectoryError::ReadUnavailable)?
             .unwrap_or_default();
             if revision != owner_revision {
-                return Err(Error::Unavailable);
+                return Err(Error::Unavailable.into());
             }
             recheck_owner(&self.api, token, principal).await?;
         }
