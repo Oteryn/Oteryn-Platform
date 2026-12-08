@@ -48,14 +48,14 @@ composition. Browser configuration reads:
 
 Each placement service requires both its submission flag and its selected Game
 capability. World transfer requires an eligible source and at least one distinct
-eligible destination, plus Wallet for the 750-Coin charge. Sex change is independent
-of World eligibility and does not reserve coins. See the [World transfer amendment](../../../../../docs/contracts/OTERYN_V2_WORLD_TRANSFER_AMENDMENT_2026-11-29.md)
+eligible destination, plus Wallet for the 750-Coin charge. Sex change is free
+and depends on its own capability. See the [World transfer amendment](../../../../../docs/contracts/OTERYN_V2_WORLD_TRANSFER_AMENDMENT_2026-11-29.md)
 for Game rollout and restore prerequisites. Placement decisions that require
 restore reopening still require the qualified Game recovery and Platform PITR
 procedures in that amendment.
 
-The browser quote must match the transaction's service price; a stale quote
-refuses. Browser freshness is qualified only in `OTERYN_ENV`
+The transaction checks the browser quote against the current service price
+and refuses stale quotes. Browser freshness is qualified only in `OTERYN_ENV`
 `testing`/`preprod`, with a 30-second bound and explicitly configured clock
 uncertainty. Production has no implicit clock/freshness allowance. Producer support,
 private listener identities, product approval, clock/retention policy and exact
