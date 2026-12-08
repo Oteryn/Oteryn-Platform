@@ -52,3 +52,13 @@ operator-review = Orders queued for reconciliation
 operator-credits = Unused replacement credits
 operator-help = Reconcile outstanding requests using their existing operation. A pending request can still have a reservation held.
 operator-denied = Access requires character operations permission and a current staff MFA session.
+destination-world = Destination World
+choose-world = Choose a World
+confirm-world-transfer = I confirm the World transfer and its price.
+requested-sex = Requested sex
+choose-sex = Choose a sex
+female = Female
+male = Male
+confirm-sex-change = I confirm the sex change.
+
+deletion-finalized = Deletion finalized

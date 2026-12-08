@@ -580,6 +580,7 @@ const resources = new Map([
   ['/admin/analytics/health/data', 'application/json'],
   ['/admin/analytics/economy/data', 'application/json'],
   ['/console/monitoring/logs.js', 'text/javascript'],
+  ['/admin/console/world-ops.js', 'text/javascript'],
   ['/api/v1/account/summary', ''],
   ['/api/v1/feed', ''],
   ['/api/v1/game-auth/native-characters', 'application/json'],
@@ -628,7 +629,12 @@ function routeContract(target, inventoryStatus, actor, locale) {
     `/admin/errors/${missingSampleId}`, `/admin/incidents/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
     `/admin/support/tickets/${missingSampleId}`, `/admin/world-operations/${missingSampleId}`,
     `/admin/news/discussions/${missingSampleId}`, `/announcements/${missingSampleId}`, `/news/media/${missingSampleId}`].includes(route)) status = 404;
-  if (route === '/characters/missing-e2e' || route === '/faq/missing-e2e') status = 404;
+  if (['/characters/missing-e2e', '/faq/missing-e2e', '/wiki/missing-e2e',
+    '/admin/console/enforcement', '/admin/moderation/enforcement/confirm',
+    '/admin/world/import', '/sitemap-wiki.xml', `/console/commands/${missingSampleId}`,
+    `/console/reports/${missingSampleId}`].includes(route)) status = 404;
+  // The inventory probes the OAuth step-up route without a return parameter.
+  if (route === '/mfa/oauth') status = 400;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
   if (route === '/pass/operator' && actor !== 'staff') status = 403;
@@ -640,6 +646,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (actor === 'staff') {
     if (route === '/console') return { status: 200, pathname: '/console/dashboard', document: true };
     if (/^\/admin\/operational-mail(?:\/|$)/u.test(route)) status = 403;
+    // The crawl's staff roles lack the integrity case and analytics grants.
+    if (/^\/console\/integrity(?:\/(?:accounts\/[^/]+|alerts|cases\/[^/]+|rules(?:\/[^/]+)?|watchlist))?$/u.test(route)) status = 403;
   }
   // World operation planning needs a per-world grant the crawl actor does not hold.
   if (actor === 'staff' && route === '/admin/world-operations') status = 403;
@@ -725,7 +733,7 @@ async function addLinkedPages(page, targets, knownRoutes, locale, actor) {
   }
 }
 
-const localeQueryRoute = /^\/(?:news(?:\/[^/]+)?|today(?:\/(?:data|widget))?|announcements\/ticker|admin\/(?:news(?:\/.*)?|media|console\/(?:access|approvals|audit|players)))$/u;
+const localeQueryRoute = /^\/(?:news(?:\/[^/]+)?|today(?:\/(?:data|widget))?|announcements\/ticker|admin\/(?:news(?:\/.*)?|media|console\/(?:access|approvals|audit|players|sanctions)))$/u;
 
 const validationMessages = 'main [role=alert], main .op-error, main [aria-live]:not([aria-live=off])';
 
@@ -1494,7 +1502,7 @@ for (const { actor, group } of crawls) {
         if (url.pathname === `/${locale}/league`) {
           await expect.poll(async () => (await page.request.get(url.href, { headers })).status()).toBe(200);
         }
-        if (url.pathname === '/admin/control/step-up') {
+        if (['/admin/control/step-up', '/console/commands/step-up'].includes(url.pathname)) {
           const missing = await page.request.get(url.href, { headers });
           expect(missing.status()).toBe(422);
           url.searchParams.set('request_id', uuid7());
@@ -1612,6 +1620,7 @@ test('invalid sign-in submits a localized server error', { tag: '@i18n' }, async
 test('raw Fluent tokens distinguish leaks from approved prose', () => {
   const passkeys = '/en/account/passkeys';
   const revoke = catalogText('templates/account/passkeys/en.ftl', 'passkeys-revoke');
+  expect(rawKeysIn(catalogText('templates/admin/charts/en.ftl', 'web-sessions-note'), '/admin/charts')).toEqual([]);
   expect(rawKeysIn('Help: passkeys-help', passkeys)).toEqual(['passkeys-help']);
   expect(rawKeysIn(revoke, passkeys)).toEqual([]);
   expect(rawKeysIn(revoke + ' sign-in', passkeys)).toEqual(['sign-in', 'sign-in']);

@@ -275,6 +275,23 @@ impl Reconciliation {
         if !locked {
             return Ok(());
         }
+
+        let result = self.scan_locked_slice(slice, dispute_after, merchant).await;
+        // SQLx queues rollback on drop. Wait for PostgreSQL to release the
+        // advisory lock before returning, including on provider errors.
+        let released = guard.rollback().await;
+        result?;
+        released?;
+        Ok(())
+    }
+
+    async fn scan_locked_slice(
+        &self,
+        slice: Slice,
+        dispute_after: Option<&str>,
+        merchant: &str,
+    ) -> Result<(), ScanError> {
+        let provider = &self.0;
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM payment_reconciliation_runs
              WHERE environment=$1 AND merchant=$2 AND window_end=$3

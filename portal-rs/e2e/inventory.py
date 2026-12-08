@@ -15,6 +15,58 @@ def canonical(path):
     path = re.sub(r'^/(pl|en)(?=/|$)', '/{lang}', path)
     return path.replace('{locale}', '{lang}').replace('{language}', '{lang}').replace('{prefix}', '/{lang}')
 
+METHODS = r'get|post|put|delete|patch'
+RUST_DELIMITERS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|[(){}\[\];]', re.S)
+
+
+def binding_expression(source, name, before):
+    declarations = list(re.finditer(rf'\blet\s+(?:mut\s+)?{name}\s*=\s*', source[:before]))
+    for declaration in reversed(declarations):
+        depth = 0
+        end = None
+        for token in RUST_DELIMITERS.finditer(source, declaration.end(), before):
+            if token[0] in ('(', '{', '['):
+                depth += 1
+            elif token[0] in (')', '}', ']'):
+                depth -= 1
+            elif token[0] == ';' and depth == 0:
+                end = token.start()
+                break
+        if end is None:
+            continue
+        # A later registration may be nested in a loop or conditional, but
+        # cannot use a binding from a block that has already ended.
+        scope = 0
+        for token in RUST_DELIMITERS.finditer(source, end + 1, before):
+            if token[0] == '{':
+                scope += 1
+            elif token[0] == '}':
+                scope -= 1
+                if scope < 0:
+                    break
+        if scope >= 0:
+            return declaration.start(), source[declaration.end():end]
+    return None
+
+
+def router_methods(source, expression, before):
+    methods = {method.upper() for method in re.findall(
+        rf'\b({METHODS})(?:::[^\(]*?)?\(', expression,
+    )}
+    methods.update(re.findall(rf'\bMethodFilter::({METHODS.upper()})\b', expression))
+    receiver = re.match(r'^\s*([a-zA-Z_]\w*)\s*(?=\.\w+\(|,?\s*$)', expression)
+    if receiver and receiver[1] not in {'if', 'match'}:
+        binding = binding_expression(source, receiver[1], before)
+        if binding:
+            offset, initializer = binding
+            methods.update(router_methods(source, initializer, offset))
+        else:
+            # A MethodRouter supplied by the caller can extend its inherited
+            # methods. Keep the inventory's GET fallback for that base.
+            methods.add('GET')
+    return sorted(methods or {'GET'})
+
+
 rows = {}
 for file in sorted((ROOT / 'crates').rglob('*.rs')):
     if 'tests' in file.parts or file.name == 'tests.rs' or re.search(r'(?:_tests?|_test_db)\.rs$', file.name):
@@ -35,21 +87,18 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         if related.is_file() and related != file:
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
-    localized_paths = dict(re.findall(
-        r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/[^"\n]+)"\s*;', source
-    ))
+    localized_paths = dict(CONSTANT.findall(source))
     if source_path == SUPPORT_PANEL:
         bases = support_bases(source)
         ticket_flag = section(source, r'Area::Tickets => Some\("([^"]+)"\)')
-        constants = dict(CONSTANT.findall(source))
         for position, expression, handler in registrations(source):
             if expression == "base(area)":
                 selected = {"Tickets"} if "ticket_queue" in handler else bases.keys() - {"Tickets"}
                 paths = [path for area, path in bases.items() if area in selected]
             elif expression == '&format!("{}/{{id}}", base(area))':
                 paths = [path + "/{id}" for path in bases.values()]
-            elif expression in constants:
-                paths = [constants[expression]]
+            elif expression in localized_paths:
+                paths = [localized_paths[expression]]
             else:
                 paths = [json.loads(expression)]
             methods = ["GET", "POST"] if ".post(" in handler else ["GET"]
@@ -67,43 +116,34 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         for m in re.finditer(r'"(/(?:admin|console)[^"\s]*)"', source):
             if m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
                 matches.append(m)
+    route_arguments = {offset: (expression, handler) for offset, expression, handler in registrations(source)}
     for m in matches:
         path = m[1] or localized_paths.get(m[2], '')
         if not path.startswith(('/', '{prefix}')) or path.startswith('/internal/'):
             continue
+        expression, handler = route_arguments.get(m.start(), ('', ''))
         declared_path = path
-        path = canonical(path)
+        if expression.startswith('&format!('):
+            # Rust format strings can capture path constants beside the locale prefix.
+            declared_path = re.sub(
+                r'(?<!\{)\{([A-Z][A-Z0-9_]*)\}(?!\})',
+                lambda token: localized_paths.get(token[1], token[0]), path,
+            )
+        path = canonical(declared_path)
         if crate == 'gameauth' and path == '/health':
             continue
         if path in {'/{lang}/{path}', '/{lang}/{route}'}:
             continue
-        tail = ''
-        if source[m.start():].startswith('.route('):
-            opening = source.index('(', m.start())
-            depth, quoted, escaped = 0, False, False
-            for end in range(opening, len(source)):
-                char = source[end]
-                if quoted:
-                    if escaped:
-                        escaped = False
-                    elif char == '\\':
-                        escaped = True
-                    elif char == '"':
-                        quoted = False
-                elif char == '"':
-                    quoted = True
-                elif char == '(':
-                    depth += 1
-                elif char == ')':
-                    depth -= 1
-                    if depth == 0:
-                        tail = source[m.end():end]
-                        break
-        methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)(?:::[^\(]*?)?\(', tail))) or ['GET']
-        if tail.lstrip().startswith(', badge_routes'):
-            methods = ['GET', 'POST']
+        methods = router_methods(source, handler, m.start())
         patterns = [declared_path]
-        if source_path == DISCOVERY_STAFF:
+        if declared_path.startswith('/{prefix}') and (fold := re.search(
+            r'(\w+)\.iter\(\)\.fold\([^,]+,\s*\|(\w+),\s*prefix\|\s*\{\s*\2\s*$', source[:m.start()],
+        )):
+            prefixes = re.search(rf'\bconst {fold[1]}\s*:\s*&\[&str\]\s*=\s*&\[([^\]]+)\]', source)
+            if prefixes:
+                patterns = [declared_path.replace('{prefix}', prefix)
+                            for prefix in re.findall(r'"([^"]+)"', prefixes[1])]
+        elif source_path == DISCOVERY_STAFF:
             patterns = discovery_paths(source)
         elif file.name == 'web.rs' and file.parent.name == 'families' and path.endswith('/{}'):
             patterns = [declared_path.removesuffix('{}') + family

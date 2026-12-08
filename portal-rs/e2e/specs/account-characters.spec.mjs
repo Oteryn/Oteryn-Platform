@@ -230,6 +230,7 @@ test('character services stay closed until the Game contract is accepted', async
       .toEqual([{account_id: player.id}]);
     expect((await db.query('SELECT id FROM character_commands WHERE account_id=$1', [player.id])).rows).toEqual([]);
     expect((await db.query('SELECT operation_id FROM character_service_orders WHERE account_id=$1', [player.id])).rows).toEqual([]);
+    expect((await db.query('SELECT operation_id FROM character_placement_requests WHERE account_id=$1', [player.id])).rows).toEqual([]);
   } finally {
     await db.end();
   }

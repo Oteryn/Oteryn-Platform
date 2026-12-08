@@ -12,7 +12,7 @@ Raw Playwright results, traces, per-worker JSONL and LLVM profiles stay in the p
 
 The recorder installs in Playwright workers before context creation. Browser context events include popups and pages opened by specs. Playwright's pinned in-process transport exposes API request events for both standalone and browser-associated contexts, including individual redirect hops. Check these hooks when upgrading Playwright. Each request is associated with the active Playwright test. The shared fixture awaits lookups and form capture during teardown. Capture errors fail the attempt with a fixed diagnostic and prevent report generation.
 
-The recorder matches the portal origin against `inventory.json` and the write registrations in `mutation/forms.json`, preferring literal segments over parameters and catchalls. Both recorders and reports use the combined inventory. Paths absent from inventory and requests to other origins have a null route pattern. Requests with no HTTP response have a null status and are excluded from coverage. The inventory has two GET patterns with the same path shape for Bazaar items. The resolver uses inventory order for that tie.
+The recorder matches the project origin and registered disposable fixture origins against `inventory.json` and the write registrations in `mutation/forms.json`, preferring literal segments over parameters and catchalls. A registered fixture resolves sessions in its own database. Recorders and reports use the combined inventory, which uses `/{lang}/bazaar/items/{listing}` for the item detail GET in both Bazaar routers. The fallback POST routes and forms remain in the inventory. Paths absent from inventory and requests to other origins have a null route pattern. Requests with no HTTP response have a null status and are excluded from coverage.
 
 The recorder labels the supplied credential as `session`, `bearer`, `authorization`, or `none`. An Authorization header takes precedence over a cookie for attribution. Its principal stays unresolved because the recorder does not validate that credential. Session lookup can resolve a player or sorted staff role keys in the disposable database, identify an anonymous session, or leave the principal unresolved when expiry or revocation removes the session. The ledger describes request credentials and lookup evidence. HTTP statuses describe the route outcome. It writes inventory patterns, static submitter names and values, credential and principal labels, status codes and Playwright metadata.
 
@@ -21,6 +21,25 @@ Form rows group template locations by action pattern, method, and submitter name
 Form evidence requires Chromium to identify a renderer-initiated form navigation for the same document loader, method and destination. API calls and ordinary navigations supply route evidence. Redirect hops also supply route evidence. Only the initial form submission supplies form evidence. Dynamic ranking pagination buttons are identified by the submitted page relative to the referring page.
 
 The report joins requests to the same project, test, worker and retry in Playwright's `test-results/results.json`. A request receives credit only when that test attempt passed and was expected to pass. Playwright records the checkout revision, clean-tree status, inventory hash, and a unique run ID in the results and on each request. The report validates these values before using evidence and can regenerate reports from saved captures without Git.
+
+## Focused staff control capture
+
+Start the [local browser stack](../README.md) and use its printed environment
+file. Set `PORTAL_E2E_LEDGER_HITS` and `PLAYWRIGHT_JSON_OUTPUT_FILE` to fresh
+paths outside the checkout, then run from `e2e/`:
+
+```sh
+node run.mjs /absolute/scratch/env.json test specs/staff-console.spec.mjs \
+  --grep 'staff console forms use the authenticated Admin Agent channel'
+```
+
+The spec launches its own loopback staff harness. The default project set
+exercises both locales at both widths.
+
+Run `node ledger/report.mjs --rows=<comma-separated-row-ids> --gate` from
+`e2e/` with the same capture paths. Set `PORTAL_E2E_LEDGER_REPORT_DIR` to the
+report destination. The row gate checks that every requested row has evidence
+from a passing attempt.
 
 ## Recorded full matrix
 
@@ -53,7 +72,7 @@ All four failures from the full matrix passed in these reruns. The review reran 
 
 Rust passed 656 cases across Admin (231), Community (207), Content (33), Stats (61), UI (10), Web (71), and Wiki (43). The Web count includes its opt-in Chromium test. The portal binary's password-reset redirect integration test also passed, as did formatting.
 
-## Remaining evidence gaps
+## Evidence gaps in the recorded run
 
 The ledger contains **545 rows**, with **485 hit** and **60 unhit**. The unhit set contains **45 forms without submission evidence** and **15 route-method rows**. The coverage gate exits 1 and lists each unhit row. [Request and form ledger](LEDGER.md)
 

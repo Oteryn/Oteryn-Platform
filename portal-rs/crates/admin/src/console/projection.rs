@@ -90,6 +90,33 @@ pub(super) fn partial(operation: Operation, value: &Value) -> bool {
 
 pub(super) fn records(operation: Operation, v: &Value) -> Result<Vec<Record>, Error> {
     match operation {
+        Operation::Agents => array(v, "agents")?
+            .iter()
+            .map(|agent| {
+                Ok(Record {
+                    name: RecordName::Text(text(agent, "agent_id")?),
+                    fields: vec![
+                        field(L::Build, text(agent, "build")?),
+                        field(L::CatalogDigest, text(agent, "catalog_digest")?),
+                        field(L::LastHeartbeat, text(agent, "last_heartbeat")?),
+                        flag(L::Connected, boolean(agent, "connected")?, "yes", "no"),
+                    ],
+                })
+            })
+            .collect(),
+        Operation::AnalyticsCatalog => array(v, "metrics")?
+            .iter()
+            .map(|metric| {
+                let mut fields = vec![field(L::MetricRevision, text(metric, "metric_revision")?)];
+                if let Some(watermark) = optional(metric, "watermark") {
+                    fields.push(field(L::Watermark, watermark));
+                }
+                Ok(Record {
+                    name: RecordName::Text(text(metric, "query_id")?),
+                    fields,
+                })
+            })
+            .collect(),
         Operation::Worlds => array(v, "worlds")?.iter().map(world).collect(),
         Operation::World => Ok(vec![world(v)?]),
         Operation::Nodes => array(v, "nodes")?.iter().map(node).collect(),

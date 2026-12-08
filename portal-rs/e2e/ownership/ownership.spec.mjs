@@ -580,6 +580,9 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
     SELECT (SELECT to_jsonb(s) FROM character_service_states s WHERE account_id=$2 AND character_id=$1) AS state,
            (SELECT jsonb_agg(o ORDER BY operation_id) FROM character_service_orders o
             WHERE character_id=$1 OR account_id IN ($2,$3)) AS orders,
+           (SELECT jsonb_agg(to_jsonb(r) || to_jsonb(o) ORDER BY r.operation_id)
+            FROM character_placement_requests r JOIN character_placement_orders o USING(operation_id)
+            WHERE r.character_id=$1 OR r.account_id IN ($2,$3)) AS placement_orders,
            (SELECT jsonb_agg(c ORDER BY id) FROM character_commands c WHERE account_id IN ($2,$3)) AS commands,
            (SELECT jsonb_agg(e ORDER BY id) FROM wallet_entries e WHERE account_id IN ($2,$3)) AS entries
   `, [character, a.id, b.id]);

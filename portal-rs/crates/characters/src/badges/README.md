@@ -31,6 +31,11 @@ The form submits ordered achievement IDs and a selection version. Under the
 account lock, a mismatched version returns HTTP 409, unless the form resubmits the
 stored selection: that replay passes the usual checks and changes nothing. A save that adds, reorders,
 or clears achievements on an eligible subject requires a complete feed.
+Saved badges and achievements whose eligibility cannot be checked make the
+owner page read-only. Saves recheck the stored choices under the account lock,
+including the old achievement subject when changing profiles. If saved
+character ownership cannot be checked, the owner and save endpoints return
+unavailable.
 Owners can clear an invalidated subject with the current selection version.
 Selection rows retain stable IDs across catalogue changes. The feed resolves the canonical display name
 and determines whether each ID is currently featureable.
@@ -38,8 +43,12 @@ and determines whether each ID is currently featureable.
 Badge values represent whole years, consumed Premium days, the complete sum
 of owned character levels, and the minimum level across every profession.
 Missing profession coverage is unavailable. The plan defines no award tiers;
-this implementation introduces none. The four stable badge keys are
-`account-age`, `loyalty`, `total-levels`, and `all-professions`.
+this implementation introduces none. The stable badge keys are
+`account-age`, `loyalty`, `total-levels`, `all-professions`, and `premium`.
+The selection limit is four. Premium can be newly selected only while the
+account has active time in the store ledger. Its saved opt-in is retained
+after expiry or a source error. The public profile displays only the badge
+label while Premium is active.
 
 Profile and ranking consumers must use `Service::public` and
 `Service::loyalty_character` at serving time, using a trusted owner resolver.
@@ -51,7 +60,7 @@ checks. It renders selected eligible names or localized unavailability with the
 generation-scoped last successful update when available.
 
 PostgreSQL tests create an isolated schema and read
-`PORTAL_TEST_DATABASE_URL`; an unset variable prints a skip notice.
+`PORTAL_TEST_DATABASE_URL`. The Premium regression requires this variable.
 
 ## Issue #323 verification
 

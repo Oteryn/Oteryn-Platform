@@ -108,15 +108,23 @@ const testDirectory = fileURLToPath(new URL('../', import.meta.url));
 const sessionCookie = /(?:^|;\s*)__Host-oteryn_session=([^;]+)/;
 const attempts = new WeakMap();
 let database;
+const fixtureDatabases = new Map();
 
-async function sessionActor(token) {
-  if (!database) {
+export function registerFixtureOrigin(url, connection) {
+  const origin = new URL(url).origin;
+  if (fixtureDatabases.has(origin)) throw new Error('Ledger fixture origin is already registered');
+  fixtureDatabases.set(origin, connection);
+  return () => fixtureDatabases.delete(origin);
+}
+
+async function sessionActor(token, fixtureDatabase) {
+  if (!fixtureDatabase && !database) {
     database = pool(process.env.PORTAL_E2E_QUALIFIED_READ_DATABASE_URL);
     database.options.allowExitOnIdle = true;
     database.options.max = 2;
   }
   const hash = createHash('sha256').update(token).digest();
-  const { rows } = await database.query(`
+  const { rows } = await (fixtureDatabase ?? database).query(`
     SELECT s.account_id, ARRAY(SELECT r.key FROM account_roles ar JOIN roles r ON r.id = ar.role_id
                  WHERE ar.account_id = s.account_id ORDER BY r.key) AS roles
     FROM web_sessions s
@@ -163,7 +171,7 @@ async function attribute(hit, headers) {
     return;
   }
   try {
-    hit.row.actor = await sessionActor(token);
+    hit.row.actor = await sessionActor(token, hit.fixtureDatabase);
   } catch {
     hit.attempt.errors.add('session actor lookup');
   }
@@ -182,7 +190,8 @@ function start(url, method) {
   const { info } = attempt;
   const target = new URL(url);
   const origin = new URL(process.env.PORTAL_E2E_QUALIFIED_READ_ORIGIN || info.project.use.baseURL).origin;
-  const local = target.origin === origin;
+  const fixtureDatabase = fixtureDatabases.get(target.origin);
+  const local = target.origin === origin || fixtureDatabase !== undefined;
   const row = {
     route_pattern: local ? routes.find(route => route.match.test(target.pathname))?.pattern ?? null : null,
     method,
@@ -196,7 +205,7 @@ function start(url, method) {
     worker: info.workerIndex,
     retry: info.retry,
   };
-  const hit = { attempt, row, local };
+  const hit = { attempt, row, local, fixtureDatabase };
   attempt.hits.push(hit);
   return hit;
 }

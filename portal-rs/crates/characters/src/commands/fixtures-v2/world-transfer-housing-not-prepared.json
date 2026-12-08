@@ -1,0 +1,1 @@
+{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"oteryn:character-authority:staging","command":"TransferCharacterWorld","operation_id":"019b0000-0000-7000-8000-000000000004","outcome":"REJECTED","result_code":"CHAR_CMD_HOUSING_NOT_PREPARED","recovery_generation":"7","decided_at":"1796688001"}

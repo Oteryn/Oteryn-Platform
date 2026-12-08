@@ -228,6 +228,7 @@ fn router_with_maturity(
             .route("/{lang}/shop", get(offers).post(buy))
             .route("/{lang}/shop/coins", get(coins).post(top_up))
             .route("/{lang}/shop/history", get(history))
+            .route("/{lang}/shop/history/redemptions", get(history_view::codes))
             .route("/{lang}/shop/transfer", get(transfer_page).post(transfer));
     }
     routes

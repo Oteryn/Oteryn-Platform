@@ -18,6 +18,28 @@ run in separate one-off containers. The `world-bundle` target exports the pinned
 World after verifying compiler input identities and rebuilding the bundle twice.
 The archive-only Git index carries compiler inputs, with no synthetic history.
 
+## Container supply chain (issue #1011)
+
+Run the local Oracle deploy checks from the repository root with
+`python3 -B -m unittest discover -s deploy/oracle -p 'test_*.py'`. Discovery
+includes `test_dockerfile_base_images.py`, which checks Dockerfiles across
+`deploy/` and requires SHA-256 digests for external `FROM` images. The check
+allows Docker's built-in `scratch` base and references to earlier stages.
+Set `OTERYN_EDGE_CADDY` to the pinned Caddy build described in the CI workflow
+for the edge integration tests.
+For CI, add `python deploy/oracle/test_dockerfile_base_images.py` after the
+`test_staging_ssh.py` command at line 59 in
+`.github/workflows/ci.yml`, in the Oracle deployment validation step.
+
+The remaining workflow work for #1011 is:
+
+| Item | Workflow files and change |
+| --- | --- |
+| Base-pin update automation | Add a scheduled `.github/workflows/deploy-base-pin-updates.yml` to resolve current digests for the tagged bases in `deploy/` Dockerfiles and propose reviewed pin updates. |
+| Retained image SBOM | Update `.github/workflows/oracle-staging-deploy.yml` and `.github/workflows/oracle-operations.yml` to retain a machine-readable SBOM from the respective host build for each shipped Portal/Gateway image digest. |
+| Image scan and exceptions | Update `.github/workflows/oracle-staging-deploy.yml` and `.github/workflows/oracle-operations.yml` to require a scan decision for the exact built image before rollout and fail on exploitable high or critical findings without an approved, evidence-backed exception with an expiry. |
+| Provenance and attestation verification | Update `.github/workflows/oracle-staging-deploy.yml` and `.github/workflows/oracle-operations.yml` to require host build evidence binding the source SHA and Dockerfile/build inputs to the image digest. Make staging verify that evidence and any adopted attestation before activating the image. |
+
 ## Host preparation
 
 These root-run scripts assume the pinned Platform archive was extracted under

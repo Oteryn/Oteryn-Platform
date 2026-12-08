@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test as base, expect } from '../fixtures.mjs';
 import { password, submit } from '../helpers.mjs';
+import { recordedPrincipals, registerFixtureOrigin } from '../ledger/record.mjs';
 import { confirmStaffPassword, freshTotpCode, membership, queryWith } from '../staff-rbac-helpers.mjs';
 import { fixtureDatabasePool } from '../local-database.mjs';
 import { trustHarnessCa } from '../trust.mjs';
@@ -136,7 +137,14 @@ const test = base.extend({
     try {
       const setup = harness(existing || managed.out);
       releaseCa = trustHarnessCa(setup.caFile);
-      await use(setup);
+      const ledgerPool = setup.connect();
+      const unregister = registerFixtureOrigin(setup.origin, ledgerPool);
+      try {
+        await use(setup);
+      } finally {
+        unregister();
+        await ledgerPool.end();
+      }
     } finally {
       releaseCa?.();
       await managed?.close();
@@ -264,6 +272,10 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
       expect((await page.reload()).status()).toBe(200);
       await expect(page.locator('main > h1 + p')).toContainText(copy.source);
       await expect(page.locator('main')).toContainText(characterName);
+      expect(await recordedPrincipals(info, players, 'POST')).toEqual(expect.arrayContaining([
+        { actor: ['game_support'], credential: 'session', status: 303 },
+        { actor: ['support'], credential: 'session', status: 403 },
+      ]));
       return data;
     });
 

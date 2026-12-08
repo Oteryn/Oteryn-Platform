@@ -37,7 +37,7 @@ function fixture(t) {
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   return {
     directory, env, capture,
-    run: () => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs')], { env, encoding: 'utf8' }),
+    run: (...args) => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs'), ...args], { env, encoding: 'utf8' }),
     saveResults: file => writeFileSync(file, JSON.stringify(results)),
     saveHits: (paths = [hit.route_pattern]) => writeFileSync(join(directory, 'test-results/ledger/requests.jsonl'),
       paths.flatMap(route_pattern => [200, 403].map(status => JSON.stringify({ ...hit, route_pattern, status }))).join('\n') + '\n'),
@@ -98,5 +98,37 @@ test('ledger reporter credits every ADM3 GET route in the committed inventory', 
     const row = rows.find(row => row.id.startsWith('R-') && row.route === path && row.method === 'GET');
     assert.equal(row?.hit, true, path);
     assert.deepEqual(row.evidence.map(hit => hit.status), [200, 403]);
+  }
+});
+
+test('Bazaar item detail uses one GET row and the gate still requires the fallback POSTs', t => {
+  const { directory, run, saveResults, saveHits } = fixture(t);
+  const items = '/{lang}/bazaar/items';
+  const canonical = `${items}/{listing}`;
+  const alias = `${items}/{id}`;
+  saveResults(join(directory, 'test-results/results.json'));
+  saveHits([canonical]);
+
+  const report = run('--gate');
+  assert.equal(report.status, 1, report.stderr);
+  const { rows } = JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8'));
+  const detail = rows.filter(row => row.method === 'GET' && [canonical, alias].includes(row.route));
+  assert.deepEqual(detail.map(({ id, route, hit }) => ({ id, route, hit })), [
+    { id: 'R-bazaar-82908904463903', route: canonical, hit: true },
+  ]);
+
+  const fallbackPosts = [
+    [items, 'F-bazaar-46767873991968'],
+    ...[
+      ['accept', '160340630540621'], ['bid', '140015055205774'], ['buy-now', '250676990346223'],
+      ['cancel', '86148115874390'], ['offer', '221617554685096'], ['publish', '231195288605257'],
+      ['reject', '187660078956952'], ['renew', '23275926065244'],
+    ].map(([action, id]) => [`${alias}/${action}`, `F-bazaar-${id}`]),
+    [items, 'R-bazaar-13638167717685'],
+    [`${alias}/{action}`, 'R-bazaar-37444044833527'],
+  ];
+  const gaps = report.stderr.split('\n');
+  for (const [path, id] of fallbackPosts) {
+    assert.ok(gaps.includes(`${id} POST ${path}`), id);
   }
 });

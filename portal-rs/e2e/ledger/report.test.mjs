@@ -70,11 +70,20 @@ test('coverage requires a response from the matching passing attempt', t => {
     (row.action ?? row.route) === '/admin/console/enforcement/step-up')
     .map(row => [row.id[0], row.hit]).sort(), [['F', true], ['R', true]]);
   assert.deepEqual(rows.filter(row => row.id.startsWith('R-') && row.method === 'POST' &&
-    row.route.startsWith('/admin/pages/{slug}/')).map(row => row.route), [
+    row.route.startsWith('/admin/pages/{slug}/')).map(row => row.route).sort(), [
     '/admin/pages/{slug}/{lang}',
     '/admin/pages/{slug}/{lang}/revisions/{source}/restore',
   ]);
 
+  report('--rows=F-web-26667257346850', '--gate');
+  const scoped = JSON.parse(readFileSync(join(directory, 'ledger/ledger.json')));
+  assert.deepEqual(scoped.rows.map(row => row.id), [search.id]);
+  assert.equal(scoped.totals.rows, 1);
+  rejects('Unknown ledger row: F-unknown', '--rows=F-unknown');
+  rejects('R-identity-145836777639757 POST', '--rows=R-identity-145836777639757', '--gate');
+
+  // Reset the full baseline for delta generation.
+  report();
   saveResults(candidateCapture);
   rejects('Ledger captures do not match the Playwright run.', '--delta');
   saveCaptures([{recorder_errors: ['session actor lookup']}], candidateCapture);

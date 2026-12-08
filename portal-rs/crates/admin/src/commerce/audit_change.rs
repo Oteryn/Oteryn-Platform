@@ -7,6 +7,14 @@ use crate::staff_actions::AuditChange;
 /// Typed projections for the commerce portion of the shared staff audit.
 #[derive(Debug)]
 pub enum CommerceAudit {
+    CatalogOfferProposal {
+        target: Uuid,
+        base: String,
+        proposal: String,
+        source: String,
+        offer: String,
+        price: i64,
+    },
     CatalogPriceProposal {
         target: Uuid,
         base: String,
@@ -112,6 +120,19 @@ impl CommerceAudit {
 
     pub(crate) fn project(self) -> (&'static str, Uuid, Value, Value) {
         match self {
+            Self::CatalogOfferProposal {
+                target,
+                base,
+                proposal,
+                source,
+                offer,
+                price,
+            } => (
+                "store.catalog.offer.staged",
+                target,
+                json!({"revision": base, "offer": null}),
+                json!({"revision": proposal, "source_offer": source, "offer": offer, "unit_price": price}),
+            ),
             Self::CatalogPriceProposal {
                 target,
                 base,

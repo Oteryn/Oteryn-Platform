@@ -2,6 +2,10 @@
 pub mod account;
 pub mod catalog;
 pub mod codes;
+pub mod entitlement_config;
+
+#[cfg(test)]
+mod entitlement_ledger;
 pub mod premium;
 
 pub mod loyalty;

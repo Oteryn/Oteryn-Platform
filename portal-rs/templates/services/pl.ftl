@@ -52,3 +52,13 @@ operator-review = Zgłoszenia w kolejce do uzgodnienia
 operator-credits = Niewykorzystane uprawnienia do ponowienia usługi
 operator-help = Uzgodnij oczekujące zgłoszenia w ramach istniejących operacji. W oczekującym zgłoszeniu coiny mogą nadal być zarezerwowane.
 operator-denied = Dostęp wymaga uprawnienia do operacji na postaciach i aktualnej sesji MFA zespołu.
+destination-world = Świat docelowy
+choose-world = Wybierz świat
+confirm-world-transfer = Potwierdzam przeniesienie postaci i jego koszt.
+requested-sex = Docelowa płeć postaci
+choose-sex = Wybierz płeć
+female = Kobieta
+male = Mężczyzna
+confirm-sex-change = Potwierdzam zmianę płci postaci.
+
+deletion-finalized = Usuwanie zakończone

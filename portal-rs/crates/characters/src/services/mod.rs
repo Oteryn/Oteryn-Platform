@@ -1,11 +1,12 @@
 //! Owner-only character services. Game remains the lifecycle and name authority.
 mod browser;
-pub(crate) use browser::browser_enabled;
+pub(crate) use browser::{DeletionOutcome, browser_enabled, text as browser_text};
 pub(crate) mod operator;
 mod projection;
 #[cfg(test)]
 mod tests;
 mod transport;
+pub mod world_transfer;
 pub use crate::commands::services::{Action, Intent};
 use crate::{
     commands::{self, Error, services as wire},
@@ -26,6 +27,7 @@ pub struct Settings {
     pub schedule_deletion: bool,
     pub cancel_deletion: bool,
     pub rename: bool,
+    pub placement: world_transfer::Flags,
     pub projection_enabled: bool,
     /// Keep exchange enabled to drain outstanding commands when submissions stop.
     pub exchange_enabled: bool,
@@ -224,10 +226,10 @@ impl Services {
         let state = self
             .owner_state(&mut tx, actor, request.character_id)
             .await?;
-        let rapid: bool = sqlx::query_scalar("SELECT count(*) >= 10 FROM character_service_orders WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 minute'").bind(actor).fetch_one(&mut *tx).await?;
-        if rapid {
-            return Err(Error::BacklogFull);
-        }
+        let released_placement = self
+            .reconcile_placement_in(&mut tx, actor, request.character_id, &state)
+            .await?;
+        check_issuance_budget(&mut tx, actor).await?;
         state.permits(&request.action, self.latest_game_time(&mut tx).await?)?;
         if awaiting_projection(&mut tx, request.character_id, state.character_revision).await? {
             return Err(Error::Unavailable);
@@ -289,7 +291,11 @@ impl Services {
         // Check after all issuance waits. Revocation rolls back the pending
         // wallet and command writes, and the session lock lasts through commit.
         if let Some(proof) = proof {
-            proof.revalidate(&mut tx).await?;
+            if released_placement {
+                proof.revalidate_live(&mut tx).await?;
+            } else {
+                proof.revalidate(&mut tx).await?;
+            }
         }
         tx.commit().await?;
         Ok(command)
@@ -299,6 +305,11 @@ impl Services {
     pub async fn receive(&self, raw: &[u8]) -> Result<(), Error> {
         if !self.settings.exchange_enabled {
             return Err(Error::Unavailable);
+        }
+        let envelope = wire::parse(raw, "PublishCharacterCommandReceiptV2", 1024)?;
+        if let Some(command) = wire::OptionalCommand::from_wire(wire::string(&envelope, "command")?)
+        {
+            return self.receive_placement(command, raw).await;
         }
         let v = wire::receipt(raw)?;
         source(&v, &self.settings.command_authority)?;
@@ -533,6 +544,27 @@ async fn credit_claim_error(tx: &mut PgConnection, claimant: Uuid) -> Result<Err
         Error::Conflict
     })
 }
+// Both issuers hold the same per-account lock through this check and publication.
+async fn check_issuance_budget(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+) -> Result<(), Error> {
+    let limited: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM character_service_orders
+                 WHERE account_id=$1 AND created_at>statement_timestamp()-interval '1 minute')
+              + (SELECT count(*) FROM character_placement_requests
+                 WHERE account_id=$1 AND created_at>statement_timestamp()-interval '1 minute') >= 10",
+    )
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await?;
+    if limited {
+        Err(Error::BacklogFull)
+    } else {
+        Ok(())
+    }
+}
+
 // A committed receipt ahead of the companion snapshot cannot become a fresh precondition.
 async fn awaiting_projection(
     tx: &mut Transaction<'_, Postgres>,
@@ -542,7 +574,11 @@ async fn awaiting_projection(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id
          WHERE o.character_id=$1 AND c.receipt_json::jsonb->>'outcome'='COMMITTED'
-           AND (c.receipt_json::jsonb->>'character_revision')::numeric>$2::text::numeric)",
+           AND (c.receipt_json::jsonb->>'character_revision')::numeric>$2::text::numeric)
+         OR EXISTS(SELECT FROM character_placement_orders o
+                   JOIN character_commands c ON c.id=o.operation_id
+                   WHERE o.character_id=$1 AND o.state='COMMITTED' AND c.state='TERMINAL'
+                     AND o.character_revision>$2::text::numeric)",
     )
     .bind(character)
     .bind(revision.to_string())
@@ -554,14 +590,40 @@ async fn has_conflicting_operation(
     tx: &mut Transaction<'_, Postgres>,
     character: Uuid,
 ) -> Result<bool, Error> {
+    has_conflict_after_placement(
+        tx,
+        character,
+        None,
+        world_transfer::PlacementClearance::default(),
+    )
+    .await
+}
+
+async fn has_conflict_after_placement(
+    tx: &mut Transaction<'_, Postgres>,
+    character: Uuid,
+    account: Option<Uuid>,
+    clearance: world_transfer::PlacementClearance,
+) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM character_commands c
-         WHERE binding_json::jsonb->>'character_id'=$1
+         WHERE binding_json::jsonb->>'character_id'=$1::uuid::text
            AND (state='PENDING' OR EXISTS(SELECT 1 FROM character_restore_queue q
                 WHERE q.operation_id=c.id AND q.reason='character_authority.operation_conflict'
-                  AND q.resolved_at IS NULL)))",
+                  AND q.resolved_at IS NULL)))
+         OR EXISTS(SELECT 1 FROM character_placement_orders o
+             JOIN character_placement_requests r USING(operation_id)
+             LEFT JOIN character_commands c ON c.id=o.operation_id
+             WHERE o.character_id=$1 AND o.fenced
+               AND (o.state NOT IN ('COMMITTED','COMPENSATED') OR c.state IS DISTINCT FROM 'TERMINAL'
+                    OR r.account_id IS DISTINCT FROM $2
+                    OR c.source_revision > COALESCE(
+                        CASE WHEN r.destination_world_id IS NOT NULL THEN $3::bigint ELSE $4::bigint END, 0)))",
     )
-    .bind(character.to_string())
+    .bind(character)
+    .bind(account)
+    .bind(clearance.world)
+    .bind(clearance.sex)
     .fetch_one(&mut **tx)
     .await?)
 }

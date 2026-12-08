@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="{{ lang }}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+<div class="op-card op-stack">
+  <a class="op-skip" href="#main">{{ skip }}</a>
+  <nav class="op-tabs" aria-label="{{ history }}">
+    <a href="/{{ lang }}/shop/history">{{ history }}</a>
+    <a href="/{{ lang }}/shop/history/redemptions" aria-current="page">{{ title }}</a>
+  </nav>
+</div>
+<main id="main" tabindex="-1" class="op-card op-stack">
+  <h1>{{ title }}</h1>
+  {% for entry in entries %}
+  <article class="op-card op-stack">
+    <h2>{{ entry.code }}</h2>
+    <p>{{ date }}: {{ entry.redeemed_at }}</p>
+    <p>{{ entry.reward }} × {{ entry.amount }}</p>
+    <p>{{ entry.state }}</p>
+  </article>
+  {% else %}
+  <p>{{ empty }}</p>
+  {% endfor %}
+  {% if let Some(id) = before %}
+  <a class="op-button" href="/{{ lang }}/shop/history/redemptions?before={{ id }}">{{ next }}</a>
+  {% endif %}
+</main>
+</body>
+</html>

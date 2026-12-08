@@ -12,6 +12,7 @@ pub(super) struct Profile {
     pub level: Option<String>,
     pub vocation: Option<String>,
     pub observed: String,
+    pub fresh: bool,
 }
 
 pub(super) fn configured_profiles() -> Option<String> {
@@ -32,6 +33,7 @@ pub(super) async fn profiles(
          SELECT c.character_id,c.world_id,c.name,
                 p.payload->'profile'->0->>'level' AS level,
                 p.payload->'profile'->0->>'vocation' AS vocation,
+                (w.watermark >= clock.now-29 AND p.watermark >= clock.now-29) AS fresh,
                 to_char(to_timestamp(p.watermark) AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') || ' UTC' AS observed
          FROM account_characters c
          JOIN accounts a ON a.id=c.account_id AND a.status='active'
@@ -47,8 +49,8 @@ pub(super) async fn profiles(
          WHERE c.account_id=$1 AND NOT s.invalid AND f.source_authority=$2
            AND f.complete_through BETWEEN clock.now-$3+$4 AND clock.now+$4
            AND p.payload->>'source_authority'=$5 AND w.payload->>'source_authority'=$5
-           AND w.watermark BETWEEN clock.now-29 AND clock.now+1
-           AND p.watermark BETWEEN clock.now-29 AND LEAST(clock.now,w.watermark)
+           AND w.watermark <= clock.now+1
+           AND p.watermark BETWEEN 1 AND LEAST(clock.now,w.watermark)
            AND NOT public_projection_conflicted('character_profile')
            AND p.payload->>'character_id'=c.character_id::text
            AND p.payload->'profile'->0->>'world_id'=c.world_id::text

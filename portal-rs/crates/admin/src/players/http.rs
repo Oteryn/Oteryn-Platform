@@ -196,6 +196,7 @@ struct Page {
     reason: String,
     reset: String,
     approve: String,
+    can_approve_reset: bool,
     evidence: String,
     request: String,
     status: String,
@@ -317,6 +318,7 @@ impl Page {
             reason: text(lang, "reason"),
             reset: text(lang, "reset"),
             approve: text(lang, "approve"),
+            can_approve_reset: false,
             evidence: text(lang, "evidence"),
             request: text(lang, "request"),
             status: text(lang, "status"),
@@ -477,6 +479,11 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     account.status = text(page.lang, &format!("status-{}", account.status));
     page.account = Some(account);
+    page.can_approve_reset = match s.check(context, Permission::ManageRoles).await {
+        Ok(()) => true,
+        Err(Error::Authorization(crate::rbac::Error::Denied)) => false,
+        Err(error) => return Err(error),
+    };
     page.can_kick = s.can_kick(context, id).await?;
     page.game_revocations = match s.game_revocations(context, id).await {
         Ok(records) => Some(records),

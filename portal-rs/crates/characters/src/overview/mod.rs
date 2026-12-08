@@ -71,6 +71,8 @@ struct Page {
     create_character: Option<String>,
     recent_requests_label: String,
     recent_requests: Vec<(Uuid, String)>,
+    deletion_history_label: String,
+    deletion_outcomes: Vec<crate::services::DeletionOutcome>,
     main_label: String,
     state: String,
     characters: Vec<Character>,
@@ -79,6 +81,7 @@ struct Page {
     verified_through: Option<String>,
     verified_label: String,
     observed_label: String,
+    last_profile_update: String,
     empty: Option<String>,
     game_history: Option<String>,
     unavailable: String,
@@ -109,6 +112,7 @@ struct Character {
     level: String,
     vocation: String,
     observed: Option<String>,
+    profile_fresh: bool,
     links: Vec<Link>,
 }
 
@@ -370,9 +374,24 @@ async fn load(
                     label: t("profile-preferences"),
                 });
             }
-            if services_mounted && services.has_owner_view(account, character).await {
+            if services_mounted
+                && let Some(actions) = services.overview_actions(account, character).await
+            {
+                let url = format!("/{lang}/account/characters/{character}/services");
+                for (allowed, fragment, label) in [
+                    (actions.rename, "rename", "rename"),
+                    (actions.schedule, "deletion", "schedule"),
+                    (actions.cancel, "cancellation", "cancel"),
+                ] {
+                    if allowed {
+                        links.push(Link {
+                            url: format!("{url}#{fragment}"),
+                            label: crate::services::browser_text(lang, label),
+                        });
+                    }
+                }
                 links.push(Link {
-                    url: format!("/{lang}/account/characters/{character}/services"),
+                    url,
                     label: t("character-services"),
                 });
             }
@@ -404,11 +423,13 @@ async fn load(
                 .filter(|p| p.world_id == c.world_id.as_uuid() && p.name == c.name);
             let level = profile
                 .as_ref()
+                .filter(|p| p.fresh)
                 .and_then(|p| p.level.as_deref())
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|&value| value > 0);
             let vocation = profile
                 .as_ref()
+                .filter(|p| p.fresh)
                 .and_then(|p| p.vocation.as_deref())
                 .and_then(game::vocation_key);
             let profile_link = if public_profiles
@@ -435,9 +456,8 @@ async fn load(
                 profile: profile_link,
                 level: level.map_or_else(|| t("unavailable"), |n| n.to_string()),
                 vocation: t(vocation.unwrap_or("unavailable")),
-                observed: profile
-                    .filter(|_| level.is_some() || vocation.is_some())
-                    .map(|p| p.observed),
+                profile_fresh: profile.as_ref().is_some_and(|p| p.fresh),
+                observed: profile.map(|p| p.observed),
                 links,
             });
         }
@@ -471,11 +491,8 @@ async fn load(
     let game_history = game_login_reader.map(|_| t("game-history"));
     let page = Page {
         lifecycle: [
-            "panel-characters-rename",
             "panel-characters-world-transfer",
             "panel-characters-owner-transfer",
-            "panel-characters-delete",
-            "panel-characters-restore",
             "panel-characters-outfit-edit",
         ]
         .map(|key| oteryn_ui::text(lang, key))
@@ -487,6 +504,15 @@ async fn load(
         create_character: creation_mounted.then(|| t("create-character")),
         recent_requests_label: t("recent-character-requests"),
         recent_requests,
+        deletion_history_label: t("deletion-history"),
+        deletion_outcomes: if services_mounted {
+            services
+                .deletion_outcomes(account, lang)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         main_label: t("main-character"),
         state: t(match read_state {
             Some(ReadState::Ready) => "linked",
@@ -501,6 +527,7 @@ async fn load(
         verified_through,
         verified_label: t("verified-through"),
         observed_label: t("profile-observed"),
+        last_profile_update: t("last-profile-update"),
         empty,
         game_history,
         unavailable: t("unavailable"),

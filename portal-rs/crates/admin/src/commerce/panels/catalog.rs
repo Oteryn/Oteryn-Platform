@@ -49,6 +49,7 @@ struct Page {
     generation: i64,
     offers: Vec<Offer>,
     proposals: Vec<(String, i64)>,
+    offer_proposals: Vec<(String, String, i64)>,
     revisions: Vec<Comparison>,
     next_revision: Option<String>,
     activation: bool,
@@ -117,6 +118,13 @@ async fn offer_page(
     .bind(&current)
     .fetch_all(pool)
     .await?;
+    let offer_proposals = sqlx::query_as(
+        "SELECT offer_key,source_offer_key,unit_price FROM store_offer_proposals
+         WHERE base_revision=$1 ORDER BY proposed_at DESC,proposal_revision LIMIT 25",
+    )
+    .bind(&current)
+    .fetch_all(pool)
+    .await?;
     Ok(Page {
         chrome,
         title: "commerce-catalog",
@@ -125,6 +133,7 @@ async fn offer_page(
         generation: 0,
         offers,
         proposals,
+        offer_proposals,
         revisions: vec![],
         next_revision: None,
         activation: false,
@@ -262,6 +271,7 @@ async fn revision_page(
         generation,
         offers: vec![],
         proposals: vec![],
+        offer_proposals: vec![],
         revisions,
         next_revision,
         activation: true,
@@ -273,6 +283,7 @@ async fn revision_page(
 struct Stage {
     current: String,
     offer: String,
+    new_offer: Option<String>,
     price: i64,
     reason: String,
 }
@@ -323,11 +334,18 @@ async fn stage(
     let Ok(Form(Stage {
         current,
         offer,
+        new_offer,
         price,
         reason,
     })) = form
     else {
         return Error::Invalid.response(&chrome);
+    };
+    let new_offer = new_offer.filter(|key| !key.is_empty());
+    let reason_codes: &[&str] = if new_offer.is_some() {
+        &["new_offer"]
+    } else {
+        &["price_correction"]
     };
     let result = staff_actions::run(
         &pool,
@@ -339,7 +357,7 @@ async fn stage(
         Action {
             permission: Permission::ImportStoreCatalog,
             reason: &reason,
-            reason_codes: &["price_correction"],
+            reason_codes,
             step_up: StepUp::SessionMfa,
         },
         || {
@@ -356,6 +374,9 @@ async fn stage(
                     .fetch_one(&mut *conn)
                     .await?;
                 let base = parse(&bytes)?;
+                if let Some(key) = new_offer {
+                    return stage_offer(conn, &base, current, offer, key, price).await;
+                }
                 let old_price: i64 = base
                     .offers()
                     .iter()
@@ -393,6 +414,44 @@ async fn stage(
     )
     .await;
     finish(result, &chrome, "/admin/store-catalog")
+}
+
+async fn stage_offer(
+    conn: &mut PgConnection,
+    base: &Catalog,
+    current: String,
+    source: String,
+    offer: String,
+    price: i64,
+) -> Result<Option<staff_actions::AuditChange>, Error> {
+    let proposed = base
+        .with_new_offer(&source, &offer, price)
+        .map_err(|_| Error::Invalid)?;
+    let inserted = sqlx::query(
+        "INSERT INTO store_offer_proposals(base_revision,source_offer_key,offer_key,unit_price,proposal_revision)
+         VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+    )
+    .bind(&current)
+    .bind(&source)
+    .bind(&offer)
+    .bind(price)
+    .bind(proposed.revision())
+    .execute(conn)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(
+        CommerceAudit::CatalogOfferProposal {
+            target: revision_id(proposed.revision())?,
+            base: current,
+            proposal: proposed.revision().to_owned(),
+            source,
+            offer,
+            price,
+        }
+        .into(),
+    ))
 }
 
 async fn activate(

@@ -191,11 +191,23 @@ async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
         .execute(&db.pool)
         .await?;
     let session = oteryn_db::test_support::authority_session_fixture(&db.pool, id).await?;
-    assert_eq!(
-        oteryn_db::test_support::contend_authority_writer(&db.pool, &session, s.apply_due())
-            .await??,
-        1
-    );
+    // The sweep defers a change when the ingress lock outlasts its lock budget.
+    // Hold the lock through the first sweep, then run an uncontended sweep.
+    let mut reader = db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-http',0))")
+        .execute(&mut *reader)
+        .await?;
+    assert_eq!(s.apply_due().await?, 0);
+    let browser_session_exists = || {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+            .bind(&session)
+            .fetch_one(&db.pool)
+    };
+    assert!(browser_session_exists().await?);
+    reader.commit().await?;
+
+    assert_eq!(s.apply_due().await?, 1);
+    assert!(!browser_session_exists().await?);
     assert_eq!(s.apply_due().await?, 0);
     db.close().await?;
     Ok(())
