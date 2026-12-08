@@ -5896,7 +5896,7 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
     }];
     expect(await fees()).toEqual(revised);
     await expect(admin.screen.locator('main')).toContainText(fee.fields.id);
-    expect((await sendForm(admin.screen, fee.url, fee.fields)).status()).toBe(503);
+    expect((await sendForm(admin.screen, fee.url, fee.fields)).status()).toBe(409);
     expect(await fees()).toEqual(revised);
 
     const report = `/${lang}/account/bazaar/${lot.id}/report`;
@@ -6220,7 +6220,7 @@ test('staff Bazaar forms commit review, restriction and compensated invalidation
     await expect(requester.screen.locator('main')).toContainText(proposed.fields.id);
     const pending = { ...suspended, id: proposed.fields.id, approval: 'pending', requested_by: requester.account.id };
     expect(await recover()).toEqual([pending]);
-    expect((await sendForm(requester.screen, proposed.url, proposed.fields)).status()).toBe(503);
+    expect((await sendForm(requester.screen, proposed.url, proposed.fields)).status()).toBe(409);
     expect(await recover()).toEqual([pending]);
     const approve = form('approve');
     const approval = { id: pending.id, reason };
