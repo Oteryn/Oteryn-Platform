@@ -25,7 +25,7 @@ async fn fixture(pool: &PgPool, agent: &str) -> (uuid::Uuid, String, String, uui
     let account = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES($1,'unused','active',now(),'en') RETURNING id").bind(format!("{}@example.invalid",uuid::Uuid::now_v7())).fetch_one(pool).await.unwrap();
     let raw = "a".repeat(64);
     let csrf = "b".repeat(64);
-    let id = sqlx::query_scalar("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,$4,now()+interval '1 hour',now()+interval '2 hours') RETURNING session_id")
+    let id = sqlx::query_scalar("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,$4,now()+interval '1 hour',now()+interval '2 hours',native_security_generation FROM accounts WHERE id=$2 RETURNING session_id")
         .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(account).bind(agent).bind(&csrf).fetch_one(pool).await.unwrap();
     (account, format!("{}={raw}", session::COOKIE_NAME), csrf, id)
 }

@@ -3034,7 +3034,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
                 world: uuid(string(&value(&raw), "world_id")).unwrap(),
             };
             assert!(matches!(
-                service.purchase_browser(&raw, &target).await,
+                service.purchase_browser(&raw, &target, None).await,
                 Err(Error::Funding(
                     oteryn_wallet::Refusal::CoinsPendingMaturity {
                         transferable: 0,
@@ -3070,7 +3070,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         world: uuid(string(&value(&raw), "world_id")).unwrap(),
     };
     assert_eq!(
-        service.purchase_browser(&raw, &target).await,
+        service.purchase_browser(&raw, &target, None).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,
@@ -3080,12 +3080,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     );
     let larger = change(&raw, "quantity", number(4));
     assert_eq!(
-        service.purchase_browser(&larger, &target).await,
+        service.purchase_browser(&larger, &target, None).await,
         Err(Error::Funding(oteryn_wallet::Refusal::InsufficientFunds)),
     );
     // With earned coins available, retrying the item purchase leaves the pending lot intact.
     db.fund(ACCOUNT, 250).await;
-    let answer = service.purchase_browser(&raw, &target).await.unwrap();
+    let answer = service.purchase_browser(&raw, &target, None).await.unwrap();
     assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
     let balance = db
         .wallet()
@@ -3108,7 +3108,7 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     let entries = db.count("wallet_entries").await;
     let operations = db.count("wallet_operations").await;
     assert_eq!(
-        flag_off.purchase_browser(&raw, &target).await,
+        flag_off.purchase_browser(&raw, &target, None).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,

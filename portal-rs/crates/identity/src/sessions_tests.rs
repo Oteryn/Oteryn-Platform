@@ -12,7 +12,7 @@ async fn account(pool: &PgPool) -> AccountId {
 }
 async fn browser(pool: &PgPool, account: AccountId, agent: &str) -> Actor {
     let hash = Sha256::digest(Uuid::now_v7().as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,repeat('a',64),now()+interval '1 hour',now()+interval '2 hours')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,repeat('a',64),now()+interval '1 hour',now()+interval '2 hours',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(&hash).bind(account).bind(agent).execute(pool).await.unwrap();
     Actor { account, hash }
 }

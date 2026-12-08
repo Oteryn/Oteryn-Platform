@@ -1,6 +1,6 @@
 //! Browser mutation identity. A cached account ID alone is not browser authorization.
 use crate::AccountId;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::time::OffsetDateTime};
 
 pub struct MutationActor {
     pub(crate) account: AccountId,
@@ -31,17 +31,35 @@ impl MutationActor {
         let Some(binding) = &self.binding else {
             return Ok(true);
         };
-        let hash: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT id_hash FROM web_sessions WHERE account_id=$1 AND csrf_token=$2",
-        )
-        .bind(self.account)
-        .bind(binding)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some(hash) = hash else {
+        let Some(hash) = self.session_hash(conn, binding).await? else {
             return Ok(false);
         };
         oteryn_db::live_browser_session(conn, self.account, &hash).await
+    }
+
+    async fn session_hash(
+        &self,
+        conn: &mut PgConnection,
+        binding: &str,
+    ) -> Result<Option<Vec<u8>>, sqlx::Error> {
+        sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id=$1 AND csrf_token=$2")
+            .bind(self.account)
+            .bind(binding)
+            .fetch_optional(conn)
+            .await
+    }
+
+    pub(crate) async fn before_rotation(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Option<SessionDeadline>, sqlx::Error> {
+        let Some(binding) = &self.binding else {
+            return Ok(Some(SessionDeadline(None)));
+        };
+        let Some(hash) = self.session_hash(conn, binding).await? else {
+            return Ok(None);
+        };
+        SessionDeadline::lock(conn, self.account, &hash).await
     }
 
     /// Resolve the current browser identity and credential generation under the account lock.
@@ -56,6 +74,54 @@ impl MutationActor {
             .bind(self.account).bind(binding).fetch_optional(conn).await
     }
 }
+/// Caller holds the account lock, preventing new sessions during revocation.
+pub(crate) async fn lock_browser_sessions(
+    conn: &mut PgConnection,
+    account: AccountId,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT id_hash FROM web_sessions WHERE account_id=$1 ORDER BY id_hash FOR UPDATE")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A validated session's expiry, retained across this transaction's own revocation.
+#[derive(Debug)]
+pub struct SessionDeadline(Option<OffsetDateTime>);
+
+impl SessionDeadline {
+    /// The caller holds the account lock. This locks the original session.
+    pub async fn lock(
+        conn: &mut PgConnection,
+        account: AccountId,
+        hash: &[u8],
+    ) -> Result<Option<Self>, sqlx::Error> {
+        if !oteryn_db::live_browser_session(conn, account, hash).await? {
+            return Ok(None);
+        }
+        let deadline = sqlx::query_scalar(
+            "SELECT LEAST(idle_expires_at,absolute_expires_at) FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(hash)
+        .fetch_one(conn)
+        .await?;
+        Ok(Some(Self(Some(deadline))))
+    }
+
+    /// The held locks prevent external revocation or generation changes.
+    /// Check the database clock again after writes that invalidate the session.
+    pub async fn still_live(&self, conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+        let Some(deadline) = self.0 else {
+            return Ok(true);
+        };
+        sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()")
+            .bind(deadline)
+            .fetch_one(conn)
+            .await
+    }
+}
+
 /// Account-only service calls are trusted internal operations, not browser entry points.
 impl From<AccountId> for MutationActor {
     fn from(account: AccountId) -> Self {

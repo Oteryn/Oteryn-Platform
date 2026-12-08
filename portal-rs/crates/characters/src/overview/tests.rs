@@ -128,6 +128,10 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         include_str!("../../../../migrations/20261105220225_t09b_account_terminations.sql"),
         include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
         include_str!("../../../../migrations/20261105220221_t08_sessions.sql"),
+        include_str!(
+            "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
+        ),
+        "ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint;",
         include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
         include_str!("../../../../migrations/20261124100800_gap-11_player_account_edits.sql"),
         include_str!("../../../../migrations/20261105180000_t24_public_snapshots.sql"),
@@ -790,8 +794,9 @@ async fn display_round_trip(
         .bind(owner)
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
-        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(pool).await?;
+    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '30 minutes',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
+        .bind(&hash).bind(owner).bind(&csrf).execute(pool).await?;
     let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static");
     let href = "/en/account/display";
     let cookie = format!("__Host-oteryn_session={token}");
@@ -827,6 +832,77 @@ async fn display_round_trip(
     };
     let initial = axum::body::to_bytes(initial.into_body(), 65536).await?;
     let original = baseline(std::str::from_utf8(&initial)?)?;
+    // Pause the locale edit at its final write, after the transaction holds
+    // the session row. Expiry can pass while that row is locked.
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_display_test() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(1888);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER wait_for_display_test BEFORE INSERT ON account_privacy_events
+         FOR EACH ROW EXECUTE FUNCTION wait_for_display_test();",
+    )
+    .execute(pool)
+    .await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(1888)")
+        .execute(&mut *blocker)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '1 second' WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(pool)
+        .await?;
+    let pending = tokio::spawn(app.clone().oneshot(request(format!(
+        "_csrf={csrf}&baseline={original}&display_name=Expired&locale=pl"
+    ))?));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let expired_while_waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))
+                 AND EXISTS (SELECT 1 FROM web_sessions WHERE id_hash=$2 AND absolute_expires_at<=clock_timestamp())",
+            )
+            .bind(pid)
+            .bind(&hash)
+            .fetch_one(pool)
+            .await?;
+            if expired_while_waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    blocker.rollback().await?;
+    assert_eq!(pending.await??.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT display_name,locale,privacy_revision FROM accounts WHERE id=$1",
+        )
+        .bind(owner)
+        .fetch_one(pool)
+        .await?,
+        (String::new(), "en".into(), 0)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM account_privacy_events WHERE account_id=$1"
+        )
+        .bind(owner)
+        .fetch_one(pool)
+        .await?,
+        0
+    );
+    sqlx::query(
+        "UPDATE web_sessions SET absolute_expires_at=now()+interval '1 day', idle_expires_at=now()+interval '30 minutes' WHERE id_hash=$1",
+    )
+    .bind(&hash)
+    .execute(pool)
+    .await?;
+
     let saved = app
         .clone()
         .oneshot(request(format!(

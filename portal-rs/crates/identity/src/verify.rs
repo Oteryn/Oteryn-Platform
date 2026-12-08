@@ -98,7 +98,7 @@ pub async fn resend(
     if !actor.live(&mut tx).await? {
         return Ok(false);
     }
-    resend_locked(tx, id, &locale).await
+    resend_locked(tx, id, &locale, actor).await
 }
 
 /// Public resend targets the submitted address, including after concurrent corrections.
@@ -114,13 +114,14 @@ pub async fn resend_to_email(pool: &PgPool, email: &str) -> Result<bool, sqlx::E
     let Some((id, locale)) = account else {
         return Ok(false);
     };
-    resend_locked(tx, id, &locale).await
+    resend_locked(tx, id, &locale, id.into()).await
 }
 
 async fn resend_locked(
     mut tx: Transaction<'_, Postgres>,
     id: AccountId,
     locale: &str,
+    actor: crate::mutation_actor::MutationActor,
 ) -> Result<bool, sqlx::Error> {
     let recent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email' AND updated_at>clock_timestamp()-interval '60 seconds')").bind(id).fetch_one(&mut *tx).await?;
     if recent {
@@ -170,6 +171,10 @@ async fn resend_locked(
     } else {
         // Preserve previously delivered links until expiry.
         queue_new_token(&mut tx, id, locale).await?;
+    }
+    if !actor.live_before_commit(&mut tx).await? {
+        tx.rollback().await?;
+        return Ok(false);
     }
     tx.commit().await?;
     Ok(true)

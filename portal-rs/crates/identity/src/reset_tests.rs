@@ -593,7 +593,7 @@ async fn audit02_password_change_refuses_preexisting_reset_link()
         .execute(&db.pool)
         .await?;
     let hash = vec![8_u8; 32];
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,repeat('a',64),'audit',now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind(id).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,repeat('a',64),'audit',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(&hash).bind(id).execute(&db.pool).await?;
     request(&db.pool, "reset@example.test", &key()).await?;
     let old = token(&db.pool).await?;
     crate::breach::tests::allow(&db.pool, "replacement password").await?;

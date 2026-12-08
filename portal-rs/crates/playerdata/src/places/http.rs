@@ -195,7 +195,7 @@ async fn update(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
     Action::PlacesParticipation
-        .charge(store.pool(), account)
+        .charge(store.pool(), account, &session)
         .await?;
     store
         .set_preference_with_session(
@@ -219,7 +219,9 @@ async fn page(
     no_filters(query)?;
     let account = owner(&session).await?;
     let (participating, revision) = store.preference_editor(account, account).await?;
-    Action::PlacesRead.charge(store.pool(), account).await?;
+    Action::PlacesRead
+        .charge(store.pool(), account, &session)
+        .await?;
     let (status, available, rows) = match store.daily(account).await {
         Ok(rows) => (StatusCode::OK, true, rows),
         // An unresolved contribution source must still leave privacy controls usable.

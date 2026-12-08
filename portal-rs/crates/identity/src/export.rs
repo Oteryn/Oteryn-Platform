@@ -260,6 +260,14 @@ pub async fn journal_download(
             request
                 .audit(&mut *tx, "delivered", StatusCode::OK, Some(size))
                 .await?;
+            if !oteryn_db::live_browser_session(&mut tx, owner, &session_hash)
+                .await
+                .map_err(unavailable)?
+            {
+                tx.rollback().await.map_err(unavailable)?;
+                return Err(StatusCode::FORBIDDEN);
+            }
+            fresh_owner(&mut *tx, &session_hash, owner).await?;
             tx.commit().await.map_err(unavailable)
         };
         let outcome = tokio::time::timeout_at(deadline, handoff).await;

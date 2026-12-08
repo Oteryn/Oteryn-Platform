@@ -684,9 +684,17 @@ async fn create(
         .await
     {
         Ok(ticket) => {
-            if sqlx::query("UPDATE web_sessions SET data=data-'support.ticket.draft' WHERE id_hash=$1 AND data #>> '{support.ticket.draft,request_key}'=$2")
-                .bind(session.identity_hash().await).bind(form.request_key.to_string()).execute(&t.pool).await.is_err() {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            if let Err(error) = crate::form_draft::clear(
+                &t.pool,
+                &session,
+                account,
+                DRAFT_KEY,
+                &["request_key"],
+                &form.request_key.to_string(),
+            )
+            .await
+            {
+                return draft_refusal(error, &language);
             }
             redirect(&language, false, ticket.id)
         }
@@ -697,11 +705,10 @@ async fn create(
                 // not replay the key already bound to the original ticket.
                 form.request_key = Uuid::now_v7();
             }
-            if crate::form_draft::save(&t.pool, &session, account, DRAFT_KEY, form)
-                .await
-                .is_err()
+            if let Err(error) =
+                crate::form_draft::save(&t.pool, &session, account, DRAFT_KEY, form).await
             {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                return draft_refusal(error, &language);
             }
             (
                 StatusCode::FOUND,
@@ -715,6 +722,13 @@ async fn create(
         Err(e) => fail(e, &language),
     }
 }
+fn draft_refusal(error: sqlx::Error, language: &str) -> Response {
+    match error {
+        sqlx::Error::RowNotFound => fail(Error::Denied, language),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct Mutation {
     lock_version: i64,

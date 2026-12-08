@@ -1618,7 +1618,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         .unwrap();
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes')").bind(Sha256::digest(token.as_bytes()).to_vec()).bind(a).bind(&csrf).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)").bind(Sha256::digest(token.as_bytes()).to_vec()).bind(a).bind(&csrf).execute(&db.pool).await.unwrap();
     let character = c.to_string();
     let get_character = character.clone();
     let post_character = character.clone();
@@ -2566,7 +2566,7 @@ async fn revoked_sudo_session_denies_paid_rename() {
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)")
         .bind(&hash).bind(account).bind(&csrf).execute(&db.pool).await.unwrap();
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
@@ -2605,6 +2605,90 @@ async fn revoked_sudo_session_denies_paid_rename() {
     .await
     .unwrap();
     assert_eq!(counts, (0, 0));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn stale_session_generation_during_service_wait_rolls_back_rename() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL is required");
+    let services = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&services, account, character, 100).await;
+    let hash = Sha256::digest("a".repeat(64)).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,repeat('b',64),'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)")
+        .bind(&hash).bind(account).execute(&db.pool).await.unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!("__Host-oteryn_session={}", "a".repeat(64))
+            .parse()
+            .unwrap(),
+    );
+    let proof = recent(&db.pool, Some(account), &headers).await.unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,47))")
+        .bind(account.to_string())
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    let request = rename(character);
+    let pending = tokio::spawn({
+        let services = services.clone();
+        let request = request.clone();
+        async move {
+            services
+                .request_in_session(account, request, Some(&proof))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid).fetch_one(&db.pool).await.unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    sqlx::query("UPDATE web_sessions SET authorization_generation=2 WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    blocker.rollback().await.unwrap();
+    assert!(matches!(pending.await.unwrap(), Err(Error::Denied)));
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM wallet_reservations),
+                    (SELECT count(*) FROM character_commands),
+                    (SELECT count(*) FROM character_service_orders)",
+        )
+        .fetch_one(&db.pool)
+    };
+    assert_eq!(counts().await.unwrap(), (0, 0, 0));
+
+    sqlx::query("UPDATE web_sessions SET authorization_generation=1 WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let proof = recent(&db.pool, Some(account), &headers).await.unwrap();
+    services
+        .request_in_session(account, request, Some(&proof))
+        .await
+        .unwrap();
+    assert_eq!(counts().await.unwrap(), (1, 1, 1));
     db.close().await;
 }
 
@@ -4448,5 +4532,269 @@ async fn postgres_placement_participates_in_shared_service_invariants() {
     assert!(awaiting_projection(&mut tx, character, 8).await.unwrap());
     assert!(!awaiting_projection(&mut tx, character, 9).await.unwrap());
     tx.rollback().await.unwrap();
+    db.close().await;
+}
+
+async fn stage_placement_projection(
+    service: &Services,
+    account: Uuid,
+    character: Uuid,
+    world: Uuid,
+    epoch: u64,
+    revision: u64,
+    character_revision: u64,
+) {
+    let at = current(&service.pool).await;
+    let projection = snapshot(
+        account,
+        character,
+        revision,
+        character_revision,
+        "ACTIVE",
+        None,
+        at,
+    )
+    .replace("01934f10-7c02-7001-805b-3b1122334401", &world.to_string())
+    .replace(
+        r#""projection_epoch":"1""#,
+        &format!(r#""projection_epoch":"{epoch}""#),
+    );
+    service.ingest(projection.as_bytes(), false).await.unwrap();
+    service.ingest(format!(r#"{{"contract_version":2,"operation":"PublishCharacterServiceWatermarkV2","source_authority":"{PROJECTION_AUTHORITY}","projection_epoch":"{epoch}","complete_through":"{at}","observed_at":"{at}"}}"#).as_bytes(), true).await.unwrap();
+    sqlx::query(
+        "UPDATE account_characters SET world_id=$1 WHERE account_id=$2 AND character_id=$3",
+    )
+    .bind(world)
+    .bind(account)
+    .bind(character)
+    .execute(&service.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(epoch.to_string())
+        .execute(&service.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=$1,observed_at=$1,updated_at=now(),
+         watermark_epoch=$2,source_authority='lcfa'",
+    )
+    .bind(i64::try_from(at).unwrap())
+    .bind(epoch.to_string())
+    .execute(&service.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn postgres_placement_clearance_after_compensated_transfer_chain() {
+    use world_transfer::{Change, ConfirmedRequest, Flags, Store};
+
+    const TEST: &str =
+        "services::tests::postgres_placement_clearance_after_compensated_transfer_chain";
+    const CHILD: &str = "PORTAL_TEST_PLACEMENT_CHAIN_CHILD";
+    let worlds: [Uuid; 3] =
+        [1u128, 2, 3].map(|n| Uuid::from_u128(0x019c0000_0000_7000_8000_000000000010 + n));
+    let [a, b, c] = worlds;
+    if std::env::var_os(CHILD).is_none() {
+        let scopes: Vec<_> = worlds
+            .iter()
+            .map(|world| format!("{world}/{PLACEMENT_CHANNEL}"))
+            .collect();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED", "true")
+            .env(
+                "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES",
+                serde_json::json!({ "placement.example.test": scopes }).to_string(),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PostgreSQL test database required");
+    let service = Services::new(db.pool.clone(), settings());
+    let store = Store::new(
+        service.clone(),
+        Flags {
+            world_transfer: true,
+            sex_change: false,
+        },
+    );
+    for world in worlds {
+        sqlx::query("INSERT INTO world_status(id,name,world_transfer_eligible) VALUES($1,$2,true)")
+            .bind(world)
+            .bind(world.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        placement_ready_route(&db.pool, world).await;
+    }
+
+    let cases: &[(&str, &[bool], Uuid, bool)] = &[
+        ("both compensated", &[true, true], a, true),
+        ("single compensated", &[true], a, true),
+        ("first survives", &[false, true], b, true),
+        ("last survives", &[true, false], c, true),
+        ("placement mismatch", &[true, true], b, false),
+    ];
+    let mut attempts = Vec::new();
+    for &(case, compensated, world, allowed) in cases {
+        let account = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        seed(&service, account, character, 2_000).await;
+        let token = format!("{}{}", account.simple(), character.simple());
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                 idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+             SELECT $1,id,repeat('a',64),'test',now()+interval '30 minutes',now()+interval '1 day',
+                    now()+interval '5 minutes',native_security_generation FROM accounts WHERE id=$2",
+        ).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account)
+            .execute(&db.pool).await.unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("__Host-oteryn_session={token}").parse().unwrap(),
+        );
+        let proof = super::browser::recent(&db.pool, Some(account), &headers)
+            .await
+            .unwrap();
+        let mut receipts = Vec::new();
+        for (index, (&lost, route)) in compensated.iter().zip(worlds.windows(2)).enumerate() {
+            let (source, destination) = (route[0], route[1]);
+            let operation = Uuid::now_v7();
+            let character_revision = 9 + index as u64;
+            stage_placement_projection(
+                &service,
+                account,
+                character,
+                source,
+                1,
+                2 + index as u64,
+                character_revision - 1,
+            )
+            .await;
+            store
+                .issue(
+                    account,
+                    ConfirmedRequest {
+                        request_id: Uuid::now_v7(),
+                        operation_id: operation,
+                        character_id: character,
+                        source_world_id: source,
+                        change: Change::WorldTransfer {
+                            destination_world_id: destination,
+                        },
+                        expected_character_revision: character_revision - 1,
+                        policy_revision: 1,
+                        expires_at: current(&db.pool).await + 300,
+                    },
+                    &proof,
+                )
+                .await
+                .unwrap();
+            let at = current(&db.pool).await;
+            let projection_revision = 3 + index as u64;
+            let command = wire::WORLD_TRANSFER;
+            let committed = format!(
+                r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"{COMMAND_AUTHORITY}","command":"{command}","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","account_id":"{account}","character_revision":"{character_revision}","projection_epoch":"1","projection_revision":"{projection_revision}","from_world_id":"{source}","world_id":"{destination}","recovery_generation":"1","decided_at":"{at}"}}"#,
+            );
+            service.receive(committed.as_bytes()).await.unwrap();
+            let replacement = if lost {
+                format!(
+                    r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"{COMMAND_AUTHORITY}","command":"{command}","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_INTENT_EXPIRED","recovery_generation":"2","decided_at":"{at}"}}"#,
+                )
+            } else {
+                committed.replace(
+                    r#""recovery_generation":"1""#,
+                    r#""recovery_generation":"2""#,
+                )
+            };
+            receipts.push((operation, replacement));
+        }
+        attempts.push((
+            case,
+            compensated,
+            account,
+            character,
+            world,
+            allowed,
+            receipts,
+        ));
+    }
+
+    let restore = restore_exchange(&db.pool).with_services_exchange(true);
+    let (_, notice) = restore_notice(1);
+    assert!(
+        restore
+            .notice(notice.as_bytes())
+            .await
+            .unwrap()
+            .contains("RECONCILING")
+    );
+    for (_, _, _, _, _, _, receipts) in &attempts {
+        for (_, replacement) in receipts.iter().rev() {
+            service.receive(replacement.as_bytes()).await.unwrap();
+        }
+    }
+    assert!(
+        restore
+            .notice(notice.as_bytes())
+            .await
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+
+    for (case, compensated, account, character, world, allowed, receipts) in attempts {
+        let character_revision = match compensated {
+            [true, false] => 10,
+            [false, true] => 9,
+            _ => 8,
+        };
+        stage_placement_projection(
+            &service,
+            account,
+            character,
+            world,
+            2,
+            1,
+            character_revision,
+        )
+        .await;
+        let expected_coins = 2_000 - 750 * compensated.iter().filter(|&&lost| !lost).count() as i64;
+        assert_eq!(
+            balance(&service, account).await,
+            (expected_coins, 0),
+            "{case}"
+        );
+        let result = service.request(account, rename(character)).await;
+        if allowed {
+            assert!(result.is_ok(), "{case}: {result:?}");
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)), "{case}: {result:?}");
+        }
+        for (operation, _) in receipts {
+            let fenced: bool = sqlx::query_scalar(
+                "SELECT fenced FROM character_placement_orders WHERE operation_id=$1",
+            )
+            .bind(operation)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(fenced, !allowed, "{case}: {operation}");
+        }
+    }
     db.close().await;
 }

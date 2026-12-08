@@ -1124,6 +1124,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
 async fn db_owner_sees_retired_create_awaiting_reconciliation() {
     use crate::create_web::{BrowserContext, Settings as WebSettings, router as web_router};
     use axum::Extension;
+    use sha2::{Digest, Sha256};
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some((pool, admin, schema)) = database().await else {
@@ -1136,6 +1137,8 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
             "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
         ),
         include_str!("../../../../migrations/20261105220231_t22c_creation_policy.sql"),
+        include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
+        "ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint;",
     ))
     .execute(&pool)
     .await
@@ -1146,9 +1149,12 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
         .await
         .unwrap();
     let other = Uuid::now_v7();
+    let session_hash = |id: Uuid| Sha256::digest(id.as_bytes()).to_vec();
     for id in [account, other] {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')")
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,repeat('a',64),'test',now()+interval '30 minutes',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
+            .bind(session_hash(id)).bind(id).execute(&pool).await.unwrap();
     }
     let app = web_router::<_, _, _, ()>(
         pool.clone(),
@@ -1156,9 +1162,10 @@ async fn db_owner_sees_retired_create_awaiting_reconciliation() {
             enabled: true,
             commands: command_settings(),
         },
-        |account, _| async move {
+        move |account, _| async move {
             Ok(BrowserContext {
                 account_id: Some(account),
+                session_hash: Some(session_hash(account)),
                 ..Default::default()
             })
         },

@@ -887,3 +887,123 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_annotation_writes_roll_back_if_session_revoked_during_row_wait() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let admin = PgPool::connect(&url).await?;
+    let schema = format!("spawn_test_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let search = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let search = search.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    let directory = tempfile::tempdir()?;
+    let version = publish_test_map(&pool, directory.path()).await?;
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
+    let account = Uuid::now_v7();
+    let csrf = "c".repeat(64);
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')").bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+
+    let marker: Uuid = sqlx::query_scalar("INSERT INTO atlas_private_markers(account_id,x,y,floor,label,world_version_id) VALUES($1,100,200,7,'Existing marker',$2) RETURNING id")
+        .bind(account).bind(version).fetch_one(&pool).await?;
+    let delete_path = format!("/atlas/private-markers/{marker}");
+    let body = serde_json::json!({
+        "version": version, "x": 100, "y": 200, "floor": 7,
+        "text": "A location to review"
+    })
+    .to_string();
+    for (method, path, expected, count_sql, before, after) in [
+        (
+            "POST",
+            "/atlas/private-markers",
+            StatusCode::CREATED,
+            "SELECT count(*) FROM atlas_private_markers",
+            1,
+            2,
+        ),
+        (
+            "POST",
+            "/atlas/map-reports",
+            StatusCode::CREATED,
+            "SELECT count(*) FROM atlas_map_reports",
+            0,
+            1,
+        ),
+        (
+            "DELETE",
+            delete_path.as_str(),
+            StatusCode::NO_CONTENT,
+            "SELECT count(*) FROM atlas_private_markers",
+            2,
+            1,
+        ),
+    ] {
+        for revoked in [true, false] {
+            let token = Uuid::now_v7().simple().to_string().repeat(2);
+            let session_hash = Sha256::digest(token.as_bytes()).to_vec();
+            sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,'test',$3,now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
+                .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
+            let mut blocker = pool.begin().await?;
+            let pid: i32 =
+                sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(account)
+                    .fetch_one(&mut *blocker)
+                    .await?;
+            let request = call(&app, method, path, Some(&token), Some(&csrf), &body);
+            let release = async {
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                            .bind(pid).fetch_one(&pool).await?;
+                        if waiting { return Ok::<_, sqlx::Error>(()); }
+                        tokio::task::yield_now().await;
+                    }
+                }).await??;
+                if revoked {
+                    sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                        .bind(session_hash)
+                        .execute(&pool)
+                        .await?;
+                }
+                blocker.rollback().await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (response, released) = tokio::join!(request, release);
+            released?;
+            assert_eq!(
+                response?.status(),
+                if revoked {
+                    StatusCode::FORBIDDEN
+                } else {
+                    expected
+                },
+                "{method} {path}"
+            );
+            let count: i64 = sqlx::query_scalar(count_sql).fetch_one(&pool).await?;
+            assert_eq!(
+                count,
+                if revoked { before } else { after },
+                "{method} {path}"
+            );
+        }
+    }
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}

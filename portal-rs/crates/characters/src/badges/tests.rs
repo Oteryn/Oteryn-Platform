@@ -1,5 +1,6 @@
 use super::*;
 use axum::{body::to_bytes, http::StatusCode};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 struct Source(Arc<Mutex<Facts>>);
@@ -78,6 +79,31 @@ fn validation_success_refusal_and_bad_input() {
     s.badges = vec!["loyalty".into()];
     assert_eq!(validate(&s, &Facts::default()), Err(Error::Unavailable));
 }
+fn test_session_hash(account: Uuid) -> Vec<u8> {
+    Sha256::digest(account.as_bytes()).to_vec()
+}
+
+fn check_session(
+    account: Uuid,
+) -> impl for<'a> FnOnce(&'a mut PgConnection) -> SessionCheck<'a> + Send {
+    move |tx| {
+        Box::pin(async move {
+            oteryn_db::live_browser_session(tx, account, &test_session_hash(account)).await
+        })
+    }
+}
+
+async fn insert_session(
+    pool: &PgPool,
+    account: Uuid,
+    hash: &[u8],
+    csrf: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '30 minutes',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
+        .bind(hash).bind(account).bind(csrf).execute(pool).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn disabled_anonymous_bad_locale() -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -93,8 +119,11 @@ async fn disabled_anonymous_bad_locale() -> Result<(), Box<dyn std::error::Error
             .status(),
         StatusCode::NOT_FOUND
     );
+    let account = Uuid::now_v7();
     assert_eq!(
-        service.save(Uuid::now_v7(), &Selection::default()).await,
+        service
+            .save(account, &Selection::default(), check_session(account))
+            .await,
         Err(Error::Disabled)
     );
     let service = Service {
@@ -126,25 +155,7 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
         eprintln!("Skipping PostgreSQL badges test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
     };
-    let admin = sqlx::postgres::PgPoolOptions::new().connect(&url).await?;
-    let schema = format!("badges_test_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let path = schema.clone();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .after_connect(move |c, _| {
-            let path = path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(path)
-                    .execute(c)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await?;
+    let (pool, admin, schema) = database(&url).await?;
     sqlx::raw_sql(include_str!(
         "../../../../migrations/20261105155256_t03_accounts.sql"
     ))
@@ -160,12 +171,22 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     ))
     .execute(&pool)
     .await?;
+    sqlx::raw_sql(concat!(
+        include_str!(
+            "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
+        ),
+        include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
+        "ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint;",
+    ))
+    .execute(&pool)
+    .await?;
     let account = Uuid::now_v7();
     let other = Uuid::now_v7();
     let id = Uuid::now_v7();
     for a in [account, other] {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,created_at) VALUES($1,$2,'test-hash','active','en',now()-interval '3 years')").bind(a).bind(format!("{a}@example.invalid")).execute(&pool).await?;
     }
+    insert_session(&pool, account, &test_session_hash(account), &"b".repeat(64)).await?;
     let source = Source(Arc::new(Mutex::new(facts(account, id))));
     let service = Service {
         pool: pool.clone(),
@@ -181,7 +202,9 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
             .map(|i| format!("oteryn:achievement/earned_{i}"))
             .collect(),
     };
-    service.save(account, &selection).await?;
+    service
+        .save(account, &selection, check_session(account))
+        .await?;
     assert_eq!(service.owner(account).await?.selection, selection);
     let PublicView { badges } = service.public(account, id).await?;
     assert_eq!(badges, vec![("account-age".into(), 3)]);
@@ -189,9 +212,15 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     assert!(matches!(service.owner(other).await, Err(Error::Denied)));
     let mut bad = selection.clone();
     bad.achievements.push("oteryn:achievement/earned_5".into());
-    assert_eq!(service.save(account, &bad).await, Err(Error::Invalid));
+    assert_eq!(
+        service.save(account, &bad, check_session(account)).await,
+        Err(Error::Invalid)
+    );
     bad.achievements = vec!["oteryn:achievement/unearned_secret".into()];
-    assert_eq!(service.save(account, &bad).await, Err(Error::Denied));
+    assert_eq!(
+        service.save(account, &bad, check_session(account)).await,
+        Err(Error::Denied)
+    );
     assert_eq!(service.owner(account).await?.selection, selection);
     let response = http::show(&service, Some(account), "en", Ok("csrf-safe".into())).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -208,18 +237,27 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     source.0.lock().map_err(|_| "lock")?.characters[0].public = false;
     assert_eq!(service.public(account, id).await?, PublicView::default());
     assert_eq!(service.loyalty_character(account).await?, None);
-    assert_eq!(service.save(account, &selection).await, Err(Error::Denied));
+    assert_eq!(
+        service
+            .save(account, &selection, check_session(account))
+            .await,
+        Err(Error::Denied)
+    );
     {
         let mut f = source.0.lock().map_err(|_| "lock")?;
         f.characters[0].public = true;
         f.characters[0].ownership = "generation-2".into();
     }
     assert_eq!(service.public(account, id).await?, PublicView::default());
-    service.save(account, &selection).await?;
+    service
+        .save(account, &selection, check_session(account))
+        .await?;
     source.0.lock().map_err(|_| "lock")?.characters[0].earned = None;
     assert_eq!(service.public(account, id).await?, PublicView::default());
     assert_eq!(
-        service.save(account, &selection).await,
+        service
+            .save(account, &selection, check_session(account))
+            .await,
         Err(Error::Unavailable)
     );
     let local = Service {
@@ -236,7 +274,8 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
             &local,
             Some(account),
             "pl",
-            vec![("badge".into(), "account-age".into())]
+            vec![("badge".into(), "account-age".into())],
+            check_session(account)
         )
         .await
         .status(),
@@ -247,8 +286,11 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
         .execute(&pool)
         .await?;
     assert!(matches!(service.owner(account).await, Err(Error::Denied)));
+    let missing = Uuid::now_v7();
     assert_eq!(
-        service.save(Uuid::now_v7(), &selection).await,
+        service
+            .save(missing, &selection, check_session(missing))
+            .await,
         Err(Error::Denied)
     );
     let constraint=sqlx::query("UPDATE account_badge_selections SET achievement_keys=ARRAY['a','b','c','d','e','f'] WHERE account_id=$1").bind(account).execute(&pool).await;
@@ -257,6 +299,146 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await?;
+    admin.close().await;
+    Ok(())
+}
+
+async fn database(url: &str) -> Result<(PgPool, PgPool, String), sqlx::Error> {
+    let admin = sqlx::postgres::PgPoolOptions::new().connect(url).await?;
+    let schema = format!("badges_test_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let path = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |c, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await?;
+    Ok((pool, admin, schema))
+}
+
+#[tokio::test]
+async fn postgres_badge_save_rolls_back_session_revoked_during_write_wait()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        Extension, Form, Router, body::Body, extract::State, http::Request, middleware,
+        routing::post,
+    };
+    use oteryn_web::session::{BrowserSession, SessionLayer};
+    use tower::ServiceExt;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = database(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    oteryn_db::migrate(&pool).await?;
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'test','active','en',now())")
+        .bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+    let service = Service {
+        pool: pool.clone(),
+        enabled: true,
+        evidence: Source(Arc::new(Mutex::new(facts(account, Uuid::now_v7())))),
+    };
+    let app = Router::new()
+        .route(
+            "/en/account/badges",
+            post(
+                |State(service): State<Arc<Service<Source>>>,
+                 Extension(session): Extension<BrowserSession>,
+                 Form(fields): Form<Vec<(String, String)>>| async move {
+                    http::save(
+                        &service,
+                        session.account_id().await,
+                        "en",
+                        fields,
+                        move |tx| Box::pin(async move { session.live_in(tx).await }),
+                    )
+                    .await
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            oteryn_web::session::middleware,
+        ))
+        .with_state(Arc::new(service));
+    let token = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    let request = || {
+        Request::post("/en/account/badges")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("cookie", format!("__Host-oteryn_session={token}"))
+            .body(Body::from(format!("_csrf={csrf}&badge=account-age")))
+    };
+    insert_session(&pool, account, &hash, &csrf).await?;
+    // A trigger pauses the first insert without creating a preexisting selection.
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_badge_test() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(1888);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER wait_for_badge_test BEFORE INSERT ON account_badge_selections
+         FOR EACH ROW EXECUTE FUNCTION wait_for_badge_test();",
+    )
+    .execute(&pool)
+    .await?;
+    let mut blocker = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(1888)")
+        .execute(&mut *blocker)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let pending = tokio::spawn(app.clone().oneshot(request()?));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&pool)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+        .bind(&hash)
+        .execute(&pool)
+        .await?;
+    blocker.rollback().await?;
+    assert_eq!(pending.await??.status(), StatusCode::FORBIDDEN);
+    let stored = || {
+        sqlx::query_scalar::<_, Vec<String>>(
+            "SELECT badge_keys FROM account_badge_selections WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_optional(&pool)
+    };
+    assert_eq!(stored().await?, None);
+
+    insert_session(&pool, account, &hash, &csrf).await?;
+    assert_eq!(
+        app.oneshot(request()?).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(stored().await?, Some(vec!["account-age".to_owned()]));
+
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

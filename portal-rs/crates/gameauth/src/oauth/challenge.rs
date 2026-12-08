@@ -767,6 +767,9 @@ pub(crate) async fn complete(
             .execute(&mut *tx)
             .await?;
         event(&mut tx, Some(account), "native_challenge_answer_refused").await?;
+        if !proof.live_in(&mut tx, account).await? {
+            return Err(Error::InvalidRequest);
+        }
         tx.commit().await?;
         return if left {
             Ok(Completion::Retry(Prompt { code }))
@@ -795,6 +798,9 @@ pub(crate) async fn complete(
         return Err(Error::InvalidRequest);
     }
     event(&mut tx, Some(account), "native_challenge_completed").await?;
+    if !proof.live_in(&mut tx, account).await? {
+        return Err(Error::InvalidRequest);
+    }
     tx.commit().await?;
     let mut target = url::Url::parse(&attempt.redirect_uri).map_err(|_| Error::InvalidRequest)?;
     target

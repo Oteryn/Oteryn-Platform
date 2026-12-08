@@ -723,18 +723,42 @@ async fn oauth_step_up(
         return Ok(*response);
     }
     let input = form.map(|form| form.0).unwrap_or_default();
-    let Some(grant) = context
-        .mfa
-        .refresh_browser_grant(account, &input.code)
-        .await
-        .map_err(unavailable)?
-    else {
-        return oauth_step_up_page(language, &session, &target, true).await;
-    };
-    session::rotate(&session, PrivilegeChange::Reissue)
+    let mut tx = context.mfa.pool().begin().await.map_err(unavailable)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(unavailable)?;
-    session.set(GRANT, &grant).await.map_err(unavailable)?;
+    let grant = context
+        .mfa
+        .refresh_browser_grant_in(&mut tx, account, &input.code)
+        .await
+        .map_err(unavailable)?;
+    if !session.live_in(&mut tx).await.map_err(unavailable)? {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(grant) = grant else {
+        tx.commit().await.map_err(unavailable)?;
+        return oauth_step_up_page(language, &session, &target, true).await;
+    };
+    let rotation = session::rotate_in_transaction(&session, &mut tx, None)
+        .await
+        .map_err(unavailable)?;
+    let hash = rotation.identity_hash();
+    sqlx::query("UPDATE web_sessions SET data=jsonb_set(data,ARRAY[$2],to_jsonb($3::text)), updated_at=clock_timestamp() WHERE id_hash=$1")
+        .bind(&hash)
+        .bind(oteryn_identity::mfa::SESSION_GRANT_KEY)
+        .bind(grant)
+        .execute(&mut *tx)
+        .await.map_err(unavailable)?;
+    if !oteryn_db::live_browser_session(&mut tx, account, &hash)
+        .await
+        .map_err(unavailable)?
+    {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    tx.commit().await.map_err(unavailable)?;
+    session::apply_rotation(&session, rotation).await;
     Ok(crate::login_http::login_destination(language, Some(target)))
 }
 
@@ -942,7 +966,15 @@ async fn login(
             return Ok(error.response(language, false));
         }
     };
-    let challenge = context.mfa.begin_login(&input).await;
+    let actor = if let Some(account) = current {
+        Some(MutationActor::browser(
+            account,
+            session.csrf_token().await.map_err(unavailable)?,
+        ))
+    } else {
+        None
+    };
+    let challenge = context.mfa.begin_login_for(&input, actor.as_ref()).await;
     match &challenge {
         Ok(None) if step_up.is_some() => {
             crate::login_http::record_failure(&pool).await;
@@ -1489,18 +1521,35 @@ async fn remove_device(
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(unavailable)?;
-    let removed = context
+    let removed = match context
         .mfa
         .remove_device_in_transaction(&mut tx, actor, &input.device)
         .await
-        .map_err(unavailable)?;
+    {
+        Err(sqlx::Error::RowNotFound) => {
+            tx.rollback().await.map_err(unavailable)?;
+            return refusal(language, &session, "/mfa#remembered-devices").await;
+        }
+        result => result.map_err(unavailable)?,
+    };
     if !removed {
         tx.commit().await.map_err(unavailable)?;
+        return refusal(language, &session, "/mfa#remembered-devices").await;
+    }
+    if !session.live_in(&mut tx).await.map_err(unavailable)? {
+        tx.rollback().await.map_err(unavailable)?;
         return refusal(language, &session, "/mfa#remembered-devices").await;
     }
     let rotation = session::rotate_in_transaction(&session, &mut tx, None)
         .await
         .map_err(unavailable)?;
+    if !oteryn_db::live_browser_session(&mut tx, id, &rotation.identity_hash())
+        .await
+        .map_err(unavailable)?
+    {
+        tx.rollback().await.map_err(unavailable)?;
+        return refusal(language, &session, "/mfa#remembered-devices").await;
+    }
     tx.commit().await.map_err(unavailable)?;
     session::apply_rotation(&session, rotation).await;
     Ok(redirect(language, "/mfa#remembered-devices"))
@@ -1727,9 +1776,25 @@ async fn revoke_native(
     sqlx::query("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES($1,'account.native_device.revoked',$2,'{\"revoked\":false}','{\"revoked\":true}',$3)")
         .bind(request.id).bind(input.family.to_string()).bind(uuid::Uuid::now_v7())
         .execute(&mut *tx).await.map_err(unavailable)?;
+    if !request
+        .session
+        .live_in(&mut tx)
+        .await
+        .map_err(unavailable)?
+    {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::FORBIDDEN);
+    }
     let rotation = session::rotate_in_transaction(&request.session, &mut tx, until)
         .await
         .map_err(unavailable)?;
+    if !oteryn_db::live_browser_session(&mut tx, request.id, &rotation.identity_hash())
+        .await
+        .map_err(unavailable)?
+    {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::FORBIDDEN);
+    }
     tx.commit().await.map_err(unavailable)?;
     session::apply_rotation(&request.session, rotation).await;
     Ok(redirect(request.language, "/mfa"))

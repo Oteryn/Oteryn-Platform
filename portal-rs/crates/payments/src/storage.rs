@@ -1,4 +1,5 @@
 use oteryn_db::outbox;
+use oteryn_web::session::BrowserSession;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -126,6 +127,32 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         account_id: Uuid,
         amount: Amount,
     ) -> Result<Intent, Error> {
+        self.ensure_intent_for_session(id, account_id, amount, None)
+            .await
+    }
+
+    /// Revalidate the caller's browser session before publishing a new intent.
+    pub async fn ensure_intent_for_session(
+        &self,
+        id: Uuid,
+        account_id: Uuid,
+        amount: Amount,
+        session: Option<&BrowserSession>,
+    ) -> Result<Intent, Error> {
+        self.ensure_intent_with_session(id, account_id, amount, session, async |id, amount| {
+            self.provider.create_intent(id, amount).await
+        })
+        .await
+    }
+
+    pub(crate) async fn ensure_intent_with_session(
+        &self,
+        id: Uuid,
+        account_id: Uuid,
+        amount: Amount,
+        session: Option<&BrowserSession>,
+        create: impl AsyncFnOnce(Uuid, &Amount) -> Result<String, Error>,
+    ) -> Result<Intent, Error> {
         self.enabled()?;
         amount.validate()?;
         if account_id.is_nil() || id.get_version_num() != 7 {
@@ -145,7 +172,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             Err(error) => return Err(error),
         }
         self.eligible(account_id).await?;
-        let reference = self.provider.create_intent(id, &amount).await?;
+        let reference = create(id, &amount).await?;
         identifier(&reference)?;
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -200,6 +227,11 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         } else {
             existing(self.intent_in(&mut tx, id).await?)?
         };
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::SessionExpired);
+        }
         tx.commit().await?;
         Ok(intent)
     }

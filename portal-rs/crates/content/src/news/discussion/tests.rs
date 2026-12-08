@@ -424,3 +424,100 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     assert_eq!(history, ["published", "published", "hidden"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn discussion_reply_and_edit_reject_session_revoked_during_write_wait()
+-> crate::last_wait_tests::TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = crate::last_wait_tests::TestDb::open().await?;
+    let pool = &db.pool;
+    let author: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('discussion-player@example.invalid','test-only','active','en',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let news: Uuid = sqlx::query_scalar(
+        "INSERT INTO news(slug,title,body,published_at)
+         VALUES('session-wait','Publication','Body',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let origin = "https://players.example.test";
+    let app = super::web::public_routes(pool.clone(), origin);
+    let path = "/en/news/session-wait/discussion";
+    for (edit, revoke) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, author).await?;
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(pool)
+                .await?;
+        let mut blocker = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        let request = if edit {
+            let reply: Uuid = sqlx::query_scalar(
+                "SELECT id FROM news_discussion_replies WHERE news_id=$1 FOR UPDATE",
+            )
+            .bind(news)
+            .fetch_one(&mut *blocker)
+            .await?;
+            Request::post(format!("{path}/{reply}/edit"))
+        } else {
+            sqlx::query("SELECT id FROM news WHERE id=$1 FOR UPDATE")
+                .bind(news)
+                .execute(&mut *blocker)
+                .await?;
+            Request::post(path)
+        };
+        let body = if edit { "Edited" } else { "Original" };
+        let request = request
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!("body={body}&revision=1&_csrf={csrf}")))?;
+        let pending = tokio::spawn(app.clone().oneshot(request));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .execute(pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        let response = pending.await??;
+        assert_eq!(
+            response.status(),
+            if revoke {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::SEE_OTHER
+            }
+        );
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT body,revision FROM news_discussion_replies WHERE news_id=$1")
+                .bind(news)
+                .fetch_all(pool)
+                .await?;
+        match (edit, revoke) {
+            (false, true) => assert!(rows.is_empty()),
+            (true, false) => assert_eq!(rows, [("Edited".into(), 2)]),
+            _ => assert_eq!(rows, [("Original".into(), 1)]),
+        }
+    }
+    db.close().await
+}

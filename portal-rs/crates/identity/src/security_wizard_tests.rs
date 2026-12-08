@@ -351,7 +351,7 @@ async fn audit02_password_history_includes_reset_and_recovery()
     let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('history@example.test',$1,'active','en',now()) RETURNING id")
         .bind(crate::password::hash("original test password")?).fetch_one(&db.pool).await?;
     let session_hash = vec![42u8; 32];
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,repeat('c',64),'test',now()+interval '1 hour',now()+interval '1 day')").bind(&session_hash).bind(id).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,repeat('c',64),'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(&session_hash).bind(id).execute(&db.pool).await?;
     crate::breach::tests::allow(&db.pool, "changed test password").await?;
     crate::breach::tests::allow(&db.pool, "recovered test password").await?;
     let credentials = crate::credentials::Credentials {

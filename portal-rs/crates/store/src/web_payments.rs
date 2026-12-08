@@ -4,6 +4,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use oteryn_payments::{AccountReader, AccountState, Amount, PaymentFlags, Payments, TestProvider};
 use oteryn_store::web::{Error, Package, TopUps};
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -66,9 +67,12 @@ impl PaymentTopUps {
         account: Uuid,
         operation: Uuid,
         package_key: &str,
-    ) -> Result<Option<Uuid>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
+        session: Option<&BrowserSession>,
+    ) -> Result<Option<Uuid>, Error> {
+        let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+        oteryn_db::mutation_budget(&mut tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         // The old flow committed the claim before creating the intent. The
         // local TestProvider holds no remote state, so an unattributed intent
         // with matching terms is the evidence that can make recovery ambiguous.
@@ -99,26 +103,42 @@ impl PaymentTopUps {
         .bind(package_key)
         .bind(Uuid::now_v7())
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .map_err(|_| Error::Unavailable)?;
         // An exact retry may have won the reservation while this UPDATE waited.
         let reserved = match reserved {
             Some(id) => Some(id),
-            None => {
-                sqlx::query_scalar(
-                    "SELECT intended_payment_intent_id FROM store_web_topups
+            None => sqlx::query_scalar(
+                "SELECT intended_payment_intent_id FROM store_web_topups
                      WHERE operation_id = $1 AND account_id = $2 AND package_key = $3
                        AND intended_payment_intent_id IS NOT NULL",
-                )
-                .bind(operation)
-                .bind(account)
-                .bind(package_key)
-                .fetch_optional(&mut *tx)
-                .await?
-            }
+            )
+            .bind(operation)
+            .bind(account)
+            .bind(package_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| Error::Unavailable)?,
         };
-        tx.commit().await?;
+        commit_top_up(tx, session).await?;
         Ok(reserved)
     }
+}
+
+async fn commit_top_up(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    session: Option<&BrowserSession>,
+) -> Result<(), Error> {
+    if let Some(session) = session
+        && !session
+            .live_in(&mut tx)
+            .await
+            .map_err(|_| Error::Unavailable)?
+    {
+        tx.rollback().await.map_err(|_| Error::Unavailable)?;
+        return Err(Error::Denied);
+    }
+    tx.commit().await.map_err(|_| Error::Unavailable)
 }
 
 impl TopUps for PaymentTopUps {
@@ -266,6 +286,16 @@ impl TopUps for PaymentTopUps {
         operation: Uuid,
         key: String,
     ) -> Pin<Box<dyn Future<Output = Result<Uuid, Error>> + Send + '_>> {
+        self.create_for_session(account, operation, key, None)
+    }
+
+    fn create_for_session<'a>(
+        &'a self,
+        account: Uuid,
+        operation: Uuid,
+        key: String,
+        session: Option<&'a BrowserSession>,
+    ) -> oteryn_store::web::FutureResult<'a, Uuid> {
         Box::pin(async move {
             if operation.get_version_num() != 7 || operation.get_variant() != uuid::Variant::RFC4122
             {
@@ -287,8 +317,13 @@ impl TopUps for PaymentTopUps {
                     .ok_or(Error::Invalid)?;
                 // Reserve the provider key atomically with the commercial terms.
                 // Never delete uncertain claims: ensure_intent resumes this key.
+                let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+                oteryn_db::mutation_budget(&mut tx)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
                 sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(operation_id) DO NOTHING")
-                    .bind(operation).bind(account).bind(&p.key).bind(p.coins).bind(p.minor_units).bind(&p.currency).bind(Uuid::now_v7()).execute(&self.pool).await.map_err(|_| Error::Unavailable)?;
+                    .bind(operation).bind(account).bind(&p.key).bind(p.coins).bind(p.minor_units).bind(&p.currency).bind(Uuid::now_v7()).execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
+                commit_top_up(tx, session).await?;
             }
             let row = sqlx::query("SELECT account_id,package_key,minor_units,currency,payment_intent_id,intended_payment_intent_id FROM store_web_topups WHERE operation_id=$1")
                 .bind(operation).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?;
@@ -315,28 +350,43 @@ impl TopUps for PaymentTopUps {
             let id = match reserved {
                 Some(id) => id,
                 None => self
-                    .reserve_legacy_intent(account, operation, &key)
-                    .await
-                    .map_err(|_| Error::Unavailable)?
+                    .reserve_legacy_intent(account, operation, &key, session)
+                    .await?
                     .ok_or(Error::Unavailable)?,
             };
             let intent = self
                 .payments
-                .ensure_intent(
+                .ensure_intent_for_session(
                     id,
                     account,
                     Amount {
                         minor_units: row.try_get("minor_units").map_err(|_| Error::Unavailable)?,
                         currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
                     },
+                    session,
                 )
+                .await
+                .map_err(|error| match error {
+                    oteryn_payments::Error::SessionExpired => Error::Denied,
+                    _ => Error::Unavailable,
+                })?;
+            // New intents publish their link in the same transaction. Only a
+            // recovered intent from the old flow needs the separate link write.
+            let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM store_web_topups WHERE operation_id=$1 AND payment_intent_id=$2)")
+                .bind(operation).bind(intent.id).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?;
+            if linked {
+                return Ok(intent.id);
+            }
+            let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
+            oteryn_db::mutation_budget(&mut tx)
                 .await
                 .map_err(|_| Error::Unavailable)?;
             let updated = sqlx::query("UPDATE store_web_topups SET payment_intent_id=$2, updated_at=now() WHERE operation_id=$1 AND (payment_intent_id IS NULL OR payment_intent_id=$2)")
-                .bind(operation).bind(intent.id).execute(&self.pool).await.map_err(|_| Error::Unavailable)?;
+                .bind(operation).bind(intent.id).execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
             if updated.rows_affected() != 1 {
                 return Err(Error::Unavailable);
             }
+            commit_top_up(tx, session).await?;
             Ok(intent.id)
         })
     }

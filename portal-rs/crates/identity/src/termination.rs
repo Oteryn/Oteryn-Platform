@@ -98,6 +98,10 @@ impl std::fmt::Debug for ActorProof {
     }
 }
 
+pub type RevocationAuthorization<'a> = Pin<
+    Box<dyn Future<Output = Result<Option<crate::mutation_actor::SessionDeadline>>> + Send + 'a>,
+>;
+
 /// Every method runs under the account row lock in the lifecycle transaction.
 /// Implementations must fail on missing state and use only public domain APIs.
 /// Revocation includes web sessions, OAuth families, devices, MFA, passkeys,
@@ -137,6 +141,19 @@ pub trait Boundary: std::fmt::Debug + Send + Sync {
         account: AccountId,
         proof: &'a ActorProof,
     ) -> BoundaryFuture<'a>;
+    /// Lock browser authorization before a request revokes its own sessions.
+    fn before_revocation<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        account: AccountId,
+        proof: &'a ActorProof,
+    ) -> RevocationAuthorization<'a> {
+        Box::pin(async move {
+            self.authorize(tx, account, proof).await?;
+            Ok(None)
+        })
+    }
+
     fn check_blockers<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
@@ -285,10 +302,20 @@ impl Terminations {
         let termination: Termination = sqlx::query_as("INSERT INTO account_terminations (account_id,scheduled_for) VALUES ($1,now()+make_interval(days=>$2)) RETURNING *")
             .bind(account).bind(self.config.grace_days).fetch_one(&mut *tx).await?;
         self.boundary.requested(&mut tx, &termination).await?;
+        event(&mut tx, termination.id, "requested").await?;
+        let deadline = self
+            .boundary
+            .before_revocation(&mut tx, account, proof)
+            .await?;
         self.boundary.revoke(&mut tx, account, false).await?;
         sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
             .bind(account).execute(&mut *tx).await?;
-        event(&mut tx, termination.id, "requested").await?;
+        if let Some(deadline) = deadline
+            && !deadline.still_live(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Unauthorized);
+        }
         tx.commit().await?;
         Ok(termination)
     }
@@ -329,6 +356,10 @@ impl Terminations {
         .execute(&mut *tx)
         .await?;
         event(&mut tx, termination.id, "cancelled").await?;
+        if let Err(error) = self.boundary.authorize(&mut tx, account, proof).await {
+            tx.rollback().await?;
+            return Err(error);
+        }
         tx.commit().await?;
         Ok(())
     }

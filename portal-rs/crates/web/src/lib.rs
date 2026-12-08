@@ -396,12 +396,12 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>,
          axum::Form(fields): axum::Form<Vec<(String, String)>>| async move {
-            oteryn_characters::badges::http::save(
-                &oteryn_characters::badges::http::configured(state.db),
-                session.account_id().await,
-                lang.code(),
-                fields,
-            )
+            use oteryn_characters::badges::http::{configured, save};
+            let service = configured(state.db);
+            let account = session.account_id().await;
+            save(&service, account, lang.code(), fields, move |tx| {
+                Box::pin(async move { session.live_in(tx).await })
+            })
             .await
         },
     );

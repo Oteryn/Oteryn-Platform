@@ -614,10 +614,12 @@ impl SudoProof {
     }
 
     pub(super) async fn revalidate(&self, tx: &mut PgConnection) -> Result<(), Error> {
+        if !oteryn_db::live_browser_session(tx, self.account, &self.id_hash).await? {
+            return Err(Error::Denied);
+        }
         sqlx::query(
             "SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2
-            AND sudo_until>clock_timestamp() AND idle_expires_at>clock_timestamp()
-            AND absolute_expires_at>clock_timestamp() FOR SHARE",
+            AND sudo_until>clock_timestamp()",
         )
         .bind(&self.id_hash)
         .bind(self.account)

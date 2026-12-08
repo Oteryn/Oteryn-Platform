@@ -2,6 +2,7 @@
 use super::{Authority, Services, has_bazaar_custody, has_conflicting_operation, restore_lock};
 use super::{SudoProof, wallet_error, wire};
 use crate::commands::Error;
+use oteryn_internal_api::canonical::Value;
 use oteryn_wallet::{AccountState, AccountStateReader};
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
@@ -689,6 +690,79 @@ pub(super) struct PlacementClearance {
     pub sex: Option<i64>,
 }
 
+#[derive(sqlx::FromRow)]
+struct PlacementDecision {
+    source_revision: i64,
+    receipt_json: String,
+    destination_world_id: Option<Uuid>,
+    source_world_id: Uuid,
+    requested_sex: Option<i16>,
+    compensated: bool,
+}
+
+impl PlacementDecision {
+    fn receipt_at(&self, authority: &str, cut: u64) -> Result<Option<Value>, Error> {
+        let receipt = wire::decode_value(self.receipt_json.as_bytes(), 1024)?;
+        super::source(&receipt, authority)?;
+        let decided_at = wire::number(wire::string(&receipt, "decided_at")?, false)?;
+        Ok((cut >= decided_at).then_some(receipt))
+    }
+}
+
+fn projection_covers(state: &super::projection::State, receipt: &Value) -> Result<bool, Error> {
+    let number = |key| wire::number(wire::string(receipt, key)?, false);
+    let epoch = number("projection_epoch")?;
+    Ok((state.epoch > epoch
+        || (state.epoch == epoch && state.revision >= number("projection_revision")?))
+        && state.character_revision >= number("character_revision")?)
+}
+
+fn world_clearance(
+    mut decisions: impl Iterator<Item = PlacementDecision>,
+    authority: &str,
+    cut: u64,
+    state: &super::projection::State,
+) -> Result<Option<i64>, Error> {
+    let Some(latest) = decisions.next() else {
+        return Ok(None);
+    };
+    let Some(receipt) = latest.receipt_at(authority, cut)? else {
+        return Ok(None);
+    };
+    let mut rolling_back = latest.compensated;
+    let mut expected_world = if rolling_back {
+        latest.source_world_id
+    } else {
+        if !projection_covers(state, &receipt)? {
+            return Ok(None);
+        }
+        latest.destination_world_id.ok_or(Error::Unavailable)?
+    };
+
+    // Undo the compensated suffix in reverse publication order. A surviving
+    // commit anchors the result. Older fenced decisions still need watermark
+    // coverage before they can be cleared with the latest one.
+    for decision in decisions {
+        let Some(receipt) = decision.receipt_at(authority, cut)? else {
+            return Ok(None);
+        };
+        if rolling_back {
+            if decision.destination_world_id != Some(expected_world) {
+                return Ok(None);
+            }
+            if decision.compensated {
+                expected_world = decision.source_world_id;
+            } else {
+                if !projection_covers(state, &receipt)? {
+                    return Ok(None);
+                }
+                rolling_back = false;
+            }
+        }
+    }
+    Ok((state.world_id == expected_world).then_some(latest.source_revision))
+}
+
 impl Services {
     /// Qualify a receipt against the two independent feeds and the current
     /// route. The owner page can preview this result without a database write.
@@ -721,64 +795,50 @@ impl Services {
         if world != state.world_id {
             return Ok(clearance);
         }
-        // The latest accepted decision for each attribute can prove a later
-        // authorized placement after a restore has reopened older decisions.
-        let decisions = sqlx::query(
-            "SELECT DISTINCT ON (r.destination_world_id IS NOT NULL)
-                    c.source_revision,c.receipt_json,r.destination_world_id,r.source_world_id,
-                    r.requested_sex,o.state
-             FROM character_placement_requests r JOIN character_placement_orders o USING(operation_id)
-             JOIN character_commands c ON c.id=o.operation_id
-             WHERE r.account_id=$1 AND r.character_id=$2 AND c.state='TERMINAL'
-               AND o.state IN ('COMMITTED','COMPENSATED')
-             ORDER BY r.destination_world_id IS NOT NULL,c.source_revision DESC",
+        // Keep the latest surviving World commit as a possible anchor and
+        // every fenced World decision. A previously cleared compensation is
+        // history from an already reconciled placement.
+        let decisions = sqlx::query_as::<_, PlacementDecision>(
+            "WITH decisions AS (
+                SELECT c.source_revision,c.receipt_json,r.destination_world_id,r.source_world_id,
+                       r.requested_sex,o.state='COMPENSATED' AS compensated,o.fenced,
+                       row_number() OVER (
+                           PARTITION BY r.destination_world_id IS NOT NULL,o.state
+                           ORDER BY c.source_revision DESC
+                       ) AS recency
+                FROM character_placement_requests r JOIN character_placement_orders o USING(operation_id)
+                JOIN character_commands c ON c.id=o.operation_id
+                WHERE r.account_id=$1 AND r.character_id=$2 AND c.state='TERMINAL'
+                  AND o.state IN ('COMMITTED','COMPENSATED')
+             )
+             SELECT source_revision,receipt_json,destination_world_id,source_world_id,requested_sex,compensated
+             FROM decisions
+             WHERE (destination_world_id IS NOT NULL AND fenced)
+                OR (NOT compensated AND recency=1)
+             ORDER BY source_revision DESC",
         ).bind(account).bind(character).fetch_all(&mut **tx).await?;
-        for row in decisions {
-            let raw: String = row.try_get("receipt_json")?;
-            let receipt = wire::decode_value(raw.as_bytes(), 1024)?;
-            super::source(&receipt, &self.settings.command_authority)?;
-            let number = |key| wire::number(wire::string(&receipt, key)?, false);
-            let cut = u64::try_from(lcfa_cut.min(service_cut)).map_err(|_| Error::Unavailable)?;
-            if cut < number("decided_at")? {
-                continue;
-            }
-            let compensated = row.try_get::<String, _>("state")? == "COMPENSATED";
-            if !compensated {
-                let epoch = number("projection_epoch")?;
-                if state.epoch < epoch
-                    || (state.epoch == epoch && state.revision < number("projection_revision")?)
-                    || state.character_revision < number("character_revision")?
-                {
-                    continue;
-                }
-            }
-            let destination: Option<Uuid> = row.try_get("destination_world_id")?;
-            if let Some(destination) = destination {
-                let expected = if compensated {
-                    row.try_get("source_world_id")?
-                } else {
-                    destination
-                };
-                let now = i64::try_from(super::now(tx).await?).map_err(|_| Error::Unavailable)?;
-                if world != expected
-                    || !oteryn_gameauth::admission::has_ready_world_route(tx, world, now)
-                        .await
-                        .map_err(|_| Error::Unavailable)?
-                {
-                    continue;
-                }
-            } else {
-                let sex = row.try_get::<i16, _>("requested_sex")? as u64;
-                if state.sex != Some(sex) {
-                    continue;
-                }
-            }
-            let revision = row.try_get("source_revision")?;
-            if destination.is_some() {
+        let cut = u64::try_from(lcfa_cut.min(service_cut)).map_err(|_| Error::Unavailable)?;
+        let authority = &self.settings.command_authority;
+        let (worlds, sexes): (Vec<_>, Vec<_>) = decisions
+            .into_iter()
+            .partition(|decision| decision.destination_world_id.is_some());
+        if let Some(revision) = world_clearance(worlds.into_iter(), authority, cut, state)? {
+            let now = i64::try_from(super::now(tx).await?).map_err(|_| Error::Unavailable)?;
+            if oteryn_gameauth::admission::has_ready_world_route(tx, world, now)
+                .await
+                .map_err(|_| Error::Unavailable)?
+            {
                 clearance.world = Some(revision);
-            } else {
-                clearance.sex = Some(revision);
             }
+        }
+        if let Some(sex) = sexes.first()
+            && sex
+                .requested_sex
+                .is_some_and(|value| state.sex == Some(value as u64))
+            && let Some(receipt) = sex.receipt_at(authority, cut)?
+            && projection_covers(state, &receipt)?
+        {
+            clearance.sex = Some(sex.source_revision);
         }
         Ok(clearance)
     }
