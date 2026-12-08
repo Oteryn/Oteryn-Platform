@@ -12,7 +12,7 @@ Raw Playwright results, traces, per-worker JSONL and LLVM profiles stay in the p
 
 The recorder installs in Playwright workers before context creation. Browser context events include popups and pages opened by specs. Playwright's pinned in-process transport exposes API request events for both standalone and browser-associated contexts, including individual redirect hops. Check these hooks when upgrading Playwright. Each request is associated with the active Playwright test. The shared fixture awaits lookups and form capture during teardown. Capture errors fail the attempt with a fixed diagnostic and prevent report generation.
 
-The recorder matches the portal origin against `inventory.json` and the write registrations in `mutation/forms.json`, preferring literal segments over parameters and catchalls. Both recorders and reports use the combined inventory. Paths absent from inventory and requests to other origins have a null route pattern. Requests with no HTTP response have a null status and are excluded from coverage. The inventory has two GET patterns with the same path shape for Bazaar items. The resolver uses inventory order for that tie.
+The recorder matches the portal origin against `inventory.json` and the write registrations in `mutation/forms.json`, preferring literal segments over parameters and catchalls. Recorders and reports use the combined inventory, which uses `/{lang}/bazaar/items/{listing}` for the item detail GET in both Bazaar routers. The fallback POST routes and forms remain in the inventory. Paths absent from inventory and requests to other origins have a null route pattern. Requests with no HTTP response have a null status and are excluded from coverage.
 
 The recorder labels the supplied credential as `session`, `bearer`, `authorization`, or `none`. An Authorization header takes precedence over a cookie for attribution. Its principal stays unresolved because the recorder does not validate that credential. Session lookup can resolve a player or sorted staff role keys in the disposable database, identify an anonymous session, or leave the principal unresolved when expiry or revocation removes the session. The ledger describes request credentials and lookup evidence. HTTP statuses describe the route outcome. It writes inventory patterns, static submitter names and values, credential and principal labels, status codes and Playwright metadata.
 
@@ -53,7 +53,7 @@ All four failures from the full matrix passed in these reruns. The review reran 
 
 Rust passed 656 cases across Admin (231), Community (207), Content (33), Stats (61), UI (10), Web (71), and Wiki (43). The Web count includes its opt-in Chromium test. The portal binary's password-reset redirect integration test also passed, as did formatting.
 
-## Remaining evidence gaps
+## Evidence gaps in the recorded run
 
 The ledger contains **545 rows**, with **485 hit** and **60 unhit**. The unhit set contains **45 forms without submission evidence** and **15 route-method rows**. The coverage gate exits 1 and lists each unhit row. [Request and form ledger](LEDGER.md)
 

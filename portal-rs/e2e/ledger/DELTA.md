@@ -2,7 +2,7 @@
 
 Tested revision `c67082cbc59bb44399d210ef7cac6e74141287cf`, run `7926e6b1-7e39-4f3c-9bd5-7c5d1a131c02`. Baseline run `fdeb764d-f51d-4123-8120-d915505a5d75`.
 
-68 of 132 baseline gaps hit by passing tests, including 36 form rows. 64 baseline gaps remain.
+79 of 132 baseline gaps hit by passing tests, including 47 form rows. 53 baseline gaps remain.
 
 | Row | Method and path | Principal, credential, and status | Passing test and project |
 | --- | --- | --- | --- |
@@ -149,19 +149,30 @@ Tested revision `c67082cbc59bb44399d210ef7cac6e74141287cf`, run `7926e6b1-7e39-4
 | F-wiki-278439863293280 | GET `/{lang}/wiki/calculators` (`calculator=stamina`) | `anonymous` [none] 200 | `specs/ledger-unhit-calculator.spec.mjs` · `calculator submits the stamina form` · `en-390` |
 | F-wiki-278439863293280 | GET `/{lang}/wiki/calculators` (`calculator=stamina`) | `anonymous` [none] 200 | `specs/ledger-unhit-calculator.spec.mjs` · `calculator submits the stamina form` · `pl-1440` |
 
+## E2E-A form submissions
+
+Tested revision `abfc73cc6f7b5f432909d94f9eff52dd67c099b8`, run `534748ee-cb53-4090-9939-a39b59706cbe`.
+
+| Row | Method and path | Principal, credential, and status | Passing test | Projects |
+| --- | --- | --- | --- | --- |
+| F-admin-137657189881775 | GET `/console/nodes` | `game_support` [session] 200 | `specs/ledger-form-selectors.spec.mjs` · `game support submits console agent and target selectors without a connected agent` | en-1440, en-390, pl-1440, pl-390 |
+| F-admin-151927750828134 | GET `/console/database` | `game_support` [session] 200 | `specs/ledger-form-selectors.spec.mjs` · `game support submits console agent and target selectors without a connected agent` | en-1440, en-390, pl-1440, pl-390 |
+| F-admin-169544806443708 | GET `/admin/analytics/economy` | `platform_admin` [session] 200 | `specs/ledger-form-selectors.spec.mjs` · `platform admin submits the economy filter and an invalid world` | en-1440, en-390, pl-1440, pl-390 |
+| F-admin-215839569153342 | GET `/admin/console/players` | `game_support` [session] 200 | `specs/ledger-form-selectors.spec.mjs` · `game support submits the player dossier lookup without a connected agent` | en-1440, en-390, pl-1440, pl-390 |
+| F-admin-223893554250958 | GET `/console/dashboard` | `game_support` [session] 200 | `specs/ledger-form-selectors.spec.mjs` · `game support submits console agent and target selectors without a connected agent` | en-1440, en-390, pl-1440, pl-390 |
+| F-admin-45079342387959 | GET `/console/worlds` | `game_support` [session] 200 | `specs/ledger-form-selectors.spec.mjs` · `game support submits console agent and target selectors without a connected agent` | en-1440, en-390, pl-1440, pl-390 |
+| F-admin-58876857851269 | GET `/admin/console/audit` | `platform_admin` [session] 200 | `specs/gap-39.spec.mjs` · `staff audit and public news forms use the selected locale through the result` | en-1440, en-390, pl-1440, pl-390 |
+| F-content-21985737393666 | POST `/admin/events/{id}` | `content_editor` [session] 303 | `specs/content-full.spec.mjs` · `events draft, featured edit, schedule, publish and archive` | en-1440, en-390, pl-1440, pl-390 |
+| F-wiki-22599257223435 | POST `/admin/wiki/articles/{id}` | `content_editor` [session] 303 | `specs/content-wiki.spec.mjs` · `wiki draft, preview, review, search, publish, revision restore and archive` | en-1440, en-390, pl-1440, pl-390 |
+| F-wiki-65456549216585 | POST `/admin/wiki/articles/{id}/archive` | `content_editor` [session] 303 | `specs/content-wiki.spec.mjs` · `wiki draft, preview, review, search, publish, revision restore and archive` | en-1440, en-390, pl-1440, pl-390 |
+| F-wiki-71042775092727 | POST `/admin/wiki/articles/{id}/revisions/{source}/restore` | `content_editor` [session] 303 | `specs/content-wiki.spec.mjs` · `wiki draft, preview, review, search, publish, revision restore and archive` | en-1440, en-390, pl-1440, pl-390 |
+
 ## Baseline gaps still unhit
 
 - F-admin-2051149960876 POST `/console/dashboard`
 - F-admin-17456964450888 POST `/admin/console/players`
 - F-admin-38702896297808 POST `/console/database`
-- F-admin-45079342387959 GET `/console/worlds`
-- F-admin-58876857851269 GET `/admin/console/audit`
-- F-admin-137657189881775 GET `/console/nodes`
 - F-admin-138082345336189 POST `/console/worlds`
-- F-admin-151927750828134 GET `/console/database`
-- F-admin-169544806443708 GET `/admin/analytics/economy`
-- F-admin-215839569153342 GET `/admin/console/players`
-- F-admin-223893554250958 GET `/console/dashboard`
 - F-admin-253054411857215 POST `/console/nodes`
 - R-admin-1919642460343 POST `/console/database`
 - R-admin-122795670899350 POST `/console/nodes`
@@ -187,7 +198,6 @@ Tested revision `c67082cbc59bb44399d210ef7cac6e74141287cf`, run `7926e6b1-7e39-4
 - F-community-193593469157960 GET `/{lang}/characters/{name}/deaths`
 - F-community-219222581560817 GET `/deaths`
 - F-community-274165327503467 GET `/{lang}/guilds`
-- F-content-21985737393666 POST `/admin/events/{id}`
 - F-minigames-24012547260821 POST `/{lang}/collection/battles/{id}/forfeit`
 - F-minigames-58824648762686 POST `/{lang}/pass/{season}/claim`
 - F-minigames-114652082160743 POST `/{lang}/collection/{character}/decks`
@@ -205,10 +215,7 @@ Tested revision `c67082cbc59bb44399d210ef7cac6e74141287cf`, run `7926e6b1-7e39-4
 - R-web-98846564089840 POST `/{lang}/account/characters/{character}/services`
 - F-wiki-5428367139875 GET `/{lang}/wiki/{kind}`
 - F-wiki-22119884537424 GET `/{lang}/wiki/search`
-- F-wiki-22599257223435 POST `/admin/wiki/articles/{id}`
 - F-wiki-58594829099106 GET `/{lang}/wiki`
-- F-wiki-65456549216585 POST `/admin/wiki/articles/{id}/archive`
-- F-wiki-71042775092727 POST `/admin/wiki/articles/{id}/revisions/{source}/restore`
 - F-wiki-154492065254748 GET `/wiki/search`
 - F-wiki-172496912900389 GET `/wiki/{kind}`
 - F-wiki-250551961713734 GET `/wiki`
