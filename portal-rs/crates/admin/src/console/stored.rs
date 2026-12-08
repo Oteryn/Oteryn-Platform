@@ -265,6 +265,25 @@ impl StoredChannel {
         let stamp = now.format(&Rfc3339).map_err(|_| Error::Unavailable)?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        let negotiated_search = operation == "player.search" && control::dispatch::enabled();
+        if negotiated_search {
+            control::store::ownership_lock(&mut tx, true)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            control::dispatch::ingress_lock(&mut tx, true).await?;
+            if let Some(worlds) = control::dispatch::player_search_worlds(
+                &mut *tx,
+                Some((&agent.agent_id, agent.owner_epoch)),
+            )
+            .await?
+                && !target
+                    .world_id
+                    .as_ref()
+                    .is_some_and(|world| worlds.contains(world))
+            {
+                return Err(Error::Read(GameReadError::InvalidTarget));
+            }
+        }
         let auth = rbac::Authorizer::new(
             self.pool.clone(),
             web::PortalIdentity::configured(self.pool.clone()),
@@ -280,9 +299,11 @@ impl StoredChannel {
                 rbac::Error::Storage(_) => Error::Unavailable,
                 _ => Error::Denied,
             })?;
-        control::store::ownership_lock(&mut tx, true)
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        if !negotiated_search {
+            control::store::ownership_lock(&mut tx, true)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
         control::dispatch::bind_node_world(
             &mut tx,
             target.node_id.as_deref(),
@@ -801,9 +822,12 @@ impl StoredChannel {
         mut params: Value,
     ) -> Result<Option<(Uuid, String, Value)>, Error> {
         let world = input.and_then(|input| input.world.as_deref());
+        let scoped_search = operation == "player.search" && control::dispatch::enabled();
         let agent = self.owner(None, operation, None).await?;
         let target = if control::catalog::GLOBAL_READS.contains(&operation)
-            || (operation == "player.search" && agent.served_worlds.len() > 1)
+            || (operation == "player.search"
+                && (!scoped_search || world.is_none())
+                && agent.served_worlds.len() > 1)
         {
             control::Target::default()
         } else {
@@ -877,7 +901,9 @@ impl StoredChannel {
                         && !result.result.0["players"].as_array().is_some_and(|rows| {
                             rows.iter().all(|row| {
                                 row["world_id"].as_str().is_some_and(|world| {
-                                    agent.served_worlds.iter().any(|served| served == world)
+                                    (!scoped_search
+                                        || target.world_id.as_deref().is_none_or(|id| id == world))
+                                        && agent.served_worlds.iter().any(|served| served == world)
                                 })
                             })
                         })

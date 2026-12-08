@@ -207,7 +207,7 @@ pub fn router_with_phase2(
         .merge(super::recovery::disabled_router()))
 }
 
-pub(super) fn router_with_dispatch(
+pub(crate) fn router_with_dispatch(
     pool: PgPool,
     enabled: bool,
     bindings: Vec<AgentBinding>,
@@ -621,6 +621,7 @@ async fn channel(
         }
         if item.is_some() || reference.is_some() {
             tx.commit().await?;
+            ctx.store.heartbeat(&p.agent_id, p.owner_epoch).await?;
             return Ok(dispatch_items(item.into_iter()));
         }
     } else if ctx.registry.is_some() && headers.contains_key(super::replay::HEADER) {

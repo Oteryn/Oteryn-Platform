@@ -177,6 +177,29 @@ fn sign(value: &mut Value, seed: u8) -> Result<(), signer::Error> {
     Ok(())
 }
 
+async fn stale_channel_contact(pool: &PgPool, agent_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE admin_control_agents SET last_seen_at='-infinity' WHERE agent_id=$1")
+        .bind(agent_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn assert_live_channel_contact(pool: &PgPool, agent_id: &str) -> Result<(), sqlx::Error> {
+    let live: bool = sqlx::query_scalar(
+        "SELECT last_seen_at > clock_timestamp()-interval '30 seconds'
+         FROM admin_control_agents WHERE agent_id=$1",
+    )
+    .bind(agent_id)
+    .fetch_one(pool)
+    .await?;
+    assert!(
+        live,
+        "replay channel poll did not refresh contact for {agent_id}"
+    );
+    Ok(())
+}
+
 async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error::Error>> {
     use crate::control::commands::tests::staff;
     use ed25519_dalek::SigningKey;
@@ -696,6 +719,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
             )
             .map_err(|_| Error::Forbidden)?,
         );
+        stale_channel_contact(pool, "agent-a").await?;
         let response = app.oneshot(poll).await?;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let batch: Value =
@@ -704,6 +728,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
             batch[0]["assignment"]["dispatch_ref"],
             continuation_ref.to_string()
         );
+        assert_live_channel_contact(pool, "agent-a").await?;
     }
     let continuation_assignment = dispatch::delivery(pool, "staging", continuation_ref)
         .await?
@@ -901,9 +926,11 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
             continuation_ref.to_string(),
         )
     };
+    stale_channel_contact(pool, "agent-b").await?;
     let (status, body) = poll_over_http().await?;
     assert_eq!(status, 200);
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([staged]));
+    assert_live_channel_contact(pool, "agent-b").await?;
     let exchange = json!({"kind":"recover_disposition","recovery":recovery,
                           "publisher_agent_id":"agent-b","publishing_epoch":11});
     assert_eq!(

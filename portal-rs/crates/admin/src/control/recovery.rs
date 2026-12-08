@@ -402,9 +402,8 @@ pub(super) fn router(
     if !dispatch::enabled() {
         return Ok(disabled_router());
     }
-    let keys = std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON").map_err(|_| ConfigError)?;
-    let peers =
-        std::env::var("PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON").map_err(|_| ConfigError)?;
+    let keys = std::env::var(dispatch::KEY_REGISTRY_ENV).map_err(|_| ConfigError)?;
+    let peers = std::env::var(dispatch::EVIDENCE_PEERS_ENV).map_err(|_| ConfigError)?;
     let peers: Vec<Peer> = serde_json::from_str(&peers).map_err(|_| ConfigError)?;
     let mut bindings = Vec::with_capacity(peers.len());
     for peer in peers {
