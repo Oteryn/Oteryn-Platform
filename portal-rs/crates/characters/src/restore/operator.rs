@@ -128,8 +128,8 @@ impl Operator {
             .map_err(|_| Error::Unavailable)?;
         sqlx::query(
             "SELECT id FROM accounts WHERE id=$1 OR id=(
-                SELECT o.account_id FROM character_restore_queue q
-                JOIN character_service_orders o ON o.operation_id=q.operation_id
+                SELECT c.account_id FROM character_restore_queue q
+                JOIN character_commands c ON c.id=q.operation_id
                 WHERE q.id=$2 AND q.reason='character_authority.operation_conflict'
             ) ORDER BY id FOR SHARE",
         )
@@ -186,6 +186,25 @@ impl Operator {
             if let Some(receipt_id) = review.evidence_receipt_id {
                 // The review proved this replacement under the restore and issuance
                 // fences. Use its outcome and the original settlement key.
+                let placement: Option<(Uuid, String, String)> = sqlx::query_as(
+                    "SELECT c.id,c.command,r.receipt_json FROM character_restore_receipts r
+                     JOIN character_commands c ON c.id=r.operation_id
+                     JOIN character_placement_orders o ON o.operation_id=c.id
+                     WHERE r.id=$1",
+                )
+                .bind(receipt_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((operation, command, receipt)) = placement {
+                    let command = crate::commands::services::OptionalCommand::from_wire(&command)
+                        .ok_or(Error::MissingEvidence)?;
+                    financial_state = Some(
+                        self.services
+                            .reconcile_placement_conflict(&mut tx, operation, command, &receipt)
+                            .await
+                            .map_err(|_| Error::Unavailable)?,
+                    );
+                }
                 let reserved: Option<(Uuid, Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
                     "SELECT o.operation_id,o.account_id,o.settlement_id,o.reservation_id,
                             r.receipt_json::jsonb->>'outcome'='COMMITTED'
@@ -275,7 +294,9 @@ async fn reviews(
 ) -> Result<Vec<Review>, Error> {
     // A completed restore proves exchange recovery for that event. A service
     // conflict requires a replacement receipt linked to the recorded conflict.
-    // A paid hold also needs its original, active Wallet reservation.
+    // A paid hold also needs its original, active Wallet reservation. A
+    // placement restore can supersede a replacement awaiting staff review,
+    // so its conflict may predate the latest superseded receipt.
     Ok(sqlx::query_as(
         "WITH page AS MATERIALIZED (
              SELECT * FROM character_restore_queue
@@ -294,12 +315,22 @@ async fn reviews(
                         WHEN q.reason='character_authority.operation_conflict'
                           AND c.state='TERMINAL' AND c.receipt_json=r.receipt_json
                           AND r.recovery_generation>=latest.generation
-                          AND o.credit_from IS NULL AND o.credit_used_by IS NULL
                           AND (
-                              (o.financial_state='FREE' AND o.reservation_id IS NULL)
-                              OR ($4 AND c.command='RenameCharacter' AND o.financial_state='RESERVED'
-                                  AND w.account_id=o.account_id AND w.amount=o.amount
-                                  AND w.status='active' AND w.consumed=0)
+                              (o.credit_from IS NULL AND o.credit_used_by IS NULL AND (
+                                  (o.financial_state='FREE' AND o.reservation_id IS NULL)
+                                  OR ($4 AND c.command='RenameCharacter' AND o.financial_state='RESERVED'
+                                      AND w.account_id=o.account_id AND w.amount=o.amount
+                                      AND w.status='active' AND w.consumed=0)
+                              ))
+                              OR (p.operation_id IS NOT NULL AND (
+                                  p.reservation_id IS NULL
+                                  OR p.state IN ('REFUSED','COMPENSATED')
+                                  OR ($4 AND (
+                                      p.state='COMMITTED'
+                                      OR (p.state IN ('PENDING','RECONCILE') AND pw.account_id=c.account_id
+                                          AND pw.amount=p.amount AND pw.status='active' AND pw.consumed=0)
+                                  ))
+                              ))
                           )
                           AND CASE WHEN r.receipt_json IS JSON OBJECT
                               THEN r.receipt_json::jsonb->>'result_code'<>'CHAR_CMD_OPERATION_CONFLICT'
@@ -309,7 +340,8 @@ async fn reviews(
                           AND EXISTS (
                               SELECT 1 FROM character_restore_reopens x
                               JOIN character_restore_receipts prior ON prior.operation_id=x.operation_id
-                                AND prior.id>=x.superseded_receipt_id
+                                AND (prior.id>=x.superseded_receipt_id
+                                     OR (p.operation_id IS NOT NULL AND prior.id<r.id))
                               WHERE x.operation_id=q.operation_id AND x.new_receipt_id=r.id
                                 AND prior.operation_id=q.operation_id AND prior.superseded_at IS NOT NULL
                                 AND prior.recovery_generation<r.recovery_generation
@@ -325,6 +357,8 @@ async fn reviews(
              LEFT JOIN character_commands c ON c.id=q.operation_id
              LEFT JOIN character_service_orders o ON o.operation_id=q.operation_id
              LEFT JOIN wallet_reservations w ON w.id=o.reservation_id
+             LEFT JOIN character_placement_orders p ON p.operation_id=c.id
+             LEFT JOIN wallet_reservations pw ON pw.id=p.reservation_id
              LEFT JOIN character_restore_receipts r ON r.operation_id=q.operation_id AND r.superseded_at IS NULL
          ), versions AS (
              SELECT *, encode(sha256(convert_to(jsonb_build_array(

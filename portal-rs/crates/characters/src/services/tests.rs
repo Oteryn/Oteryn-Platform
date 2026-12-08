@@ -4028,3 +4028,307 @@ async fn placement_ready_route(pool: &PgPool, world: Uuid) {
         "accepted"
     );
 }
+
+#[tokio::test]
+async fn postgres_placement_conflicts_restore_and_settle_through_operator() {
+    use crate::restore::operator::{Decision, Error as ReviewError, Operator, Recorded};
+    use world_transfer::{Change, ConfirmedRequest, Flags, Sex, Store};
+
+    const CHILD: &str = "PORTAL_TEST_PLACEMENT_CONFLICT_CHILD";
+    const TEST: &str =
+        "services::tests::postgres_placement_conflicts_restore_and_settle_through_operator";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let store = Store::new(
+        service.clone(),
+        Flags {
+            world_transfer: true,
+            sex_change: true,
+        },
+    );
+    let game = router(service.clone(), identities());
+    const RECEIPT: &str = "/internal/v2/game-auth/character-commands/receipt";
+    let restore = restore_services(&service).with_services_exchange(true);
+    let operator = Operator::new(db.pool.clone(), true);
+    let staff = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+                 VALUES($1,'placement-review@example.test','test','active','en')",
+    )
+    .bind(staff)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(staff)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    const SOURCE: &str = "01934f10-7c02-7001-805b-3b1122334401";
+    let source: Uuid = SOURCE.parse().unwrap();
+    let destination = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO world_status(id,name,world_transfer_eligible)
+                 VALUES($1,'Source',true),($2,'Destination',true)",
+    )
+    .bind(source)
+    .bind(destination)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut attempts = Vec::new();
+    // Cover capture, release and the free command. The free command models the
+    // pre-fix state with an alarm but no stored conflict receipt.
+    for (index, committed) in [true, false, false].into_iter().enumerate() {
+        let paid = index < 2;
+        let payer = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        let operation = Uuid::now_v7();
+        seed(&service, payer, character, 1000).await;
+        let token = format!("{:064x}", index + 1);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("__Host-oteryn_session={token}").parse().unwrap(),
+        );
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                         idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+                     SELECT $1,id,repeat('a',64),'test',now()+interval '30 minutes',now()+interval '1 day',
+                        now()+interval '5 minutes',native_security_generation FROM accounts WHERE id=$2")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(payer).execute(&db.pool).await.unwrap();
+        let change = if paid {
+            Change::WorldTransfer {
+                destination_world_id: destination,
+            }
+        } else {
+            Change::SexChange {
+                requested_sex: Sex::Female,
+            }
+        };
+        let proof = recent(&db.pool, Some(payer), &headers).await.unwrap();
+        store
+            .issue(
+                payer,
+                ConfirmedRequest {
+                    request_id: Uuid::now_v7(),
+                    operation_id: operation,
+                    character_id: character,
+                    source_world_id: source,
+                    change,
+                    expected_character_revision: 8,
+                    policy_revision: 1,
+                    expires_at: 0,
+                },
+                &proof,
+            )
+            .await
+            .unwrap();
+
+        let command = if paid {
+            wire::WORLD_TRANSFER
+        } else {
+            wire::SEX_CHANGE
+        };
+        let at = current(&db.pool).await;
+        let rejected = |code: &str, generation: u64| {
+            format!(
+                r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"{COMMAND_AUTHORITY}","command":"{command}","operation_id":"{operation}","outcome":"REJECTED","result_code":"{code}","recovery_generation":"{generation}","decided_at":"{at}"}}"#
+            )
+        };
+        let conflict = rejected("CHAR_CMD_OPERATION_CONFLICT", 3);
+        let replacement = if committed {
+            format!(
+                r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"{COMMAND_AUTHORITY}","command":"{command}","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","account_id":"{payer}","character_revision":"9","projection_epoch":"1","projection_revision":"2","from_world_id":"{source}","world_id":"{destination}","recovery_generation":"7","decided_at":"{at}"}}"#
+            )
+        } else {
+            rejected("CHAR_CMD_CHARACTER_IN_SESSION", 7)
+        };
+        if paid {
+            for _ in 0..2 {
+                assert_eq!(
+                    http(game.clone(), RECEIPT, &conflict, 1).await.0,
+                    StatusCode::OK
+                );
+            }
+            let stored: String = sqlx::query_scalar(
+                "SELECT receipt_json FROM character_commands WHERE id=$1 AND state='TERMINAL'",
+            )
+            .bind(operation)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, conflict);
+            assert_eq!(
+                http(game.clone(), RECEIPT, &replacement, 1).await.0,
+                StatusCode::CONFLICT
+            );
+        } else {
+            sqlx::query(
+                "INSERT INTO character_restore_queue(operation_id,account_id,reason)
+                         VALUES($1,$2,'character_authority.operation_conflict')",
+            )
+            .bind(operation)
+            .bind(payer)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        let review = operator
+            .inspect(staff, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|review| review.operation_id == Some(operation))
+            .unwrap();
+        assert!(matches!(
+            operator
+                .record(staff, review.id, &review.version, Decision::Resolve)
+                .await,
+            Err(ReviewError::MissingEvidence)
+        ));
+        attempts.push((index, payer, operation, conflict, replacement, review.id));
+    }
+
+    // A held conflict predating the restored snapshot must still be eligible.
+    let (_, first_notice) = restore_notice(5);
+    assert!(
+        restore
+            .notice(first_notice.as_bytes())
+            .await
+            .unwrap()
+            .contains(r#""outstanding":2"#)
+    );
+    for (index, _, _, conflict, _, _) in &attempts {
+        let status = if *index == 2 {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::OK
+        };
+        let evidence = if *index == 2 {
+            conflict.clone()
+        } else {
+            conflict.replace(
+                r#""recovery_generation":"3""#,
+                r#""recovery_generation":"6""#,
+            )
+        };
+        for _ in 0..2 {
+            assert_eq!(http(game.clone(), RECEIPT, &evidence, 1).await.0, status);
+        }
+    }
+    assert!(
+        restore
+            .notice(first_notice.as_bytes())
+            .await
+            .unwrap()
+            .contains(r#""outstanding":2"#)
+    );
+    let (_, next_notice) = restore_notice(6);
+    assert!(
+        restore
+            .notice(next_notice.as_bytes())
+            .await
+            .unwrap()
+            .contains(r#""outstanding":3"#)
+    );
+
+    // A further restore can supersede a valid replacement before staff
+    // action. The replacement after that restore still has the original
+    // conflict as its evidence, even though it superseded a valid receipt.
+    for (_, _, _, _, replacement, _) in &attempts {
+        assert_eq!(
+            http(game.clone(), RECEIPT, replacement, 1).await.0,
+            StatusCode::OK
+        );
+    }
+    let (_, review_notice) = restore_notice(8);
+    assert!(
+        restore
+            .notice(review_notice.as_bytes())
+            .await
+            .unwrap()
+            .contains(r#""outstanding":3"#)
+    );
+
+    for (index, payer, operation, _, replacement, id) in attempts {
+        let replacement = replacement.replace(
+            r#""recovery_generation":"7""#,
+            r#""recovery_generation":"9""#,
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                http(game.clone(), RECEIPT, &replacement, 1).await.0,
+                StatusCode::OK
+            );
+        }
+        let held = if index < 2 { (250, 750) } else { (1000, 0) };
+        assert_eq!(balance(&service, payer).await, held);
+        let review = operator
+            .inspect(staff, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|review| review.id == id)
+            .unwrap();
+        assert!(review.releasable);
+        for expected in [Recorded::Applied, Recorded::Replay] {
+            assert_eq!(
+                operator
+                    .record(staff, review.id, &review.version, Decision::Resolve)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        let (state, fenced, effects): (String, bool, i64) = sqlx::query_as(
+            "SELECT o.state,o.fenced,(SELECT count(*) FROM wallet_operations
+                                     WHERE id IN (o.capture_id,o.release_id))
+             FROM character_placement_orders o WHERE o.operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let committed = index == 0;
+        assert_eq!(state, if committed { "COMMITTED" } else { "REFUSED" });
+        assert_eq!(fenced, committed);
+        assert_eq!(effects, i64::from(index < 2));
+        assert_eq!(
+            balance(&service, payer).await,
+            (if committed { 250 } else { 1000 }, 0)
+        );
+    }
+    for notice in [first_notice, next_notice, review_notice] {
+        assert!(
+            restore
+                .notice(notice.as_bytes())
+                .await
+                .unwrap()
+                .contains("ACKNOWLEDGED")
+        );
+    }
+    db.close().await;
+}

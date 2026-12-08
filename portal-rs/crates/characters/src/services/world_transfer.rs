@@ -137,6 +137,7 @@ impl Store {
 
     /// Persist an already qualified request from a trusted caller.
     /// Browser submissions use the transactionally checked issuance path.
+    #[cfg(test)]
     pub async fn bind_request(
         &self,
         account: Uuid,
@@ -378,6 +379,7 @@ impl Store {
 
     /// Apply a verified, operation-bound receipt. The caller qualifies receipt
     /// provenance and recovery generation before mapping a terminal outcome.
+    #[cfg(test)]
     pub async fn settle(
         &self,
         operation_id: Uuid,
@@ -492,6 +494,7 @@ impl Store {
     /// Compensate a captured transfer after the caller verifies a current
     /// restore decision proving that placement was lost and this operation
     /// can never commit. Ordinary refusals must enter through `settle`.
+    #[cfg(test)]
     pub async fn compensate_after_restore(
         &self,
         operation_id: Uuid,
@@ -611,6 +614,9 @@ impl Store {
         let row = lock_record(tx, operation).await?;
         let mut record = decode(&row)?;
         match (&record.state, outcome) {
+            (State::Pending | State::Reconcile, outcome) => {
+                self.settle_in(tx, operation, outcome).await
+            }
             // Current-generation evidence for a reopened operation can only
             // reaffirm a no-commit tombstone. The original hold stays settled.
             (State::Refused { .. } | State::Compensated { .. }, ServiceOutcome::Refused { .. }) => {
@@ -651,6 +657,7 @@ impl Store {
     /// Clear the durable service fence after the caller confirms that routing
     /// and admission agree with the current decision and financial disposition.
     /// The expected state binds this acknowledgement to the settled decision.
+    #[cfg(test)]
     pub async fn clear_fence(&self, operation_id: Uuid, expected: &State) -> Result<Record, Error> {
         let mut tx = self.services.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -847,6 +854,29 @@ impl Services {
         Ok(())
     }
 
+    pub(crate) async fn reconcile_placement_conflict(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        operation: Uuid,
+        command: OptionalCommand,
+        raw: &str,
+    ) -> Result<&'static str, Error> {
+        let receipt = OptionalReceipt::decode(codec_capabilities(), command, Some(raw.as_bytes()))?;
+        let outcome = ServiceOutcome::try_from(receipt)?;
+        if matches!(outcome, ServiceOutcome::Pending | ServiceOutcome::Conflict) {
+            return Err(Error::Conflict);
+        }
+        let store = Store::new(self.clone(), Flags::default());
+        let record = store.reconcile_reopened(tx, operation, outcome).await?;
+        match record.state {
+            State::Committed { .. } if record.reservation_id.is_some() => Ok("SETTLED"),
+            State::Refused { .. } if record.reservation_id.is_some() => Ok("RELEASED"),
+            State::Compensated { .. } => Ok("COMPENSATED"),
+            State::Committed { .. } | State::Refused { .. } => Ok("FREE"),
+            State::Pending | State::Reconcile => Err(Error::Conflict),
+        }
+    }
+
     pub(super) async fn receive_placement(
         &self,
         command: OptionalCommand,
@@ -911,28 +941,65 @@ impl Services {
         )
         .fetch_one(&mut *tx)
         .await?;
+        let outcome = ServiceOutcome::try_from(receipt)?;
+        let (reopened, held): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT FROM character_restore_reopens
+                           WHERE operation_id=$1 AND new_receipt_id IS NULL),
+                    EXISTS(SELECT FROM character_restore_queue
+                           WHERE operation_id=$1 AND reason='character_authority.operation_conflict'
+                             AND resolved_at IS NULL)",
+        )
+        .bind(operation)
+        .fetch_one(&mut *tx)
+        .await?;
         if latest.as_ref().is_some_and(|latest| generation < *latest) {
+            // Earlier builds left only the alarm. An authenticated replay
+            // can restore the missing conflict history, never settle the hold.
+            if held && !reopened && outcome == ServiceOutcome::Conflict {
+                sqlx::query(
+                    "INSERT INTO character_restore_receipts
+                     (operation_id,receipt_json,recovery_generation,superseded_at)
+                     SELECT $1,$2,$3,clock_timestamp()
+                     WHERE NOT EXISTS(SELECT FROM character_restore_receipts
+                                      WHERE operation_id=$1 AND recovery_generation=$3)",
+                )
+                .bind(operation)
+                .bind(raw)
+                .bind(&generation)
+                .execute(&mut *tx)
+                .await?;
+            }
             store
                 .settle_in(&mut tx, operation, ServiceOutcome::Pending)
                 .await?;
             tx.commit().await?;
             return Err(Error::Conflict);
         }
-        let outcome = ServiceOutcome::try_from(receipt)?;
-        let terminal = !matches!(outcome, ServiceOutcome::Conflict | ServiceOutcome::Pending);
-        if terminal {
-            let contradictory: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM character_restore_queue
-                 WHERE operation_id=$1 AND reason='character_authority.operation_conflict'
-                   AND resolved_at IS NULL)",
+        if reopened && latest.as_deref() != Some(generation.as_str()) {
+            return Err(Error::Conflict);
+        }
+        if reopened {
+            let conflict: Option<String> = sqlx::query_scalar(
+                "SELECT receipt_json FROM character_restore_receipts
+                 WHERE operation_id=$1 AND recovery_generation=$2 AND superseded_at IS NOT NULL
+                   AND CASE WHEN receipt_json IS JSON OBJECT
+                       THEN receipt_json::jsonb->>'result_code'='CHAR_CMD_OPERATION_CONFLICT'
+                       ELSE false END
+                 ORDER BY id DESC LIMIT 1",
             )
             .bind(operation)
-            .fetch_one(&mut *tx)
+            .bind(&generation)
+            .fetch_optional(&mut *tx)
             .await?;
-            if contradictory {
-                return Err(Error::Conflict);
+            if let Some(conflict) = conflict {
+                return if conflict == raw {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                };
             }
-        } else {
+        }
+        if outcome == ServiceOutcome::Conflict {
             sqlx::query(
                 "INSERT INTO character_restore_queue(operation_id,account_id,reason)
                  VALUES($1,$2,'character_authority.operation_conflict')
@@ -942,19 +1009,38 @@ impl Services {
             .bind(account)
             .execute(&mut *tx)
             .await?;
-        }
-        if terminal {
-            let reopened: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM character_restore_reopens
-                 WHERE operation_id=$1 AND new_receipt_id IS NULL)",
-            )
-            .bind(operation)
-            .fetch_one(&mut *tx)
-            .await?;
+            store.settle_in(&mut tx, operation, outcome).await?;
+            if reopened {
+                // Preserve the contradiction without answering the current reopen.
+                sqlx::query(
+                    "INSERT INTO character_restore_receipts
+                     (operation_id,receipt_json,recovery_generation,superseded_at)
+                     VALUES($1,$2,$3,clock_timestamp())",
+                )
+                .bind(operation)
+                .bind(raw)
+                .bind(&generation)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+        } else if held {
+            // Only a later authorized reopen can replace a recorded conflict.
+            // Keep Wallet and the fence held for the audited staff disposition.
+            if !reopened {
+                return Err(Error::Conflict);
+            }
+            let record = decode(&lock_record(&mut tx, operation).await?)?;
+            if matches!(
+                record.state,
+                State::Refused { .. } | State::Compensated { .. }
+            ) && matches!(outcome, ServiceOutcome::Committed { .. })
+            {
+                return Err(Error::Conflict);
+            }
+        } else {
             let record = if reopened {
-                if latest.as_deref() != Some(generation.as_str()) {
-                    return Err(Error::Conflict);
-                }
                 store
                     .reconcile_reopened(&mut tx, operation, outcome)
                     .await?
@@ -967,11 +1053,11 @@ impl Services {
             ) {
                 return Err(Error::Conflict);
             }
-            sqlx::query("UPDATE character_commands SET receipt_json=$2,state='TERMINAL',updated_at=clock_timestamp() WHERE id=$1")
-                .bind(operation).bind(raw).execute(&mut *tx).await?;
-        } else {
-            store.settle_in(&mut tx, operation, outcome).await?;
         }
+        // On first conflict the outbox is terminal solely for immutable evidence
+        // and restore classification. Its placement disposition remains held.
+        sqlx::query("UPDATE character_commands SET receipt_json=$2,state='TERMINAL',updated_at=clock_timestamp() WHERE id=$1")
+            .bind(operation).bind(raw).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
