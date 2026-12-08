@@ -68,8 +68,12 @@ async fn forum_posting_visibility_editing_and_batch_delivery_state() -> Result {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         return Ok(());
     };
+    forum_database(&url, exercise).await
+}
+
+async fn forum_database(url: &str, test: impl AsyncFn(&PgPool) -> Result) -> Result {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let root = PgPool::connect(&url).await?;
+    let root = PgPool::connect(url).await?;
     let schema = format!("forum_{}", Uuid::now_v7().simple());
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
@@ -86,9 +90,9 @@ async fn forum_posting_visibility_editing_and_batch_delivery_state() -> Result {
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect(url)
         .await?;
-    let result = exercise(&pool).await;
+    let result = test(&pool).await;
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -232,4 +236,108 @@ async fn account(db: &mut sqlx::PgConnection, days: i32, verified: bool) -> Resu
     .execute(db)
     .await?;
     Ok(id)
+}
+
+#[tokio::test]
+async fn forum_attempt_revoked_during_counter_wait_rolls_back() -> Result {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    forum_database(&url, attempt_counter_wait).await
+}
+
+async fn attempt_counter_wait(pool: &PgPool) -> Result {
+    use axum::{Extension, body::Body, http::Request};
+    use oteryn_web::{csrf::CsrfConfig, session::COOKIE_NAME};
+
+    async fn send<S>(
+        mut app: S,
+        request: Request<Body>,
+    ) -> std::result::Result<S::Response, S::Error>
+    where
+        S: axum::ServiceExt<Request<Body>>,
+    {
+        app.call(request).await
+    }
+
+    oteryn_db::migrate(pool).await?;
+    let origin = "https://forum.example.test";
+    let app = player::configured_router(pool.clone(), &mut oteryn_ui::Registry::default())?
+        .layer(Extension(oteryn_ui::Chrome::default()))
+        .layer(Extension(CsrfConfig {
+            trusted_origins: vec![origin.into()],
+            ..CsrfConfig::default()
+        }));
+    for revoke in [true, false] {
+        let actor = account(&mut *pool.acquire().await?, 2, true).await?;
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        let csrf = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,csrf_token,user_agent_summary,authorization_generation)
+             SELECT sha256(convert_to($2,'UTF8')),id,now()+interval '1 hour',now()+interval '1 day',$3,'forum fixture',native_security_generation
+             FROM accounts WHERE id=$1",
+        )
+        .bind(actor)
+        .bind(&token)
+        .bind(&csrf)
+        .execute(pool)
+        .await?;
+        sqlx::query("INSERT INTO forum_mutation_limits VALUES($1,clock_timestamp(),1)")
+            .bind(actor)
+            .execute(pool)
+            .await?;
+        let mut blocker = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        sqlx::query("SELECT account_id FROM forum_mutation_limits WHERE account_id=$1 FOR UPDATE")
+            .bind(actor)
+            .execute(&mut *blocker)
+            .await?;
+        let request = Request::post("/en/forum/actions/name")
+            .header("cookie", format!("{COOKIE_NAME}={token}"))
+            .header("origin", origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("handle=ForumPlayer&_csrf={csrf}")))?;
+        let pending = tokio::spawn(send(app.clone(), request));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+                .bind(actor)
+                .execute(pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        let response = pending.await??;
+        let (attempts, profile): (i32, bool) = sqlx::query_as(
+            "SELECT attempts, EXISTS(SELECT 1 FROM forum_profiles WHERE account_id=$1)
+             FROM forum_mutation_limits WHERE account_id=$1",
+        )
+        .bind(actor)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            (attempts, profile),
+            if revoke { (1, false) } else { (2, true) }
+        );
+        assert_eq!(
+            response.headers()["location"],
+            if revoke {
+                "/en/login"
+            } else {
+                "/en/forum/preferences"
+            }
+        );
+    }
+    Ok(())
 }
