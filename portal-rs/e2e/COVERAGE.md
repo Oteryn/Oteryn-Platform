@@ -559,6 +559,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/world` | world | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/world/import` | world | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/world/catalog/authorize` | world | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/world/achievement-catalogue` | world | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/rules` | content | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/server-information` | content | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/legal/terms` | content | always mounted | anonymous/player | pending | NOT_RUN |

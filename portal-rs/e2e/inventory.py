@@ -15,6 +15,58 @@ def canonical(path):
     path = re.sub(r'^/(pl|en)(?=/|$)', '/{lang}', path)
     return path.replace('{locale}', '{lang}').replace('{language}', '{lang}').replace('{prefix}', '/{lang}')
 
+METHODS = r'get|post|put|delete|patch'
+RUST_DELIMITERS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|[(){}\[\];]', re.S)
+
+
+def binding_expression(source, name, before):
+    declarations = list(re.finditer(rf'\blet\s+(?:mut\s+)?{name}\s*=\s*', source[:before]))
+    for declaration in reversed(declarations):
+        depth = 0
+        end = None
+        for token in RUST_DELIMITERS.finditer(source, declaration.end(), before):
+            if token[0] in ('(', '{', '['):
+                depth += 1
+            elif token[0] in (')', '}', ']'):
+                depth -= 1
+            elif token[0] == ';' and depth == 0:
+                end = token.start()
+                break
+        if end is None:
+            continue
+        # A later registration may be nested in a loop or conditional, but
+        # cannot use a binding from a block that has already ended.
+        scope = 0
+        for token in RUST_DELIMITERS.finditer(source, end + 1, before):
+            if token[0] == '{':
+                scope += 1
+            elif token[0] == '}':
+                scope -= 1
+                if scope < 0:
+                    break
+        if scope >= 0:
+            return declaration.start(), source[declaration.end():end]
+    return None
+
+
+def router_methods(source, expression, before):
+    methods = {method.upper() for method in re.findall(
+        rf'\b({METHODS})(?:::[^\(]*?)?\(', expression,
+    )}
+    methods.update(re.findall(rf'\bMethodFilter::({METHODS.upper()})\b', expression))
+    receiver = re.match(r'^\s*([a-zA-Z_]\w*)\s*(?=\.\w+\(|,?\s*$)', expression)
+    if receiver and receiver[1] not in {'if', 'match'}:
+        binding = binding_expression(source, receiver[1], before)
+        if binding:
+            offset, initializer = binding
+            methods.update(router_methods(source, initializer, offset))
+        else:
+            # A MethodRouter supplied by the caller can extend its inherited
+            # methods. Keep the inventory's GET fallback for that base.
+            methods.add('GET')
+    return sorted(methods or {'GET'})
+
+
 rows = {}
 for file in sorted((ROOT / 'crates').rglob('*.rs')):
     if 'tests' in file.parts or file.name == 'tests.rs' or re.search(r'(?:_tests?|_test_db)\.rs$', file.name):
@@ -67,6 +119,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         for m in re.finditer(r'"(/(?:admin|console)[^"\s]*)"', source):
             if m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
                 matches.append(m)
+    handlers = {offset: handler for offset, _, handler in registrations(source)}
     for m in matches:
         path = m[1] or localized_paths.get(m[2], '')
         if not path.startswith(('/', '{prefix}')) or path.startswith('/internal/'):
@@ -77,31 +130,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
             continue
         if path in {'/{lang}/{path}', '/{lang}/{route}'}:
             continue
-        tail = ''
-        if source[m.start():].startswith('.route('):
-            opening = source.index('(', m.start())
-            depth, quoted, escaped = 0, False, False
-            for end in range(opening, len(source)):
-                char = source[end]
-                if quoted:
-                    if escaped:
-                        escaped = False
-                    elif char == '\\':
-                        escaped = True
-                    elif char == '"':
-                        quoted = False
-                elif char == '"':
-                    quoted = True
-                elif char == '(':
-                    depth += 1
-                elif char == ')':
-                    depth -= 1
-                    if depth == 0:
-                        tail = source[m.end():end]
-                        break
-        methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)(?:::[^\(]*?)?\(', tail))) or ['GET']
-        if tail.lstrip().startswith(', badge_routes'):
-            methods = ['GET', 'POST']
+        methods = router_methods(source, handlers.get(m.start(), ''), m.start())
         patterns = [declared_path]
         if source_path == DISCOVERY_STAFF:
             patterns = discovery_paths(source)

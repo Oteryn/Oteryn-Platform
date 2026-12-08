@@ -2965,7 +2965,7 @@
         "GET"
       ],
       "sources": [
-        "crates/community/src/profiles.rs:208"
+        "crates/community/src/profiles.rs:209"
       ]
     },
     {
@@ -2980,7 +2980,7 @@
         "GET"
       ],
       "sources": [
-        "crates/community/src/profiles.rs:209"
+        "crates/community/src/profiles.rs:210"
       ]
     },
     {
@@ -2995,7 +2995,7 @@
         "GET"
       ],
       "sources": [
-        "crates/community/src/profiles.rs:213"
+        "crates/community/src/profiles.rs:214"
       ]
     },
     {
@@ -5274,7 +5274,8 @@
       "crate": "identity",
       "flags": [],
       "methods": [
-        "GET"
+        "GET",
+        "POST"
       ],
       "sources": [
         "crates/identity/src/reset_http.rs:68"
@@ -6987,7 +6988,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:388"
+        "crates/web/src/lib.rs:401"
       ]
     },
     {
@@ -7000,7 +7001,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:389"
+        "crates/web/src/lib.rs:402"
       ]
     },
     {
@@ -7013,7 +7014,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:390"
+        "crates/web/src/lib.rs:403"
       ]
     },
     {
@@ -7027,7 +7028,7 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:395"
+        "crates/web/src/lib.rs:408"
       ]
     },
     {
@@ -7040,7 +7041,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:517"
+        "crates/web/src/lib.rs:530"
       ]
     },
     {
@@ -7054,7 +7055,7 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:541"
+        "crates/web/src/lib.rs:554"
       ]
     },
     {
@@ -7068,8 +7069,8 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:542",
-        "crates/web/src/lib.rs:543"
+        "crates/web/src/lib.rs:555",
+        "crates/web/src/lib.rs:556"
       ]
     },
     {
@@ -7079,10 +7080,12 @@
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
-        "GET"
+        "GET",
+        "POST",
+        "PUT"
       ],
       "sources": [
-        "crates/web/src/lib.rs:544"
+        "crates/web/src/lib.rs:557"
       ]
     },
     {
@@ -7092,11 +7095,13 @@
         "OTERYN_CHARACTER_PROFILES_ENABLED"
       ],
       "methods": [
-        "GET"
+        "GET",
+        "POST",
+        "PUT"
       ],
       "sources": [
-        "crates/web/src/lib.rs:545",
-        "crates/web/src/lib.rs:549"
+        "crates/web/src/lib.rs:558",
+        "crates/web/src/lib.rs:562"
       ]
     },
     {
@@ -7110,7 +7115,7 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:550"
+        "crates/web/src/lib.rs:563"
       ]
     },
     {
@@ -7143,7 +7148,8 @@
       "crate": "web",
       "flags": [],
       "methods": [
-        "GET"
+        "GET",
+        "POST"
       ],
       "sources": [
         "crates/web/src/routes/register.rs:44"
@@ -7154,7 +7160,8 @@
       "crate": "web",
       "flags": [],
       "methods": [
-        "GET"
+        "GET",
+        "POST"
       ],
       "sources": [
         "crates/web/src/routes/register.rs:45",
@@ -7730,6 +7737,19 @@
       ],
       "sources": [
         "crates/world/src/admin.rs:152"
+      ]
+    },
+    {
+      "route": "/admin/world/achievement-catalogue",
+      "crate": "world",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/world/src/admin.rs:160"
       ]
     },
     {
