@@ -101,7 +101,7 @@ export async function exerciseEditorial(request, locale, definition, publicRoute
     for (const variant of ['content', 'thumbnail']) {
       await staffRequest('GET', `/admin/media/{id}/${variant}`, `/admin/media/${image}/${variant}`, 200);
     }
-    await staffRequest('DELETE', '/admin/media/{id}', `/admin/media/${image}`, 303, { form: { reason } });
+    await staffRequest('DELETE', '/admin/media/{id}', `/admin/media/${image}`, 302, { form: { reason } });
     if (mediaAllowed) {
       expect(Boolean(await mediaId()), 'DELETE removes its image fixture').toBe(false);
       await staffRequest('POST', '/admin/media', '/admin/media', 302, upload());

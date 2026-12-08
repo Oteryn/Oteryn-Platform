@@ -4725,7 +4725,8 @@
         "media_id",
         "action",
         "schedule_at",
-        "schedule_until"
+        "schedule_until",
+        "reason"
       ],
       "submits": [
         {
@@ -4753,7 +4754,8 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "expected_revision"
+        "expected_revision",
+        "reason"
       ],
       "submits": [
         {}

@@ -3323,8 +3323,8 @@ test('wiki editorial forms persist bilingual revisions and each review action un
 
     const update = `main form[action="/admin/wiki/articles/${id}"]`;
     const title = 'Revised editorial guide';
-    const changed = await check(update, { en_title: title }, draftSamples);
-    await submit(page, update, { en_title: title });
+    const changed = await check(update, { note: 'Edit matrix guide', en_title: title }, draftSamples);
+    await submit(page, update, { note: 'Edit matrix guide', en_title: title });
     await expect(page.locator(`${update} [name=en_title]`)).toHaveValue(title);
     row = { ...row, version: 2, revision_version: 2,
       revisions: [...row.revisions, ...revisions(2, title)] };

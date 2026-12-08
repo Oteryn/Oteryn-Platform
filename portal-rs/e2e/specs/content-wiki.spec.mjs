@@ -192,7 +192,7 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await submitForm(historical, { reason: 'Exercise guide review and revision history', historical_entity_key: itemBinding, confirm_binding: true });
  await expect(mainForm(page).locator('[name="en_markdown"]')).toHaveValue('Older draft 11');
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue(itemBinding);
- await submitForm(mainForm(page), { entity_key: '' });
+ await submitForm(mainForm(page), { note: 'Clear the guide entity binding', entity_key: '' });
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('');
  await send(transition('archive'), { reason: 'Exercise guide review and revision history', lock_version: 'bad' }, 422);
  await submitForm(transition('archive'), { reason: 'Exercise guide review and revision history' });
