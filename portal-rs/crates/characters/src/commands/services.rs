@@ -1,5 +1,5 @@
 //! Version two commands share the issuer lock, identity namespace and restore history.
-use super::{Error, ISSUER, storage, wire::*};
+use super::{Error, ISSUER, Sex, storage, wire::*};
 use oteryn_internal_api::canonical::Value;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -30,39 +30,45 @@ impl Action {
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Intent {
+pub struct Intent<A = Action> {
     pub character_id: Uuid,
     pub account_id: Uuid,
     pub expected_character_revision: u64,
-    pub action: Action,
+    pub action: A,
 }
-impl Intent {
-    fn binding(&self) -> Result<Value, Error> {
+impl<A> Intent<A> {
+    fn subject_fields(&self) -> Result<Vec<(&'static str, Value)>, Error> {
         uuid(&self.character_id.to_string())?;
         uuid(&self.account_id.to_string())?;
         counter(&self.expected_character_revision.to_string(), false)?;
-        let mut fields = vec![
+        Ok(vec![
             ("character_id", text(self.character_id)),
             ("account_id", text(self.account_id)),
             (
                 "expected_character_revision",
                 text(self.expected_character_revision),
             ),
-        ];
-        match &self.action {
-            Action::Schedule => {}
+        ])
+    }
+}
+impl Intent {
+    fn binding(&self) -> Result<Vec<(&'static str, Value)>, Error> {
+        let mut fields = self.subject_fields()?;
+        let action_field = match &self.action {
+            Action::Schedule => None,
             Action::Cancel {
                 deletion_operation_id,
             } => {
                 uuid(&deletion_operation_id.to_string())?;
-                fields.push(("deletion_operation_id", text(deletion_operation_id)));
+                Some(("deletion_operation_id", text(deletion_operation_id)))
             }
             Action::Rename { requested_name } => {
                 name(requested_name)?;
-                fields.push(("requested_name", text(requested_name)));
+                Some(("requested_name", text(requested_name)))
             }
-        }
-        Ok(object(fields))
+        };
+        fields.extend(action_field);
+        Ok(fields)
     }
 }
 /// The caller must authorize ownership and reserve the price in this same transaction.
@@ -78,7 +84,7 @@ pub async fn enqueue_in(
         return Err(Error::BadInput);
     }
     let binding = intent.binding()?;
-    let binding_json = encode(&binding)?;
+    let binding_json = encode(&object(binding.clone()))?;
     sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
         .execute(&mut **tx)
         .await?;
@@ -110,24 +116,18 @@ pub async fn enqueue_in(
     if revision <= 0 || behind {
         return Err(Error::Unavailable);
     }
-    let mut fields = vec![
-        ("contract_version".into(), Value::Unsigned(2)),
-        ("command".into(), text(intent.action.command())),
-        ("variant".into(), text(intent.action.variant())),
-        ("issuer_authority".into(), text(ISSUER)),
-        ("issuer_decision_id".into(), text(decision)),
-        ("source_revision".into(), text(revision)),
-        ("operation_id".into(), text(id)),
-    ];
-    if let Value::Object(binding) = binding {
-        fields.extend(binding);
-    }
-    fields.extend([
-        ("issued_at_source".into(), text(issued)),
-        ("expires_at_source".into(), text(expires)),
-        ("audience".into(), text("OTERYN_GAME_CHARACTER_AUTHORITY")),
-    ]);
-    let raw = encode(&Value::Object(fields))?;
+    let raw = encode_intent(
+        intent.action.command(),
+        intent.action.variant(),
+        IntentEnvelope {
+            issuer_decision_id: decision,
+            source_revision: u64::try_from(revision).map_err(|_| Error::Unavailable)?,
+            operation_id: id,
+            issued_at_source: u64::try_from(issued).map_err(|_| Error::Unavailable)?,
+            expires_at_source: u64::try_from(expires).map_err(|_| Error::Unavailable)?,
+        },
+        binding,
+    )?;
     sqlx::query("UPDATE character_commands SET intent_json=$2 WHERE id=$1")
         .bind(id)
         .bind(&raw)
@@ -140,6 +140,187 @@ pub async fn enqueue_in(
         receipt_json: None,
     })
 }
+pub const WORLD_TRANSFER: &str = "TransferCharacterWorld";
+pub const SEX_CHANGE: &str = "ChangeCharacterSex";
+pub const WORLD_TRANSFER_CAPABILITY: &str = "oteryn.character-authority.world-transfer.v2";
+pub const SEX_CHANGE_CAPABILITY: &str = "oteryn.character-authority.sex-change.v2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionalCommand {
+    WorldTransfer,
+    SexChange,
+}
+impl OptionalCommand {
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::WorldTransfer => WORLD_TRANSFER,
+            Self::SexChange => SEX_CHANGE,
+        }
+    }
+}
+
+/// Explicit protocol selections from the caller's configured capability set.
+/// Keep the selected codec for outstanding operations when disabling fresh submissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OptionalCapabilities {
+    world_transfer: bool,
+    sex_change: bool,
+}
+impl OptionalCapabilities {
+    pub fn from_configured(capabilities: &[&str]) -> Self {
+        Self {
+            world_transfer: capabilities.contains(&WORLD_TRANSFER_CAPABILITY),
+            sex_change: capabilities.contains(&SEX_CHANGE_CAPABILITY),
+        }
+    }
+
+    pub fn permits(self, command: OptionalCommand) -> bool {
+        match command {
+            OptionalCommand::WorldTransfer => self.world_transfer,
+            OptionalCommand::SexChange => self.sex_change,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionalAction {
+    WorldTransfer {
+        expected_from_world_id: Uuid,
+        target_world_id: Uuid,
+    },
+    SexChange {
+        requested_sex: Sex,
+    },
+}
+impl OptionalAction {
+    pub fn command(&self) -> OptionalCommand {
+        match self {
+            Self::WorldTransfer { .. } => OptionalCommand::WorldTransfer,
+            Self::SexChange { .. } => OptionalCommand::SexChange,
+        }
+    }
+}
+
+/// Stable issuer metadata for an already allocated v2 operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntentEnvelope {
+    pub issuer_decision_id: Uuid,
+    pub source_revision: u64,
+    pub operation_id: Uuid,
+    pub issued_at_source: u64,
+    pub expires_at_source: u64,
+}
+
+impl Intent<OptionalAction> {
+    /// Build placement or sex-change bytes for the caller's immutable intent.
+    pub fn encode(
+        &self,
+        capabilities: OptionalCapabilities,
+        envelope: IntentEnvelope,
+    ) -> Result<String, Error> {
+        let command = self.action.command();
+        if !capabilities.permits(command) {
+            return Err(Error::Unavailable);
+        }
+        uuid(&envelope.issuer_decision_id.to_string())?;
+        uuid(&envelope.operation_id.to_string())?;
+        if envelope.source_revision == 0
+            || envelope.issued_at_source == 0
+            || !(1..=300).contains(
+                &envelope
+                    .expires_at_source
+                    .saturating_sub(envelope.issued_at_source),
+            )
+        {
+            return Err(Error::BadInput);
+        }
+        let mut fields = self.subject_fields()?;
+        let variant = match self.action {
+            OptionalAction::WorldTransfer {
+                expected_from_world_id,
+                target_world_id,
+            } => {
+                uuid(&expected_from_world_id.to_string())?;
+                uuid(&target_world_id.to_string())?;
+                if expected_from_world_id == target_world_id {
+                    return Err(Error::BadInput);
+                }
+                fields.extend([
+                    ("expected_from_world_id", text(expected_from_world_id)),
+                    ("target_world_id", text(target_world_id)),
+                ]);
+                "PLATFORM_USER_WORLD_TRANSFER"
+            }
+            OptionalAction::SexChange { requested_sex } => {
+                fields.push(("requested_sex", service_sex(requested_sex)));
+                "PLATFORM_USER_SEX_CHANGE"
+            }
+        };
+        encode_intent(command.command(), variant, envelope, fields)
+    }
+}
+
+fn encode_intent(
+    command: &str,
+    variant: &str,
+    envelope: IntentEnvelope,
+    binding: Vec<(&str, Value)>,
+) -> Result<String, Error> {
+    let mut fields = vec![
+        ("contract_version", Value::Unsigned(2)),
+        ("command", text(command)),
+        ("variant", text(variant)),
+        ("issuer_authority", text(ISSUER)),
+        ("issuer_decision_id", text(envelope.issuer_decision_id)),
+        ("source_revision", text(envelope.source_revision)),
+        ("operation_id", text(envelope.operation_id)),
+    ];
+    fields.extend(binding);
+    fields.extend([
+        ("issued_at_source", text(envelope.issued_at_source)),
+        ("expires_at_source", text(envelope.expires_at_source)),
+        ("audience", text("OTERYN_GAME_CHARACTER_AUTHORITY")),
+    ]);
+    encode(&object(fields))
+}
+
+/// Receipts hold the validated canonical envelope, including generation and decision time.
+/// Pending means the caller had no receipt bytes for the operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionalReceipt {
+    Committed(Value),
+    Refused { code: String, receipt: Value },
+    Conflict(Value),
+    Pending,
+}
+impl OptionalReceipt {
+    pub fn decode(
+        capabilities: OptionalCapabilities,
+        command: OptionalCommand,
+        raw: Option<&[u8]>,
+    ) -> Result<Self, Error> {
+        if !capabilities.permits(command) {
+            return Err(Error::Unavailable);
+        }
+        let Some(raw) = raw else {
+            return Ok(Self::Pending);
+        };
+        let receipt = parse(raw, "PublishCharacterCommandReceiptV2", 1024)?;
+        if get(&receipt, "command")? != command.command() {
+            return Err(Error::BadInput);
+        }
+        validate_receipt(&receipt, command.command())?;
+        Ok(match get(&receipt, "result_code")? {
+            "CHAR_CMD_OK" => Self::Committed(receipt),
+            "CHAR_CMD_OPERATION_CONFLICT" => Self::Conflict(receipt),
+            code => Self::Refused {
+                code: code.into(),
+                receipt,
+            },
+        })
+    }
+}
+
 pub fn parse(raw: &[u8], operation: &str, max: usize) -> Result<Value, Error> {
     let v = decode(raw, max)?;
     if v.get("contract_version") != Some(&Value::Unsigned(2)) || get(&v, "operation")? != operation
@@ -155,7 +336,12 @@ pub fn receipt(raw: &[u8]) -> Result<Value, Error> {
     if !matches!(cmd, SCHEDULE | CANCEL | RENAME) {
         return Err(Error::BadInput);
     }
-    uuid(get(&v, "operation_id")?)?;
+    validate_receipt(&v, cmd)?;
+    Ok(v)
+}
+
+fn validate_receipt(v: &Value, cmd: &str) -> Result<(), Error> {
+    uuid(get(v, "operation_id")?)?;
     let mut keys = vec![
         "contract_version",
         "operation",
@@ -165,7 +351,7 @@ pub fn receipt(raw: &[u8]) -> Result<Value, Error> {
         "outcome",
         "result_code",
     ];
-    if get(&v, "outcome")? == "COMMITTED" && get(&v, "result_code")? == "CHAR_CMD_OK" {
+    if get(v, "outcome")? == "COMMITTED" && get(v, "result_code")? == "CHAR_CMD_OK" {
         keys.extend([
             "character_id",
             "account_id",
@@ -174,14 +360,14 @@ pub fn receipt(raw: &[u8]) -> Result<Value, Error> {
             "projection_revision",
         ]);
         for k in ["character_id", "account_id"] {
-            uuid(get(&v, k)?)?;
+            uuid(get(v, k)?)?;
         }
         for k in [
             "character_revision",
             "projection_epoch",
             "projection_revision",
         ] {
-            counter(get(&v, k)?, false)?;
+            counter(get(v, k)?, false)?;
         }
         match cmd {
             SCHEDULE => {
@@ -191,40 +377,52 @@ pub fn receipt(raw: &[u8]) -> Result<Value, Error> {
                     "deletion_scheduled_at",
                     "deletion_effective_at",
                 ]);
-                if get(&v, "lifecycle")? != "DELETION_PENDING"
-                    || get(&v, "deletion_operation_id")? != get(&v, "operation_id")?
+                if get(v, "lifecycle")? != "DELETION_PENDING"
+                    || get(v, "deletion_operation_id")? != get(v, "operation_id")?
                 {
                     return Err(Error::BadInput);
                 }
-                if counter(get(&v, "deletion_effective_at")?, false)?
-                    <= counter(get(&v, "deletion_scheduled_at")?, false)?
+                if counter(get(v, "deletion_effective_at")?, false)?
+                    <= counter(get(v, "deletion_scheduled_at")?, false)?
                 {
                     return Err(Error::BadInput);
                 }
             }
             CANCEL => {
                 keys.extend(["lifecycle", "deletion_operation_id"]);
-                uuid(get(&v, "deletion_operation_id")?)?;
-                if get(&v, "lifecycle")? != "ACTIVE" {
+                uuid(get(v, "deletion_operation_id")?)?;
+                if get(v, "lifecycle")? != "ACTIVE" {
                     return Err(Error::BadInput);
                 }
             }
             RENAME => {
                 keys.extend(["previous_name", "name"]);
                 for k in ["previous_name", "name"] {
-                    display_name(get(&v, k)?)?;
+                    display_name(get(v, k)?)?;
+                }
+            }
+            WORLD_TRANSFER => {
+                keys.extend(["from_world_id", "world_id"]);
+                if uuid(get(v, "from_world_id")?)? == uuid(get(v, "world_id")?)? {
+                    return Err(Error::BadInput);
+                }
+            }
+            SEX_CHANGE => {
+                keys.extend(["previous_sex", "sex"]);
+                if parse_service_sex(v, "previous_sex")? == parse_service_sex(v, "sex")? {
+                    return Err(Error::BadInput);
                 }
             }
             _ => return Err(Error::BadInput),
         }
-    } else if get(&v, "outcome")? != "REJECTED" || !refusal(cmd, get(&v, "result_code")?) {
+    } else if get(v, "outcome")? != "REJECTED" || !refusal(cmd, get(v, "result_code")?) {
         return Err(Error::BadInput);
     }
     keys.extend(["recovery_generation", "decided_at"]);
-    exact(&v, &keys)?;
-    counter(get(&v, "recovery_generation")?, false)?;
-    counter(get(&v, "decided_at")?, false)?;
-    Ok(v)
+    exact(v, &keys)?;
+    counter(get(v, "recovery_generation")?, false)?;
+    counter(get(v, "decided_at")?, false)?;
+    Ok(())
 }
 fn refusal(cmd: &str, code: &str) -> bool {
     match code {
@@ -240,6 +438,10 @@ fn refusal(cmd: &str, code: &str) -> bool {
         | "CHAR_CMD_LIFECYCLE_CONFLICT" => true,
         "CHAR_CMD_DELETION_WINDOW_CLOSED" => cmd == CANCEL,
         "CHAR_CMD_NAME_INVALID" | "CHAR_CMD_NAME_UNAVAILABLE" => cmd == RENAME,
+        "CHAR_CMD_SEX_CHANGE_NOT_ALLOWED" => cmd == SEX_CHANGE,
+        "CHAR_CMD_WORLD_NOT_ACCEPTED"
+        | "CHAR_CMD_CHARACTER_NOT_TRANSFERABLE"
+        | "CHAR_CMD_HOUSING_NOT_PREPARED" => cmd == WORLD_TRANSFER,
         _ => false,
     }
 }
@@ -267,7 +469,11 @@ pub fn validate_binding(v: &Value, raw: &str) -> Result<(), Error> {
     if intent.get("contract_version") != Some(&Value::Unsigned(2)) {
         return Err(Error::Conflict);
     }
-    if get(v, "command")? != get(&intent, "command")? {
+    let command = get(v, "command")?;
+    if command != get(&intent, "command")?
+        || (matches!(command, WORLD_TRANSFER | SEX_CHANGE)
+            && get(v, "operation_id")? != get(&intent, "operation_id")?)
+    {
         return Err(Error::BadInput);
     }
     if get(v, "outcome")? == "COMMITTED" {
@@ -281,16 +487,20 @@ pub fn validate_binding(v: &Value, raw: &str) -> Result<(), Error> {
         {
             return Err(Error::BadInput);
         }
-        match get(v, "command")? {
-            CANCEL
-                if get(v, "deletion_operation_id")? != get(&intent, "deletion_operation_id")? =>
-            {
-                return Err(Error::BadInput);
+        let echoes_match = match command {
+            CANCEL => get(v, "deletion_operation_id")? == get(&intent, "deletion_operation_id")?,
+            RENAME => get(v, "name")? == get(&intent, "requested_name")?,
+            WORLD_TRANSFER => {
+                get(v, "from_world_id")? == get(&intent, "expected_from_world_id")?
+                    && get(v, "world_id")? == get(&intent, "target_world_id")?
             }
-            RENAME if get(v, "name")? != get(&intent, "requested_name")? => {
-                return Err(Error::BadInput);
+            SEX_CHANGE => {
+                parse_service_sex(v, "sex")? == parse_service_sex(&intent, "requested_sex")?
             }
-            _ => {}
+            _ => true,
+        };
+        if !echoes_match {
+            return Err(Error::BadInput);
         }
     }
     Ok(())
@@ -300,3 +510,7 @@ pub use super::wire::{
     service_counter as number, service_decode as decode_value, service_encode as encode_value,
     service_exact as exact_fields, service_get as string, service_uuid as identifier,
 };
+
+#[cfg(test)]
+#[path = "world_transfer_wire_tests.rs"]
+mod world_transfer_wire_tests;

@@ -1,5 +1,20 @@
 use super::*;
 use oteryn_internal_api::canonical::{self, Value};
+pub(super) fn service_sex(sex: Sex) -> Value {
+    Value::Unsigned(match sex {
+        Sex::Female => 1,
+        Sex::Male => 2,
+    })
+}
+
+pub(super) fn parse_service_sex(value: &Value, key: &str) -> Result<Sex, Error> {
+    match value.get(key) {
+        Some(Value::Unsigned(1)) => Ok(Sex::Female),
+        Some(Value::Unsigned(2)) => Ok(Sex::Male),
+        _ => Err(Error::BadInput),
+    }
+}
+
 pub(super) fn object(fields: Vec<(&str, Value)>) -> Value {
     Value::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
