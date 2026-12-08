@@ -631,7 +631,7 @@ async fn channel(
         .or(negotiated.map(|session| session.validity))
         .ok_or_else(HttpError::untrusted_signer)?;
     if !offered {
-        session(&mut tx, &ctx.binding, p.owner_epoch).await?;
+        session(&mut tx, &ctx.binding, p.owner_epoch, false).await?;
     }
     tx.commit().await?;
     ctx.store.heartbeat(&p.agent_id, p.owner_epoch).await?;
@@ -913,7 +913,7 @@ async fn record_result(
     } else {
         lock_request(&mut tx, e.request_id).await?;
         let epoch = store::delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
-        owns_request(&mut tx, &ctx.binding, epoch, e.request_id).await?;
+        owns_request(&mut tx, &ctx.binding, epoch, e.request_id, false).await?;
         let request: store::Request =
             sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
                 .bind(e.request_id)
@@ -1098,14 +1098,66 @@ async fn owns_request(
     binding: &AgentBinding,
     epoch: i64,
     id: Uuid,
+    negotiated: bool,
 ) -> Result<(), HttpError> {
-    let owns:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_requests r JOIN admin_control_agents a ON a.agent_id=r.agent_id WHERE r.request_id=$1 AND a.agent_id=$2 AND a.owner_epoch=$3 AND a.served_worlds <@ $4 AND a.served_nodes <@ $5 AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(a.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(a.served_nodes)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND (r.target->>'world_id'=ANY(b.served_worlds) OR r.target->>'node_id'=ANY(b.served_nodes))))")
-        .bind(id).bind(&binding.agent_id).bind(epoch).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes).fetch_one(&mut **tx).await?;
+    let owns: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM admin_control_requests r
+            JOIN admin_control_agents a ON a.agent_id=r.agent_id
+            WHERE r.request_id=$1 AND a.agent_id=$2 AND a.owner_epoch=$3
+              AND a.served_worlds <@ $4 AND a.served_nodes <@ $5
+              AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
+              AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(a.served_nodes))
+              AND ($6 OR NOT EXISTS (
+                  SELECT 1 FROM admin_control_agents b
+                  WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
+                    AND (r.target->>'world_id'=ANY(b.served_worlds)
+                      OR r.target->>'node_id'=ANY(b.served_nodes))
+              ))
+        )",
+    )
+    .bind(id)
+    .bind(&binding.agent_id)
+    .bind(epoch)
+    .bind(&binding.allowed_worlds)
+    .bind(&binding.allowed_nodes)
+    .bind(negotiated)
+    .fetch_one(&mut **tx)
+    .await?;
     if !owns {
         return Err(store::Error::Unavailable.into());
     }
     Ok(())
 }
+
+async fn authorize_stream_assignment(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &dispatch::Registry,
+    delivery: &dispatch::Delivery,
+    agent: &str,
+    epoch: i64,
+) -> Result<(), HttpError> {
+    let owner = dispatch::route_owner(&mut **tx, &delivery.environment, &delivery.route)
+        .await?
+        .ok_or(store::Error::Unavailable)?;
+    if delivery.agent_id != agent
+        || delivery.owner_epoch != epoch
+        || owner.agent_id != agent
+        || owner.owner_epoch != epoch
+    {
+        return Err(store::Error::Unavailable.into());
+    }
+    let session = dispatch::session(tx, registry, agent, epoch, true)
+        .await?
+        .ok_or(store::Error::DispatchForbidden)?;
+    if delivery.environment != session.admission.environment
+        || delivery.admission_generation != Some(session.admission.admission_generation)
+    {
+        return Err(store::Error::DispatchForbidden.into());
+    }
+    Ok(())
+}
+
 async fn stream(
     State(ctx): State<Context>,
     mut request: Request,
@@ -1140,8 +1192,8 @@ async fn stream(
     if epoch != p.owner_epoch {
         return Err(store::Error::Unavailable.into());
     }
-    owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
     if ctx.registry.is_none() {
+        owns_request(&mut tx, &ctx.binding, epoch, p.request_id, false).await?;
         // The original-request advisory lock also fences mapping creation.
         // An unmapped exact retry needs no row lock or write.
         let (indices, payloads): (Vec<i32>, Vec<&[u8]>) = chunks
@@ -1177,13 +1229,32 @@ async fn stream(
     .fetch_one(&mut *tx)
     .await?;
     let mapping = super::bridge::lock_mapping(&mut tx, p.request_id).await?;
+    let delivery = if mapping.is_none() {
+        dispatch::lock_execution_delivery(&mut tx, p.request_id, ctx.registry.is_some()).await?
+    } else {
+        None
+    };
+    if let Some(registry) = ctx.registry.as_deref() {
+        let negotiated = delivery
+            .as_ref()
+            .filter(|row| row.admission_generation.is_some());
+        if let Some(assignment) = negotiated {
+            authorize_stream_assignment(&mut tx, registry, assignment, &p.agent_id, epoch).await?;
+        }
+        owns_request(
+            &mut tx,
+            &ctx.binding,
+            epoch,
+            p.request_id,
+            negotiated.is_some(),
+        )
+        .await?;
+    }
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &p.agent_id, epoch).await?;
     }
-    let fenced_delivery = mapping.is_none()
-        && dispatch::lock_execution_delivery(&mut tx, p.request_id, ctx.registry.is_some())
-            .await?
-            .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
+    let fenced_delivery =
+        delivery.is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
     let mut fenced_chunk = false;
     for (index, bytes) in chunks {
         let existing: Option<Vec<u8>> = sqlx::query_scalar(
@@ -1244,7 +1315,7 @@ async fn heartbeat(
     crate::rbac::mutation_budget(&mut tx).await?;
     store::ownership_lock(&mut tx, false).await?;
     ingress_lock(&mut tx, true).await?;
-    session(&mut tx, &ctx.binding, p.owner_epoch).await?;
+    telemetry_session(&mut tx, &ctx, p.owner_epoch).await?;
     sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp(),updated_at=clock_timestamp() WHERE agent_id=$1 AND owner_epoch=$2").bind(&p.agent_id).bind(p.owner_epoch).execute(&mut *tx).await?;
     if let Some(health) = p.health {
         sqlx::query("INSERT INTO admin_control_health(agent_id,owner_epoch,payload) VALUES($1,$2,$3) ON CONFLICT(agent_id) DO UPDATE SET owner_epoch=EXCLUDED.owner_epoch,payload=EXCLUDED.payload,updated_at=clock_timestamp() WHERE admin_control_health.owner_epoch<=EXCLUDED.owner_epoch")
@@ -1267,7 +1338,7 @@ async fn rollups(
     crate::rbac::mutation_budget(&mut tx).await?;
     store::ownership_lock(&mut tx, false).await?;
     ingress_lock(&mut tx, true).await?;
-    session(&mut tx, &ctx.binding, p.owner_epoch).await?;
+    telemetry_session(&mut tx, &ctx, p.owner_epoch).await?;
     sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp(),updated_at=clock_timestamp() WHERE agent_id=$1 AND owner_epoch=$2").bind(&p.agent_id).bind(p.owner_epoch).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO analytics_cache(agent_id,cache_key,owner_epoch,payload) VALUES($1,$2,$3,$4) ON CONFLICT(agent_id,cache_key) DO UPDATE SET owner_epoch=EXCLUDED.owner_epoch,payload=EXCLUDED.payload,updated_at=clock_timestamp() WHERE analytics_cache.owner_epoch<=EXCLUDED.owner_epoch")
         .bind(p.agent_id).bind(p.key).bind(p.owner_epoch).bind(p.payload.0).execute(&mut *tx).await?;
@@ -1377,13 +1448,53 @@ async fn ingress_lock(tx: &mut Transaction<'_, Postgres>, shared: bool) -> Resul
     dispatch::ingress_lock(tx, shared).await?;
     Ok(())
 }
+// Telemetry has no dispatch header. Select its authority from the stored hello.
+async fn telemetry_session(
+    tx: &mut Transaction<'_, Postgres>,
+    ctx: &Context,
+    epoch: i64,
+) -> Result<(), HttpError> {
+    let mut negotiated = false;
+    if let Some(registry) = ctx.registry.as_deref() {
+        negotiated = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM admin_control_dispatch_sessions
+                            WHERE agent_id=$1 AND enabled)",
+        )
+        .bind(&ctx.binding.agent_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if negotiated {
+            dispatch::session(tx, registry, &ctx.binding.agent_id, epoch, true).await?;
+        }
+    }
+    session(tx, &ctx.binding, epoch, negotiated).await
+}
+
 async fn session(
     tx: &mut Transaction<'_, Postgres>,
     binding: &AgentBinding,
     epoch: i64,
+    negotiated: bool,
 ) -> Result<(), HttpError> {
-    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_agents a WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND a.served_worlds <@ $3 AND a.served_nodes <@ $4 AND NOT EXISTS(SELECT 1 FROM admin_control_agents b WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes)))")
-        .bind(&binding.agent_id).bind(epoch).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes).fetch_one(&mut **tx).await?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM admin_control_agents a
+            WHERE a.agent_id=$1 AND a.owner_epoch=$2
+              AND a.served_worlds <@ $3 AND a.served_nodes <@ $4
+              AND ($5 OR NOT EXISTS (
+                  SELECT 1 FROM admin_control_agents b
+                  WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
+                    AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes)
+              ))
+        )",
+    )
+    .bind(&binding.agent_id)
+    .bind(epoch)
+    .bind(&binding.allowed_worlds)
+    .bind(&binding.allowed_nodes)
+    .bind(negotiated)
+    .fetch_one(&mut **tx)
+    .await?;
     if !valid {
         return Err(store::Error::Unavailable.into());
     }

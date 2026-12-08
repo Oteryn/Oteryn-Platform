@@ -2472,6 +2472,174 @@ async fn delivery_dispatch_flag_off_keeps_bare_wire_bytes() {
 }
 
 #[tokio::test]
+async fn negotiated_telemetry_and_stream_accept_overlapping_advertisements() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let first = Uuid::now_v7().to_string();
+    let second = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO admin_control_admission(environment, admission_generation, draining, activation_confirmed)
+        VALUES ('staging', 7, false, true)").execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging',$1,'agent-a',2), ('staging',$2,'agent-b',2)",
+    )
+    .bind(format!("world/{first}"))
+    .bind(format!("world/{second}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut keys = registry_fixture();
+    let mut second_key = keys[0].clone();
+    second_key["key_id"] = json!("result-agent-b");
+    second_key["agent_id"] = json!("agent-b");
+    second_key["public_key"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[33; 32])
+                .verifying_key()
+                .as_bytes()
+        )
+    );
+    keys.as_array_mut().unwrap().push(second_key);
+    let bindings: Vec<_> = ["agent-a", "agent-b"]
+        .into_iter()
+        .map(|agent| AgentBinding {
+            agent_id: agent.into(),
+            identity: Identity::san(&format!("urn:test:{agent}")).unwrap(),
+            allowed_worlds: vec![first.clone(), second.clone()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        })
+        .collect();
+    let legacy = router(db.pool.clone(), true, bindings.clone()).unwrap();
+    let app = router_with_dispatch(
+        db.pool.clone(),
+        true,
+        bindings,
+        Phase2Allowlist::default(),
+        Some(Arc::new(
+            dispatch::Registry::parse(&keys.to_string()).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
+    hello["worlds"] = json!([first, second]);
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let a = post_dispatch(app.clone(), "hello", hello.clone(), true, offer).await;
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(a.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    hello["agent_id"] = json!("agent-b");
+    let mut b = Request::post("/internal/v1/admin-control/hello")
+        .header("content-type", "application/json")
+        .header("oteryn-admin-dispatch", DISPATCH_V1)
+        .body(Body::from(hello.to_string()))
+        .unwrap();
+    b.extensions_mut()
+        .insert(VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/agent-b").unwrap());
+    b.extensions_mut()
+        .insert(guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san("urn:test:agent-b").unwrap(),
+        ));
+    let b = app.clone().oneshot(b).await.unwrap();
+    assert_eq!(b.status(), StatusCode::OK);
+    assert_eq!(b.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    let request = request_for_target("world.get", Kind::Query, Some(first.clone()));
+    db.store().enqueue(&request).await.unwrap();
+    let poll = post_dispatch(app.clone(), "channel", game_poll(2, 0), true, offer).await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    let poll: Value =
+        serde_json::from_slice(&to_bytes(poll.into_body(), MIB).await.unwrap()).unwrap();
+    assert_eq!(poll[0]["assignment"]["route"], format!("world/{first}"));
+
+    let heartbeat = json!({"agent_id":"agent-a","owner_epoch":2,
+        "clock":"2026-11-05T23:00:00Z","health":{"online":4}});
+    let rollup =
+        json!({"agent_id":"agent-a","owner_epoch":2,"key":"population","payload":{"online":4}});
+    let stream = json!({"agent_id":"agent-a","owner_epoch":2,"request_id":request.request_id,
+        "chunks":[{"index":0,"data":URL_SAFE_NO_PAD.encode(b"chunk")}]});
+    let health_reply = post(app.clone(), "heartbeat", heartbeat.clone(), true).await;
+    let rollup_reply = post(app.clone(), "rollups", rollup.clone(), true).await;
+    let stream_reply = post(app.clone(), "stream", stream.clone(), true).await;
+    assert_eq!(
+        [
+            health_reply.status(),
+            rollup_reply.status(),
+            stream_reply.status()
+        ],
+        [StatusCode::OK; 3],
+        "heartbeat, rollups, stream",
+    );
+    assert_bare_ack(health_reply, r#"{"status":"recorded"}"#).await;
+    assert_bare_ack(rollup_reply, r#"{"status":"stored"}"#).await;
+    assert_bare_ack(stream_reply, r#"{"status":"stored"}"#).await;
+    let health: Value =
+        sqlx::query_scalar("SELECT payload FROM admin_control_health WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let analytics: Value = sqlx::query_scalar(
+        "SELECT payload FROM analytics_cache WHERE agent_id='agent-a' AND cache_key='population'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let chunk: Vec<u8> =
+        sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1")
+            .bind(request.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(health, heartbeat["health"]);
+    assert_eq!(analytics, rollup["payload"]);
+    assert_eq!(chunk, b"chunk");
+
+    for (endpoint, body) in [
+        ("heartbeat", heartbeat.clone()),
+        ("rollups", rollup),
+        ("stream", stream.clone()),
+    ] {
+        disposition_error(
+            post(legacy.clone(), endpoint, body, true).await,
+            409,
+            "ADM_AGENT_SUPERSEDED",
+            false,
+        )
+        .await;
+    }
+
+    // Keep A's session eligible on another route after B takes the delivered route.
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging','global','agent-a',2)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE admin_control_route_owners SET agent_id='agent-b',owner_epoch=3
+        WHERE environment='staging' AND route=$1",
+    )
+    .bind(format!("world/{first}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_bare_ack(
+        post(app.clone(), "heartbeat", heartbeat, true).await,
+        r#"{"status":"recorded"}"#,
+    )
+    .await;
+    disposition_error(
+        post(app, "stream", stream, true).await,
+        409,
+        "ADM_AGENT_SUPERSEDED",
+        false,
+    )
+    .await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open()
