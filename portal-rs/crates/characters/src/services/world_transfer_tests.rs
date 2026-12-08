@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::services::Settings;
-use oteryn_db::test_support::{create_fixture_schema, drop_fixture_schema, global_lock_guard};
+use oteryn_db::test_support::{create_fixture_schema, global_lock_guard};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 struct Fixture {
@@ -154,7 +154,7 @@ impl Fixture {
 
     async fn close(self) {
         self.pool().close().await;
-        drop_fixture_schema(&self.admin, &self.schema)
+        crate::test_support::drop_migrated_schema(&self.admin, &self.schema)
             .await
             .unwrap();
         self.admin.close().await;

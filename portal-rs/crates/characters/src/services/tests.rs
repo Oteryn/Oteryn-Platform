@@ -102,13 +102,9 @@ impl Database {
     }
     async fn close(self) {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        crate::test_support::drop_migrated_schema(&self.admin, &self.schema)
+            .await
+            .unwrap();
         self.admin.close().await;
     }
 }

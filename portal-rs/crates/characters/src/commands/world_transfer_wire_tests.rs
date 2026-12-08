@@ -3,115 +3,115 @@ use super::*;
 const WORLD_TRANSFER_RECEIPTS: &[(&str, &str)] = &[
     (
         "CHAR_CMD_OK",
-        include_str!("fixtures/world-transfer-committed.json"),
+        include_str!("fixtures-v2/world-transfer-committed.json"),
     ),
     (
         "CHAR_CMD_INTENT_INVALID",
-        include_str!("fixtures/world-transfer-intent-invalid.json"),
+        include_str!("fixtures-v2/world-transfer-intent-invalid.json"),
     ),
     (
         "CHAR_CMD_INTENT_EXPIRED",
-        include_str!("fixtures/world-transfer-intent-expired.json"),
+        include_str!("fixtures-v2/world-transfer-intent-expired.json"),
     ),
     (
         "CHAR_CMD_UNSUPPORTED",
-        include_str!("fixtures/world-transfer-unsupported.json"),
+        include_str!("fixtures-v2/world-transfer-unsupported.json"),
     ),
     (
         "CHAR_CMD_OPERATION_CONFLICT",
-        include_str!("fixtures/world-transfer-operation-conflict.json"),
+        include_str!("fixtures-v2/world-transfer-operation-conflict.json"),
     ),
     (
         "CHAR_CMD_ACCOUNT_NOT_ELIGIBLE",
-        include_str!("fixtures/world-transfer-account-not-eligible.json"),
+        include_str!("fixtures-v2/world-transfer-account-not-eligible.json"),
     ),
     (
         "CHAR_CMD_CHARACTER_NOT_FOUND",
-        include_str!("fixtures/world-transfer-character-not-found.json"),
+        include_str!("fixtures-v2/world-transfer-character-not-found.json"),
     ),
     (
         "CHAR_CMD_OWNER_MISMATCH",
-        include_str!("fixtures/world-transfer-owner-mismatch.json"),
+        include_str!("fixtures-v2/world-transfer-owner-mismatch.json"),
     ),
     (
         "CHAR_CMD_CHARACTER_IN_SESSION",
-        include_str!("fixtures/world-transfer-character-in-session.json"),
+        include_str!("fixtures-v2/world-transfer-character-in-session.json"),
     ),
     (
         "CHAR_CMD_STALE_PRECONDITION",
-        include_str!("fixtures/world-transfer-stale-precondition.json"),
+        include_str!("fixtures-v2/world-transfer-stale-precondition.json"),
     ),
     (
         "CHAR_CMD_LIFECYCLE_CONFLICT",
-        include_str!("fixtures/world-transfer-lifecycle-conflict.json"),
+        include_str!("fixtures-v2/world-transfer-lifecycle-conflict.json"),
     ),
     (
         "CHAR_CMD_WORLD_NOT_ACCEPTED",
-        include_str!("fixtures/world-transfer-world-not-accepted.json"),
+        include_str!("fixtures-v2/world-transfer-world-not-accepted.json"),
     ),
     (
         "CHAR_CMD_CHARACTER_NOT_TRANSFERABLE",
-        include_str!("fixtures/world-transfer-character-not-transferable.json"),
+        include_str!("fixtures-v2/world-transfer-character-not-transferable.json"),
     ),
     (
         "CHAR_CMD_HOUSING_NOT_PREPARED",
-        include_str!("fixtures/world-transfer-housing-not-prepared.json"),
+        include_str!("fixtures-v2/world-transfer-housing-not-prepared.json"),
     ),
 ];
 
 const SEX_CHANGE_RECEIPTS: &[(&str, &str)] = &[
     (
         "CHAR_CMD_OK",
-        include_str!("fixtures/sex-change-committed.json"),
+        include_str!("fixtures-v2/sex-change-committed.json"),
     ),
     (
         "CHAR_CMD_INTENT_INVALID",
-        include_str!("fixtures/sex-change-intent-invalid.json"),
+        include_str!("fixtures-v2/sex-change-intent-invalid.json"),
     ),
     (
         "CHAR_CMD_INTENT_EXPIRED",
-        include_str!("fixtures/sex-change-intent-expired.json"),
+        include_str!("fixtures-v2/sex-change-intent-expired.json"),
     ),
     (
         "CHAR_CMD_UNSUPPORTED",
-        include_str!("fixtures/sex-change-unsupported.json"),
+        include_str!("fixtures-v2/sex-change-unsupported.json"),
     ),
     (
         "CHAR_CMD_OPERATION_CONFLICT",
-        include_str!("fixtures/sex-change-operation-conflict.json"),
+        include_str!("fixtures-v2/sex-change-operation-conflict.json"),
     ),
     (
         "CHAR_CMD_ACCOUNT_NOT_ELIGIBLE",
-        include_str!("fixtures/sex-change-account-not-eligible.json"),
+        include_str!("fixtures-v2/sex-change-account-not-eligible.json"),
     ),
     (
         "CHAR_CMD_CHARACTER_NOT_FOUND",
-        include_str!("fixtures/sex-change-character-not-found.json"),
+        include_str!("fixtures-v2/sex-change-character-not-found.json"),
     ),
     (
         "CHAR_CMD_OWNER_MISMATCH",
-        include_str!("fixtures/sex-change-owner-mismatch.json"),
+        include_str!("fixtures-v2/sex-change-owner-mismatch.json"),
     ),
     (
         "CHAR_CMD_CHARACTER_IN_SESSION",
-        include_str!("fixtures/sex-change-character-in-session.json"),
+        include_str!("fixtures-v2/sex-change-character-in-session.json"),
     ),
     (
         "CHAR_CMD_STALE_PRECONDITION",
-        include_str!("fixtures/sex-change-stale-precondition.json"),
+        include_str!("fixtures-v2/sex-change-stale-precondition.json"),
     ),
     (
         "CHAR_CMD_LIFECYCLE_CONFLICT",
-        include_str!("fixtures/sex-change-lifecycle-conflict.json"),
+        include_str!("fixtures-v2/sex-change-lifecycle-conflict.json"),
     ),
     (
         "CHAR_CMD_SEX_CHANGE_NOT_ALLOWED",
-        include_str!("fixtures/sex-change-sex-change-not-allowed.json"),
+        include_str!("fixtures-v2/sex-change-sex-change-not-allowed.json"),
     ),
 ];
 
-const WORLD_INTENT: &str = include_str!("fixtures/world-transfer-intent.json");
-const SEX_INTENT: &str = include_str!("fixtures/sex-change-intent.json");
+const WORLD_INTENT: &str = include_str!("fixtures-v2/world-transfer-intent.json");
+const SEX_INTENT: &str = include_str!("fixtures-v2/sex-change-intent.json");
 
 fn id(suffix: u128) -> Uuid {
     Uuid::from_u128(0x019b_0000_0000_7000_8000_0000_0000_0000 + suffix)
