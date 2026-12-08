@@ -47,6 +47,10 @@ oteryn-minigames = { path = "crates/minigames" }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 serde_json_canonicalizer = "0.4.1"
 
+[patch.crates-io]
+# Use the upstream TOML parser fix until it ships in an Askama release.
+askama = { git = "https://github.com/askama-rs/askama", rev = "3863808cf594054f7644979ed92caaafc878f378" }
+
 # Debug builds (local runs and every CI test shard) optimize the league snapshot validation
 # path. Without this, `oteryn-minigames` SeasonRow validation (per-character NFC and general
 # category checks) took about 93 ms per 1000-standing season in a debug build, so reading 14

@@ -40,13 +40,13 @@ fn snapshot(bytes: &[u8], profile: SourceProfile, seconds: i64) -> Result<Snapsh
         bytes,
         &sha256(bytes),
         profile,
-        DateTime::UNIX_EPOCH + chrono::TimeDelta::seconds(seconds),
+        OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(seconds),
     )
 }
 
 #[test]
 fn disabled_and_mismatched_artifacts_fail_before_zip_parsing() {
-    let time = DateTime::UNIX_EPOCH;
+    let time = OffsetDateTime::UNIX_EPOCH;
     assert!(matches!(
         extract(
             ExtractionMode::default(),
@@ -175,6 +175,22 @@ fn pins_provenance_and_isolates_profile_and_processing_time() -> TestResult {
     let facts = metadata.remove("facts").ok_or("missing snapshot facts")?;
     assert_eq!(metadata["payload_digest"], canonical_digest(&facts)?);
     assert_eq!(id, canonical_digest(&metadata)?);
+    Ok(())
+}
+
+#[test]
+fn serializes_processing_time_as_utc_rfc3339() -> TestResult {
+    let bytes = fixture(SIMPLE_ITEMS)?;
+    let extracted_at = OffsetDateTime::UNIX_EPOCH
+        .replace_nanosecond(123_456_789)?
+        .to_offset(UtcOffset::from_hms(5, 30, 0)?);
+    let output = serde_json::to_value(extract_pinned(
+        bytes.as_slice(),
+        &sha256(&bytes),
+        SourceProfile::Global,
+        extracted_at,
+    )?)?;
+    assert_eq!(output["extracted_at"], "1970-01-01T00:00:00.123456789Z");
     Ok(())
 }
 
