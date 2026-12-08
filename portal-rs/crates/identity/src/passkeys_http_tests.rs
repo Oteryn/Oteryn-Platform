@@ -13,8 +13,9 @@ const COOKIE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 async fn seed_session(db: &database::Database, account: Option<Uuid>) {
     // Safe synthetic browser material, never a real credential.
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at)
-         VALUES (sha256($1::bytea),$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')",
+        "INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation)
+         VALUES (sha256($1::bytea),$2,'test',$3,now()+interval '1 hour',now()+interval '1 day',
+                 (SELECT native_security_generation FROM accounts WHERE id=$2))",
     )
         .bind(COOKIE.as_bytes()).bind(account).bind(CSRF).execute(&db.pool).await.unwrap();
 }

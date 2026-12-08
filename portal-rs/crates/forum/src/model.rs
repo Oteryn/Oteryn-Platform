@@ -217,7 +217,10 @@ pub async fn live_account(pool: &PgPool, account: Uuid, session: &[u8]) -> Resul
     .await?)
 }
 
-pub async fn charge_mutation(pool: &PgPool, account: Uuid) -> Result<(), Error> {
+pub async fn charge_mutation<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    account: Uuid,
+) -> Result<(), Error> {
     let attempt: Option<i32> = sqlx::query_scalar(
         "INSERT INTO forum_mutation_limits(account_id, window_starts, attempts)
          VALUES($1, clock_timestamp(), 1)
@@ -229,7 +232,7 @@ pub async fn charge_mutation(pool: &PgPool, account: Uuid) -> Result<(), Error> 
          WHERE forum_mutation_limits.window_starts <= excluded.window_starts-interval '1 minute'
             OR forum_mutation_limits.attempts < 30
          RETURNING attempts",
-    ).bind(account).fetch_optional(pool).await?;
+    ).bind(account).fetch_optional(db).await?;
     attempt.map(|_| ()).ok_or(Error::Limit)
 }
 

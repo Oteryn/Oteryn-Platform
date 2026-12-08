@@ -5454,7 +5454,7 @@
       "route": "/account/badges",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:566",
+          "source": "crates/web/src/lib.rs:573",
           "handler": "inline closure"
         }
       ]
@@ -5464,7 +5464,7 @@
       "route": "/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:569",
+          "source": "crates/web/src/lib.rs:576",
           "handler": "inline closure"
         }
       ]
@@ -7004,11 +7004,11 @@
       "route": "/{lang}/account/badges",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:567",
+          "source": "crates/web/src/lib.rs:574",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:568",
+          "source": "crates/web/src/lib.rs:575",
           "handler": "inline closure"
         }
       ]
@@ -7096,7 +7096,7 @@
       "route": "/{lang}/account/characters/{character}/services",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:575",
+          "source": "crates/web/src/lib.rs:582",
           "handler": "inline closure"
         }
       ]
@@ -7106,11 +7106,11 @@
       "route": "/{lang}/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:570",
+          "source": "crates/web/src/lib.rs:577",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:574",
+          "source": "crates/web/src/lib.rs:581",
           "handler": "inline closure"
         }
       ]
@@ -7120,7 +7120,7 @@
       "route": "/{lang}/account/consents",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:420",
+          "source": "crates/web/src/lib.rs:427",
           "handler": "inline closure"
         }
       ]
@@ -8306,7 +8306,7 @@
       "route": "/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:569",
+          "source": "crates/web/src/lib.rs:576",
           "handler": "inline closure"
         }
       ]
@@ -8356,11 +8356,11 @@
       "route": "/{lang}/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:570",
+          "source": "crates/web/src/lib.rs:577",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:574",
+          "source": "crates/web/src/lib.rs:581",
           "handler": "inline closure"
         }
       ]

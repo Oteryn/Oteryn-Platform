@@ -65,7 +65,7 @@ async fn db_browser_store_requires_delivery_and_premium_snapshot_for_fresh_check
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
     let csrf = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
     let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
-    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,$2,id,'test',now()+interval '30 minutes',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$3")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(account).execute(&db.pool).await.unwrap();
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
         .bind(roster).execute(&db.pool).await.unwrap();

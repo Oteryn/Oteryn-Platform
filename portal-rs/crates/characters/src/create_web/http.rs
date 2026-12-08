@@ -312,8 +312,8 @@ where
         return Ok(failure(&lang, Error::Unavailable));
     }
     let result = async {
-        state.creation.eligible(account).await?;
-        state.creation.limit(account, "read").await?;
+        let hash = ctx.session_hash.as_deref().ok_or(Error::Denied)?;
+        state.creation.limit_browser_read(account, hash).await?;
         state.creation.suggest_for_account(account).await
     }
     .await;
@@ -358,7 +358,13 @@ where
     let ctx = context(&state, session, SessionAction::Peek).await?;
     let account = account(&ctx)?;
     let operation = canonical_uuid(&operation).map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok(match state.creation.status(account, operation).await {
+    let result = async {
+        let hash = ctx.session_hash.as_deref().ok_or(Error::Denied)?;
+        state.creation.limit_browser_read(account, hash).await?;
+        state.creation.status_after_limit(account, operation).await
+    }
+    .await;
+    Ok(match result {
         Ok(Outcome::Pending) => page::notice(&lang, StatusCode::OK, "pending"),
         Ok(Outcome::Reconciling) => page::reconciling(&lang),
         Ok(Outcome::Created(character)) => {

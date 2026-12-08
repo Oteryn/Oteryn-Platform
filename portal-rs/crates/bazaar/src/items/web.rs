@@ -187,7 +187,7 @@ async fn create<A: Accounts, R: Reservations, G: ItemAuthority>(
         Ok(input) => input,
         Err(e) => return failure(e, &lang),
     };
-    match api.create(actor, input).await {
+    match api.create_with_session(actor, input, Some(&session)).await {
         Ok(id) => Redirect::to(&format!("/{lang}/bazaar/items/{id}")).into_response(),
         Err(e) => failure(e, &lang),
     }
@@ -223,30 +223,42 @@ async fn action<A: Accounts, R: Reservations, G: ItemAuthority>(
     let result = match action.as_str() {
         "bid" => match input.amount {
             Some(amount) => api
-                .bid(id, actor, amount, input.request_id)
+                .bid_with_session(id, actor, amount, input.request_id, Some(&session))
                 .await
                 .map(|_| ()),
             None => Err(Error::InvalidInput),
         },
         "offer" => match input.amount {
             Some(amount) => api
-                .offer(id, actor, amount, input.request_id)
+                .offer_with_session(id, actor, amount, input.request_id, Some(&session))
                 .await
                 .map(|_| ()),
             None => Err(Error::InvalidInput),
         },
         "accept" => match input.offer_id {
-            Some(offer) => api.accept(id, actor, offer).await,
+            Some(offer) => {
+                api.accept_with_session(id, actor, offer, Some(&session))
+                    .await
+            }
             None => Err(Error::InvalidInput),
         },
         "reject" => match input.offer_id {
-            Some(offer) => api.reject(id, actor, offer).await,
+            Some(offer) => {
+                api.reject_with_session(id, actor, offer, Some(&session))
+                    .await
+            }
             None => Err(Error::InvalidInput),
         },
-        "buy-now" => api.buy_now(id, actor, input.request_id).await,
-        "publish" => api.publish(id, actor).await,
-        "cancel" => api.cancel(id, actor).await,
-        "renew" => api.renew(id, actor, input.request_id).await,
+        "buy-now" => {
+            api.buy_now_with_session(id, actor, input.request_id, Some(&session))
+                .await
+        }
+        "publish" => api.publish_with_session(id, actor, Some(&session)).await,
+        "cancel" => api.cancel_with_session(id, actor, Some(&session)).await,
+        "renew" => {
+            api.renew_with_session(id, actor, input.request_id, Some(&session))
+                .await
+        }
         _ => Err(Error::NotFound),
     };
     match result {

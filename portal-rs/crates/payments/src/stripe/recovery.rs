@@ -12,6 +12,7 @@ use crate::{
     coin::{CoinSettings, REVIEW_CODE},
     coin_store::CoinPurchases,
 };
+use oteryn_web::session::BrowserSession;
 
 #[derive(sqlx::FromRow)]
 struct CheckoutRequest {
@@ -43,6 +44,7 @@ impl StripeProvider {
         merchant: &str,
         operation: Uuid,
         amount: &Amount,
+        session: Option<&BrowserSession>,
     ) -> Result<String, Error> {
         if !self.checkout_ready {
             return Err(Error::Disabled);
@@ -94,11 +96,21 @@ impl StripeProvider {
             .execute(&mut *tx)
             .await?;
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::SessionExpired);
+        }
         tx.commit().await?;
-        self.recover_checkout(merchant, order).await
+        self.recover_checkout(merchant, order, session).await
     }
 
-    async fn recover_checkout(&self, merchant: &str, order: Uuid) -> Result<String, Error> {
+    async fn recover_checkout(
+        &self,
+        merchant: &str,
+        order: Uuid,
+        browser: Option<&BrowserSession>,
+    ) -> Result<String, Error> {
         let row: CheckoutRequest = sqlx::query_as(
             "SELECT r.order_id,r.request_key,r.request_body,r.status,r.minor_units,r.currency,
                     r.created_at,s.session_id,q.maturity_policy::text AS maturity_policy
@@ -122,7 +134,7 @@ impl StripeProvider {
         if !row.maturity_policy.as_deref().is_some_and(|policy| {
             crate::coin_store::MaturityQuote::matches_stripe(policy, merchant)
         }) {
-            self.review_checkout(order, "purchase_requote_required")
+            self.review_checkout(order, "purchase_requote_required", browser)
                 .await?;
             return Err(Error::InvalidInput);
         }
@@ -130,7 +142,8 @@ impl StripeProvider {
             .fetch_one(&self.pool)
             .await?;
         if now - row.created_at >= time::Duration::hours(23) {
-            self.review_checkout(order, "provider_key_expiring").await?;
+            self.review_checkout(order, "provider_key_expiring", browser)
+                .await?;
             return Err(Error::Unavailable);
         }
 
@@ -138,7 +151,8 @@ impl StripeProvider {
         // still guarantees retention. A new request is never sent after that window.
         if let Err(error) = self.verify_merchant(merchant).await {
             if matches!(error, Error::InvalidInput) {
-                self.review_checkout(order, "merchant_mismatch").await?;
+                self.review_checkout(order, "merchant_mismatch", browser)
+                    .await?;
             }
             return Err(error);
         }
@@ -150,7 +164,7 @@ impl StripeProvider {
                 .as_deref()
                 .is_some_and(|currency| currency.eq_ignore_ascii_case(&row.currency))
         {
-            self.review_checkout(order, "session_binding_mismatch")
+            self.review_checkout(order, "session_binding_mismatch", browser)
                 .await?;
             return Err(Error::InvalidInput);
         }
@@ -191,6 +205,11 @@ impl StripeProvider {
         .await?;
         if other_session {
             flag_checkout(&mut tx, order, "conflicting_reference").await?;
+            if let Some(session) = browser
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::SessionExpired);
+            }
             tx.commit().await?;
             return Err(Error::InvalidInput);
         }
@@ -219,6 +238,11 @@ impl StripeProvider {
         .await?;
         if !exact {
             flag_checkout(&mut tx, order, "conflicting_reference").await?;
+            if let Some(session) = browser
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::SessionExpired);
+            }
             tx.commit().await?;
             return Err(Error::InvalidInput);
         }
@@ -232,14 +256,29 @@ impl StripeProvider {
             .bind(order)
             .execute(&mut *tx)
             .await?;
+        if let Some(session) = browser
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::SessionExpired);
+        }
         tx.commit().await?;
         Ok(session.id)
     }
 
-    async fn review_checkout(&self, order: Uuid, reason: &str) -> Result<(), Error> {
+    async fn review_checkout(
+        &self,
+        order: Uuid,
+        reason: &str,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         flag_checkout(&mut tx, order, reason).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::SessionExpired);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -341,7 +380,7 @@ impl Recovery {
         .fetch_optional(&provider.pool)
         .await?;
         if let Some(order) = order {
-            let recovery = provider.recover_checkout(merchant, order);
+            let recovery = provider.recover_checkout(merchant, order, None);
             match sqlx::__rt::timeout(RECOVERY_BUDGET, recovery).await {
                 Ok(Ok(_) | Err(Error::InvalidInput | Error::Unavailable)) | Err(_) => {}
                 Ok(Err(error)) => return Err(error),

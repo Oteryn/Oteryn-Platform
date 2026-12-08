@@ -275,14 +275,16 @@ pub async fn save<E: Evidence>(
     account: Option<Uuid>,
     lang: &str,
     fields: Vec<(String, String)>,
+    live_in: impl for<'a> FnOnce(&'a mut PgConnection) -> SessionCheck<'a> + Send,
 ) -> Response {
-    private(save_inner(service, account, lang, fields).await)
+    private(save_inner(service, account, lang, fields, live_in).await)
 }
 async fn save_inner<E: Evidence>(
     service: &Service<E>,
     account: Option<Uuid>,
     lang: &str,
     fields: Vec<(String, String)>,
+    live_in: impl for<'a> FnOnce(&'a mut PgConnection) -> SessionCheck<'a> + Send,
 ) -> Response {
     let account = match authorize(service.enabled, account, lang) {
         Ok(a) => a,
@@ -293,9 +295,13 @@ async fn save_inner<E: Evidence>(
         Err(e) => return status(e),
     };
     let result = match version {
-        Some(version) => service.save_versioned(account, &selection, version).await,
+        Some(version) => {
+            service
+                .save_versioned(account, &selection, version, live_in)
+                .await
+        }
         None if service.evidence.achievement_feed().is_some() => Err(Error::Conflict),
-        None => service.save(account, &selection).await,
+        None => service.save(account, &selection, live_in).await,
     };
     match result {
         Ok(()) => Redirect::to(&format!("/{lang}/account/badges")).into_response(),

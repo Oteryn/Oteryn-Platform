@@ -30,6 +30,12 @@ type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const ACHIEVEMENT: &str = "oteryn:achievement/private_evidence";
 
+fn live(
+    _: &mut PgConnection,
+) -> Pin<Box<dyn Future<Output = std::result::Result<bool, sqlx::Error>> + Send + '_>> {
+    Box::pin(async { Ok(true) })
+}
+
 // Stand-in for B03's evidence. The real badge service still reads and
 // revalidates the persisted selection, including the stored ownership cut.
 struct FixtureEvidence;
@@ -193,6 +199,7 @@ impl Fixture {
                     loyalty: Some(selected),
                 },
                 0,
+                live,
             )
             .await?;
         Ok(fixture)
@@ -359,6 +366,7 @@ async fn profile_publishes_only_current_badges_on_the_selected_character() -> Re
                 ..Selection::default()
             },
             1,
+            live,
         )
         .await?;
     assert!(fixture.page(path, ok, true).await?.contains(label));
@@ -422,6 +430,7 @@ async fn loyalty_ranking_publishes_only_current_world_representatives() -> Resul
                 ..Selection::default()
             },
             1,
+            live,
         )
         .await?;
     assert!(fixture.page(&path, ok, true).await?.contains("Aldric"));
@@ -435,6 +444,7 @@ async fn loyalty_ranking_publishes_only_current_world_representatives() -> Resul
                 loyalty: Some(fixture.other),
                 ..Selection::default()
             },
+            live,
         )
         .await?;
     let updated = fixture.page(&path, ok, true).await?;

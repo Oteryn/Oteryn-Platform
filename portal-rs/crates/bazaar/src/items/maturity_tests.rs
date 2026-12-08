@@ -416,8 +416,8 @@ async fn item_funding_case(mode: Mode, case: FundingCase) -> Result {
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
-         VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)",
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation)
+         SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','test',$3,native_security_generation FROM accounts WHERE id=$2",
     )
     .bind(Sha256::digest(token.as_bytes()).to_vec())
     .bind(payer)

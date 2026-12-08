@@ -3,13 +3,39 @@
 Status: **ACCEPTED** — the owner lifted the DirectoryChannel hold on
 2026-11-17 ("zgoda, zdejmij blokadę dla DirectoryChannel"); the programme
 coordinator confirmed option (a) and the channel field list the same day.
-This contract claims no Platform handler and no client conformance; the
-Platform route is plan §5.2 / T36b, a separate task.
 
 Fixtures: `docs/contracts/fixtures/client-directory-v1/`.
 Consumer read: `Oteryn/Oteryn-Game@e2152d050038cecdb3728c222af2ac184e1cac5a`,
 `crates/platform-client/src/lib.rs` (`parse_directory`),
 `crates/platform-contracts/src/lib.rs` (`DirectorySnapshot`).
+
+## Revision 2026-12-08 (#1473)
+
+Wire v1 keeps the field lists below. The root contains `epoch` and `worlds`.
+Each world contains `id`, `name`, `channels`, and `characters`. Each
+channel contains `id`, `name`, `pvp_type`, and `region`. The schema has
+no `state` member and `endpoint` remains forbidden. The anonymous
+`characters` array is empty. An authenticated caller sees only their own
+characters, each with just `id` and `name`. The version is `epoch`.
+Responses omit `ETag`.
+
+Platform's router produces the three-channel, empty, and unavailable
+vectors. The fixture manifest pins their bytes and identifies the Game
+consumer at `d913eed2b3df70fa7659a34c9b5afe1d76a2309f`. The Game client
+checks the 503 status before reading a body, so the fixed JSON body is
+compatible with that client.
+
+| Status | Directory GET result |
+|---|---|
+| 200 | JSON snapshot, including an empty `worlds` array when the registry is empty |
+| 400 | Query string or nonempty body within the request size limit |
+| 401 | Invalid or unauthorized bearer |
+| 429 | Authenticated directory budget exceeded, with `Retry-After: 60` |
+| 503 | A registry read failure returns exactly `{"error":"directory_unavailable","retryable":true}` with no trailing newline, `Content-Type: application/json`, `Cache-Control: no-store, private`, and `Retry-After: 60`. Existing 503 responses for snapshot bounds and projection freshness have an empty body |
+| 404 | The v1 feature-off response when tickets are unavailable |
+
+The enabled directory route never returns 404. The router can reject an
+oversized request body with 413 before processing the GET.
 
 ## Route
 
@@ -86,3 +112,6 @@ contract version.
 | `directory-owner` | accept |
 | `directory-rejected-route-key` | reject, `ForbiddenGameplayField` |
 | `directory-unknown-pvp-type` | reject, `InvalidPayload` |
+| `directory-three-channels` | accept |
+| `directory-empty` | accept |
+| `directory-unavailable` | retryable HTTP 503 |

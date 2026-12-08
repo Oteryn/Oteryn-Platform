@@ -1,7 +1,7 @@
 import {confirmStaffPassword} from '../staff-rbac-helpers.mjs';
 import { createHmac, randomUUID } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
-import { pool, register, submit, waitForLoginBudget } from '../helpers.mjs';
+import { login, pool, register, submit, waitForLoginBudget } from '../helpers.mjs';
 import { action, audit, expectLoginRedirect, loginWithRecoveryCode, membership, query, role } from '../staff-rbac-helpers.mjs';
 import { actorContext, denied, open, portalCommand, publishEditorial, responseForForm, seedPartyCharacter, signInWithMfa, staffActor } from '../journey-staff-helpers.mjs';
 import { post as gamePost } from '../game-sim-helpers.mjs';
@@ -363,6 +363,8 @@ test('staff publish content and handle a player’s support, safety and account 
     });
 
     await test.step('A second staff member approves premium and dispatches the refund', async () => {
+      // The operator's kick advanced the account generation and invalidated the player's session proof.
+      await login(page, lang, account);
       const reviewer = actors.game_support.page;
       const db = pool();
       try {

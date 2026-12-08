@@ -7,6 +7,8 @@ pub enum Error {
     Disabled,
     #[error("account is not eligible")]
     AccountDenied,
+    #[error("browser session expired or was revoked")]
+    SessionExpired,
     #[error("invalid payment input")]
     InvalidInput,
     #[error("invalid webhook signature")]

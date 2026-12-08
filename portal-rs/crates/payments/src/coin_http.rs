@@ -42,7 +42,7 @@ pub fn router(pool: PgPool, service: Service) -> Router {
 #[derive(Clone, Copy)]
 struct LoginAvailable(bool);
 
-fn router_with_login(pool: PgPool, service: Service, login: bool) -> Router {
+pub(super) fn router_with_login(pool: PgPool, service: Service, login: bool) -> Router {
     let api = Router::new()
         .route(
             &format!("{API}/catalogue"),
@@ -369,8 +369,12 @@ async fn page(
         order,
         bound,
         sandbox_actions,
-    } = match service.checkout_status(account, order).await {
+    } = match service.checkout_status(account, order, &session).await {
         Ok(status) => status,
+        Err(CoinError::Unauthorized) if login.0 => {
+            return Redirect::to(&format!("/{}/login", locale.0)).into_response();
+        }
+        Err(CoinError::Unauthorized) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(error) => return refusal(error),
     };
     let Ok(csrf) = session.csrf_token().await else {
@@ -453,17 +457,24 @@ async fn act(
     let Ok(locale) = query.locale(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(account) = session.account_id().await else {
-        if !login.0 {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let sign_in = || {
+        if login.0 {
+            Redirect::to(&format!("/{}/login", locale.0)).into_response()
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        return Redirect::to(&format!("/{}/login", locale.0)).into_response();
+    };
+    let Some(account) = session.account_id().await else {
+        return sign_in();
     };
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if decision.action == "stripe" {
-        return match service.start_stripe_checkout(account, order).await {
+        return match service
+            .start_stripe_checkout(account, order, &session)
+            .await
+        {
             Ok(ready) if ready.state == OrderState::AwaitingPayment => {
                 ready.checkout_url.as_deref().map_or_else(
                     || refusal(CoinError::Unavailable),
@@ -471,6 +482,7 @@ async fn act(
                 )
             }
             Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(CoinError::Unauthorized) => sign_in(),
             Err(error) => refusal(error),
         };
     }
@@ -479,23 +491,25 @@ async fn act(
             return StatusCode::BAD_REQUEST.into_response();
         };
         return match service
-            .refund_order(account, order, request_id, coins)
+            .refund_order_with_session(account, order, request_id, coins, Some(&session))
             .await
         {
             Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(crate::refund_policy::Refusal::SessionExpired) => sign_in(),
             Err(error) => refund_refusal(locale, error),
         };
     }
     let result = match decision.action.as_str() {
         "pay" | "fail" => service
-            .sandbox_complete(account, order, decision.action == "pay")
+            .sandbox_complete_with_session(account, order, decision.action == "pay", Some(&session))
             .await
             .map(|_| ()),
-        "retry_credit" => service.sandbox_reconcile(account, order).await,
+        "retry_credit" => service.sandbox_reconcile(account, order, &session).await,
         _ => return invalid_checkout_action(chrome, &headers),
     };
     match result {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+        Err(CoinError::Unauthorized) => sign_in(),
         Err(error) => refusal(error),
     }
 }
@@ -505,7 +519,7 @@ fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Respo
     let (status, key) = match error {
         Refusal::ExceedsUnspent { .. } => (StatusCode::CONFLICT, "coin-refund-spent"),
         Refusal::AlreadyRequested => (StatusCode::CONFLICT, "coin-refund-already-requested"),
-        Refusal::UnavailablePurchase | Refusal::Disabled => {
+        Refusal::UnavailablePurchase | Refusal::Disabled | Refusal::SessionExpired => {
             (StatusCode::NOT_FOUND, "coin-refund-unavailable")
         }
         Refusal::InvalidAmount | Refusal::BelowMinorUnit => {
@@ -834,4 +848,53 @@ fn stripe_login_continuation_preserves_only_supported_return_values() -> Result<
         "{target}&lang=en"
     )));
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn post_during_lock_wait(
+    pool: &PgPool,
+    mut blocker: sqlx::Transaction<'_, sqlx::Postgres>,
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    form: String,
+    revoke: bool,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let request = Request::post(path)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-origin")
+        .body(Body::from(form))?;
+    let task = tokio::spawn(app.clone().oneshot(request));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    if revoke {
+        let (_, token) = cookie.split_once('=').ok_or("missing session token")?;
+        let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+            .bind(Sha256::digest(token.as_bytes()).to_vec())
+            .execute(pool)
+            .await?;
+        assert_eq!(deleted.rows_affected(), 1);
+    }
+    blocker.rollback().await?;
+    Ok(task.await??)
 }

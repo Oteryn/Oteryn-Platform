@@ -948,27 +948,10 @@ async fn checkout_browser(
     coins: Arc<CoinPurchases>,
     payer: Uuid,
 ) -> TestResult<(Router, String)> {
-    use axum::{Extension, middleware, routing::get};
-    use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
+    use axum::Extension;
 
-    let session_fixture = Router::new()
-        .route(
-            "/fixture-session",
-            get(
-                move |Extension(session): Extension<BrowserSession>| async move {
-                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
-                        .await
-                        .map(|_| StatusCode::OK)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                },
-            ),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(pool.clone()),
-            oteryn_web::session::middleware,
-        ));
     let app = crate::coin_http::router(pool.clone(), Some(coins))
-        .merge(session_fixture)
+        .merge(checkout_login_fixture(pool.clone(), payer))
         .layer(Extension(oteryn_web::csrf::CsrfConfig {
             trusted_origins: vec![ORIGIN.into()],
             ..Default::default()
@@ -3092,6 +3075,7 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         web::{Access, Buy, FutureResult},
     };
     use oteryn_wallet::{AdjustmentKind, Ledger, Refusal, WalletFlags};
+    use oteryn_web::session::{SessionLayer, signed_in_session};
     use sqlx::PgConnection;
 
     struct CatalogAdmin;
@@ -3207,8 +3191,20 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         unit_price: "60".into(),
         quantity: 1,
     };
+    let (_, cookie) = checkout_browser(&h.pool, h.coins.clone(), h.payer).await?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(axum::http::header::COOKIE, cookie.parse()?);
+    let session = signed_in_session(
+        &SessionLayer::new(h.pool.clone()),
+        &mut *h.pool.acquire().await?,
+        &headers,
+    )
+    .await?
+    .ok_or("signed-in checkout session")?;
     assert_eq!(
-        store.buy(serde_json::to_vec(&request)?, &target).await,
+        store
+            .buy(serde_json::to_vec(&request)?, &target, &session)
+            .await,
         Err(oteryn_store::web::Error::Denied)
     );
     let mut wire_request = request;
@@ -5531,25 +5527,38 @@ async fn postgres_stripe_exhausted_undispatched_refund_settles_original_booking(
     h.close().await
 }
 
-fn refund_session_fixture(h: &Harness) -> Router {
+fn checkout_login_fixture(pool: PgPool, payer: Uuid) -> Router {
     use axum::{Extension, middleware, routing::get};
     use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
 
-    let payer = h.payer;
+    let sessions = SessionLayer::new(pool.clone());
     Router::new()
         .route(
             "/fixture-session",
             get(
                 move |Extension(session): Extension<BrowserSession>| async move {
-                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
+                    let result = async {
+                        let generation = sqlx::query_scalar(
+                            "SELECT native_security_generation FROM accounts WHERE id=$1",
+                        )
+                        .bind(payer)
+                        .fetch_one(&pool)
+                        .await?;
+                        oteryn_web::session::rotate(
+                            &session,
+                            PrivilegeChange::AuthorizedLogin(payer, generation),
+                        )
                         .await
+                    }
+                    .await;
+                    result
                         .map(|_| StatusCode::OK)
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
                 },
             ),
         )
         .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(h.pool.clone()),
+            sessions,
             oteryn_web::session::middleware,
         ))
 }
@@ -5583,7 +5592,7 @@ async fn player_refund_surfaces_and_booking_require_the_active_stripe_merchant()
         Ok(
             crate::coin_http::router(h.pool.clone(), Some(h.service(provider)?))
                 .merge(crate::account::panel_router(h.pool.clone(), Some(refunds)))
-                .merge(refund_session_fixture(&h))
+                .merge(checkout_login_fixture(h.pool.clone(), h.payer))
                 .layer(Extension(oteryn_web::csrf::CsrfConfig {
                     trusted_origins: vec![ORIGIN.into()],
                     ..Default::default()
@@ -6610,9 +6619,6 @@ async fn postgres_combined_precredit_losses_terminalize_payment_intent() -> Test
 
 #[tokio::test]
 async fn postgres_payment_history_links_only_to_matching_refund_checkout() -> TestResult {
-    use axum::{Extension, middleware, routing::get};
-    use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
-
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
     let order = h.new_order().await?;
@@ -6628,24 +6634,7 @@ async fn postgres_payment_history_links_only_to_matching_refund_checkout() -> Te
         StatusCode::OK,
     )
     .await?;
-    let payer = h.payer;
-    let login = Router::new()
-        .route(
-            "/fixture-session",
-            get(
-                move |Extension(session): Extension<BrowserSession>| async move {
-                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
-                        .await
-                        .map(|_| StatusCode::OK)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                },
-            ),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(h.pool.clone()),
-            oteryn_web::session::middleware,
-        ));
-    let response = login
+    let response = checkout_login_fixture(h.pool.clone(), h.payer)
         .oneshot(Request::get("/fixture-session").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -7060,4 +7049,57 @@ async fn postgres_settled_refund_recovery_checks_tampering_after_final_lease() -
         h.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_browser_stripe_checkout_rechecks_session_after_order_lock() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let path = checkout_path(order.order_id);
+    for revoke in [true, false] {
+        let (_, cookie) = checkout_browser(&h.pool, h.coins.clone(), h.payer).await?;
+        let app = crate::coin_http::router_with_login(h.pool.clone(), Some(h.coins.clone()), true);
+        let (_, token) = cookie.split_once('=').ok_or("session cookie")?;
+        let csrf: String = sqlx::query_scalar(
+            "SELECT csrf_token FROM web_sessions WHERE id_hash=sha256(convert_to($1,'UTF8'))",
+        )
+        .bind(token)
+        .fetch_one(&h.pool)
+        .await?;
+        let mut blocker = h.pool.begin().await?;
+        sqlx::query("SELECT id FROM coin_purchase_orders WHERE id=$1 FOR UPDATE")
+            .bind(order.order_id)
+            .execute(&mut *blocker)
+            .await?;
+        let response = crate::coin_http::post_during_lock_wait(
+            &h.pool,
+            blocker,
+            &app,
+            &path,
+            &cookie,
+            format!("action=stripe&_csrf={csrf}"),
+            revoke,
+        )
+        .await?;
+        let (reserved, bound): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM stripe_checkout_requests WHERE order_id=$1),
+                    EXISTS(SELECT 1 FROM payment_intents WHERE id=$1)",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!((reserved, bound), (!revoke, !revoke));
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let expected = if revoke {
+            "/en/login".to_owned()
+        } else {
+            format!(
+                "https://checkout.stripe.com/c/pay/{}",
+                order.order_id.simple()
+            )
+        };
+        assert_eq!(response.headers()["location"], expected);
+    }
+    h.close().await
 }

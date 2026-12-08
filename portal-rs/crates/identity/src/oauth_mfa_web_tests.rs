@@ -261,7 +261,7 @@ impl Database {
             || serde_json::json!({}),
             |g| serde_json::json!({ crate::mfa::SESSION_GRANT_KEY: g }),
         );
-        sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data) VALUES ($1,$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours',$4::text::jsonb)").bind(token_hash(&raw)).bind(id).bind(CSRF).bind(data.to_string()).execute(&self.pool).await?;
+        sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data,authorization_generation) SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '2 hours',$4::text::jsonb,native_security_generation FROM accounts WHERE id=$2").bind(token_hash(&raw)).bind(id).bind(CSRF).bind(data.to_string()).execute(&self.pool).await?;
         Ok(format!("__Host-oteryn_session={raw}"))
     }
     async fn codes(&self) -> Result<i64> {

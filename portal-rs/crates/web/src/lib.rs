@@ -406,7 +406,14 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     return error.response(lang, false);
                 }
             }
-            oteryn_characters::badges::http::save(&service, account, lang.code(), fields).await
+            oteryn_characters::badges::http::save(
+                &service,
+                account,
+                lang.code(),
+                fields,
+                move |tx| Box::pin(async move { session.live_in(tx).await }),
+            )
+            .await
         },
     );
     let router = Router::new()

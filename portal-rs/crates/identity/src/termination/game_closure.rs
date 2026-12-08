@@ -937,6 +937,15 @@ impl Boundary for GameBoundary {
             self.local.authorize(tx, account, proof).await
         })
     }
+    fn before_revocation<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        account: AccountId,
+        proof: &'a ActorProof,
+    ) -> super::RevocationAuthorization<'a> {
+        self.local.before_revocation(tx, account, proof)
+    }
+
     fn check_blockers<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
