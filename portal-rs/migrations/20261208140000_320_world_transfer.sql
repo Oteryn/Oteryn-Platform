@@ -61,6 +61,8 @@ CREATE TABLE character_placement_orders (
 
 CREATE INDEX character_placement_fenced
     ON character_placement_orders(character_id) WHERE fenced;
+CREATE INDEX character_placement_committed_revision
+    ON character_placement_orders(character_id, character_revision) WHERE state = 'COMMITTED';
 CREATE INDEX character_placement_reconcile
     ON character_placement_orders(operation_id) WHERE state = 'RECONCILE';
 

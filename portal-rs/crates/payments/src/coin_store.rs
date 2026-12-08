@@ -3311,6 +3311,187 @@ pub(super) mod cutover_tests {
     }
 
     #[tokio::test]
+    async fn purchase_reversal_preserves_published_world_transfer_until_receipt() -> TestResult {
+        use oteryn_characters::{
+            commands::services::{
+                Intent, IntentEnvelope, OptionalAction, OptionalCapabilities,
+                WORLD_TRANSFER_CAPABILITY,
+            },
+            services::{Services, Settings},
+        };
+        for (provider_state, refund) in [
+            (IntentState::Refunded, true),
+            (IntentState::Chargeback, false),
+        ] {
+            let mut db = Fixture::open().await?;
+            db.service.coin_maturity = true;
+            let order = db
+                .service
+                .create_order(db.payer, &db.request().await?)
+                .await?;
+            assert_eq!(
+                db.service
+                    .sandbox_complete(db.payer, order.order_id, true)
+                    .await?
+                    .state,
+                OrderState::Paid
+            );
+
+            let ledger = Host(db.pool.clone()).ledger();
+            ledger
+                .adjust(
+                    Uuid::now_v7(),
+                    db.payer,
+                    650,
+                    db.payer,
+                    "placement test funds",
+                )
+                .await?;
+            let (operation, character, source, destination, hold, capture) = (
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+            );
+            let mut tx = db.pool.begin().await?;
+            ledger.reserve_in(&mut tx, hold, db.payer, 750).await?;
+            let at: i64 =
+                sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let decision = Uuid::now_v7();
+            let revision: i64 = sqlx::query_scalar(
+                "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+                 VALUES($1,$2,'test-placement','TransferCharacterWorld',$3,jsonb_build_object('character_id',$4::uuid)::text,'')
+                 RETURNING source_revision",
+            ).bind(operation).bind(decision).bind(db.payer).bind(character).fetch_one(&mut *tx).await?;
+            let at = u64::try_from(at)?;
+            let raw = Intent {
+                account_id: db.payer,
+                character_id: character,
+                expected_character_revision: 8,
+                action: OptionalAction::WorldTransfer {
+                    expected_from_world_id: source,
+                    target_world_id: destination,
+                },
+            }
+            .encode(
+                OptionalCapabilities::from_configured(&[WORLD_TRANSFER_CAPABILITY]),
+                IntentEnvelope {
+                    issuer_decision_id: decision,
+                    source_revision: u64::try_from(revision)?,
+                    operation_id: operation,
+                    issued_at_source: at,
+                    expires_at_source: at + 300,
+                },
+            )?;
+            sqlx::query("UPDATE character_commands SET intent_json=$2 WHERE id=$1")
+                .bind(operation)
+                .bind(raw)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO character_placement_requests(operation_id,account_id,request_id,character_id,
+                  source_world_id,destination_world_id,expected_character_revision,policy_revision,expires_at)
+                 VALUES($1,$2,uuidv7(),$3,$4,$5,8,1,$6)",
+            ).bind(operation).bind(db.payer).bind(character).bind(source).bind(destination)
+                .bind(i64::try_from(at + 300)?).execute(&mut *tx).await?;
+            sqlx::query(
+                "INSERT INTO character_placement_orders(operation_id,character_id,reservation_id,capture_id,release_id,compensate_id,amount)
+                 VALUES($1,$2,$3,$4,uuidv7(),uuidv7(),750)",
+            ).bind(operation).bind(character).bind(hold).bind(capture).execute(&mut *tx).await?;
+            let allocated: i64 = sqlx::query_scalar(
+                "SELECT coins FROM wallet_lot_allocations WHERE operation_id=$1 AND purchase_id=$2",
+            )
+            .bind(hold)
+            .bind(order.order_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            assert_eq!(allocated, 100);
+            tx.commit().await?;
+
+            let stored = db.service.find_order(db.payer, order.order_id).await?;
+            let intent = db.service.ensure_intent(&stored).await?;
+            let body = serde_json::to_vec(&PaymentEvent {
+                event_id: "published-placement-reversal".into(),
+                intent_id: intent.id,
+                provider_reference: intent.provider_reference,
+                amount: intent.amount,
+                state: provider_state,
+            })?;
+            let signature = db.service.provider.sign(&body)?;
+            assert_eq!(
+                db.service.webhook(&body, &signature).await?,
+                WebhookOutcome::Applied
+            );
+            assert_eq!(
+                db.service.webhook(&body, &signature).await?,
+                WebhookOutcome::Replay
+            );
+            let (status, releases): (String, i64) = sqlx::query_as(
+                "SELECT status,(SELECT count(*) FROM wallet_operations WHERE kind='release' AND reference_id=$1)
+                 FROM wallet_reservations WHERE id=$1",
+            ).bind(hold).fetch_one(&db.pool).await?;
+            assert_eq!((status.as_str(), releases), ("active", 0));
+            let mut tx = db.pool.begin().await?;
+            assert_eq!(
+                oteryn_wallet::outstanding_debt(&mut tx, db.payer).await?,
+                100
+            );
+            tx.commit().await?;
+
+            let services = Services::new(
+                db.pool.clone(),
+                Settings {
+                    exchange_enabled: true,
+                    wallet_enabled: true,
+                    command_authority: "game".into(),
+                    ..Settings::default()
+                },
+            );
+            let payer = db.payer;
+            let receipt = if refund {
+                format!(
+                    r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"game","command":"TransferCharacterWorld","operation_id":"{operation}","outcome":"REJECTED","result_code":"CHAR_CMD_CHARACTER_IN_SESSION","recovery_generation":"1","decided_at":"{at}"}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"contract_version":2,"operation":"PublishCharacterCommandReceiptV2","source_authority":"game","command":"TransferCharacterWorld","operation_id":"{operation}","outcome":"COMMITTED","result_code":"CHAR_CMD_OK","character_id":"{character}","account_id":"{payer}","character_revision":"9","projection_epoch":"1","projection_revision":"2","from_world_id":"{source}","world_id":"{destination}","recovery_generation":"1","decided_at":"{at}"}}"#
+                )
+            };
+            for _ in 0..2 {
+                services.receive(receipt.as_bytes()).await?;
+            }
+            let (raw, state, disposition, effects): (String, String, String, i64) = sqlx::query_as(
+                "SELECT c.receipt_json,o.state,w.status,
+                   (SELECT count(*) FROM wallet_operations WHERE reference_id=w.id AND kind IN ('release','capture'))
+                 FROM character_commands c JOIN character_placement_orders o ON o.operation_id=c.id
+                 JOIN wallet_reservations w ON w.id=o.reservation_id
+                 WHERE c.id=$1 AND c.state='TERMINAL'",
+            ).bind(operation).fetch_one(&db.pool).await?;
+            assert_eq!(raw, receipt);
+            assert_eq!(
+                (state.as_str(), disposition.as_str(), effects),
+                if refund {
+                    ("REFUSED", "released", 1)
+                } else {
+                    ("COMMITTED", "captured", 1)
+                }
+            );
+            let mut tx = db.pool.begin().await?;
+            assert_eq!(
+                oteryn_wallet::outstanding_debt(&mut tx, payer).await?,
+                if refund { 0 } else { 100 }
+            );
+            tx.commit().await?;
+            db.close().await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn order_expiry_cancels_at_twenty_four_hours_and_replays() -> TestResult {
         let db = Fixture::open().await?;
         let request = db.request().await?;

@@ -229,10 +229,7 @@ impl Services {
         let released_placement = self
             .reconcile_placement_in(&mut tx, actor, request.character_id, &state)
             .await?;
-        let rapid: bool = sqlx::query_scalar("SELECT count(*) >= 10 FROM character_service_orders WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 minute'").bind(actor).fetch_one(&mut *tx).await?;
-        if rapid {
-            return Err(Error::BacklogFull);
-        }
+        check_issuance_budget(&mut tx, actor).await?;
         state.permits(&request.action, self.latest_game_time(&mut tx).await?)?;
         if awaiting_projection(&mut tx, request.character_id, state.character_revision).await? {
             return Err(Error::Unavailable);
@@ -547,6 +544,27 @@ async fn credit_claim_error(tx: &mut PgConnection, claimant: Uuid) -> Result<Err
         Error::Conflict
     })
 }
+// Both issuers hold the same per-account lock through this check and publication.
+async fn check_issuance_budget(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+) -> Result<(), Error> {
+    let limited: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM character_service_orders
+                 WHERE account_id=$1 AND created_at>statement_timestamp()-interval '1 minute')
+              + (SELECT count(*) FROM character_placement_requests
+                 WHERE account_id=$1 AND created_at>statement_timestamp()-interval '1 minute') >= 10",
+    )
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await?;
+    if limited {
+        Err(Error::BacklogFull)
+    } else {
+        Ok(())
+    }
+}
+
 // A committed receipt ahead of the companion snapshot cannot become a fresh precondition.
 async fn awaiting_projection(
     tx: &mut Transaction<'_, Postgres>,
@@ -556,7 +574,11 @@ async fn awaiting_projection(
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id
          WHERE o.character_id=$1 AND c.receipt_json::jsonb->>'outcome'='COMMITTED'
-           AND (c.receipt_json::jsonb->>'character_revision')::numeric>$2::text::numeric)",
+           AND (c.receipt_json::jsonb->>'character_revision')::numeric>$2::text::numeric)
+         OR EXISTS(SELECT FROM character_placement_orders o
+                   JOIN character_commands c ON c.id=o.operation_id
+                   WHERE o.character_id=$1 AND o.state='COMMITTED' AND c.state='TERMINAL'
+                     AND o.character_revision>$2::text::numeric)",
     )
     .bind(character)
     .bind(revision.to_string())

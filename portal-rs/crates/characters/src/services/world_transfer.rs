@@ -258,16 +258,7 @@ impl Store {
             {
                 return Err(Error::Conflict);
             }
-            let rapid: bool = sqlx::query_scalar(
-                "SELECT count(*) >= 10 FROM character_placement_requests
-                 WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 minute'",
-            )
-            .bind(account)
-            .fetch_one(&mut *tx)
-            .await?;
-            if rapid {
-                return Err(Error::BacklogFull);
-            }
+            super::check_issuance_budget(&mut tx, account).await?;
         }
         if let Some(destination) = destination {
             // The two distinct route endpoints must both be eligible registered

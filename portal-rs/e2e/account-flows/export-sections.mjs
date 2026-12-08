@@ -28,7 +28,7 @@ export const exportSections = [
     referral_activity referral_campaign_rewards referral_links referral_loyalty_credits
     stats_g4_opt_ins stats_watch_budgets stats_watch_deliveries stats_watches`,
   // Payments, wallet and marketplace
-  `bazaar_coin_holds bazaar_live_funding bazaar_notification_outbox character_service_orders
+  `bazaar_coin_holds bazaar_live_funding bazaar_notification_outbox character_placement_requests character_placement_orders character_service_orders
     code_redemptions coin_debt_settlements coin_outstanding_debts coin_purchase_hold_releases
     coin_purchase_holds commerce_refunds invoices payment_intents premium_audit premium_authority
     premium_ledger store_fulfilment_units store_orders store_purchase_requests store_web_topups

@@ -871,6 +871,7 @@ async fn unwind_service_reservations(
          WHERE a.purchase_id=$1 AND r.account_id=$2 AND r.status='active'
            AND o.reason='same-account-service'
            AND NOT EXISTS (SELECT FROM character_service_orders s WHERE s.reservation_id=r.id)
+           AND NOT EXISTS (SELECT FROM character_placement_orders p WHERE p.reservation_id=r.id)
          ORDER BY r.id FOR UPDATE OF r",
     )
     .bind(purchase)

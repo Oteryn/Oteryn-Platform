@@ -286,6 +286,7 @@ async fn assert_no_service_issuance(service: &Services, account: Uuid) {
     let wrote: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE account_id=$1 AND kind='reserve')
           OR EXISTS(SELECT 1 FROM character_service_orders WHERE account_id=$1)
+          OR EXISTS(SELECT 1 FROM character_placement_requests WHERE account_id=$1)
           OR EXISTS(SELECT 1 FROM character_commands WHERE account_id=$1)",
     )
     .bind(account)
@@ -4330,5 +4331,122 @@ async fn postgres_placement_conflicts_restore_and_settle_through_operator() {
                 .contains("ACKNOWLEDGED")
         );
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_placement_participates_in_shared_service_invariants() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let actor = Uuid::now_v7();
+    let fresh = Uuid::now_v7();
+    seed(&service, actor, fresh, 100).await;
+
+    sqlx::query(
+        "WITH legacy AS (
+             INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+             SELECT uuidv7(),uuidv7(),uuidv7()::text,'ScheduleCharacterDeletion',$1,'{}','{}'
+             FROM generate_series(1,8) RETURNING id
+         ) INSERT INTO character_service_orders
+              (operation_id,account_id,character_id,request_id,action_json,settlement_id,financial_state,intent_digest)
+           SELECT id,$1,uuidv7(),uuidv7(),'{}',uuidv7(),'FREE',decode(repeat('00',32),'hex') FROM legacy",
+    ).bind(actor).execute(&db.pool).await.unwrap();
+
+    struct Accounts;
+    impl commands::AccountStateReader for Accounts {
+        async fn state(&self, _: Uuid) -> commands::AccountState {
+            commands::AccountState::Eligible
+        }
+    }
+    let commands = commands::Commands::new(
+        db.pool.clone(),
+        commands::Settings {
+            enabled: true,
+            transfer_enabled: true,
+            source_authority: COMMAND_AUTHORITY.into(),
+            ..Default::default()
+        },
+    );
+    let mut placements = Vec::new();
+    for (kind, expiry) in [(wire::WORLD_TRANSFER, 1), (wire::SEX_CHANGE, i64::MAX)] {
+        let character = Uuid::now_v7();
+        let operation = Uuid::now_v7();
+        sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+                     VALUES($1,uuidv7(),$1::text,$2,$3,jsonb_build_object('character_id',$4::uuid)::text,'{}')")
+            .bind(operation).bind(kind).bind(actor).bind(character).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO character_placement_requests
+                      (operation_id,account_id,request_id,character_id,source_world_id,destination_world_id,
+                       requested_sex,expected_character_revision,policy_revision,expires_at)
+                     VALUES($1,$2,uuidv7(),$3,uuidv7(),
+                       CASE WHEN $4='TransferCharacterWorld' THEN uuidv7() END,
+                       CASE WHEN $4='ChangeCharacterSex' THEN 1 END,8,1,$5)")
+            .bind(operation).bind(actor).bind(character).bind(kind).bind(expiry).execute(&db.pool).await.unwrap();
+
+        // Exercise the ownership command's explicit conflict classification
+        // before its publication trigger would reject a durable order fence.
+        assert!(matches!(
+            commands
+                .enqueue(
+                    &Accounts,
+                    Uuid::now_v7(),
+                    "test-placement-conflict",
+                    commands::Intent::Transfer {
+                        character_id: character,
+                        from_account_id: actor,
+                        to_account_id: Uuid::now_v7(),
+                        purpose: commands::TransferPurpose::ListingEscrow,
+                    }
+                )
+                .await,
+            Err(Error::Conflict)
+        ));
+        sqlx::query(
+            "INSERT INTO character_placement_orders(operation_id,character_id) VALUES($1,$2)",
+        )
+        .bind(operation)
+        .bind(character)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        placements.push((operation, character));
+    }
+    // Neither family's eight/two requests alone would exhaust the shared budget.
+    assert!(matches!(
+        service.request(actor, rename(fresh)).await,
+        Err(Error::BacklogFull)
+    ));
+
+    let (op, character) = placements[0];
+    sqlx::query(
+        "INSERT INTO character_restore_queue(operation_id,account_id,reason)
+                 VALUES($1,$2,'character_authority.operation_conflict')",
+    )
+    .bind(op)
+    .bind(actor)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        super::operator::counts(&mut tx).await.unwrap(),
+        [10, 1, 0, 1, 0]
+    );
+    tx.rollback().await.unwrap();
+
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(op)
+        .bind(r#"{"outcome":"COMMITTED","recovery_generation":"1"}"#)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE character_placement_orders SET state='COMMITTED',character_revision=9,fenced=false WHERE operation_id=$1")
+        .bind(op).execute(&db.pool).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(awaiting_projection(&mut tx, character, 8).await.unwrap());
+    assert!(!awaiting_projection(&mut tx, character, 9).await.unwrap());
+    tx.rollback().await.unwrap();
     db.close().await;
 }
