@@ -3523,7 +3523,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/bazaar.rs:297",
+      "source": "crates/admin/src/bazaar.rs:344",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -3553,7 +3553,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/bazaar.rs:304",
+      "source": "crates/admin/src/bazaar.rs:351",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -6460,7 +6460,7 @@
       "route": "/admin/{lang}/bazaar",
       "sources": [
         {
-          "source": "crates/admin/src/bazaar.rs:189",
+          "source": "crates/admin/src/bazaar.rs:236",
           "handler": "store::"
         }
       ]

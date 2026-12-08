@@ -118,14 +118,17 @@ impl<A: AccountStateReader> StaffBazaar<A> {
         .await?;
         self.check_in(tx, context).await?;
         let before = snapshot(tx, command.target()).await?;
-        let outcome = moderation::execute_staff(tx, context.account, &command).await?;
+        let outcome = moderation::execute_staff(tx, context.account, &command)
+            .await
+            .map_err(command_error)?;
         self.check_in(tx, context).await?;
         if outcome == moderation::StaffOutcome::Replay {
             return Ok(());
         }
         let mut after = snapshot(tx, command.target()).await?;
+        // Preserve the existing audit reason key for consumers of older events.
         after["reason"] = Value::String(command.reason().to_owned());
-        audit::append(
+        audit::append_with_reason(
             tx,
             Entry {
                 context: AuditContext {
@@ -137,6 +140,7 @@ impl<A: AccountStateReader> StaffBazaar<A> {
                 before,
                 after,
             },
+            Some(command.reason()),
         )
         .await?;
         self.check_in(tx, context).await?;
@@ -147,9 +151,52 @@ async fn snapshot(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
 ) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar("SELECT jsonb_build_object('hold',(SELECT to_jsonb(h) FROM bazaar_moderation_holds h WHERE listing_id=$1),'invalidation',(SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.hold_revision,r.id),'[]'::jsonb) FROM bazaar_invalidation_requests r WHERE id=$1 OR (listing_id=$1 AND hold_revision=(SELECT revision FROM bazaar_moderation_holds WHERE listing_id=$1))),'report',(SELECT jsonb_build_object('state',state,'reviewed_by',reviewed_by) FROM bazaar_reports WHERE id=$1),'fees',(SELECT to_jsonb(f) FROM bazaar_fee_revisions f WHERE id=$1),'restriction',(SELECT to_jsonb(p) FROM bazaar_item_restrictions p WHERE id=$1))")
-        .bind(id).fetch_one(&mut **tx).await
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'hold', (SELECT jsonb_build_object('revision', h.revision, 'actor', h.actor)
+                     FROM bazaar_moderation_holds h WHERE h.listing_id=$1),
+            'invalidation', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                'id', r.id, 'listing_id', r.listing_id, 'hold_revision', r.hold_revision,
+                                'requested_by', r.requested_by, 'approved_by', r.approved_by, 'state', r.state
+                            ) ORDER BY r.hold_revision,r.id), '[]'::jsonb)
+                            FROM bazaar_invalidation_requests r
+                            WHERE r.id=$1 OR (r.listing_id=$1 AND r.hold_revision=(
+                                SELECT revision FROM bazaar_moderation_holds WHERE listing_id=$1))),
+            'report', (SELECT jsonb_build_object('state', state, 'reviewed_by', reviewed_by)
+                       FROM bazaar_reports WHERE id=$1),
+            'fees', (SELECT jsonb_build_object('coin_bps', coin_bps, 'gold_bps', gold_bps,
+                         'listing_fee', listing_fee, 'promotion_price', promotion_price)
+                     FROM bazaar_fee_revisions WHERE id=$1),
+            'restriction', (SELECT jsonb_build_object('world_id', world_id, 'family', family,
+                                'production_key', production_key, 'revision_ref', revision_ref,
+                                'minimum_value', minimum_value, 'denied', denied)
+                            FROM bazaar_item_restrictions WHERE id=$1)
+        )",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
 }
+
+fn command_error(error: oteryn_bazaar::Error) -> oteryn_bazaar::Error {
+    use oteryn_bazaar::Error::{Database, IdempotencyConflict};
+    if let Database(sqlx::Error::Database(source)) = &error
+        && source.is_unique_violation()
+        && matches!(
+            source.constraint(),
+            Some(
+                "bazaar_one_invalidation_revision"
+                    | "bazaar_invalidation_requests_pkey"
+                    | "bazaar_fee_revisions_pkey"
+                    | "bazaar_item_restrictions_pkey"
+            )
+        )
+    {
+        return IdempotencyConflict;
+    }
+    error
+}
+
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true");
     if !enabled {
@@ -567,4 +614,220 @@ fn invalid_staff_form(lang: &str) -> Response {
         language.text("error-422-description"),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod command_coverage {
+    use super::*;
+    use crate::rbac::{AccountState, AccountStateUnavailable};
+    use sqlx::postgres::PgPoolOptions;
+
+    struct TestAccounts;
+
+    impl AccountStateReader for TestAccounts {
+        async fn state(&self, _: Uuid) -> Result<AccountState, AccountStateUnavailable> {
+            Ok(AccountState::Active)
+        }
+
+        async fn authenticated_in(
+            &self,
+            _: &mut sqlx::PgConnection,
+            context: CheckContext,
+        ) -> Result<bool, AccountStateUnavailable> {
+            Ok(context.mfa_verified)
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_moderation_commands_authorize_validate_and_audit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let root = PgPool::connect(&url).await?;
+        let schema = format!("moderation_commands_{}", Uuid::now_v7().simple());
+        oteryn_db::test_support::create_fixture_schema(&root, &schema).await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect({
+                let schema = schema.clone();
+                move |conn, _| {
+                    let schema = schema.clone();
+                    Box::pin(async move {
+                        sqlx::query("SELECT set_config('search_path',$1,false)")
+                            .bind(schema)
+                            .execute(conn)
+                            .await?;
+                        Ok(())
+                    })
+                }
+            })
+            .connect(&url)
+            .await?;
+        oteryn_db::migrate(&pool).await?;
+
+        let mut actors = Vec::new();
+        for role in ["moderator", "moderator", "moderator", "support"] {
+            let actor: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'fixture','active','en',now()) RETURNING id",
+            )
+            .bind(format!("{}@example.invalid", Uuid::now_v7()))
+            .fetch_one(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2",
+            )
+            .bind(actor)
+            .bind(role)
+            .execute(&pool)
+            .await?;
+            actors.push(CheckContext {
+                account: actor,
+                require_staff_mfa: true,
+                mfa_verified: true,
+                session_proof: None,
+            });
+        }
+        let requester = actors[0];
+        let reviewer = actors[1];
+        let other_reviewer = actors[2];
+        let forbidden = actors[3];
+
+        let mut listings = Vec::new();
+        for state in ["active", "cancelled"] {
+            let listing: Uuid = sqlx::query_scalar(
+                "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+                 VALUES(uuidv7(),$1,'item','auction','coins',100,false,$2::bazaar_state,now()+interval '2 days')
+                 RETURNING id",
+            )
+            .bind(forbidden.account)
+            .bind(state)
+            .fetch_one(&pool)
+            .await?;
+            listings.push(listing);
+        }
+        let listing = listings[0];
+        let closed = listings[1];
+        let report: Uuid = sqlx::query_scalar(
+            "INSERT INTO bazaar_reports(id,listing_id,reporter,category,detail)
+             VALUES(uuidv7(),$1,$2,'other','Private reporter narrative') RETURNING id",
+        )
+        .bind(listing)
+        .bind(forbidden.account)
+        .fetch_one(&pool)
+        .await?;
+        let request = Uuid::now_v7();
+        let fee = Uuid::now_v7();
+        let restriction = Uuid::now_v7();
+        let suspension = Uuid::now_v7();
+        let reason = "Documented moderation decision";
+        let fields = [
+            ("suspend", suspension, listing, requester, "hold"),
+            ("request", request, listing, requester, "invalidation"),
+            ("approve", request, listing, reviewer, "invalidation"),
+            ("review", report, listing, reviewer, "report"),
+            ("fees", fee, listing, reviewer, "fees"),
+            ("restrict", restriction, listing, reviewer, "restriction"),
+        ];
+        let command = |action: &str, id: Uuid, listing: Uuid, reason: &str| {
+            Input {
+                action: action.into(),
+                id: id.to_string(),
+                listing: listing.to_string(),
+                reason: reason.into(),
+                coin_bps: "1000".into(),
+                gold_bps: "250".into(),
+                listing_fee: "0".into(),
+                promotion_price: "100".into(),
+                world: listing.to_string(),
+                family: "item".into(),
+                production_key: "rare".into(),
+                revision_ref: "v1".into(),
+                minimum_value: "100".into(),
+                accepted: "false".into(),
+                ..Input::default()
+            }
+            .command()
+            .map_err(|code| std::io::Error::other(code.to_string()))
+        };
+
+        let service = StaffBazaar::new(pool.clone(), TestAccounts, true);
+        for (action, id, target, actor, snapshot_field) in fields {
+            let good = command(action, id, target, reason)?;
+            let result = service.execute(forbidden, good.clone()).await;
+            assert_eq!(
+                result.map_err(status),
+                Err(StatusCode::FORBIDDEN),
+                "{action}"
+            );
+            let result = service
+                .execute(actor, command(action, id, target, " ")?)
+                .await;
+            assert_eq!(
+                result.map_err(status),
+                Err(StatusCode::UNPROCESSABLE_ENTITY),
+                "{action}"
+            );
+
+            if action == "approve" {
+                let result = service.execute(requester, good.clone()).await;
+                assert_eq!(result.map_err(status), Err(StatusCode::FORBIDDEN));
+            }
+            if matches!(action, "suspend" | "request") {
+                let result = service
+                    .execute(actor, command(action, id, closed, reason)?)
+                    .await;
+                assert_eq!(
+                    result.map_err(status),
+                    Err(StatusCode::CONFLICT),
+                    "{action}"
+                );
+            }
+
+            service.execute(actor, good.clone()).await?;
+            let (before, after, recorded_by, recorded_reason): (Value, Value, Uuid, Option<String>) =
+                sqlx::query_as(
+                    "SELECT before,after,actor,staff_reason FROM audit_log WHERE action=$1 AND target=$2",
+                )
+                .bind(good.action())
+                .bind(good.target().to_string())
+                .fetch_one(&pool)
+                .await?;
+            assert_eq!(recorded_by, actor.account, "{action}");
+            assert_eq!(recorded_reason.as_deref(), Some(reason), "{action}");
+            assert_ne!(before[snapshot_field], after[snapshot_field], "{action}");
+            assert!(!before.to_string().contains(reason), "{action}");
+            assert!(
+                !after[snapshot_field].to_string().contains(reason),
+                "{action}"
+            );
+            assert!(!after.to_string().contains("Private reporter narrative"));
+
+            if action == "approve" {
+                let result = service.execute(other_reviewer, good.clone()).await;
+                assert_eq!(result.map_err(status), Err(StatusCode::FORBIDDEN));
+            }
+            if matches!(action, "request" | "review" | "fees" | "restrict") {
+                let repeated = if action == "request" {
+                    command(action, Uuid::now_v7(), target, reason)?
+                } else {
+                    good
+                };
+                let result = service.execute(actor, repeated).await;
+                assert_eq!(
+                    result.map_err(status),
+                    Err(StatusCode::CONFLICT),
+                    "{action}"
+                );
+            }
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action LIKE 'bazaar.%'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(count, 6);
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        Ok(())
+    }
 }
