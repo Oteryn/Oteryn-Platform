@@ -158,17 +158,30 @@ fn client_directory_vectors_match_their_declared_outcome() {
     const DIR: &str = "client-directory-v1";
     let m = manifest(DIR);
     let cases = m["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 4);
+    assert_eq!(cases.len(), 7);
     for c in cases {
         let name = text(c, "case");
         let body = file(DIR, text(c, "response"));
+        assert_eq!(text(c, "path"), "/v1/client/directory", "{name}");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if c["status"] != 200 {
+            // A non-200 directory response carries only the retryable error
+            // body, and the client retries after `retry-after`.
+            assert_eq!(c["status"], 503, "{name}");
+            assert_eq!(
+                parsed,
+                serde_json::json!({"error": "directory_unavailable", "retryable": true}),
+                "{name}"
+            );
+            assert_eq!(text(&c["response_headers"], "retry-after"), "60", "{name}");
+            assert_eq!(text(c, "client_outcome"), "retryable HTTP 503", "{name}");
+            continue;
+        }
         assert_eq!(
             directory_outcome(&body),
             text(c, "client_outcome"),
             "{name}"
         );
-        assert_eq!(text(c, "path"), "/v1/client/directory", "{name}");
-        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let anonymous = c["headers"].get("authorization").is_none();
         let characters = parsed["worlds"]
             .as_array()
