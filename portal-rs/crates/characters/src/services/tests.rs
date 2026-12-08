@@ -1835,6 +1835,15 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(qualified.status(), StatusCode::OK);
     let html = to_bytes(qualified.into_body(), 65536).await.unwrap();
     assert!(String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
+    let qualified_overview = public_app
+        .clone()
+        .oneshot(public_get("/account"))
+        .await
+        .unwrap();
+    let html = to_bytes(qualified_overview.into_body(), 65536)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{service_path}#rename\"")));
     let no_sudo = browser::show_with(&s, Some(a), &c.to_string(), "en", csrf.clone(), false).await;
     assert_eq!(no_sudo.status(), StatusCode::OK);
     let html = to_bytes(no_sudo.into_body(), 65536).await.unwrap();
@@ -3095,6 +3104,18 @@ async fn postgres_large_deletion_deadline_keeps_current_and_history_views_availa
         let fallback = format!("{effective} s since the Unix epoch");
         assert_eq!(html.matches(&fallback).count(), 2);
         assert!(html.contains("value=\"cancel\""));
+        let outcomes = services.deletion_outcomes(payer, "en").await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].id, schedule.operation_id);
+        assert_eq!(outcomes[0].outcome, "Confirmed by the game");
+        assert_eq!(outcomes[0].detail.as_deref(), Some(fallback.as_str()));
+        assert!(
+            services
+                .deletion_outcomes(Uuid::now_v7(), "en")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let cancel = services
             .request(
                 payer,
@@ -3129,11 +3150,81 @@ async fn postgres_large_deletion_deadline_keeps_current_and_history_views_availa
             )
             .await
             .unwrap();
+        let outcomes = services.deletion_outcomes(payer, "en").await.unwrap();
+        assert_eq!(outcomes[0].id, cancel.operation_id);
+        assert_eq!(outcomes[0].outcome, "Confirmed by the game");
         let active = render("en").await;
         assert_eq!(active.status(), StatusCode::OK);
         let html = to_bytes(active.into_body(), 65536).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&html).matches(&fallback).count(), 1);
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_overview_finalization_survives_roster_removal() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let services = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&services, account, character, 100).await;
+    let schedule = services
+        .request(
+            account,
+            Request {
+                accepted_price: None,
+                request_id: Uuid::now_v7(),
+                character_id: character,
+                action: Action::Schedule,
+            },
+        )
+        .await
+        .unwrap();
+    services
+        .receive(receipt(&schedule, true, 3).as_bytes())
+        .await
+        .unwrap();
+    let now = current(&db.pool).await;
+    for (revision, deletion, expected) in [
+        (2, Uuid::now_v7(), "Confirmed by the game"),
+        (3, schedule.operation_id, "Deletion finalized"),
+    ] {
+        services
+            .ingest(
+                snapshot(
+                    account,
+                    character,
+                    revision,
+                    8 + revision,
+                    "DELETED",
+                    Some((deletion, 1790000000, 1790000100)),
+                    now - 60,
+                )
+                .as_bytes(),
+                false,
+            )
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+            .bind(account)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let outcomes = services.deletion_outcomes(account, "en").await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].id, schedule.operation_id);
+        assert_eq!(outcomes[0].outcome, expected);
+    }
+    sqlx::query("UPDATE character_service_feed SET complete_through=$1,observed_at=$1")
+        .bind(i64::try_from(now - 45).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let outcomes = services.deletion_outcomes(account, "en").await.unwrap();
+    assert_eq!(outcomes[0].outcome, "Deletion finalized");
     db.close().await;
 }
 

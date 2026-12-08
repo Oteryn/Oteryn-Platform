@@ -239,6 +239,7 @@ async fn postgres_profile_success_privacy_fences_and_name_handoff() -> TestResul
             && details_body.contains("Death (time and level)")
     );
     assert!(!details_body.contains("<script>"));
+    assert!(details_body.contains("private text"));
     assert!(!body.contains("Fixture Guild"));
     let missing_details = send(
         router(db.clone(), true, Arc::new(DetailedPrivacy)),
@@ -262,6 +263,7 @@ async fn postgres_profile_success_privacy_fences_and_name_handoff() -> TestResul
     let denied_body =
         String::from_utf8(to_bytes(denied_fields.into_body(), 20000).await?.to_vec())?;
     assert!(!denied_body.contains("Fixture Guild") && !denied_body.contains("Fixture House"));
+    assert!(!denied_body.contains("private text"));
     assert_eq!(
         send(
             router(db.clone(), true, Arc::new(Visible(false))),

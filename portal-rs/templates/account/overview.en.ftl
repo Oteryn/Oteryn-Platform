@@ -64,3 +64,6 @@ vocation-5 = Sorcerer
 native-login = Game sign-in
 native-login-help = Production game sign-in is awaiting release approval. Once it opens, start the official client, sign in through your browser and select a character in the client.
 display-conflict = These settings changed since you opened the form. Review the current values and try again.
+
+deletion-history = Character deletion history
+last-profile-update = Last profile update

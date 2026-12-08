@@ -46,7 +46,7 @@ impl Page {
         text(&self.lang, key)
     }
 }
-pub(super) fn text(lang: &str, key: &str) -> String {
+pub(crate) fn text(lang: &str, key: &str) -> String {
     localized(lang, key, None)
 }
 
@@ -141,52 +141,45 @@ pub(super) async fn show_with(
             .await?;
         let state = services.owner_view(&mut tx, actor, character).await?;
         let current = services.latest_game_time(&mut tx).await?;
-        let waiting = awaiting_projection(&mut tx, character, state.character_revision).await?;
-        let clearance = services.placement_clearance(&mut tx, actor, character, &state).await?;
-        let blocked = waiting || has_conflict_after_placement(&mut tx, character, Some(actor), clearance).await?;
-        let can_mutate = if sudo && services.settings.exchange_ready() && !blocked
-            && oteryn_wallet::value_eligible_snapshot_in(&mut tx, actor).await?
-        {
-            let generation: String = sqlx::query_scalar(
-                "SELECT recovery_generation::text FROM bazaar_game_issuer WHERE singleton",
-            )
-            .fetch_one(&mut *tx)
+        let actions = services
+            .owner_actions(&mut tx, actor, character, &state, current, sudo)
             .await?;
-            !has_bazaar_custody(&mut tx, character, &generation).await?
-        } else {
-            false
-        };
-        let credit: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM character_service_orders WHERE account_id=$1 AND character_id=$2
-                   AND financial_state='RECOVERY_REQUIRED' AND credit_used_by IS NULL)",
-        )
-        .bind(actor)
-        .bind(character)
-        .fetch_one(&mut *tx)
-        .await?;
-        let mut operations = history(&mut tx, actor, character, lang).await?;
+        let OwnerActions {
+            waiting,
+            can_mutate,
+            credit,
+            schedule,
+            cancel,
+            rename,
+        } = actions;
+        let mut operations = history(&mut tx, actor, Some(character), lang).await?;
         operations.extend(placement_history(&mut tx, actor, character).await?);
         let placement_ready = can_mutate && state.lifecycle == "ACTIVE";
-        let worlds = if placement_ready && services.settings.placement.world_transfer
-            && services.settings.wallet_enabled {
+        let worlds = if placement_ready
+            && services.settings.placement.world_transfer
+            && services.settings.wallet_enabled
+        {
             sqlx::query_as(
                 "SELECT id, name FROM world_status
                  WHERE world_transfer_eligible AND id<>$1
                    AND EXISTS(SELECT FROM world_status WHERE id=$1 AND world_transfer_eligible)
                  ORDER BY name,id",
-            ).bind(state.world_id).fetch_all(&mut *tx).await?
+            )
+            .bind(state.world_id)
+            .fetch_all(&mut *tx)
+            .await?
         } else {
             Vec::new()
         };
-        let (deletion_id, effective) = state.deletion
+        let (deletion_id, effective) = state
+            .deletion
             .map(|(id, _, effective)| (id, Some(effective)))
             .unwrap_or_default();
-        let cancel_action = Action::Cancel { deletion_operation_id: deletion_id };
-        let rename_action = Action::Rename { requested_name: String::new() };
-        let permits = |action: &Action| {
-            can_mutate && services.settings.permits(action) && state.permits(action, current).is_ok()
-        };
-        let price = services.settings.rename_price.as_ref().filter(|p| p.valid());
+        let price = services
+            .settings
+            .rename_price
+            .as_ref()
+            .filter(|p| p.valid());
         let page = Page {
             operations,
             worlds,
@@ -204,15 +197,25 @@ pub(super) async fn show_with(
             cancel_id: Uuid::now_v7().to_string(),
             rename_id: Uuid::now_v7().to_string(),
             deletion_id: deletion_id.to_string(),
-            schedule: permits(&Action::Schedule),
-            cancel: permits(&cancel_action),
-            rename: permits(&rename_action) && (credit || price.is_some()),
-            deadline: effective.filter(|_| !waiting).map(|value| deadline(lang, value)).unwrap_or_default(),
-            remaining: effective.filter(|_| !waiting).map(|date| remaining(lang, current, date)).unwrap_or_default(),
+            schedule,
+            cancel,
+            rename,
+            deadline: effective
+                .filter(|_| !waiting)
+                .map(|value| deadline(lang, value))
+                .unwrap_or_default(),
+            remaining: effective
+                .filter(|_| !waiting)
+                .map(|date| remaining(lang, current, date))
+                .unwrap_or_default(),
             lifecycle: if waiting {
                 "awaiting-projection"
             } else if let Some(date) = effective {
-                if current < date { "deletion-pending" } else { "deletion-deadline-reached" }
+                if current < date {
+                    "deletion-pending"
+                } else {
+                    "deletion-deadline-reached"
+                }
             } else {
                 "active"
             },
@@ -229,6 +232,105 @@ pub(super) async fn show_with(
         Err(e) => error(lang, e),
     }
 }
+pub(crate) struct OwnerActions {
+    waiting: bool,
+    can_mutate: bool,
+    credit: bool,
+    pub schedule: bool,
+    pub cancel: bool,
+    pub rename: bool,
+}
+
+impl Services {
+    async fn owner_actions(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: Uuid,
+        character: Uuid,
+        state: &super::projection::State,
+        current: u64,
+        sudo: bool,
+    ) -> Result<OwnerActions, Error> {
+        let waiting = awaiting_projection(tx, character, state.character_revision).await?;
+        let clearance = self
+            .placement_clearance(tx, actor, character, state)
+            .await?;
+        let blocked =
+            waiting || has_conflict_after_placement(tx, character, Some(actor), clearance).await?;
+        let can_mutate = if sudo
+            && self.settings.exchange_ready()
+            && !blocked
+            && oteryn_wallet::value_eligible_snapshot_in(tx, actor).await?
+        {
+            let generation: String = sqlx::query_scalar(
+                "SELECT recovery_generation::text FROM bazaar_game_issuer WHERE singleton",
+            )
+            .fetch_one(&mut **tx)
+            .await?;
+            !has_bazaar_custody(tx, character, &generation).await?
+        } else {
+            false
+        };
+        let credit: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM character_service_orders WHERE account_id=$1 AND character_id=$2
+                   AND financial_state='RECOVERY_REQUIRED' AND credit_used_by IS NULL)",
+        )
+        .bind(actor)
+        .bind(character)
+        .fetch_one(&mut **tx)
+        .await?;
+        let permits = |action: &Action| {
+            can_mutate && self.settings.permits(action) && state.permits(action, current).is_ok()
+        };
+        let cancel = state.deletion.is_some_and(|(deletion_operation_id, _, _)| {
+            permits(&Action::Cancel {
+                deletion_operation_id,
+            })
+        });
+        let price_available = self
+            .settings
+            .rename_price
+            .as_ref()
+            .is_some_and(|p| p.valid());
+        Ok(OwnerActions {
+            waiting,
+            can_mutate,
+            credit,
+            schedule: permits(&Action::Schedule),
+            cancel,
+            rename: permits(&Action::Rename {
+                requested_name: String::new(),
+            }) && (credit || price_available),
+        })
+    }
+
+    pub(crate) async fn overview_actions(
+        &self,
+        account: Uuid,
+        character: Uuid,
+    ) -> Option<OwnerActions> {
+        let mut tx = self.pool.begin().await.ok()?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await
+            .ok()?;
+        let state = self.owner_view(&mut tx, account, character).await.ok()?;
+        let current = self.latest_game_time(&mut tx).await.ok()?;
+        let actions = self
+            .owner_actions(
+                &mut tx,
+                account,
+                character,
+                &state,
+                current,
+                oteryn_identity::navigation::sudo_enabled(),
+            )
+            .await;
+        tx.rollback().await.ok()?;
+        actions.ok()
+    }
+}
+
 /// CSRF is enforced by web's session middleware before form extraction.
 /// The recent-auth proof is derived from the same live server session, never form input.
 pub async fn submit(
@@ -330,6 +432,7 @@ impl Submitted<'_> {
 }
 
 struct Operation {
+    character: Option<Uuid>,
     id: Uuid,
     action: &'static str,
     outcome: &'static str,
@@ -341,11 +444,11 @@ struct Operation {
 async fn history(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
-    character: Uuid,
+    character: Option<Uuid>,
     lang: &str,
 ) -> Result<Vec<Operation>, Error> {
     sqlx::query(
-        "SELECT c.id,c.command,c.state,c.receipt_json,o.financial_state,o.amount,
+        "SELECT c.id,o.character_id,c.command,c.state,c.receipt_json,o.financial_state,o.amount,
                 o.credit_from IS NOT NULL AS replacement,o.credit_used_by IS NOT NULL AS claimed,
                 (c.state='PENDING' AND c.updated_at <= now()-interval '300 seconds')
                 OR EXISTS (SELECT 1 FROM character_restore_reopens r
@@ -354,7 +457,10 @@ async fn history(
                            WHERE q.operation_id=c.id AND q.resolved_at IS NULL
                              AND q.reason<>'character_authority.command_receipt_lost_to_restore') AS review
          FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id
-         WHERE o.account_id=$1 AND o.character_id=$2
+         WHERE o.account_id=$1 AND c.account_id=$1
+           AND (($2::uuid IS NOT NULL AND o.character_id=$2)
+             OR ($2::uuid IS NULL AND c.command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion')
+                 AND c.state='TERMINAL'))
          ORDER BY o.created_at DESC,o.operation_id DESC LIMIT 20",
     )
     .bind(account)
@@ -403,6 +509,7 @@ async fn history(
         };
         Ok(Operation {
             id: row.try_get("id")?,
+            character: Some(row.try_get("character_id")?),
             action,
             outcome,
             detail,
@@ -418,6 +525,62 @@ async fn history(
         })
     })
     .collect()
+}
+
+pub(crate) struct DeletionOutcome {
+    pub name: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail: Option<String>,
+    pub id: Uuid,
+}
+
+impl Services {
+    pub(crate) async fn deletion_outcomes(
+        &self,
+        account: Uuid,
+        lang: &str,
+    ) -> Result<Vec<DeletionOutcome>, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+        let operations = history(&mut tx, account, None, lang).await?;
+        let mut outcomes = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let Some(character) = operation.character else {
+                continue;
+            };
+            // History can retain terminal evidence across a stale feed, provided
+            // the current epoch and restore fences still qualify it.
+            let state = self
+                .projected_state(&mut tx, account, character, false)
+                .await
+                .ok();
+            let finalized = operation.action == "schedule"
+                && operation.outcome == "committed"
+                && state.as_ref().is_some_and(|(state, _)| {
+                    state.lifecycle == "DELETED"
+                        && state.deletion.is_some_and(|(id, _, _)| id == operation.id)
+                });
+            outcomes.push(DeletionOutcome {
+                name: state.map_or_else(|| character.to_string(), |(state, _)| state.name),
+                action: text(lang, operation.action),
+                outcome: text(
+                    lang,
+                    if finalized {
+                        "deletion-finalized"
+                    } else {
+                        operation.outcome
+                    },
+                ),
+                detail: if finalized { None } else { operation.detail },
+                id: operation.id,
+            });
+        }
+        tx.rollback().await?;
+        Ok(outcomes)
+    }
 }
 
 async fn placement_history(
@@ -449,6 +612,7 @@ async fn placement_history(
                 _ => return Err(Error::Unavailable),
             };
             Ok(Operation {
+                character: None,
                 id: row.try_get("operation_id")?,
                 action: if transfer {
                     "world-transfer"
