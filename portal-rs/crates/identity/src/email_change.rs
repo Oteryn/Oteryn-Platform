@@ -503,13 +503,16 @@ impl Service {
         let assisted = assisted && !input.backup && matches!(requester, Requester::SignedIn(_));
         let immediate = !assisted && (input.recovery || input.backup);
         if input.recovery {
-            if !self.revoke_sessions(&mut tx, account).await? {
-                return Ok(Outcome::Refused);
+            if signed_in {
+                if !self.security.revoke(&mut tx, account).await? {
+                    return Ok(Outcome::Refused);
+                }
+            } else {
+                if !self.revoke_sessions(&mut tx, account).await? {
+                    return Ok(Outcome::Refused);
+                }
+                advance_generation(&mut tx, account).await?;
             }
-            sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
-                .bind(account)
-                .execute(&mut *tx)
-                .await?;
             cancel_pending(&mut tx, account).await?;
         } else {
             sqlx::query("UPDATE account_email_changes SET cancelled_at=now(),updated_at=now() WHERE account_id=$1 AND kind=$2 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL").bind(account).bind(kind).execute(&mut *tx).await?;
@@ -586,6 +589,24 @@ impl Service {
             &format!("{}/email-change/revert/{revert}", self.origin),
         )
         .await?;
+        if let Requester::SignedIn(actor) = &requester {
+            if input.recovery {
+                crate::mutation_actor::lock_browser_sessions(&mut tx, account).await?;
+                let Some(deadline) = actor.before_rotation(&mut tx).await? else {
+                    tx.rollback().await?;
+                    return Ok(Outcome::Refused);
+                };
+                advance_generation(&mut tx, account).await?;
+                delete_browser_sessions(&mut tx, account).await?;
+                if !deadline.still_live(&mut tx).await? {
+                    tx.rollback().await?;
+                    return Ok(Outcome::Refused);
+                }
+            } else if !actor.live_before_commit(&mut tx).await? {
+                tx.rollback().await?;
+                return Ok(Outcome::Refused);
+            }
+        }
         tx.commit().await?;
         Ok(Outcome::Requested)
     }
@@ -875,10 +896,7 @@ impl Service {
         if !self.security.revoke(tx, account).await? {
             return Ok(false);
         }
-        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
-            .bind(account)
-            .execute(&mut **tx)
-            .await?;
+        delete_browser_sessions(tx, account).await?;
         Ok(true)
     }
 
@@ -951,6 +969,28 @@ impl Service {
         Ok(applied)
     }
 }
+async fn advance_generation(
+    conn: &mut PgConnection,
+    account: AccountId,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn delete_browser_sessions(
+    conn: &mut PgConnection,
+    account: AccountId,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 async fn restore_backup(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,

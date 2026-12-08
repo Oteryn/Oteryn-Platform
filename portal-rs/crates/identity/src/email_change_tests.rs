@@ -2430,3 +2430,74 @@ async fn contested_email_application_preserves_later_application_and_mail_delive
     assert_eq!(service.apply_due().await?, 1);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_email_request_rechecks_session_after_pending_change_wait() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let mut initial = input(false, false);
+    initial.email = "pending@example.invalid".into();
+    initial.email_confirmation = initial.email.clone();
+    assert_eq!(service.request(account, initial).await?, Outcome::Requested);
+
+    for revoke in [true, false] {
+        let raw = Uuid::now_v7().simple().to_string().repeat(2);
+        let csrf = Uuid::now_v7().simple().to_string().repeat(2);
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+            SELECT sha256($1::bytea),id,$3,'test',now()+interval '1 hour',now()+interval '2 hours',native_security_generation
+            FROM accounts WHERE id=$2")
+            .bind(raw.as_bytes()).bind(account).bind(&csrf).execute(pool).await?;
+        let mut blocker = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL FOR UPDATE")
+            .bind(account).fetch_one(&mut *blocker).await?;
+        let service = service.clone();
+        let actor = crate::mutation_actor::MutationActor::browser(account, csrf);
+        let request =
+            tokio::spawn(async move { service.request(actor, input(false, false)).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        if revoke {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=sha256($1::bytea)")
+                .bind(raw.as_bytes())
+                .execute(pool)
+                .await?;
+        }
+        blocker.rollback().await?;
+        let outcome = request.await??;
+        assert_eq!(
+            outcome,
+            if revoke {
+                Outcome::Refused
+            } else {
+                Outcome::Requested
+            }
+        );
+        let state: (String, i64, i64) = sqlx::query_as(
+            "SELECT new_email, (SELECT count(*) FROM account_email_changes),
+                    (SELECT count(*) FROM account_email_change_mail)
+             FROM account_email_changes WHERE account_id=$1 AND cancelled_at IS NULL",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        let expected = if revoke {
+            ("pending@example.invalid".to_owned(), 1, 2)
+        } else {
+            ("new@example.invalid".to_owned(), 2, 4)
+        };
+        assert_eq!(state, expected);
+    }
+    db.close().await
+}
