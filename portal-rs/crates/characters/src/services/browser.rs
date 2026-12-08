@@ -267,16 +267,13 @@ pub(super) async fn submit_with(
         .iter()
         .find(|(name, _)| name == "action")
         .map(|(_, value)| value.as_str());
-    match optional_action {
-        Some("world-transfer") if !services.settings.placement.world_transfer => {
-            return private(StatusCode::NOT_FOUND.into_response());
-        }
-        Some("sex-change") if !services.settings.placement.sex_change => {
-            return private(StatusCode::NOT_FOUND.into_response());
-        }
-        _ => {}
-    }
-    let placement = matches!(optional_action, Some("world-transfer" | "sex-change"));
+    // A placement action whose gate is off is an unknown action, as before it
+    // existed: the ordinary form parser refuses it after the actor checks.
+    let placement = match optional_action {
+        Some("world-transfer") => services.settings.placement.world_transfer,
+        Some("sex-change") => services.settings.placement.sex_change,
+        _ => false,
+    };
     let result = async {
         let actor = actor.ok_or(Error::Denied)?;
         let proof = recent.ok_or(Error::Denied)?;

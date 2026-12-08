@@ -3719,7 +3719,7 @@ async fn postgres_placement_browser_to_v2_receipt() {
         if enabled {
             StatusCode::FORBIDDEN
         } else {
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
         }
     );
     assert_eq!(balance(&service, account).await, (1500, 0));
@@ -3758,7 +3758,7 @@ async fn postgres_placement_browser_to_v2_receipt() {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
         );
         assert_eq!(balance(&service, account).await, (1500, 0));
         db.close().await;
