@@ -14,10 +14,16 @@ use uuid::{Uuid, Variant};
 pub(super) const CONTRACT: &str = "oteryn.admin-dispatch.v1";
 pub(super) const HEADER: &str = "oteryn-admin-dispatch";
 pub(super) const MAX_EPOCH: i64 = 9_007_199_254_740_991;
+pub(super) const KEY_REGISTRY_ENV: &str = "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON";
+pub(super) const EVIDENCE_PEERS_ENV: &str = "PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON";
 const MAX_REQUEST: usize = 256 * 1024;
 
 pub(crate) fn enabled() -> bool {
+    // A legacy deployment can leave both settings unset. If either setting
+    // is supplied, startup must validate the complete delivery configuration.
     std::env::var("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED").as_deref() == Ok("true")
+        && (std::env::var_os(KEY_REGISTRY_ENV).is_some()
+            || std::env::var_os(EVIDENCE_PEERS_ENV).is_some())
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
@@ -82,7 +88,7 @@ impl Registry {
     pub(super) fn from_env() -> Result<Option<Self>, oteryn_internal_api::guard::ConfigError> {
         enabled()
             .then(|| {
-                let raw = std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON")
+                let raw = std::env::var(KEY_REGISTRY_ENV)
                     .map_err(|_| oteryn_internal_api::guard::ConfigError)?;
                 Self::parse(&raw)
             })

@@ -8,6 +8,79 @@ use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use store::*;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
+
+#[tokio::test]
+async fn configured_router_preserves_legacy_admin_control_without_delivery_configuration() {
+    const CASE: &str = "PORTAL_ADMIN_CONTROL_STARTUP_TEST_CASE";
+    const FLAG: &str = "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED";
+    const KEYS: &str = "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON";
+    const PEERS: &str = "PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON";
+    const TEST: &str = "control::control_http::tests::configured_router_preserves_legacy_admin_control_without_delivery_configuration";
+    if let Ok(case) = std::env::var(CASE) {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let app = configured_router(pool);
+        if case == "invalid" {
+            assert!(app.unwrap_err().is::<guard::ConfigError>());
+            return;
+        }
+        let app = app.unwrap();
+        let hello = post(app.clone(), "hello", json!({}), true).await;
+        assert_eq!(hello.status(), StatusCode::BAD_REQUEST);
+        for endpoint in ["delivery-dispositions", "delivery-evidence"] {
+            let response = post(app.clone(), endpoint, json!({}), true).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                r#"{"error":{"code":"ADM_CONTROL_MISSING","retryable":false}}"#
+            );
+        }
+        return;
+    }
+
+    let (key, _) = result_key();
+    let agents = json!([{
+        "cn": "oteryn-admin-agent/agent-a",
+        "identity": {"san": "urn:test:agent-a"},
+        "allowed_worlds": [],
+        "allowed_nodes": [],
+        "result_key": {
+            "public_key": URL_SAFE_NO_PAD.encode(key.to_bytes()),
+            "not_before": 0,
+            "not_after": i64::MAX,
+        },
+    }]);
+    for (flag, keys, peers, case) in [
+        (None, None, None, "legacy"),
+        (Some("true"), None, None, "legacy"),
+        (Some("false"), Some("bad"), Some("bad"), "legacy"),
+        (Some("true"), Some("[]"), None, "invalid"),
+        (Some("true"), None, Some("[]"), "invalid"),
+        (Some("true"), Some("bad"), Some("bad"), "invalid"),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", TEST])
+            .env_clear()
+            .env(CASE, case)
+            .env("PORTAL_ADMIN_CONTROL_ENABLED", "true")
+            .env("PORTAL_ADMIN_CONTROL_AGENTS_JSON", agents.to_string());
+        for (name, value) in [(FLAG, flag), (KEYS, keys), (PEERS, peers)] {
+            if let Some(value) = value {
+                child.env(name, value);
+            }
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "flag={flag:?}, keys={keys:?}, peers={peers:?}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 pub(in crate::control) struct Database {
     pub(in crate::control) pool: PgPool,
     root: PgPool,

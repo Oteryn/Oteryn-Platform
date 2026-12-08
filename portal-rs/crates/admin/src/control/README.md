@@ -92,8 +92,11 @@ skip notice. PostgreSQL tests create isolated schemas and run migrations there.
 
 ## Negotiated delivery dispatch
 
-`PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED=true` enables dispatch negotiation
-on the authenticated agent transport. It defaults to off. Game control provisions
+`PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED` defaults to off. With the flag set
+to `true`, startup uses the legacy transport when both
+`PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON` and
+`PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON` are unset. If either is set, startup
+requires and validates both before enabling dispatch negotiation. Game control provisions
 one `admin_control_admission` row for this database and the corresponding
 `admin_control_route_owners` rows. A route is `global` or `world/<UUIDv7>`.
 Game control also provisions `admin_control_node_worlds` for Node targets.
