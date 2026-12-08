@@ -272,8 +272,10 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
         )
         .await
         .status(),
-        StatusCode::CONFLICT
+        StatusCode::SEE_OTHER,
+        "a stale replay of the stored selection is a no-op"
     );
+    assert_eq!(service.owner(account).await?.version, 1);
     assert_eq!(service.owner(account).await?.selection, selection);
     let PublicView { badges, .. } = service.public(account, id).await?;
     assert_eq!(badges, vec![("account-age".into(), 3)]);
@@ -357,6 +359,14 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     let saved = service.owner(account).await?;
     assert_eq!(saved.version, version + 1);
     assert_eq!(saved.selection, badge_only);
+    assert_eq!(
+        service
+            .save_versioned(account, &badge_only, version, check_session(account))
+            .await,
+        Ok(()),
+        "a replay of the stored selection with the old version is a no-op"
+    );
+    assert_eq!(service.owner(account).await?.version, saved.version);
     assert_eq!(
         service
             .save_versioned(account, &selection, saved.version, check_session(account))

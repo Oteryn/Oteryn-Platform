@@ -28,7 +28,8 @@ environment policy. It validates the Game ownership cut, feed watermark and
 active catalogue in the caller's transaction.
 
 The form submits ordered achievement IDs and a selection version. Under the
-account lock, a mismatched version returns HTTP 409. A save that adds, reorders,
+account lock, a mismatched version returns HTTP 409, unless the form resubmits the
+stored selection: that replay passes the usual checks and changes nothing. A save that adds, reorders,
 or clears achievements on an eligible subject requires a complete feed.
 Owners can clear an invalidated subject with the current selection version.
 Selection rows retain stable IDs across catalogue changes. The feed resolves the canonical display name

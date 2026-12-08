@@ -286,7 +286,16 @@ impl<E: Evidence> Service<E> {
         }
         let (profile, loyalty) = validate(selection, &facts)?;
         let stored = Self::stored(&mut tx, account).await?;
-        if version.is_some_and(|version| version != stored.6) {
+        // A stale form that resubmits the stored selection changes nothing, so it
+        // is a no-op after the usual checks; any other stale save is a conflict.
+        let unchanged = stored.0 == selection.badges
+            && stored.1 == selection.achievements
+            && stored.2 == selection.profile
+            && stored.3 == profile
+            && stored.4 == selection.loyalty
+            && stored.5 == loyalty;
+        let stale = version.is_some_and(|version| version != stored.6);
+        if stale && !unchanged {
             return Err(Error::Conflict);
         }
         if version.is_none() && (!selection.achievements.is_empty() || !stored.1.is_empty()) {
@@ -320,8 +329,10 @@ impl<E: Evidence> Service<E> {
                 return Err(Error::Denied);
             }
         }
-        sqlx::query("INSERT INTO account_badge_selections(account_id,badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership,version) VALUES($1,$2,$3,$4,$5,$6,$7,1) ON CONFLICT(account_id) DO UPDATE SET badge_keys=$2,achievement_keys=$3,profile_id=$4,profile_ownership=$5,loyalty_id=$6,loyalty_ownership=$7,updated_at=now(),version=account_badge_selections.version+1")
-            .bind(account).bind(&selection.badges).bind(&selection.achievements).bind(selection.profile).bind(profile).bind(selection.loyalty).bind(loyalty).execute(&mut *tx).await?;
+        if !stale {
+            sqlx::query("INSERT INTO account_badge_selections(account_id,badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership,version) VALUES($1,$2,$3,$4,$5,$6,$7,1) ON CONFLICT(account_id) DO UPDATE SET badge_keys=$2,achievement_keys=$3,profile_id=$4,profile_ownership=$5,loyalty_id=$6,loyalty_ownership=$7,updated_at=now(),version=account_badge_selections.version+1")
+                .bind(account).bind(&selection.badges).bind(&selection.achievements).bind(selection.profile).bind(profile).bind(selection.loyalty).bind(loyalty).execute(&mut *tx).await?;
+        }
         if !live_in(&mut tx).await? {
             return Err(Error::Denied);
         }
