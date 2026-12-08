@@ -456,8 +456,14 @@ def route_paths(path, expression, constants, source, sources):
     qualified = re.fullmatch(r"(\w+)::([A-Z_]+)", expression)
     if qualified:
         module, name = qualified.groups()
-        filename = section(source, rf'(?m)^\s*(?:#\[path = "([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))? )?mod {module};')
-        module_file = Path(path).with_name(filename) if filename else Path(path).with_suffix("") / f"{module}.rs"
+        declaration = Path(path)
+        pattern = rf'(?m)^\s*(?:#\[path = "([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))? )?mod {module};'
+        if not re.search(pattern, source):
+            declaration = declaration.with_name("mod.rs")
+            source = sources.get(declaration.as_posix(), "")
+        filename = section(source, pattern)
+        module_dir = declaration.parent if declaration.name == "mod.rs" else declaration.with_suffix("")
+        module_file = declaration.parent / filename if filename else module_dir / f"{module}.rs"
         module_source = sources[module_file.as_posix()]
         return [dict(CONSTANT.findall(module_source))[name]]
     literal = re.fullmatch(r'"([^"]+)"', expression)

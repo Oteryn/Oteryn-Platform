@@ -6472,7 +6472,7 @@
       "route": "/console/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:26",
+          "source": "crates/admin/src/console/commands.rs:28",
           "handler": "preview"
         }
       ]
@@ -6502,7 +6502,7 @@
       "route": "/console/commands/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:31",
+          "source": "crates/admin/src/console/commands.rs:33",
           "handler": "advance"
         }
       ]
@@ -6512,8 +6512,28 @@
       "route": "/console/commands/{id}/sudo",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:32",
+          "source": "crates/admin/src/console/commands.rs:34",
           "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands/{request_id}/authorize-recovery",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/recovery.rs:38",
+          "handler": "authorize"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands/{request_id}/authorize-replay",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/recovery.rs:57",
+          "handler": "authorize_replay"
         }
       ]
     },
@@ -6572,7 +6592,7 @@
       "route": "/console/integrity/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:27",
+          "source": "crates/admin/src/console/commands.rs:29",
           "handler": "typed_preview"
         }
       ]
