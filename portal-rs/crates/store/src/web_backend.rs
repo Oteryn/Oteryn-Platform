@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck};
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -43,12 +44,26 @@ pub trait TopUps: Send + Sync {
     }
     fn packages(&self) -> Vec<Package>;
     fn create(&self, account: Uuid, operation: Uuid, package: String) -> FutureResult<'_, Uuid>;
+    fn create_for_session<'a>(
+        &'a self,
+        account: Uuid,
+        operation: Uuid,
+        package: String,
+        _session: Option<&'a BrowserSession>,
+    ) -> FutureResult<'a, Uuid> {
+        self.create(account, operation, package)
+    }
 }
 
 /// Purchase adapter uses the public T29 API, preserving its transactional decisions.
 pub trait Buy: Send + Sync {
     /// An exact decision is account-bound. A fresh decision requires current target access.
-    fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>>;
+    fn buy<'a>(
+        &'a self,
+        bytes: Vec<u8>,
+        access: &'a dyn Access,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, Vec<u8>>;
     fn authority(&self) -> &str;
     fn allows_browser_offer(&self, _offer: &Offer) -> bool {
         true
@@ -61,9 +76,14 @@ where
     H: AuditHook + 'static,
     C: purchase::Accounts + 'static,
 {
-    fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>> {
+    fn buy<'a>(
+        &'a self,
+        bytes: Vec<u8>,
+        access: &'a dyn Access,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, Vec<u8>> {
         Box::pin(async move {
-            self.purchase_browser(&bytes, access)
+            self.purchase_browser(&bytes, access, Some(session))
                 .await
                 .map_err(Error::from)
         })
@@ -73,6 +93,18 @@ where
     }
     fn authority(&self) -> &str {
         &self.settings().source_authority
+    }
+}
+
+struct WalletSession<'a>(&'a BrowserSession);
+
+impl oteryn_wallet::TransferSession for WalletSession<'_> {
+    fn live_in<'a>(
+        &'a self,
+        tx: &'a mut PgConnection,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>
+    {
+        Box::pin(self.0.live_in(tx))
     }
 }
 
@@ -103,10 +135,21 @@ pub trait Backend: Send + Sync {
         recipient: Uuid,
         amount: i64,
     ) -> FutureResult<'_, Uuid>;
+    fn transfer_for_session<'a>(
+        &'a self,
+        account: Uuid,
+        operation: Uuid,
+        recipient: Uuid,
+        amount: i64,
+        _session: &'a BrowserSession,
+    ) -> FutureResult<'a, Uuid> {
+        self.transfer(account, operation, recipient, amount)
+    }
     fn transfer_with_proof<'a>(
         &'a self,
         _binding: &'a oteryn_wallet::op_auth::Binding<'a>,
-        _session: &'a [u8],
+        _session_hash: &'a [u8],
+        _session: &'a BrowserSession,
     ) -> FutureResult<'a, Uuid> {
         Box::pin(async { Err(Error::Unavailable) })
     }
@@ -118,7 +161,12 @@ pub trait Backend: Send + Sync {
     ) -> FutureResult<'a, Option<(i64, String)>> {
         Box::pin(async { Err(Error::Unavailable) })
     }
-    fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()>;
+    fn purchase<'a>(
+        &'a self,
+        account: Uuid,
+        form: PurchaseForm,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, ()>;
     fn test_checkout(&self) -> bool {
         false
     }
@@ -134,7 +182,13 @@ pub trait Backend: Send + Sync {
         Box::pin(async { Err(Error::Unavailable) })
     }
     fn packages(&self) -> Vec<Package>;
-    fn top_up(&self, account: Uuid, operation: Uuid, package: String) -> FutureResult<'_, Uuid>;
+    fn top_up<'a>(
+        &'a self,
+        account: Uuid,
+        operation: Uuid,
+        package: String,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, Uuid>;
 }
 
 pub struct Domain<A, B, H> {
@@ -212,6 +266,28 @@ where
             self.wallet
                 .browser_transfer(operation, account, recipient, amount)
                 .await
+                .map(|receipt| receipt.operation_id)
+                .map_err(Error::from)
+        })
+    }
+    fn transfer_for_session<'a>(
+        &'a self,
+        account: Uuid,
+        operation: Uuid,
+        recipient: Uuid,
+        amount: i64,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, Uuid> {
+        Box::pin(async move {
+            self.wallet
+                .browser_transfer_for_session(
+                    operation,
+                    account,
+                    recipient,
+                    amount,
+                    &WalletSession(session),
+                )
+                .await
                 .map(|r| r.operation_id)
                 .map_err(Error::from)
         })
@@ -219,11 +295,16 @@ where
     fn transfer_with_proof<'a>(
         &'a self,
         binding: &'a oteryn_wallet::op_auth::Binding<'a>,
-        session: &'a [u8],
+        session_hash: &'a [u8],
+        session: &'a BrowserSession,
     ) -> FutureResult<'a, Uuid> {
         Box::pin(async move {
             self.wallet
-                .authorized_browser_transfer(binding, session)
+                .authorized_browser_transfer_for_session(
+                    binding,
+                    session_hash,
+                    Some(&WalletSession(session)),
+                )
                 .await
                 .map(|receipt| receipt.operation_id)
                 .map_err(Error::from)
@@ -277,11 +358,16 @@ where
             Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
         })
     }
-    fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()> {
+    fn purchase<'a>(
+        &'a self,
+        account: Uuid,
+        form: PurchaseForm,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, ()> {
         Box::pin(async move {
             let purchases = self.purchases.as_ref().ok_or(Error::Denied)?;
             let bytes = purchase_body(purchases.authority(), account, &form)?;
-            let bytes = purchases.buy(bytes, self.access.as_ref()).await?;
+            let bytes = purchases.buy(bytes, self.access.as_ref(), session).await?;
             let result: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
             match result.get("result").and_then(|v| v.as_str()) {
@@ -319,12 +405,18 @@ where
             .as_ref()
             .map_or_else(Vec::new, |p| p.packages())
     }
-    fn top_up(&self, account: Uuid, operation: Uuid, package: String) -> FutureResult<'_, Uuid> {
+    fn top_up<'a>(
+        &'a self,
+        account: Uuid,
+        operation: Uuid,
+        package: String,
+        session: &'a BrowserSession,
+    ) -> FutureResult<'a, Uuid> {
         Box::pin(async move {
             self.top_ups
                 .as_ref()
                 .ok_or(Error::Invalid)?
-                .create(account, operation, package)
+                .create_for_session(account, operation, package, Some(session))
                 .await
         })
     }
