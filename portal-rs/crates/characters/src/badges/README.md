@@ -38,8 +38,12 @@ and determines whether each ID is currently featureable.
 Badge values represent whole years, consumed Premium days, the complete sum
 of owned character levels, and the minimum level across every profession.
 Missing profession coverage is unavailable. The plan defines no award tiers;
-this implementation introduces none. The four stable badge keys are
-`account-age`, `loyalty`, `total-levels`, and `all-professions`.
+this implementation introduces none. The stable badge keys are
+`account-age`, `loyalty`, `total-levels`, `all-professions`, and `premium`.
+The selection limit is four. Premium can be newly selected only while the
+account has active time in the store ledger. Its saved opt-in is retained
+after expiry or a source error. The public profile displays only the badge
+label while Premium is active.
 
 Profile and ranking consumers must use `Service::public` and
 `Service::loyalty_character` at serving time, using a trusted owner resolver.
@@ -51,7 +55,7 @@ checks. It renders selected eligible names or localized unavailability with the
 generation-scoped last successful update when available.
 
 PostgreSQL tests create an isolated schema and read
-`PORTAL_TEST_DATABASE_URL`; an unset variable prints a skip notice.
+`PORTAL_TEST_DATABASE_URL`. The Premium regression requires this variable.
 
 ## Issue #323 verification
 

@@ -1,8 +1,8 @@
 use super::feed::AchievementFeed;
-use super::{Character, Error, Evidence, Facts, valid_id};
+use super::{Character, Error, Evidence, Facts, PREMIUM_BADGE, valid_id};
 use crate::{lcfa::Settings, overview::configured_projection};
 use oteryn_core::Environment;
-use sqlx::PgConnection;
+use sqlx::{Acquire, PgConnection};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
@@ -171,24 +171,57 @@ impl Evidence for LocalEvidence {
         Box::pin(async move {
             let years: i64 = sqlx::query_scalar("SELECT EXTRACT(YEAR FROM age(CURRENT_TIMESTAMP,created_at))::bigint FROM accounts WHERE id=$1 AND created_at<=CURRENT_TIMESTAMP")
                 .bind(account).fetch_optional(&mut *connection).await?.ok_or(Error::Unavailable)?;
-            // Match the consumed component of store::loyalty's calculation.
-            // Reduce each lifecycle interval before flooring the total elapsed days.
-            let days: i64 = sqlx::query_scalar(
+            // Loyalty and Premium share the store ledger. Use a savepoint so a
+            // source error does not invalidate the owner page or profile selection.
+            let mut ledger_read = connection.begin().await?;
+            let statuses = sqlx::query_as::<_, (i64, Option<bool>)>(
                 "WITH cutoff AS (SELECT date_trunc('second', statement_timestamp()) AS at),
-                 intervals AS (
+                 ledger AS (
+                     SELECT entitlement_id, effective_from, effective_until, lifecycle_revision,
+                            event_type, delta_seconds
+                     FROM premium_ledger WHERE account_id=$1
+                 ), intervals AS (
                      SELECT DISTINCT ON (entitlement_id,effective_from) effective_from,effective_until
-                     FROM premium_ledger, cutoff WHERE account_id=$1 AND effective_from < cutoff.at
+                     FROM ledger, cutoff WHERE effective_from < cutoff.at
                      ORDER BY entitlement_id,effective_from,lifecycle_revision DESC
+                 ), consumed AS (
+                     SELECT LEAST(2147483647, FLOOR(COALESCE(SUM(GREATEST(0,
+                         EXTRACT(EPOCH FROM LEAST(effective_until, cutoff.at)-effective_from))),0)/86400))::bigint AS days
+                     FROM intervals CROSS JOIN cutoff
+                 ), latest AS (
+                     SELECT * FROM ledger ORDER BY lifecycle_revision DESC LIMIT 1
+                 ), totals AS (
+                     SELECT count(*) AS revisions, count(DISTINCT entitlement_id) AS identities,
+                            sum(delta_seconds) AS duration
+                     FROM ledger
                  )
-                 SELECT LEAST(2147483647, FLOOR(COALESCE(SUM(GREATEST(0,
-                     EXTRACT(EPOCH FROM LEAST(effective_until, cutoff.at)-effective_from))),0)/86400))::bigint
-                 FROM intervals CROSS JOIN cutoff",
+                 SELECT days, CASE
+                     WHEN latest.lifecycle_revision IS NULL THEN false
+                     WHEN totals.revisions <> latest.lifecycle_revision OR totals.identities <> 1
+                       OR uuid_extract_version(latest.entitlement_id) IS DISTINCT FROM 7
+                       OR totals.duration <> EXTRACT(EPOCH FROM latest.effective_until - latest.effective_from)
+                     THEN NULL
+                     ELSE latest.event_type = 'GRANT'
+                       AND latest.effective_from <= cutoff.at AND cutoff.at < latest.effective_until
+                 END
+                 FROM consumed CROSS JOIN cutoff CROSS JOIN totals LEFT JOIN latest ON true",
             )
             .bind(account)
-            .fetch_one(&mut *connection)
-            .await?;
+            .fetch_one(&mut *ledger_read)
+            .await;
+            let mut badges = vec![("account-age".into(), years)];
+            match statuses {
+                Ok((days, premium_active)) => {
+                    ledger_read.commit().await?;
+                    badges.push(("loyalty".into(), days));
+                    if let Some(active) = premium_active {
+                        badges.push((PREMIUM_BADGE.into(), i64::from(active)));
+                    }
+                }
+                Err(_) => ledger_read.rollback().await?,
+            }
             Ok(Facts {
-                badges: vec![("account-age".into(), years), ("loyalty".into(), days)],
+                badges,
                 characters: self.characters(account, connection).await?,
             })
         })

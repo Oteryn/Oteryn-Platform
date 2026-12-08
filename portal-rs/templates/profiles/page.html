@@ -22,11 +22,15 @@
       <h2>{{ name }}</h2>
       {% if let Some(href) = compare_href %}<p><a href="{{ href }}">{{ compare_label }}</a></p>{% endif %}
       {% if let Some((href, label)) = death_link %}<p><a href="{{ href }}">{{ label }}</a></p>{% endif %}
+      {# Premium is the product name in both badge locales. #}
+      {% for (label, _) in sections %}
+        {% if label == "Premium" %}<p><span class="op-badge">{{ label }}</span></p>{% endif %}
+      {% endfor %}
       <dl>
         <dt>{{ level_label }}</dt><dd>{{ level }}</dd>
         <dt>{{ vocation_label }}</dt><dd>{{ vocation }}</dd>
         <dt>{{ online_label }}</dt><dd>{{ unavailable }}</dd>
-        {% for (label, value) in sections %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
+        {% for (label, value) in sections %}{% if label != "Premium" %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endif %}{% endfor %}
       </dl>
       {% if !comment.is_empty() %}<p>{{ comment }}</p>{% endif %}
     </section>

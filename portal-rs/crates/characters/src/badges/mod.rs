@@ -49,11 +49,34 @@ pub struct Character {
     /// Achievement eligibility is established exclusively by the feed.
     pub earned: Option<BTreeSet<String>>,
 }
+const PREMIUM_BADGE: &str = "premium";
+const BADGE_KEYS: [&str; 5] = [
+    "account-age",
+    "loyalty",
+    "total-levels",
+    "all-professions",
+    PREMIUM_BADGE,
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
-    /// Server-computed eligible badges; values are whole years, points or levels.
+    /// Server-computed eligible badges; values are whole years, points, levels or a Premium status bit.
     pub badges: Vec<(String, i64)>,
     pub characters: Vec<Character>,
+}
+impl Facts {
+    fn premium_active(&self) -> Option<bool> {
+        let mut values = self.badges.iter().filter(|(key, _)| key == PREMIUM_BADGE);
+        let (_, value) = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        match value {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
 }
 /// T45/G-4 adapter must lock current ownership and privacy through this connection.
 /// It must refuse stale, ambiguous, transferred or incomplete data. Levels must cover
@@ -94,8 +117,12 @@ fn validate(
         return Err(Error::Invalid);
     }
     for key in &selection.badges {
-        if !["account-age", "loyalty", "total-levels", "all-professions"].contains(&key.as_str()) {
+        if !BADGE_KEYS.contains(&key.as_str()) {
             return Err(Error::Invalid);
+        }
+        // Premium opt-ins persist through expiry and source outages.
+        if key == PREMIUM_BADGE {
+            continue;
         }
         if facts.badges.iter().filter(|(k, _)| k == key).count() != 1
             || facts.badges.iter().any(|(k, v)| k == key && *v < 0)
@@ -286,6 +313,15 @@ impl<E: Evidence> Service<E> {
         }
         let (profile, loyalty) = validate(selection, &facts)?;
         let stored = Self::stored(&mut tx, account).await?;
+        if selection.badges.iter().any(|key| key == PREMIUM_BADGE)
+            && !stored.0.iter().any(|key| key == PREMIUM_BADGE)
+        {
+            match facts.premium_active() {
+                Some(true) => {}
+                Some(false) => return Err(Error::Denied),
+                None => return Err(Error::Unavailable),
+            }
+        }
         // A stale form that resubmits the stored selection changes nothing, so it
         // is a no-op after the usual checks; any other stale save is a conflict.
         let unchanged = stored.0 == selection.badges
@@ -369,13 +405,16 @@ impl<E: Evidence> Service<E> {
                 FeaturedAchievements::Unavailable { last_updated_at }
             }
         });
+        let premium_active = view.facts.premium_active() == Some(true);
         Ok(PublicView {
             achievements,
             badges: view
                 .facts
                 .badges
                 .into_iter()
-                .filter(|(k, _)| view.selection.badges.contains(k))
+                .filter(|(key, _)| {
+                    view.selection.badges.contains(key) && (key != PREMIUM_BADGE || premium_active)
+                })
                 .collect(),
         })
     }

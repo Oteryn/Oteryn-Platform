@@ -120,9 +120,25 @@ async fn show_inner<E: Evidence>(
         Err(e) => return status(e),
     };
     let t = |key| text(lang, key);
-    let badges = ["account-age", "loyalty", "total-levels", "all-professions"]
+    let badges = BADGE_KEYS
         .into_iter()
         .map(|key| {
+            let selected = view.selection.badges.iter().any(|k| k == key);
+            if key == PREMIUM_BADGE {
+                let active = view.facts.premium_active();
+                let status = match active {
+                    Some(true) => "premium-active",
+                    Some(false) => "premium-inactive",
+                    None => "unavailable",
+                };
+                return (
+                    key.into(),
+                    t(key),
+                    t(status),
+                    selected,
+                    !selected && active != Some(true),
+                );
+            }
             let value = view
                 .facts
                 .badges
@@ -133,7 +149,7 @@ async fn show_inner<E: Evidence>(
                 key.into(),
                 t(key),
                 value.clone().unwrap_or_else(|| t("unavailable")),
-                view.selection.badges.iter().any(|k| k == key),
+                selected,
                 value.is_none(),
             )
         })

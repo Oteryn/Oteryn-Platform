@@ -508,7 +508,11 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     };
     assert_eq!(
         local.owner(account).await?.facts.badges,
-        vec![("account-age".into(), 3), ("loyalty".into(), 0)]
+        vec![
+            ("account-age".into(), 3),
+            ("loyalty".into(), 0),
+            ("premium".into(), 0)
+        ]
     );
     assert_eq!(
         http::save(
@@ -686,5 +690,152 @@ async fn postgres_badge_save_rolls_back_session_revoked_during_write_wait()
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
+    Ok(())
+}
+
+struct PremiumEvidence {
+    owner: Uuid,
+    profile: Uuid,
+}
+
+impl Evidence for PremiumEvidence {
+    fn load<'a>(
+        &'a self,
+        account: Uuid,
+        connection: &'a mut PgConnection,
+    ) -> Pin<Box<dyn Future<Output = Result<Facts, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut local = LocalEvidence::default().load(account, connection).await?;
+            if account == self.owner {
+                local.characters = facts(account, self.profile).characters;
+            }
+            Ok(local)
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_premium_badge_opt_in_expiry_privacy_and_localization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = database(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
+        include_str!("../../../../migrations/20261105160000_t27_premium_ledger.sql"),
+        include_str!("../../../../migrations/20261105231203_t54_badge_selections.sql"),
+        include_str!("../../../../migrations/20261208130100_g4_badge_selection_version.sql"),
+        include_str!(
+            "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
+        ),
+        include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
+        "ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint;",
+    ))
+    .execute(&pool)
+    .await?;
+    let owner = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let profile = Uuid::now_v7();
+    for account in [owner, other] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'test-hash','active','en')")
+            .bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+        insert_session(&pool, account, &test_session_hash(account), &"b".repeat(64)).await?;
+    }
+    let entitlement = Uuid::now_v7();
+    sqlx::query("INSERT INTO premium_authority(account_id) VALUES($1)")
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO premium_ledger(request_id,account_id,actor_id,event_type,duration_days,reason_sha256,entitlement_id,lifecycle_revision,delta_seconds,effective_from,effective_until)
+         SELECT $1,$2,$2,'GRANT',1,$3,$4,1,86400,
+                date_trunc('second',now())-interval '1 hour',date_trunc('second',now())+interval '23 hours'",
+    )
+    .bind(Uuid::now_v7()).bind(owner).bind(vec![0_u8; 32]).bind(entitlement)
+    .execute(&pool).await?;
+
+    let service = Service {
+        pool: pool.clone(),
+        enabled: true,
+        evidence: PremiumEvidence { owner, profile },
+    };
+    let mut selection = Selection {
+        profile: Some(profile),
+        badges: vec!["account-age".into()],
+        ..Selection::default()
+    };
+    service
+        .save(owner, &selection, check_session(owner))
+        .await?;
+    assert_eq!(
+        service.public(owner, profile).await?.badges,
+        vec![("account-age".into(), 0)]
+    );
+    selection.badges.push("premium".into());
+    service
+        .save(owner, &selection, check_session(owner))
+        .await?;
+    assert_eq!(
+        service.public(owner, profile).await?.badges,
+        vec![("account-age".into(), 0), ("premium".into(), 1)]
+    );
+    assert!(
+        service
+            .public(owner, Uuid::now_v7())
+            .await?
+            .badges
+            .is_empty()
+    );
+    let other_selection = Selection {
+        badges: vec!["premium".into()],
+        ..Selection::default()
+    };
+    assert!(
+        service
+            .save(other, &other_selection, check_session(other))
+            .await
+            .is_err()
+    );
+    for (lang, active) in [("en", "Active"), ("pl", "Aktywne")] {
+        let response = http::show(&service, Some(owner), lang, Ok("csrf".into())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(std::str::from_utf8(&body)?.contains(&format!("Premium: {active}")));
+    }
+
+    // Age the coherent ledger fixture in this test schema.
+    sqlx::raw_sql(
+        "ALTER TABLE premium_ledger DISABLE TRIGGER premium_ledger_immutable;
+         UPDATE premium_ledger SET effective_from=effective_from-interval '1 day',
+                                   effective_until=effective_until-interval '1 day';
+         ALTER TABLE premium_ledger ENABLE TRIGGER premium_ledger_immutable;",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(
+        service.public(owner, profile).await?.badges,
+        vec![("account-age".into(), 0)]
+    );
+    assert_eq!(service.owner(owner).await?.selection, selection);
+    service
+        .save(owner, &selection, check_session(owner))
+        .await?;
+
+    sqlx::query("ALTER TABLE premium_ledger RENAME TO offline_ledger")
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        service.public(owner, profile).await?.badges,
+        vec![("account-age".into(), 0)]
+    );
+    for (lang, unavailable) in [("en", "Unavailable"), ("pl", "Niedostępne")] {
+        let response = http::show(&service, Some(owner), lang, Ok("csrf".into())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(std::str::from_utf8(&body)?.contains(&format!("Premium: {unavailable}")));
+    }
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     Ok(())
 }
