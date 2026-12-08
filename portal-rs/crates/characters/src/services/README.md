@@ -3,8 +3,8 @@
 T46 implements G-3 v2 with the owner's amendments: the game chooses the deletion
 deadline, which must be strictly later than scheduling. Cancellation is strictly
 before that deadline; Game rechecks session eligibility in its deciding transaction.
-Released-name holds are Game's 30-day policy. Sex change and world transfer have no
-submission path and appear unavailable.
+Released-name holds are Game's 30-day policy. World transfer and sex change
+share the rev 2 command exchange and are disabled by default.
 
 The browser route is `/{lang}/account/characters/{character}/services` (GET/POST,
 `pl` or `en`). Web's session middleware enforces synchronizer CSRF and origin checks
@@ -12,7 +12,7 @@ before form extraction. POST also checks sudo against that same live session.
 Current account permission, independent LCFA/service freshness, the shared epoch,
 restore readiness, lifecycle and pending conflicts are checked again in the request
 transaction. Old owners, absent facts and inconsistent projections are denied.
-Owner responses are private/no-store. The page lists the latest 20 operation states.
+Owner responses are private/no-store. The page lists recent operation states.
 Forms require an available sudo route and no outstanding Bazaar custody. Browser
 submissions also require the qualified private v2 exchange with the same command
 authority as the browser settings.
@@ -50,7 +50,9 @@ Each placement service requires both its submission flag and its selected Game
 capability. World transfer requires an eligible source and at least one distinct
 eligible destination, plus Wallet for the 750-Coin charge. Sex change is independent
 of World eligibility and does not reserve coins. See the [World transfer amendment](../../../../../docs/contracts/OTERYN_V2_WORLD_TRANSFER_AMENDMENT_2026-11-29.md)
-for Game rollout and restore prerequisites.
+for Game rollout and restore prerequisites. Placement decisions that require
+restore reopening still require the qualified Game recovery and Platform PITR
+procedures in that amendment.
 
 The browser quote must match the transaction's service price; a stale quote
 refuses. Browser freshness is qualified only in `OTERYN_ENV`
