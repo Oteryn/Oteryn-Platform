@@ -434,6 +434,41 @@ pub(super) async fn session(
     }))
 }
 
+/// Resolve the presentation key from the original execution assignment.
+pub(crate) async fn query_result_key(
+    connection: &mut PgConnection,
+    request_id: Uuid,
+    agent: &store::Agent,
+    now: i64,
+    legacy: Option<(VerifyingKey, super::signer::Validity)>,
+) -> Result<Option<(VerifyingKey, super::signer::Validity)>, store::Error> {
+    if !enabled() {
+        return Ok(legacy);
+    }
+    let assignment: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT environment, agent_id, owner_epoch FROM admin_control_deliveries
+         WHERE logical_request_id=$1 AND delivery_id=$1 AND mode='execute'
+           AND admission_generation IS NOT NULL",
+    )
+    .bind(request_id)
+    .fetch_optional(connection)
+    .await?;
+    let Some((environment, assigned_agent, assigned_epoch)) = assignment else {
+        return Ok(legacy);
+    };
+    if assigned_agent != agent.agent_id || assigned_epoch != agent.owner_epoch {
+        return Ok(None);
+    }
+    // Negotiated receipts require registry authority for their assigned epoch.
+    Ok(Registry::from_env()
+        .map_err(|_| store::Error::ResultSignerUntrusted)?
+        .and_then(|registry| {
+            registry
+                .current_result(&environment, &assigned_agent, assigned_epoch, now)
+                .map(|(_, key, validity)| (*key, validity))
+        }))
+}
+
 pub(crate) async fn ingress_lock(
     connection: &mut PgConnection,
     shared: bool,

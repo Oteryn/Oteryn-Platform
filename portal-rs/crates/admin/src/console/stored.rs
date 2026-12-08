@@ -577,8 +577,25 @@ impl StoredChannel {
         params: Option<&Value>,
         request_id: Option<Uuid>,
     ) -> Result<Option<control::Request>, Error> {
+        let mut lookup = target.clone();
+        if lookup.node_id.is_some() && control::dispatch::enabled() {
+            let mut connection = self.pool.acquire().await?;
+            match control::dispatch::bind_node_world(
+                &mut connection,
+                lookup.node_id.as_deref(),
+                &mut lookup.world_id,
+            )
+            .await
+            {
+                // A previously admitted node-only query can predate provisioning.
+                Ok(()) => {}
+                Err(control::Error::DispatchForbidden) if target.world_id.is_none() => {}
+                Err(_) => return Err(Error::Unavailable),
+            }
+        }
+        let legacy_target = (lookup != *target).then_some(sqlx::types::Json(target));
         let owns: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM admin_control_agents WHERE agent_id<>$1 AND owner_epoch>=$2 AND ($3::text=ANY(served_worlds) OR $4::text=ANY(served_nodes)))")
-            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&target.world_id).bind(&target.node_id).fetch_one(&self.pool).await?;
+            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&lookup.world_id).bind(&lookup.node_id).fetch_one(&self.pool).await?;
         if !owns {
             return Err(Error::Unavailable);
         }
@@ -593,7 +610,7 @@ impl StoredChannel {
                  AND g.last_seen_at<=clock_timestamp()
                  AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds))
                  AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes))
-             WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3
+             WHERE r.actor=$1 AND r.operation=$2 AND r.target IN ($3,$9)
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
                  AND (r.operation NOT IN ('player.search','ops.alerts.list')
@@ -617,12 +634,13 @@ impl StoredChannel {
         )
         .bind(actor)
         .bind(operation)
-        .bind(sqlx::types::Json(target))
+        .bind(sqlx::types::Json(&lookup))
         .bind(params)
         .bind(request_id)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
         .bind(self.phase2_enabled(operation))
+        .bind(legacy_target)
         .fetch_optional(&self.pool)
         .await?;
         Ok(request)
@@ -676,10 +694,21 @@ impl StoredChannel {
         else {
             return Ok(None);
         };
-        let Some((key, validity)) = self
+        let Some(binding) = self
             .agent_binding(agent)
             .filter(|binding| binding.allows_target(&request.target.0))
-            .and_then(|binding| binding.current_result_key(now.unix_timestamp()))
+        else {
+            return Ok(None);
+        };
+        let Some((key, validity)) = control::dispatch::query_result_key(
+            &mut *connection,
+            request.request_id,
+            agent,
+            now.unix_timestamp(),
+            binding.current_result_key(now.unix_timestamp()),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?
         else {
             return Ok(None);
         };
