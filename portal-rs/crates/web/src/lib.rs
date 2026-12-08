@@ -378,12 +378,19 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 .await
         },
     );
+    type BadgeService = std::sync::Arc<
+        oteryn_characters::badges::Service<oteryn_characters::badges::LocalEvidence>,
+    >;
     let badge_routes = get(
         |State(state): State<AppState>,
+         badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>| async move {
+            let service = badges.map(|b| b.0).unwrap_or_else(|| {
+                std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
+            });
             oteryn_characters::badges::http::show(
-                &oteryn_characters::badges::http::configured(state.db),
+                &service,
                 session.account_id().await,
                 lang.code(),
                 session.csrf_token().await,
@@ -393,15 +400,21 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     )
     .post(
         |State(state): State<AppState>,
+         badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>,
          axum::Form(fields): axum::Form<Vec<(String, String)>>| async move {
-            use oteryn_characters::badges::http::{configured, save};
-            let service = configured(state.db);
+            let service = badges.map(|b| b.0).unwrap_or_else(|| {
+                std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
+            });
             let account = session.account_id().await;
-            save(&service, account, lang.code(), fields, move |tx| {
-                Box::pin(async move { session.live_in(tx).await })
-            })
+            oteryn_characters::badges::http::save(
+                &service,
+                account,
+                lang.code(),
+                fields,
+                move |tx| Box::pin(async move { session.live_in(tx).await }),
+            )
             .await
         },
     );
