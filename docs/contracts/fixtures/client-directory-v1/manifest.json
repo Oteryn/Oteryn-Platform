@@ -1,9 +1,9 @@
 {
   "contract_id": "client-directory-v1",
-  "base_commit": "5510ab0a840a009eecdab01fd988823a258d1f30",
+  "base_commit": "5a715ecf297ca145e43e7459ce25806abf366c6a",
   "game_consumer": {
     "repository": "Oteryn/Oteryn-Game",
-    "commit": "e2152d050038cecdb3728c222af2ac184e1cac5a",
+    "commit": "d913eed2b3df70fa7659a34c9b5afe1d76a2309f",
     "path": "crates/platform-client/src/lib.rs"
   },
   "synthetic_access_token": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
@@ -27,6 +27,21 @@
       "file": "directory-unknown-pvp-type.json",
       "bytes": 221,
       "sha256": "499ee5b3add993a1a80d44162d7e7c7265940e0804de716cf08ba1e138a00111"
+    },
+    {
+      "file": "directory-three-channels.json",
+      "bytes": 441,
+      "sha256": "3623f27e207a8929c1c9e42e10d391ad790b48458d079e3132ba96a007d2e8a2"
+    },
+    {
+      "file": "directory-empty.json",
+      "bytes": 23,
+      "sha256": "ced22e85b1788d4839a3573f07b70550b13af5c82ebef33f1c99652e42715916"
+    },
+    {
+      "file": "directory-unavailable.json",
+      "bytes": 50,
+      "sha256": "ef859c75c386dc394381bf18f06e7c8189057a1d10729b7e32039f56d5d48595"
     }
   ],
   "cases": [
@@ -99,6 +114,58 @@
       },
       "response": "directory-unknown-pvp-type.json",
       "client_outcome": "reject:InvalidPayload"
+    },
+    {
+      "case": "directory-three-channels",
+      "setup": "no Authorization header; Aurora has Antica, Obscura, and Pythera",
+      "method": "GET",
+      "path": "/v1/client/directory",
+      "headers": {},
+      "request": null,
+      "status": 200,
+      "response_headers": {
+        "cache-control": "no-store, private",
+        "pragma": "no-cache",
+        "content-type": "application/json",
+        "vary": "Authorization"
+      },
+      "response": "directory-three-channels.json",
+      "client_outcome": "accept"
+    },
+    {
+      "case": "directory-empty",
+      "setup": "no Authorization header; registry has no worlds",
+      "method": "GET",
+      "path": "/v1/client/directory",
+      "headers": {},
+      "request": null,
+      "status": 200,
+      "response_headers": {
+        "cache-control": "no-store, private",
+        "pragma": "no-cache",
+        "content-type": "application/json",
+        "vary": "Authorization"
+      },
+      "response": "directory-empty.json",
+      "client_outcome": "accept"
+    },
+    {
+      "case": "directory-unavailable",
+      "setup": "no Authorization header; registry epoch read fails",
+      "method": "GET",
+      "path": "/v1/client/directory",
+      "headers": {},
+      "request": null,
+      "status": 503,
+      "response_headers": {
+        "cache-control": "no-store, private",
+        "pragma": "no-cache",
+        "content-type": "application/json",
+        "vary": "Authorization",
+        "retry-after": "60"
+      },
+      "response": "directory-unavailable.json",
+      "client_outcome": "retryable HTTP 503"
     }
   ]
 }

@@ -155,8 +155,10 @@ async fn check_factory(enabled: bool) -> TestResult {
         json(&call(&app, None, StatusCode::OK).await?)?["worlds"],
         serde_json::json!([])
     );
+    public_vectors(&app, &pool).await?;
     fixtures(&app, &pool, client).await?;
     limits(&app, &pool).await?;
+    unavailable_vector(&app, &pool).await?;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
@@ -218,6 +220,94 @@ fn fixture(body: &[u8], expected: &str) -> TestResultWith<u64> {
     // Exact bytes also reject every unlisted key, including private route fields.
     assert_eq!(body, expected.as_bytes());
     Ok(epoch)
+}
+
+async fn public_vectors(app: &Router, pool: &PgPool) -> TestResult {
+    assert_router_vector(app, pool, "directory-empty", StatusCode::OK).await?;
+    let mut tx = pool.begin().await?;
+    // The Game consumer's three-channel vector uses epoch 7. The Registry
+    // triggers advance the seeded revision once for this transaction.
+    sqlx::raw_sql(
+        "UPDATE client_directory_epoch SET revision=6 WHERE id=1;
+         INSERT INTO world_status(id,name) VALUES ('019a5f4a-3000-7000-8000-000000000004','Aurora');
+         INSERT INTO game_channels(world_id,channel_id,directory_name,directory_pvp_type,directory_region)
+         VALUES
+           ('019a5f4a-3000-7000-8000-000000000004','019a5f4a-3000-7000-8000-000000000005','Antica','OPTIONAL_PVP','eu-central'),
+           ('019a5f4a-3000-7000-8000-000000000004','019a5f4a-3000-7000-8000-000000000006','Obscura','OPEN_PVP','eu-central'),
+           ('019a5f4a-3000-7000-8000-000000000004','019a5f4a-3000-7000-8000-000000000007','Pythera','OPTIONAL_PVP','eu-central')",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert_router_vector(app, pool, "directory-three-channels", StatusCode::OK).await?;
+    sqlx::raw_sql("DELETE FROM game_channels; DELETE FROM world_status")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn unavailable_vector(app: &Router, pool: &PgPool) -> TestResult {
+    // Removing the required singleton makes the Registry's read fail.
+    sqlx::query("DELETE FROM client_directory_epoch WHERE id=1")
+        .execute(pool)
+        .await?;
+    let response = request(app, "/v1/client/directory?unknown=1", None, Body::empty()).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    private_headers(&response);
+    assert_router_vector(
+        app,
+        pool,
+        "directory-unavailable",
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await
+}
+
+async fn assert_router_vector(
+    app: &Router,
+    pool: &PgPool,
+    case: &str,
+    status: StatusCode,
+) -> TestResult {
+    let response = request(app, PATH, None, Body::empty()).await?;
+    assert_eq!(response.status(), status);
+    private_headers(&response);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert!(!response.headers().contains_key(header::ETAG));
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/contracts/fixtures/client-directory-v1");
+    let file = format!("{case}.json");
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(body, 1_048_576).await?;
+    assert_eq!(body.as_ref(), std::fs::read(root.join(&file))?);
+
+    let manifest = json(&std::fs::read(root.join("manifest.json"))?)?;
+    let entry = manifest["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|entry| entry["file"] == file))
+        .ok_or("missing manifest file entry")?;
+    let checksum: String = sqlx::query_scalar("SELECT encode(sha256($1::bytea),'hex')")
+        .bind(body.as_ref())
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(entry["bytes"], body.len());
+    assert_eq!(entry["sha256"], checksum);
+    let exchange = manifest["cases"]
+        .as_array()
+        .and_then(|cases| cases.iter().find(|entry| entry["case"] == case))
+        .ok_or("missing manifest case")?;
+    assert_eq!(exchange["status"], parts.status.as_u16());
+    assert_eq!(exchange["response"], file);
+    for (name, value) in exchange["response_headers"]
+        .as_object()
+        .ok_or("missing manifest response headers")?
+    {
+        assert_eq!(parts.headers[name.as_str()].to_str()?, value);
+    }
+    Ok(())
 }
 
 async fn fixtures(app: &Router, pool: &PgPool, client: Uuid) -> TestResult {
