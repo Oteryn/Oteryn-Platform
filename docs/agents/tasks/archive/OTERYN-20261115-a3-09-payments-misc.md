@@ -36,16 +36,17 @@ Validation complete: 28 passed, 0 failed, 0 skipped/ignored on Rust 1.97 with re
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:22:07Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-09-payments-misc
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/downloads
   - portal-rs/crates/player-api
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - W3-01 regression failed on base when revoke committed during paused publication (2.27s).
   - W3-02 regression failed on base with 128 unauthorized requests allocating 128 budgets (3.03s).
   - Rust 1.97 formatting and all-target Clippy pass for both touched crates.
@@ -73,7 +74,7 @@ validation:
     result: PASS
     evidence: Rust 1.97 real PostgreSQL; 28 passed, 0 failed, 0 skipped/ignored
 blockers: []
-next_action: Coordinator review and integration after authorized branch publication; no PR requested.
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Validation notes
@@ -87,8 +88,8 @@ No migration, flags, contract bytes, or parallel-owned admin/RBAC files changed.
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Owner requested this branch for coordinator audit integration, with no PR; blakinio owns review at the integration handoff.
-source_branch_evidence: Owner task explicitly requests commit and non-force push to this branch only.
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-09-payments-misc resolves to 17561432eadfa0acc08d64067a42a82ca6cc14a4. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```
 
 PostgreSQL regression durations: db_publication_holds_authorization_until_commit 7.340679912s; postgres_invalid_character_bearers_allocate_no_budgets 2.913840824s. Both fail on the base and pass with the fixes.

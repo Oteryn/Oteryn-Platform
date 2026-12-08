@@ -100,11 +100,11 @@ assertions.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-16T00:27:19Z
+updated_at: 2026-12-08T16:05:58Z
 head: 4cf2350ed8a2902790d004f7ba20728f544ef73f
 branch: claude/happy-davinci-ijz3wy-fix-a3-flk
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/admin/src/control/integration.rs
@@ -112,6 +112,7 @@ owned_paths:
   - portal-rs/crates/identity/src/abuse/tests.rs
   - docs/agents/tasks/active/OTERYN-20261116-a3-flakes.md
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - Controlled admin lock-release red and green
   - Controlled identity minute-rollover red and green
   - Ten consecutive loaded target pairs passed
@@ -148,9 +149,8 @@ validation:
   - command: cargo test --locked --no-fail-fast -p oteryn-identity
     result: PASS
     evidence: /tmp/a3-evidence/full-identity.log
-blockers:
-  - none
-next_action: Publish the single owner-authorized commit and verify the remote head
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 
@@ -175,3 +175,11 @@ blakinio <75369544+blakinio@users.noreply.github.com>. Publication is solely to
 production effects. Retain the branch for owner/coordinator review; Jira sync
 remains pending coordinator. The validated source candidate differs from the
 base only in the three Rust files and this task evidence packet.
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-flk resolves to f7773311523833657505c60974fe2270befa40c2. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
+```

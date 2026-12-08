@@ -22,11 +22,11 @@ Single writer; no agents delegated. No migration required.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:27:43Z
+updated_at: 2026-12-08T16:05:58Z
 head: UNKNOWN
 branch: claude/happy-davinci-ijz3wy-fix-a3-11-minigames-gateway
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/gateway/
@@ -38,6 +38,7 @@ owned_paths:
   - deploy/oracle/Caddyfile
   - deploy/oracle/public-platform.compose.yml
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - All five audit defects confirmed on base 90234d8d2d0a51a654b8ff6947d38372a740acba.
   - League advisory IDs were database-wide while their protected state is schema-local; fence and leadership locks now use the resolved league table OID.
 derived: []
@@ -96,15 +97,15 @@ validation:
     result: PASS
     evidence: Contract v1.
 blockers: []
-next_action: Coordinator reviews the pushed repair branch and integrates it; no PR requested.
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Owner requested a pushed repair branch for coordinator integration; no PR.
-source_branch_evidence: owner task instruction
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-11-minigames-gateway resolves to cbbf623b79af88443e791c8d71841aa77ce90a81. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```
 
 ## Findings and regression evidence
