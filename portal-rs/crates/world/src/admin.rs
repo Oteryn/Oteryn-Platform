@@ -1052,6 +1052,7 @@ async fn achievement_catalogue<A: AccountStateReader + 'static>(
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    recheck_mutation(&s, &mut tx, context, permission).await?;
     tx.commit().await.map_err(unavailable)?;
     Ok(StatusCode::NO_CONTENT)
 }

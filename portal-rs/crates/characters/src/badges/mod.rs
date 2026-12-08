@@ -279,17 +279,22 @@ impl<E: Evidence> Service<E> {
         if version.is_some_and(|version| version != stored.6) {
             return Err(Error::Conflict);
         }
-        if !selection.achievements.is_empty() || !stored.1.is_empty() {
-            if version.is_none() {
-                return Err(Error::Conflict);
-            }
-            let id = if selection.achievements.is_empty() {
-                selection.profile.or(stored.2)
-            } else {
-                selection.profile
-            }
-            .ok_or(Error::Denied)?;
-            let subject = character(&facts, id)?;
+        if version.is_none() && (!selection.achievements.is_empty() || !stored.1.is_empty()) {
+            return Err(Error::Conflict);
+        }
+        let subject = if !selection.achievements.is_empty() {
+            let id = selection.profile.ok_or(Error::Denied)?;
+            Some(character(&facts, id)?)
+        } else {
+            // A saved subject can lose eligibility. The versioned clear still
+            // applies, while an eligible subject requires the usual complete feed.
+            stored
+                .2
+                .filter(|_| !stored.1.is_empty())
+                .and_then(|id| character(&facts, id).ok())
+                .filter(|subject| stored.3.as_deref() == Some(subject.ownership.as_str()))
+        };
+        if let Some(subject) = subject {
             let feed = self.evidence.achievement_feed().ok_or(Error::Unavailable)?;
             let FeedView::Complete { earned, .. } = feed
                 .read(account, subject.id, &subject.ownership, &mut tx)

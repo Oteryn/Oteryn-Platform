@@ -29,8 +29,9 @@ active catalogue in the caller's transaction.
 
 The form submits ordered achievement IDs and a selection version. Under the
 account lock, a mismatched version returns HTTP 409. A save that adds, reorders,
-or clears achievements requires a complete feed. Selection rows retain stable
-IDs across catalogue changes. The feed resolves the canonical display name
+or clears achievements on an eligible subject requires a complete feed.
+Owners can clear an invalidated subject with the current selection version.
+Selection rows retain stable IDs across catalogue changes. The feed resolves the canonical display name
 and determines whether each ID is currently featureable.
 
 Badge values represent whole years, consumed Premium days, the complete sum

@@ -208,23 +208,81 @@ pub(super) async fn badge_candidate(
     Ok(first.filter(|_| rows.next().is_none()))
 }
 
+#[derive(PartialEq, Eq, sqlx::FromRow)]
+pub(super) struct AchievementCut {
+    authority: String,
+    epoch: String,
+    revision: String,
+    head_version: String,
+    watermark_version: String,
+    pub complete_through: i64,
+}
+
+/// Capture the covered head before reading the names and compare it under the
+/// final projection lock. Both subject suppression and watermark expiry fail closed.
+pub(super) async fn achievement_cut(
+    db: &mut PgConnection,
+    character: Uuid,
+) -> Result<Option<AchievementCut>, sqlx::Error> {
+    let cut: Option<AchievementCut> = sqlx::query_as(
+        "SELECT h.source_authority AS authority, h.epoch::text AS epoch,
+                h.revision::text AS revision, h.xmin::text AS head_version,
+                w.xmin::text AS watermark_version, w.complete_through
+         FROM achievement_feed_heads h
+         JOIN public_character_families_v2_watermarks w
+           ON w.family='character_achievements' AND w.source_authority=h.source_authority
+           AND w.epoch=h.epoch
+         JOIN public_projection_state p ON p.id=1 AND p.highest_epoch=h.epoch
+         JOIN achievement_catalogue_revisions r ON r.activated_at IS NOT NULL
+           AND r.activation_id=h.activation_id AND r.catalogue_revision=(h.body->0->>'catalogue_revision')
+         WHERE h.character_id=$1 AND h.observed BETWEEN 1 AND w.complete_through
+           AND NOT public_projection_conflicted(w.family,h.character_id::text)",
+    )
+    .bind(character)
+    .fetch_optional(db)
+    .await?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    Ok(cut.filter(|cut| fresh(cut.complete_through, now)))
+}
+
+pub(super) struct ProfileBadges {
+    pub profile: Uuid,
+    pub selection: BadgeCandidate,
+    pub achievements: Option<AchievementCut>,
+    pub values: PublicView,
+}
+
 pub(super) async fn profile_badges(
     db: &PgPool,
     selections: &dyn Selections,
     id: &str,
     world: &str,
     name: &str,
-) -> Option<(Uuid, BadgeCandidate, PublicView)> {
+) -> Option<ProfileBadges> {
     let profile = Uuid::parse_str(id).ok()?;
     tokio::time::timeout(Duration::from_secs(1), async {
-        let candidate = {
+        let (selection, achievements) = {
             let mut connection = db.acquire().await.ok()?;
-            badge_candidate(&mut connection, profile, world, name)
+            let selection = badge_candidate(&mut connection, profile, world, name)
                 .await
-                .ok()??
+                .ok()??;
+            let achievements = if selection.3.is_some() {
+                achievement_cut(&mut connection, profile)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            (selection, achievements)
         };
-        let values = selections.public_badges(candidate.0, profile).await;
-        (values != PublicView::default()).then_some((profile, candidate, values))
+        let values = selections.public_badges(selection.0, profile).await;
+        (values != PublicView::default()).then_some(ProfileBadges {
+            profile,
+            selection,
+            achievements,
+            values,
+        })
     })
     .await
     .ok()

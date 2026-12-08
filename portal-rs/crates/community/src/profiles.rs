@@ -7,7 +7,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use oteryn_characters::badges::{Evidence, Service as BadgeService};
+use oteryn_characters::badges::{Evidence, FeaturedAchievements, Service as BadgeService};
 use oteryn_web::search::{Hit, Provider, segment};
 use sqlx::PgPool;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -575,19 +575,38 @@ async fn load(
     } else {
         Vec::new()
     };
-    if let Some((profile, candidate, values)) = badges
-        && details::badge_candidate(&mut final_cut, profile, world, &character.name)
+    let mut achievement_through = None;
+    if let Some(found) = badges
+        && details::badge_candidate(&mut final_cut, found.profile, world, &character.name)
             .await
             .ok()
             .flatten()
             .as_ref()
-            == Some(&candidate)
+            == Some(&found.selection)
     {
-        character.badges = values.badges;
-        character.featured = values.achievements;
+        character.badges = found.values.badges;
+        character.featured = found.values.achievements;
+        if matches!(character.featured, Some(FeaturedAchievements::Names(_))) {
+            match found.achievements {
+                Some(cut)
+                    if details::achievement_cut(&mut final_cut, found.profile)
+                        .await
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        == Some(&cut) =>
+                {
+                    achievement_through = Some(cut.complete_through);
+                }
+                _ => character.featured = None,
+            }
+        }
     }
     final_cut.commit().await.map_err(|_| Unavailable)?;
     let current = time::OffsetDateTime::now_utc().unix_timestamp();
+    if achievement_through.is_some_and(|through| !details::fresh(through, current)) {
+        character.featured = None;
+    }
     if !details::fresh(through, current) {
         return Err(Unavailable);
     }

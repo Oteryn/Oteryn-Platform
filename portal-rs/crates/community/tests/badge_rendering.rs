@@ -1,4 +1,11 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use axum::{
     Router,
@@ -149,6 +156,15 @@ impl Fixture {
                 .bind(serde_json::json!({"profile":[{"world_id":world,"name":name,"level":"42","vocation":1}]}))
                 .execute(&db).await?;
         }
+        sqlx::query("INSERT INTO achievement_catalogue_revisions(catalogue_revision,source_revision,artifact_sha256,activated_at,activation_id)
+            VALUES('sha256:'||repeat('a',64),repeat('b',40),repeat('c',64),now(),1)")
+            .execute(&db).await?;
+        sqlx::query("INSERT INTO achievement_feed_heads(source_authority,character_id,epoch,revision,observed,body,activation_id)
+            VALUES('badge-test',$1,1,1,$2,jsonb_build_array(jsonb_build_object('catalogue_revision','sha256:'||repeat('a',64))),1)")
+            .bind(selected).bind(now).execute(&db).await?;
+        sqlx::query("INSERT INTO public_character_families_v2_watermarks(family,source_authority,epoch,complete_through)
+            VALUES('character_achievements','badge-test',1,$1)")
+            .bind(now).execute(&db).await?;
         sqlx::query("INSERT INTO premium_authority(account_id,authority_revision) VALUES($1,1)")
             .bind(owner)
             .execute(&db)
@@ -190,7 +206,7 @@ impl Fixture {
         }
     }
 
-    fn app(&self, enabled: bool) -> Router {
+    fn privacy(&self) -> privacy::Authority {
         let authority = Authority {
             service: oteryn_characters::profile::Service::new(
                 self.db.clone(),
@@ -203,7 +219,11 @@ impl Fixture {
                 true,
             ),
         };
-        let privacy = Arc::new(privacy::Authority::new(self.db.clone(), authority));
+        privacy::Authority::new(self.db.clone(), authority)
+    }
+
+    fn app(&self, enabled: bool) -> Router {
+        let privacy = Arc::new(self.privacy());
         profiles::router_with_badges(
             self.db.clone(),
             true,
@@ -219,9 +239,12 @@ impl Fixture {
     }
 
     async fn page(&self, path: &str, expected: StatusCode, enabled: bool) -> Result<String> {
+        self.page_from(self.app(enabled), path, expected).await
+    }
+
+    async fn page_from(&self, app: Router, path: &str, expected: StatusCode) -> Result<String> {
         let peer: std::net::SocketAddr = "192.0.2.10:443".parse()?;
-        let response = self
-            .app(enabled)
+        let response = app
             .oneshot(
                 Request::get(path)
                     .extension(ConnectInfo(peer))
@@ -425,4 +448,109 @@ async fn loyalty_ranking_publishes_only_current_world_representatives() -> Resul
         .await?;
     assert!(!stale.contains("Bernard"));
     fixture.finish().await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FeedChange {
+    Suppression,
+    Replacement,
+    Expiration,
+}
+
+struct ChangeAfterSelections {
+    authority: privacy::Authority,
+    db: PgPool,
+    calls: AtomicUsize,
+    change: FeedChange,
+}
+
+impl profiles::Privacy for ChangeAfterSelections {
+    fn visible<'a>(&'a self, id: &'a str) -> profiles::DecisionFuture<'a> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                // The second privacy check runs after selection names have been read.
+                let (statement, subject) = match self.change {
+                    FeedChange::Suppression => (
+                        "UPDATE achievement_feed_heads SET revision=revision+1, body='[]' WHERE character_id=$1",
+                        Some(id.parse::<Uuid>().map_err(|_| profiles::Unavailable)?),
+                    ),
+                    FeedChange::Replacement => (
+                        "UPDATE achievement_feed_heads SET revision=revision+1 WHERE character_id=$1",
+                        Some(id.parse::<Uuid>().map_err(|_| profiles::Unavailable)?),
+                    ),
+                    FeedChange::Expiration => ("SELECT pg_sleep(2)", None),
+                };
+                if let Some(subject) = subject {
+                    let mut tx = self.db.begin().await?;
+                    sqlx::query("SELECT id FROM public_projection_state WHERE id=1 FOR UPDATE")
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .bind(subject)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                } else {
+                    sqlx::query(sqlx::AssertSqlSafe(statement))
+                        .execute(&self.db)
+                        .await?;
+                }
+            }
+            self.authority.visible(id).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn profile_fences_featured_names_against_head_and_coverage_changes() -> Result {
+    let fixture = Fixture::new().await?;
+    let path = "/en/characters/Aldric";
+    let ok = StatusCode::OK;
+    let initial = fixture.page(path, ok, true).await?;
+    assert!(initial.contains("<li>Public distinction</li>"));
+    let mut stale = Vec::new();
+    for change in [
+        FeedChange::Suppression,
+        FeedChange::Replacement,
+        FeedChange::Expiration,
+    ] {
+        let age = if matches!(change, FeedChange::Expiration) {
+            28
+        } else {
+            0
+        };
+        let through = time::OffsetDateTime::now_utc().unix_timestamp() - age;
+        sqlx::query("UPDATE public_character_families_v2_watermarks SET complete_through=$1")
+            .bind(through)
+            .execute(&fixture.db)
+            .await?;
+        sqlx::query("UPDATE achievement_feed_heads SET observed=$1,
+            body=jsonb_build_array(jsonb_build_object('catalogue_revision','sha256:'||repeat('a',64)))")
+            .bind(through).execute(&fixture.db).await?;
+        let privacy = Arc::new(ChangeAfterSelections {
+            authority: fixture.privacy(),
+            db: fixture.db.clone(),
+            calls: AtomicUsize::new(0),
+            change,
+        });
+        let app = profiles::router_with_badges(
+            fixture.db.clone(),
+            true,
+            privacy.clone(),
+            fixture.badges(true),
+            false,
+        );
+        let page = fixture.page_from(app, path, ok).await?;
+        assert_eq!(privacy.calls.load(Ordering::Relaxed), 2);
+        assert!(page.contains("<dt>Account age (whole years)</dt><dd>7</dd>"));
+        if page.contains("Public distinction") {
+            stale.push(change);
+        }
+    }
+    fixture.finish().await?;
+    assert!(
+        stale.is_empty(),
+        "stale achievement names published after {stale:?}"
+    );
+    Ok(())
 }

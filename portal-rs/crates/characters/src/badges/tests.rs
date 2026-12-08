@@ -290,6 +290,31 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
             .await,
         Err(Error::Denied)
     );
+    let version = service.owner(account).await?.version;
+    let badge_only = Selection {
+        badges: vec!["account-age".into()],
+        ..Selection::default()
+    };
+    assert_eq!(
+        service
+            .save_versioned(account, &badge_only, version - 1)
+            .await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        service.save_versioned(account, &badge_only, version).await,
+        Ok(()),
+        "an owner can clear an invalidated subject and save unrelated badges"
+    );
+    let saved = service.owner(account).await?;
+    assert_eq!(saved.version, version + 1);
+    assert_eq!(saved.selection, badge_only);
+    assert_eq!(
+        service
+            .save_versioned(account, &selection, saved.version)
+            .await,
+        Err(Error::Denied)
+    );
     {
         let mut f = source.0.lock().map_err(|_| "lock")?;
         f.characters[0].public = true;
