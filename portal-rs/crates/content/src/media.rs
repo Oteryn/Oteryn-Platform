@@ -613,7 +613,7 @@ struct Reference {
 }
 
 #[derive(askama::Template)]
-#[template(path = "content/media.html")]
+#[template(path = "media-staff.html", config = "src/media_askama.toml")]
 struct MediaPage {
     next: u64,
     previous: Option<u32>,
@@ -776,9 +776,11 @@ pub(crate) async fn can_manage(
 async fn record(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     context: CheckContext,
-    id: Uuid,
-    action: &str,
+    entry: (&str, Uuid),
+    before: serde_json::Value,
+    after: serde_json::Value,
 ) -> Result<(), StatusCode> {
+    let (action, id) = entry;
     audit::append(
         tx,
         Entry {
@@ -788,14 +790,31 @@ async fn record(
             },
             action,
             target: &id.to_string(),
-            before: json!(null),
-            after: json!({"id":id}),
+            before,
+            after,
         },
     )
     .await
     .map_err(unavailable)?;
     Ok(())
 }
+
+async fn media_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<serde_json::Value, StatusCode> {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('mime_type', mime_type, 'width', width, 'height', height,
+                                   'revision', updated_at, 'has_thumbnail', thumbnail IS NOT NULL)
+         FROM media WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(unavailable)?
+    .ok_or(StatusCode::NOT_FOUND)
+}
+
 async fn upload(
     State(pool): State<PgPool>,
     Extension(context): Extension<CheckContext>,
@@ -810,6 +829,7 @@ async fn upload(
     }
     let mut image = None;
     let mut alt = None;
+    let mut reason = None;
     let mut lang = None;
     while let Some(field) = multipart.next_field().await.map_err(invalid)? {
         match field.name() {
@@ -835,6 +855,9 @@ async fn upload(
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
                 lang = Some(value);
+            }
+            Some("reason") if reason.is_none() => {
+                reason = Some(field.text().await.map_err(invalid)?);
             }
             Some("alt_text") if alt.is_none() => {
                 alt = Some(field.text().await.map_err(invalid)?);
@@ -891,6 +914,7 @@ async fn upload(
                 unavailable(e)
             }
         })?;
+    let reason = crate::editorial::reason(reason.as_deref().unwrap_or_default())?;
     if let Some((key, fingerprint)) = &fingerprint
         && let Some(previous) = upload_receipt(&mut *tx, context.account, *key).await?
     {
@@ -914,7 +938,16 @@ async fn upload(
             .bind(context.account).bind(key).bind(&fingerprint[..])
             .execute(&mut *tx).await.map_err(unavailable)?;
     }
-    record(&mut tx, context, id, "editorial_media.uploaded").await?;
+    let mut after = media_snapshot(&mut tx, id).await?;
+    after["reason"] = json!(reason);
+    record(
+        &mut tx,
+        context,
+        ("editorial_media.uploaded", id),
+        json!(null),
+        after,
+    )
+    .await?;
     crate::revalidate(
         &auth,
         &mut tx,
@@ -931,6 +964,8 @@ async fn upload(
 }
 #[derive(serde::Deserialize)]
 struct AltForm {
+    #[serde(default)]
+    reason: String,
     alt_text: String,
     revision: String,
     lang: String,
@@ -944,6 +979,7 @@ async fn update_alt(
     Form(form): Form<AltForm>,
 ) -> Result<Response, StatusCode> {
     let alt = validated_alt(&form.alt_text)?;
+    let reason = crate::editorial::reason(&form.reason)?;
     if !matches!(form.lang.as_str(), "en" | "pl") || form.revision.len() > 64 {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -967,13 +1003,12 @@ async fn update_alt(
     )
     .await
     .map_err(authorization_status)?;
-    let (before, revision): (String, String) =
-        sqlx::query_as("SELECT alt_text, updated_at::text FROM media WHERE id=$1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(unavailable)?
-            .ok_or(StatusCode::NOT_FOUND)?;
+    let before = media_snapshot(&mut tx, id).await?;
+    let revision: String = sqlx::query_scalar("SELECT updated_at::text FROM media WHERE id=$1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
     if revision != form.revision {
         return Err(StatusCode::CONFLICT);
     }
@@ -986,21 +1021,16 @@ async fn update_alt(
     .execute(&mut *tx)
     .await
     .map_err(unavailable)?;
-    audit::append(
+    let mut after = media_snapshot(&mut tx, id).await?;
+    after["reason"] = json!(reason);
+    record(
         &mut tx,
-        Entry {
-            context: AuditContext {
-                actor: Some(context.account),
-                request_id: Uuid::now_v7(),
-            },
-            action: "editorial_media.alt_updated",
-            target: &id.to_string(),
-            before: json!({"alt_text": before}),
-            after: json!({"alt_text": alt}),
-        },
+        context,
+        ("editorial_media.alt_updated", id),
+        before,
+        after,
     )
-    .await
-    .map_err(unavailable)?;
+    .await?;
     crate::revalidate(&auth, &mut tx, context, &permissions)
         .await
         .map_err(authorization_status)?;
@@ -1125,6 +1155,8 @@ async fn read(
 }
 #[derive(Default, serde::Deserialize)]
 struct DeleteForm {
+    #[serde(default)]
+    reason: String,
     replacement_id: Option<Uuid>,
     lang: Option<String>,
 }
@@ -1182,6 +1214,8 @@ async fn delete(
     )
     .await
     .map_err(authorization_status)?;
+    let reason = crate::editorial::reason(&form.reason)?;
+    let before = media_snapshot(&mut tx, id).await?;
     verify_asset(&mut tx, id).await?;
     if let Some(replacement) = replacement {
         verify_asset(&mut tx, replacement).await.map_err(|status| {
@@ -1191,7 +1225,7 @@ async fn delete(
                 status
             }
         })?;
-        replace_in_news(&mut tx, context, id, replacement).await?;
+        replace_in_news(&mut tx, context, id, replacement, reason).await?;
     }
     let result = sqlx::query("DELETE FROM media WHERE id=$1")
         .bind(id)
@@ -1209,7 +1243,14 @@ async fn delete(
     if result.rows_affected() != 1 {
         return Err(StatusCode::NOT_FOUND);
     }
-    record(&mut tx, context, id, "editorial_media.deleted").await?;
+    record(
+        &mut tx,
+        context,
+        ("editorial_media.deleted", id),
+        before,
+        json!({"reason":reason,"replacement_id":replacement}),
+    )
+    .await?;
     crate::revalidate(&auth, &mut tx, context, &permissions)
         .await
         .map_err(authorization_status)?;
@@ -1255,6 +1296,7 @@ async fn replace_in_news(
     context: CheckContext,
     old: Uuid,
     replacement: Uuid,
+    reason: &str,
 ) -> Result<(), StatusCode> {
     let changed = sqlx::query(
         "WITH revisions AS MATERIALIZED (
@@ -1268,12 +1310,13 @@ async fn replace_in_news(
          )
          INSERT INTO audit_log (actor, action, target, before, after, request_id)
          SELECT $3, 'cms.news_media_replaced', id::text,
-             jsonb_build_object('media_id', $1::uuid), jsonb_build_object('media_id', $2::uuid), uuidv7()
+             jsonb_build_object('media_id', $1::uuid), jsonb_build_object('media_id', $2::uuid, 'reason', $4::text), uuidv7()
          FROM changed",
     )
     .bind(old)
     .bind(replacement)
     .bind(context.account)
+    .bind(reason)
     .execute(&mut **tx)
     .await
     .map_err(unavailable)?;

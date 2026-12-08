@@ -145,6 +145,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         for (locale, markdown) in editions {
             let (title, body) = fields(markdown)?;
             let draft = PageForm {
+                reason: "Review page change".into(),
                 title: title.to_owned(),
                 body: body.to_owned(),
                 action: "save".into(),
@@ -166,6 +167,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         .fetch_one(&pool)
         .await?;
         let schedule = PageForm {
+            reason: "Review page change".into(),
             action: "schedule".into(),
             schedule_revision: english,
             translation_revision: polish,
@@ -197,14 +199,14 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
                 "SELECT EXISTS (
                      SELECT 1 FROM audit_log
                       WHERE target=$1 AND actor=$2 AND action='cms.page.saved'
-                        AND after->>'locale'=$3 AND after->>'title'=$4 AND after->>'body'=$5
+                        AND after->>'locale'=$3 AND after->>'reason'='Review page change'
+                        AND NOT (after ?| ARRAY['title','body'])
+                        AND NOT (before ?| ARRAY['title','body'])
                  )",
             )
             .bind(slug)
             .bind(editor)
             .bind(locale)
-            .bind(title)
-            .bind(body)
             .fetch_one(&pool)
             .await?;
             assert!(saved, "{slug}/{locale}");
@@ -214,6 +216,9 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
               WHERE target=$1 AND actor=$2 AND action='cms.page.scheduled'
                 AND before->'en'->>'published_at' IS NULL
                 AND before->'pl'->>'published_at' IS NULL
+                AND NOT (before->'en' ?| ARRAY['title','body'])
+                AND NOT (before->'pl' ?| ARRAY['title','body'])
+                AND after->>'reason'='Review page change'
                 AND after->'published_at'=$3",
         )
         .bind(slug)
@@ -253,6 +258,7 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     .fetch_all(&pool)
     .await?;
     assert_eq!(original.len(), 16);
+    super::legacy_schedule_audit(&pool, editor, "getting-started").await?;
     for start in ["2030-05-10T12:00:00Z", "2030-05-11T12:00:00Z"] {
         let (schedule_revision, translation_revision) = sqlx::query_as(
             "SELECT en.updated_at::text, pl.updated_at::text
@@ -264,6 +270,7 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
         .fetch_one(&pool)
         .await?;
         let form = PageForm {
+            reason: "Review page change".into(),
             action: "schedule".into(),
             schedule_revision,
             translation_revision,

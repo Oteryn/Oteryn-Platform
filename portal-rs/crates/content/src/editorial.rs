@@ -1,6 +1,22 @@
 //! Publication windows shared by editorial news and pages.
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
+pub(crate) fn reason(value: &str) -> Result<&str, axum::http::StatusCode> {
+    let value = value.trim();
+    if !(1..=500).contains(&value.chars().count()) || value.chars().any(char::is_control) {
+        return Err(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(value)
+}
+
+pub(crate) fn redact(record: &mut serde_json::Value, keys: &[&str]) {
+    if let Some(object) = record.as_object_mut() {
+        for key in keys {
+            object.remove(*key);
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("invalid publication window")]
 pub(crate) struct InvalidWindow;

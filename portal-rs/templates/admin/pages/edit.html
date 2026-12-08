@@ -30,6 +30,7 @@
     <label for="effective">{{ labels[4] }}</label>
     <input class="op-input" type="date" id="effective" name="legal_effective_date" value="{{ form.legal_effective_date }}">
     {% if legal %}<label><input type="checkbox" name="final_approved" value="yes"> {{ labels[7] }}</label>{% endif %}
+    <label>{{ self.t("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>
     <button class="op-button" name="action" value="save">{{ labels[5] }}</button>
     <button class="op-button op-button--secondary" name="action" value="delete">{{ labels[6] }}</button>
   </form>
@@ -46,7 +47,8 @@
       <input class="op-input" id="schedule_at" name="schedule_at" required maxlength="35" value="{{ schedule_at }}" aria-describedby="window-format">
       <label for="schedule_until">{{ self.t("publication-end") }}</label>
       <input class="op-input" id="schedule_until" name="schedule_until" maxlength="35" value="{{ schedule_until }}" aria-describedby="window-format">
-      <button class="op-button" name="action" value="schedule">{{ self.t("publication-schedule") }}</button>
+      <label>{{ self.t("reason") }} <input class="op-input" name="reason" maxlength="500" required></label>
+    <button class="op-button" name="action" value="schedule">{{ self.t("publication-schedule") }}</button>
     </fieldset>
   </form>
   {% endif %}

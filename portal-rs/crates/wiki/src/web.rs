@@ -767,6 +767,8 @@ fn changed(result: Result<(), Error>, id: Uuid, lang: &str) -> Response {
 }
 #[derive(Debug, Deserialize)]
 struct Version {
+    #[serde(default)]
+    reason: String,
     lock_version: i64,
 }
 async fn transition<A: AccountStateReader>(
@@ -791,7 +793,7 @@ async fn transition<A: AccountStateReader>(
     };
     changed(
         s.repository
-            .transition(context, id, input.lock_version, action)
+            .transition_with_reason(context, id, input.lock_version, action, &input.reason)
             .await,
         id,
         lang,
@@ -861,7 +863,7 @@ async fn history<A: AccountStateReader>(
                 older,
                 rows,
                 csrf,
-                editable: guide.is_editable(),
+                editable: guide.can_restore(),
                 has_restore_permission,
             },
             alternate.clone(),
@@ -871,6 +873,8 @@ async fn history<A: AccountStateReader>(
 }
 #[derive(Deserialize)]
 struct Restore {
+    #[serde(default)]
+    reason: String,
     lock_version: i64,
     #[serde(default)]
     confirm_binding: bool,
@@ -899,6 +903,7 @@ async fn restore<A: AccountStateReader>(
                     .historical_entity_key
                     .as_deref()
                     .filter(|_| input.confirm_binding),
+                &input.reason,
             )
             .await,
         id,

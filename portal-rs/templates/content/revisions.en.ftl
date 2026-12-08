@@ -46,3 +46,5 @@ news-kind = Type
 news-tags = Tags
 news = News
 changelog = Changelog
+
+reason = Reason for change

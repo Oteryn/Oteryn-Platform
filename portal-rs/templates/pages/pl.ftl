@@ -100,3 +100,5 @@ start-without-login = Przed wyborem świata sprawdź [informacje o serwerach](/p
 server-without-worlds = Informacje o planowanych przerwach i ogłoszenia znajdziesz w [Aktualnościach](/pl/news).
 faq-mfa-recovery = Jeśli korzystasz z uwierzytelniania dwuskładnikowego i nie masz już dostępu do aplikacji uwierzytelniającej, użyj jednego z kodów zapisanych podczas konfiguracji.
 faq-tickets-unavailable = Zgłoszenia do pomocy są obecnie niedostępne w portalu.
+
+reason = Powód zmiany

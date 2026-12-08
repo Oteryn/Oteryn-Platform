@@ -137,6 +137,8 @@ enum Kind {
 
 #[derive(Debug, Default, Deserialize)]
 struct Input {
+    #[serde(default)]
+    reason: String,
     request_key: Option<Uuid>,
     #[serde(default)]
     kind: Option<Kind>,
@@ -771,6 +773,7 @@ fn form(
         "<input type=\"hidden\" name=\"expected_revision\" value=\"{}\">",
         escape(&input.expected_revision)
     ));
+    html.push_str(&reason_field(lang));
     if id.is_none() {
         html.push_str(&format!(
             "<input type=\"hidden\" name=\"request_key\" value=\"{}\">",
@@ -862,7 +865,7 @@ fn form(
             "<p><a href=\"/admin/discovery/news/{id}?lang={lang}\">{}</a></p>",
             escape(&oteryn_ui::text(lang, "discovery-title"))
         ));
-        html.push_str(&format!("<form class=\"op-stack\" method=\"post\" action=\"/admin/news/{id}/delete\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_revision\" value=\"{}\"><button class=\"op-button\">{}</button></form>",escape(&csrf),escape(&expected_revision),label(lang,"delete")));
+        html.push_str(&format!("<form class=\"op-stack\" method=\"post\" action=\"/admin/news/{id}/delete\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\"><input type=\"hidden\" name=\"expected_revision\" value=\"{}\">{}<button class=\"op-button\">{}</button></form>",escape(&csrf),escape(&expected_revision),reason_field(lang),label(lang,"delete")));
     }
     Ok(page(lang, &label(lang, "news"), html))
 }
@@ -1112,6 +1115,7 @@ async fn save_change(
             let value = |field| revisions::value(&snapshot, field);
             (
                 Input {
+                    reason: form.reason,
                     slug: value("slug"),
                     title: value("title"),
                     body: value("body"),
@@ -1136,6 +1140,7 @@ async fn save_change(
             )
         }
     };
+    let reason = editorial::reason(&input.reason)?;
     let paired = match input.action.as_str() {
         "" | "save" => None,
         "schedule" if !input.title_pl.trim().is_empty() && !input.body_pl.trim().is_empty() => {
@@ -1172,11 +1177,8 @@ async fn save_change(
         "cms.news_created"
     };
     let end = paired.as_ref().and_then(|window| window.end);
-    let (id, is_changelog, tags, expiry): (Uuid, bool, Vec<String>, Option<String>) = if let Some(
-        id,
-    ) = id
-    {
-        sqlx::query_as(
+    let id: Uuid = if let Some(id) = id {
+        sqlx::query_scalar(
             "WITH revision AS MATERIALIZED (
                 SELECT greatest(clock_timestamp(), updated_at + interval '1 microsecond') AS stamp
                   FROM news WHERE id=$1
@@ -1197,7 +1199,7 @@ async fn save_change(
                        ELSE NULL END,
                    is_changelog=coalesce($9,is_changelog), tags=coalesce($10,tags),
                    updated_at=(SELECT stamp FROM revision)
-             WHERE id=$1 RETURNING id,is_changelog,tags,to_jsonb(expires_at)#>>'{}'",
+             WHERE id=$1 RETURNING id",
         )
         .bind(id)
         .bind(&input.slug)
@@ -1252,11 +1254,11 @@ async fn save_change(
             Receipt::Fresh(id) => id,
             Receipt::Replay(id) => return Ok(saved_news(id, input.lang.as_deref())),
         };
-        sqlx::query_as(
+        sqlx::query_scalar(
             "INSERT INTO news(id,slug,title,body,published_at,title_pl,body_pl,translation_published_at,
                               translation_source_updated_at,is_changelog,tags,expires_at)
              VALUES($11,$1,$2,$3,NULLIF($4,'')::timestamptz,NULLIF($5,''),NULLIF($6,''),
-                    NULLIF($7,'')::timestamptz,now(),$8,$9,$10) RETURNING id,is_changelog,tags,to_jsonb(expires_at)#>>'{}'",
+                    NULLIF($7,'')::timestamptz,now(),$8,$9,$10) RETURNING id",
         )
         .bind(&input.slug)
         .bind(&input.title)
@@ -1273,11 +1275,11 @@ async fn save_change(
         .await
         .map_err(storage)?
     };
-    let media_id: Option<Uuid> = if let Some(media_id) = media {
-        sqlx::query_scalar("UPDATE news SET media_id=$2 WHERE id=$1 RETURNING media_id")
+    if let Some(media_id) = media {
+        sqlx::query("UPDATE news SET media_id=$2 WHERE id=$1")
             .bind(id)
             .bind(media_id)
-            .fetch_one(&mut *tx)
+            .execute(&mut *tx)
             .await
             .map_err(|error| {
                 if restored_from.is_some()
@@ -1290,22 +1292,24 @@ async fn save_change(
                 } else {
                     storage(error)
                 }
-            })?
-    } else {
-        sqlx::query_scalar("SELECT media_id FROM news WHERE id=$1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(unavailable)?
-    };
+            })?;
+    }
     Target::News(id)
         .append(&mut tx, context.account, restored_from)
         .await
         .map_err(unavailable)?;
-    let mut after = json!({"slug":input.slug,"title":input.title,"body":input.body,"published_at":input.published_at,"title_pl":input.title_pl,"body_pl":input.body_pl,"translation_published_at":input.translation_published_at,"is_changelog":is_changelog,"tags":tags,"expires_at":expiry,"media_id":media_id});
+    let mut after: serde_json::Value =
+        sqlx::query_scalar("SELECT to_jsonb(news) FROM news WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+    redact_news(&mut after);
+    after["reason"] = json!(reason);
     if let Some(source) = restored_from {
         after["restored_from"] = json!(source);
     }
+    redact_news(&mut before);
     for row in [&mut before, &mut after] {
         editorial::normalize_audit_timestamps(
             row,
@@ -1332,6 +1336,17 @@ async fn save_change(
         .map_err(crate::media::authorization_status)?;
     tx.commit().await.map_err(unavailable)?;
     Ok(saved_news(id, input.lang.as_deref()))
+}
+
+fn redact_news(snapshot: &mut serde_json::Value) {
+    editorial::redact(snapshot, &["title", "body", "title_pl", "body_pl", "tags"]);
+}
+
+fn reason_field(lang: &str) -> String {
+    format!(
+        r#"<label>{} <input class="op-input" name="reason" maxlength="500" required></label>"#,
+        label(lang, "reason")
+    )
 }
 
 fn saved_news(id: Uuid, lang: Option<&str>) -> Response {
@@ -1386,7 +1401,7 @@ async fn delete(
             .fetch_optional(&mut *tx)
             .await
             .map_err(unavailable)?;
-    let before = before.ok_or(StatusCode::NOT_FOUND)?;
+    let mut before = before.ok_or(StatusCode::NOT_FOUND)?;
     auth.check_in(&mut tx, context, Permission::ManageNews)
         .await
         .map_err(|e| {
@@ -1408,6 +1423,8 @@ async fn delete(
         )
             .into_response());
     }
+    let reason = editorial::reason(&revision.reason)?;
+    redact_news(&mut before);
     sqlx::query("DELETE FROM news WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -1423,7 +1440,7 @@ async fn delete(
             action: "cms.news_deleted",
             target: &id.to_string(),
             before,
-            after: json!({}),
+            after: json!({"reason":reason}),
         },
     )
     .await
@@ -1483,6 +1500,8 @@ async fn headers(
 
 #[derive(Deserialize)]
 struct Revision {
+    #[serde(default)]
+    reason: String,
     #[serde(default)]
     expected_revision: String,
 }
