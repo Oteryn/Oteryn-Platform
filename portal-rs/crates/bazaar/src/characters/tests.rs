@@ -604,6 +604,12 @@ async fn postgres_real_session_csrf_and_origin_adapter() -> Result {
     ))
     .execute(&h.pool)
     .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE accounts ADD COLUMN native_security_generation bigint NOT NULL DEFAULT 1;
+         ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint",
+    )
+    .execute(&h.pool)
+    .await?;
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$1::text||'@example.invalid','test','active',clock_timestamp(),'en')")
         .bind(h.owner).execute(&h.pool).await?;
     let actor = h.owner;
@@ -612,7 +618,7 @@ async fn postgres_real_session_csrf_and_origin_adapter() -> Result {
             "/test-session",
             get(
                 move |Extension(session): Extension<BrowserSession>| async move {
-                    rotate(&session, PrivilegeChange::Login(actor))
+                    rotate(&session, PrivilegeChange::AuthorizedLogin(actor, 1))
                         .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     session
@@ -684,6 +690,67 @@ async fn postgres_real_session_csrf_and_origin_adapter() -> Result {
             .await?
             .status(),
         StatusCode::SEE_OTHER
+    );
+    let response = app
+        .clone()
+        .oneshot(Request::get("/test-session").body(Body::empty())?)
+        .await?;
+    let revoked_cookie = response.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("missing cookie")?
+        .to_owned();
+    let revoked_csrf = String::from_utf8(to_bytes(response.into_body(), 1024).await?.to_vec())?;
+    let mut blocker = h.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,59))")
+        .bind(actor.to_string())
+        .execute(&mut *blocker)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let waiting_app = app.clone();
+    // Close the control listing so the duplicate check permits a fresh request.
+    sqlx::query("UPDATE bazaar_listings SET state='cancelled'")
+        .execute(&h.pool)
+        .await?;
+    let blocked_request = Request::post("/en/account/bazaar/sell")
+        .header("cookie", revoked_cookie)
+        .header("origin", "https://portal.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!(
+            "character_id={}&currency=coins&starting_bid=100&duration_days=7&request_id={}&publish_snapshot=yes&_csrf={revoked_csrf}",
+            h.game.character,
+            Uuid::now_v7()
+        )))?;
+    let task = tokio::spawn(waiting_app.oneshot(blocked_request));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&h.pool)
+            .await?;
+            if waiting {
+                break Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("DELETE FROM web_sessions WHERE csrf_token=$1")
+        .bind(revoked_csrf)
+        .execute(&h.pool)
+        .await?;
+    blocker.rollback().await?;
+    assert_eq!(task.await??.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM bazaar_character_intents")
+            .fetch_one(&h.pool)
+            .await?,
+        1
     );
     assert_eq!(
         app.oneshot(Request::get("/en/account/bazaar/sell").body(Body::empty())?)

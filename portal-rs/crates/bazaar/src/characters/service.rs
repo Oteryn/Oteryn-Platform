@@ -3,6 +3,7 @@ use crate::{
     Accounts, Bazaar, BidOutcome, Currency, Error, Evidence, Flags, Form, Kind, Listing,
     NewListing, Reservations, State,
 };
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 use time::{Duration, OffsetDateTime};
@@ -84,6 +85,15 @@ impl<A: Accounts + Clone, R: Reservations + Clone, G: CharacterEvidence> Charact
     /// Persist a local intent even while game dispatch is disabled. This is not a wire command.
     /// T58 must translate it only after capability qualification; no worker reads this table yet.
     pub async fn request(&self, actor: Uuid, input: &ListingRequest) -> Result<Uuid, Error> {
+        self.request_with_session(actor, input, None).await
+    }
+
+    pub(super) async fn request_with_session(
+        &self,
+        actor: Uuid,
+        input: &ListingRequest,
+        session: Option<&BrowserSession>,
+    ) -> Result<Uuid, Error> {
         self.enabled()?;
         let (character, key, currency, price) = input.validate()?;
         super::id(&actor.to_string())?;
@@ -155,6 +165,12 @@ impl<A: Accounts + Clone, R: Reservations + Clone, G: CharacterEvidence> Charact
         crate::lifecycle::create_listing(&mut tx, id, &listing, None).await?;
         sqlx::query("INSERT INTO bazaar_character_intents(listing_id,owner,character_id,request_id,currency,starting_bid,duration_days,publication_consent) VALUES($1,$2,$3,$4,$5,$6,$7,true)")
             .bind(id).bind(actor).bind(character).bind(key).bind(&input.currency).bind(price).bind(i16::from(input.duration_days)).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(id)
     }
@@ -272,6 +288,17 @@ impl<A: Accounts + Clone, R: Reservations + Clone, G: CharacterEvidence> Charact
         maximum: &str,
         key: &str,
     ) -> Result<BidOutcome, Error> {
+        self.bid_with_session(actor, id, maximum, key, None).await
+    }
+
+    pub(super) async fn bid_with_session(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        maximum: &str,
+        key: &str,
+        session: Option<&BrowserSession>,
+    ) -> Result<BidOutcome, Error> {
         self.enabled()?;
         if !self.flags.game_commands {
             return Err(Error::Disabled);
@@ -319,7 +346,17 @@ impl<A: Accounts + Clone, R: Reservations + Clone, G: CharacterEvidence> Charact
                 gold_enabled: self.flags.gold,
             },
         );
-        core.bid(id, actor, max, key).await
+        let mut tx = self.pool.begin().await?;
+        crate::locking::listing_gate(&mut tx).await?;
+        let result = core.bid_in(&mut tx, id, actor, max, key).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
+        tx.commit().await?;
+        Ok(result)
     }
 }
 struct BidAccounts<A, G> {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{BidOutcome, Offer, Reservation, funded_proxy_bid};
+use oteryn_web::session::BrowserSession;
 
 #[derive(Debug, Clone)]
 pub struct Items<A, R, G> {
@@ -73,6 +74,15 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
     /// Coin prices are per unit on input; the ledger always reserves the full stack total.
     /// Gold is unavailable: T57's rounding/settlement adapter predates G-7 revision 2.
     pub async fn create(&self, actor: Uuid, input: CreateItem) -> Result<Uuid, Error> {
+        self.create_with_session(actor, input, None).await
+    }
+
+    pub(super) async fn create_with_session(
+        &self,
+        actor: Uuid,
+        input: CreateItem,
+        session: Option<&BrowserSession>,
+    ) -> Result<Uuid, Error> {
         self.enabled()?;
         input.validate()?;
         let binding = serde_json::to_string(&input).map_err(|_| Error::InvalidInput)?;
@@ -123,11 +133,26 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         if input.mode != Mode::Buy {
             enqueue(&mut tx, listing, "escrow", input.request_id).await?;
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(listing)
     }
     /// Publication and immutable approved facts are committed together, only after escrow.
     pub async fn publish(&self, listing: Uuid, actor: Uuid) -> Result<(), Error> {
+        self.publish_with_session(listing, actor, None).await
+    }
+
+    pub(super) async fn publish_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
@@ -155,6 +180,12 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             crate::lifecycle::Event::Listing(State::Active),
         )
         .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -164,6 +195,18 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         actor: Uuid,
         unit_maximum: i64,
         request: Uuid,
+    ) -> Result<BidOutcome, Error> {
+        self.bid_with_session(listing, actor, unit_maximum, request, None)
+            .await
+    }
+
+    pub(super) async fn bid_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        unit_maximum: i64,
+        request: Uuid,
+        session: Option<&BrowserSession>,
     ) -> Result<BidOutcome, Error> {
         self.enabled()?;
         if !id(request) || unit_maximum <= 0 {
@@ -234,6 +277,12 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             .bind(listing).bind(leader).bind(maximum).bind(price).bind(end).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(Uuid::now_v7()).bind(listing).bind(actor).bind(amount).bind(key).bind(leader).bind(price).bind(end).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(BidOutcome {
             leader,
@@ -248,6 +297,18 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         actor: Uuid,
         unit_amount: i64,
         request: Uuid,
+    ) -> Result<Offer, Error> {
+        self.offer_with_session(listing, actor, unit_amount, request, None)
+            .await
+    }
+
+    pub(super) async fn offer_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        unit_amount: i64,
+        request: Uuid,
+        session: Option<&BrowserSession>,
     ) -> Result<Offer, Error> {
         self.enabled()?;
         if !id(request) || unit_amount <= 0 {
@@ -331,13 +392,30 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         }
         let result=sqlx::query_as("INSERT INTO bazaar_offers(id,listing_id,account,amount,idempotency_key) VALUES ($1,$2,$3,$4,$5) RETURNING *")
             .bind(offer).bind(listing).bind(actor).bind(amount).bind(key).fetch_one(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(result)
     }
     pub async fn accept(&self, listing: Uuid, actor: Uuid, selected: Uuid) -> Result<(), Error> {
+        self.accept_with_session(listing, actor, selected, None)
+            .await
+    }
+
+    pub(super) async fn accept_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        selected: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
+        let mut tx = self.pool.begin().await?;
         loop {
-            let mut tx = self.pool.begin().await?;
             crate::locking::listing_gate(&mut tx).await?;
             let row = locked(&mut tx, listing).await?;
             if row.owner != actor {
@@ -458,13 +536,35 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
                 freeze_sale(&mut tx, listing, buyer, seller, chosen.amount).await?;
                 enqueue(&mut tx, listing, "delivery", selected).await?;
             }
-            tx.commit().await?;
             if complete {
+                if let Some(session) = session
+                    && !session.live_in(&mut tx).await?
+                {
+                    tx.rollback().await?;
+                    return Err(Error::Denied);
+                }
+                tx.commit().await?;
                 return Ok(());
+            }
+            // Keep a browser acceptance atomic across all cleanup batches, including
+            // the selected reservation written in the first batch.
+            if session.is_none() {
+                tx.commit().await?;
+                tx = self.pool.begin().await?;
             }
         }
     }
     pub async fn reject(&self, listing: Uuid, actor: Uuid, offer: Uuid) -> Result<(), Error> {
+        self.reject_with_session(listing, actor, offer, None).await
+    }
+
+    pub(super) async fn reject_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        offer: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
@@ -501,11 +601,28 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         .bind(offer)
         .execute(&mut *tx)
         .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
     /// Buy-now disappears after the first bid. Funding and the delivery fence are atomic.
     pub async fn buy_now(&self, listing: Uuid, actor: Uuid, request: Uuid) -> Result<(), Error> {
+        self.buy_now_with_session(listing, actor, request, None)
+            .await
+    }
+
+    pub(super) async fn buy_now_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        request: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         if !id(request) {
             return Err(Error::InvalidInput);
@@ -567,6 +684,12 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         sqlx::query("INSERT INTO bazaar_item_requests(actor,request_id,binding,listing_id) VALUES ($1,$2,'\"buy_now\"'::jsonb,$3)").bind(actor).bind(request).bind(listing).execute(&mut *tx).await?;
         freeze_sale(&mut tx, listing, actor, row.owner, amount).await?;
         enqueue(&mut tx, listing, "delivery", request).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -609,6 +732,15 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         Ok(())
     }
     pub async fn cancel(&self, listing: Uuid, actor: Uuid) -> Result<(), Error> {
+        self.cancel_with_session(listing, actor, None).await
+    }
+
+    pub(super) async fn cancel_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
@@ -632,6 +764,12 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
             if row.form != Form::WantToBuy {
                 enqueue(&mut tx, listing, "return", listing).await?;
             }
+            if let Some(session) = session
+                && !session.live_in(&mut tx).await?
+            {
+                tx.rollback().await?;
+                return Err(Error::Denied);
+            }
             tx.commit().await?;
             return Ok(());
         }
@@ -644,12 +782,28 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         if row.form != Form::WantToBuy {
             enqueue(&mut tx, listing, "return", listing).await?;
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
     /// Renewal is limited to still-active advertisements with no buyer activity. Expired
     /// deposits require T58's safe return/relisting evidence rather than reusing custody.
     pub async fn renew(&self, listing: Uuid, actor: Uuid, request: Uuid) -> Result<(), Error> {
+        self.renew_with_session(listing, actor, request, None).await
+    }
+
+    pub(super) async fn renew_with_session(
+        &self,
+        listing: Uuid,
+        actor: Uuid,
+        request: Uuid,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
@@ -684,6 +838,12 @@ impl<A: Accounts, R: Reservations, G: ItemAuthority> Items<A, R, G> {
         }
         sqlx::query("UPDATE bazaar_listings SET ends_at=clock_timestamp()+interval '14 days',updated_at=clock_timestamp() WHERE id=$1").bind(listing).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO bazaar_item_requests(actor,request_id,binding,listing_id) VALUES ($1,$2,'\"renew\"'::jsonb,$3)").bind(actor).bind(request).bind(listing).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
