@@ -12,7 +12,7 @@ function fixture(t) {
   for (const subdirectory of ['ledger', 'mutation', 'test-results/ledger']) {
     mkdirSync(join(directory, subdirectory), { recursive: true });
   }
-  for (const file of ['inventory.json', 'mutation/forms.json', 'ledger/capture.mjs', 'ledger/forms.json', 'ledger/report.mjs']) {
+  for (const file of ['inventory.json', 'mutation/forms.json', 'mutation/bazaar-fallback.json', 'ledger/capture.mjs', 'ledger/forms.json', 'ledger/report.mjs']) {
     cpSync(new URL(`../${file}`, import.meta.url), join(directory, file));
   }
 
@@ -37,7 +37,7 @@ function fixture(t) {
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
   return {
     directory, env, capture,
-    run: () => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs')], { env, encoding: 'utf8' }),
+    run: (...args) => spawnSync(process.execPath, [join(directory, 'ledger/report.mjs'), ...args], { env, encoding: 'utf8' }),
     saveResults: file => writeFileSync(file, JSON.stringify(results)),
     saveHits: (paths = [hit.route_pattern]) => writeFileSync(join(directory, 'test-results/ledger/requests.jsonl'),
       paths.flatMap(route_pattern => [200, 403].map(status => JSON.stringify({ ...hit, route_pattern, status }))).join('\n') + '\n'),
@@ -63,6 +63,32 @@ test('ledger reporter writes both reports from completed Playwright evidence', a
       assert.ok(readFileSync(join(directory, 'LEDGER.md'), 'utf8').includes(capture.runId));
     });
   }
+});
+
+test('qualified Bazaar ledger gate keeps active routes and drops fallback rows', t => {
+  const { directory, run, saveResults, saveHits } = fixture(t);
+  const catalog = '/{lang}/bazaar/items';
+  const legacyActions = ['accept', 'reject', 'publish', 'renew', 'cancel', 'bid', 'offer', 'buy-now'];
+  const legacyPosts = new Set([
+    catalog, `${catalog}/{id}/{action}`, ...legacyActions.map(action => `${catalog}/{id}/${action}`),
+  ]);
+  saveResults(join(directory, 'test-results/results.json'));
+  saveHits([catalog, `${catalog}/{listing}`]);
+
+  const report = run('--gate');
+  assert.equal(report.status, 1, report.stderr);
+  const { rows } = JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8'));
+  const legacyRows = rows.filter(row => row.method === 'POST'
+    ? legacyPosts.has(row.action ?? row.route)
+    : row.method === 'GET' && row.route === `${catalog}/{id}`);
+  assert.deepEqual(legacyRows.map(row => row.id), []);
+  for (const path of [catalog, `${catalog}/{listing}`]) {
+    assert.equal(rows.find(row => row.method === 'GET' && row.route === path)?.hit, true, path);
+  }
+  assert.match(report.stderr, /POST \/\{lang\}\/account\/bazaar\/sell/);
+  const mutations = JSON.parse(readFileSync(join(directory, 'mutation/forms.json'), 'utf8'));
+  assert.ok(!mutations.routes.some(route => route.route.startsWith(catalog)));
+  assert.ok(!mutations.forms.some(form => /^templates\/bazaar\/(item|new)\.html:/.test(form.source)));
 });
 
 test('ledger reporter refuses missing Playwright results or request evidence', t => {

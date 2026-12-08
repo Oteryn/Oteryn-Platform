@@ -1,0 +1,7 @@
+{
+  "router": "crates/bazaar/src/items/web.rs",
+  "templates": [
+    "templates/bazaar/item.html",
+    "templates/bazaar/new.html"
+  ]
+}

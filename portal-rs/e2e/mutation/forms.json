@@ -2028,86 +2028,6 @@
       ]
     },
     {
-      "source": "templates/bazaar/item.html:5",
-      "ordinal": 1,
-      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/{{ action }}",
-      "actionVariants": [
-        "/{{ lang }}/bazaar/items/{{ item.id }}/accept",
-        "/{{ lang }}/bazaar/items/{{ item.id }}/reject"
-      ],
-      "fields": [
-        "_csrf",
-        "request_id",
-        "offer_id"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "templates/bazaar/item.html:6",
-      "ordinal": 1,
-      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/{{ action }}",
-      "actionVariants": [
-        "/{{ lang }}/bazaar/items/{{ item.id }}/publish",
-        "/{{ lang }}/bazaar/items/{{ item.id }}/renew",
-        "/{{ lang }}/bazaar/items/{{ item.id }}/cancel"
-      ],
-      "fields": [
-        "_csrf",
-        "request_id"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "templates/bazaar/item.html:7",
-      "ordinal": 1,
-      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/{% if item.form == crate::Form::Auction %}bid{% else %}offer{% endif %}",
-      "actionVariants": [
-        "/{{ lang }}/bazaar/items/{{ item.id }}/bid",
-        "/{{ lang }}/bazaar/items/{{ item.id }}/offer"
-      ],
-      "fields": [
-        "_csrf",
-        "request_id",
-        "amount"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "templates/bazaar/item.html:7",
-      "ordinal": 2,
-      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/buy-now",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "request_id"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "templates/bazaar/new.html:1",
-      "ordinal": 1,
-      "action": "/{{ lang }}/bazaar/items",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "request_id",
-        "mode",
-        "{{ name }}",
-        "message"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
       "source": "templates/collection/battle.html:4",
       "ordinal": 1,
       "action": "/{{ lang }}/collection/battles/{{ id }}",
@@ -7577,34 +7497,6 @@
         {
           "source": "crates/bazaar/src/game/runtime/browser.rs:293",
           "handler": "set_preference"
-        }
-      ]
-    },
-    {
-      "method": "POST",
-      "route": "/{lang}/bazaar/items",
-      "sources": [
-        {
-          "source": "crates/bazaar/src/items/web.rs:76",
-          "handler": "unavailable"
-        },
-        {
-          "source": "crates/bazaar/src/items/web.rs:99",
-          "handler": "create::"
-        }
-      ]
-    },
-    {
-      "method": "POST",
-      "route": "/{lang}/bazaar/items/{id}/{action}",
-      "sources": [
-        {
-          "source": "crates/bazaar/src/items/web.rs:79",
-          "handler": "unavailable"
-        },
-        {
-          "source": "crates/bazaar/src/items/web.rs:105",
-          "handler": "action::"
         }
       ]
     },

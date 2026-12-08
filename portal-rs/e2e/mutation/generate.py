@@ -6,6 +6,8 @@ import re
 
 PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("forms.json")
+# The browser harness selects Game Bazaar, bypassing the fallback item router.
+BAZAAR_FALLBACK = json.loads(Path(__file__).with_name("bazaar-fallback.json").read_text())
 WRITE = re.compile(r"(?:(?<![\w:])|(?<=routing::))(post|put|patch|delete)\s*\(\s*([\w:]+|\|)")
 ROUTE = re.compile(r"\.route\(\s*")
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[(),]')
@@ -507,6 +509,8 @@ def inventory():
     routes = {}
     form_rows = []
     for path, source in sources.items():
+        if path == BAZAAR_FALLBACK["router"] or path in BAZAAR_FALLBACK["templates"]:
+            continue
         form_rows.extend(forms(path, source, sources))
         if not path.endswith(".rs"):
             continue

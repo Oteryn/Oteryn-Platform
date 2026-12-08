@@ -12,7 +12,7 @@ test('coverage requires a response from the matching passing attempt', t => {
   mkdirSync(join(directory, 'ledger'));
   mkdirSync(join(directory, 'test-results/ledger'), {recursive: true});
   mkdirSync(join(directory, 'mutation'));
-  for (const file of ['inventory.json', 'mutation/forms.json', 'ledger/capture.mjs', 'ledger/forms.json', 'ledger/report.mjs']) {
+  for (const file of ['inventory.json', 'mutation/forms.json', 'mutation/bazaar-fallback.json', 'ledger/capture.mjs', 'ledger/forms.json', 'ledger/report.mjs']) {
     cpSync(new URL(`../${file}`, import.meta.url), join(directory, file));
   }
 

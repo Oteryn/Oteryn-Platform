@@ -8,6 +8,7 @@ from pathlib import Path
 
 LEDGER = Path(__file__).resolve().parent
 PORTAL = LEDGER.parent.parent
+BAZAAR_FALLBACK = json.loads((LEDGER.parent / "mutation" / "bazaar-fallback.json").read_text())
 
 FORUM_PUBLIC = "/{lang}/forum/actions/"
 FORUM_STAFF = "/admin/forum/actions/"
@@ -82,11 +83,6 @@ ACTIONS = {
     ],
     "templates/bazaar/discovery.html": [(), *[("/{lang}/bazaar/discovery",)] * 3],
     "templates/bazaar/history.html": [BAZAAR_HISTORY, (), BAZAAR_HISTORY, (), (), ()],
-    "templates/bazaar/item.html": [
-        tuple("/{lang}/bazaar/items/{id}/" + action for action in ("accept", "reject")),
-        tuple("/{lang}/bazaar/items/{id}/" + action for action in ("publish", "renew", "cancel")),
-        (), (),
-    ],
     "templates/bestiary/page.html": [("/{lang}/atlas/bestiary/{character}",)],
     "templates/community/referrals.html": [("/{lang}/account/referrals",)] * 4,
     "templates/community/world_uptime.html": [
@@ -282,7 +278,7 @@ def generate():
     forms = []
     for template in sorted(p for root in ("templates", "crates", "bin") for p in (PORTAL / root).rglob("*.html")):
         filename = template.relative_to(PORTAL).as_posix()
-        if filename == DETACHED_SUPPORT_TEMPLATE:
+        if filename == DETACHED_SUPPORT_TEMPLATE or filename in BAZAAR_FALLBACK["templates"]:
             continue
         parsed = Forms(template.read_text(encoding="utf-8")).forms
         overrides = ACTIONS.get(filename, [()] * len(parsed))

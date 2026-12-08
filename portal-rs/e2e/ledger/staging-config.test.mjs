@@ -19,7 +19,7 @@ test('staging runs recorder assertions without a Git checkout or ledger evidence
     mkdirSync(join(e2e, subdirectory), {recursive: true});
   }
   for (const file of ['playwright.config.mjs', 'helpers.mjs', 'postgres-url.mjs', 'inventory.json',
-    'mutation/forms.json', 'ledger/capture.mjs', 'ledger/forms.json', 'ledger/record.mjs']) {
+    'mutation/forms.json', 'mutation/bazaar-fallback.json', 'ledger/capture.mjs', 'ledger/forms.json', 'ledger/record.mjs']) {
     cpSync(new URL(`../${file}`, import.meta.url), join(e2e, file));
   }
   symlinkSync(new URL('../node_modules', import.meta.url), join(e2e, 'node_modules'));
