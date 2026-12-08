@@ -384,28 +384,11 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
          badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>,
-         axum::Extension(limiter): axum::Extension<ratelimit::RateLimiter>,
-         source: Option<ratelimit::ClientSource>,
          axum::Form(fields): axum::Form<Vec<(String, String)>>| async move {
             let service = badges.map(|b| b.0).unwrap_or_else(|| {
                 std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
             });
             let account = session.account_id().await;
-            if service.enabled
-                && let Some(account) = account
-            {
-                let Some(ratelimit::ClientSource(source)) = source else {
-                    return ratelimit::Denial::Unavailable.response(lang, false);
-                };
-                let mut keys = ratelimit::Keys::source(source);
-                keys.account = Some(account.to_string());
-                if let Err(error) = limiter
-                    .check(ratelimit::NamedPolicy::CharacterProfileUpdate, &[keys])
-                    .await
-                {
-                    return error.response(lang, false);
-                }
-            }
             oteryn_characters::badges::http::save(
                 &service,
                 account,
