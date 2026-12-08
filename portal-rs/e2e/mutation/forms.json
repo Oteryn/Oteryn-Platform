@@ -5065,7 +5065,7 @@
       ]
     },
     {
-      "source": "crates/store/src/web.rs:566",
+      "source": "crates/store/src/web.rs:567",
       "ordinal": 1,
       "action": "/{{ lang }}/shop/test-checkout/{{ operation }}",
       "actionVariants": [],
@@ -5089,7 +5089,7 @@
       ]
     },
     {
-      "source": "crates/store/src/web.rs:567",
+      "source": "crates/store/src/web.rs:568",
       "ordinal": 1,
       "action": "/{{ lang }}/shop/test-checkout/{{ id }}",
       "actionVariants": [],
@@ -5105,7 +5105,7 @@
       ]
     },
     {
-      "source": "crates/store/src/web.rs:582",
+      "source": "crates/store/src/web.rs:583",
       "ordinal": 1,
       "action": "/{{ lang }}/shop",
       "actionVariants": [],
@@ -5132,7 +5132,7 @@
       ]
     },
     {
-      "source": "crates/store/src/web.rs:585",
+      "source": "crates/store/src/web.rs:586",
       "ordinal": 1,
       "action": "/{{ lang }}/shop/transfer",
       "actionVariants": [],
@@ -5155,7 +5155,7 @@
       ]
     },
     {
-      "source": "crates/store/src/web.rs:587",
+      "source": "crates/store/src/web.rs:588",
       "ordinal": 1,
       "action": "/{{ lang }}/shop/test-checkout/{{ id }}",
       "actionVariants": [],
@@ -5171,7 +5171,7 @@
       ]
     },
     {
-      "source": "crates/store/src/web.rs:588",
+      "source": "crates/store/src/web.rs:589",
       "ordinal": 1,
       "action": "/{{ lang }}/shop/coins",
       "actionVariants": [],
@@ -8179,7 +8179,7 @@
       "route": "/{lang}/shop/transfer",
       "sources": [
         {
-          "source": "crates/store/src/web.rs:231",
+          "source": "crates/store/src/web.rs:232",
           "handler": "transfer"
         }
       ]

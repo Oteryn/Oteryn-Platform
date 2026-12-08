@@ -171,8 +171,19 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
             return Err(Error::InvalidInput);
         }
         let listing = locked(tx, id).await?;
+        if listing.currency == Currency::Coins
+            && let Some(prior) = Self::prior_bid(tx, id, account, maximum, key)
+                .await
+                .transpose()
+        {
+            self.authorize_coin_bid_replay(tx, &listing, account)
+                .await?;
+            return prior;
+        }
         self.authorize_bid(tx, &listing, account).await?;
-        if let Some(outcome) = Self::prior_bid(tx, id, account, maximum, key).await? {
+        if listing.currency != Currency::Coins
+            && let Some(outcome) = Self::prior_bid(tx, id, account, maximum, key).await?
+        {
             return Ok(outcome);
         }
         let now = clock(tx).await?;
@@ -248,7 +259,7 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
     }
 
     // The caller has already checked the immutable browser request binding.
-    // Preserve current authorization without taking the listing's writer lock.
+    // Preserve current bidder authorization without taking the listing's writer lock.
     pub(crate) async fn replay_coin_bid(
         &self,
         id: Uuid,
@@ -269,15 +280,27 @@ impl<A: Accounts, R: Reservations, E: Evidence> Bazaar<A, R, E> {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(Error::NotFound)?;
-        if listing.owner == account || listing.currency != Currency::Coins {
-            return Err(Error::Denied);
-        }
-        self.authorize_bid(&mut tx, &listing, account).await?;
+        self.authorize_coin_bid_replay(&mut tx, &listing, account)
+            .await?;
         Self::prior_bid(&mut tx, id, account, maximum, key)
             .await?
             .ok_or(Error::IllegalTransition)?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn authorize_coin_bid_replay(
+        &self,
+        db: &mut PgConnection,
+        listing: &Listing,
+        account: Uuid,
+    ) -> Result<(), Error> {
+        self.currency(listing.currency)?;
+        if listing.owner == account || listing.currency != Currency::Coins {
+            return Err(Error::Denied);
+        }
+        self.accounts.prepare(db, &[account]).await?;
+        self.authorize(db, account, false).await
     }
 
     async fn authorize_bid(

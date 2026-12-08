@@ -43,6 +43,39 @@ async fn proxy_sequence_reserves_full_maximum_and_replays_original_response() ->
 }
 
 #[tokio::test]
+async fn committed_coin_bid_replays_after_seller_loses_eligibility() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let listing = h.listing(Form::Auction, Currency::Coins, 100).await?;
+    let committed = h.api.bid(listing.id, h.a, 500, "original").await?;
+    let before = serde_json::to_string(&h.ledger().await?)?;
+    h.accounts
+        .0
+        .write()
+        .map_err(|_| "poisoned accounts")?
+        .get_mut(&h.owner)
+        .ok_or("missing seller")?
+        .bazaar_blocked = true;
+
+    assert_eq!(
+        h.api.bid(listing.id, h.a, 500, "original").await?,
+        committed
+    );
+    assert!(matches!(
+        h.api.bid(listing.id, h.a, 600, "fresh").await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        h.api.bid(listing.id, h.a, 600, "original").await,
+        Err(Error::IdempotencyConflict)
+    ));
+    assert_eq!(serde_json::to_string(&h.ledger().await?)?, before);
+    h.finish().await
+}
+
+#[tokio::test]
 async fn anti_sniping_adds_five_minutes_once_per_request() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(h) = Harness::new().await? else {

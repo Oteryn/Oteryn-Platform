@@ -21,6 +21,17 @@ export function ledgerInventory() {
       inventory.routes.push({ route, crate, methods: [method], sources: sources.map(row => row.source) });
     }
   }
+  // Game Bazaar and the fallback router use different parameter names for the
+  // same item detail URL. Keep the existing ledger ID and both source locations.
+  const itemDetail = inventory.routes.find(row =>
+    row.crate === 'bazaar' && row.route === '/{lang}/bazaar/items/{listing}' && row.methods.includes('GET'));
+  const fallbackDetail = inventory.routes.findIndex(row =>
+    row.crate === 'bazaar' && row.route === '/{lang}/bazaar/items/{id}'
+    && row.methods.length === 1 && row.methods[0] === 'GET');
+  if (itemDetail && fallbackDetail !== -1) {
+    itemDetail.sources.push(...inventory.routes[fallbackDetail].sources);
+    inventory.routes.splice(fallbackDetail, 1);
+  }
   return inventory;
 }
 
