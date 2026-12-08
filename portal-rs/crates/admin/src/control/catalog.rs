@@ -422,3 +422,14 @@ impl Catalog {
 #[cfg(test)]
 #[path = "catalog_tests.rs"]
 mod tests;
+
+/// Pinned agent-wide queries admitted separately from the original Game roster.
+pub(crate) const AGENT_CATALOG_READS: [&str; 2] = ["admin.agent.list", "analytics.catalog"];
+
+pub(crate) fn global_read(operation: &str) -> bool {
+    GLOBAL_READS.contains(&operation) || AGENT_CATALOG_READS.contains(&operation)
+}
+
+pub(crate) fn catalog_reads_enabled() -> bool {
+    std::env::var("PORTAL_ADMIN_CONTROL_CATALOG_READS").as_deref() == Ok("true")
+}

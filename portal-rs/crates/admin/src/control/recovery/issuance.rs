@@ -127,7 +127,7 @@ pub(in crate::control) async fn lookup_bare_with_route(
             .ok_or(Error::Missing)?
             .to_owned(),
         (None, None)
-            if super::super::catalog::GLOBAL_READS.contains(&work.operation.as_str())
+            if super::super::catalog::global_read(&work.operation)
                 || super::super::catalog::global_alerts(&work.operation, &work.target.0)
                 || (historical && work.operation == "sanction.ban.account") =>
         {

@@ -2782,3 +2782,146 @@ async fn negotiated_console_query(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn catalog_read_forms_dispatch_and_render_signed_results()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        mut channel,
+        cookie,
+        csrf,
+        mut advertised,
+        ..
+    } = stored_console_fixture().await?;
+    channel.store = channel.store.with_catalog_reads(true);
+    let internal = crate::control_http::router_with_catalog_reads(
+        pool.clone(),
+        true,
+        vec![channel.bindings[0].clone()],
+        Default::default(),
+        None,
+        true,
+    )?;
+    let app = web::guarded(
+        super::super::configured_routes(pool.clone(), true, channel),
+        pool.clone(),
+        web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Browser(actor),
+        web::PortalIdentity::configured(pool.clone()),
+        Permission::Access,
+    );
+    advertised.extend(
+        control::catalog::AGENT_CATALOG_READS
+            .map(|operation| json!({"operation":operation,"version":1})),
+    );
+    let registered = internal.clone().oneshot(agent_request("hello", json!({
+        "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+        "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":1,
+        "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+    }))?).await?;
+    assert_eq!(registered.status(), StatusCode::OK);
+
+    let analytics_route = "/console/analytics-catalog";
+    sqlx::query("DELETE FROM role_permissions WHERE permission='game.analytics.read' AND role_id=(SELECT id FROM roles WHERE key='platform_admin')").execute(&pool).await?;
+    assert_eq!(
+        browser_response(&app, &cookie, analytics_route)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO role_permissions(role_id, permission) SELECT id,'game.analytics.read' FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING")
+        .execute(&pool).await?;
+
+    for (route, operation, permission, params, result, projected) in [
+        (
+            "/console/agents",
+            "admin.agent.list",
+            "game.ops.read",
+            json!({"limit":100}),
+            json!({"agents":[{"agent_id":"game-reported-agent","build":"fixture-build","catalog_digest":"fixture-digest","last_heartbeat":"2026-11-15T00:00:00Z","connected":true}],"next_cursor":null}),
+            ["game-reported-agent", "fixture-digest"],
+        ),
+        (
+            analytics_route,
+            "analytics.catalog",
+            "game.analytics.read",
+            json!({}),
+            json!({"metrics":[{"query_id":"fixture-query","metric_revision":"fixture-metric-revision","watermark":null}]}),
+            ["fixture-query", "fixture-metric-revision"],
+        ),
+    ] {
+        let selected = format!("{route}?agent=agent-a&lang=en");
+        assert!(
+            browser_get(&app, &cookie, &selected)
+                .await?
+                .contains(&format!("name=\"operation\" value=\"{operation}\""))
+        );
+        let submit = |token, target| {
+            Request::post(route)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={token}&agent=agent-a&operation={operation}&lang=en&target={target}"
+                )))
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(submit("incorrect", "")?)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(submit(&csrf, "world-a")?)
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(poll(&internal).await?.is_empty());
+        let queued = app.clone().oneshot(submit(&csrf, "")?).await?;
+        assert_eq!(queued.status(), StatusCode::SEE_OTHER);
+        let location = queued
+            .headers()
+            .get("location")
+            .ok_or_else(missing)?
+            .to_str()?;
+        let [request]: [signer::RequestEnvelope; 1] =
+            poll(&internal).await?.try_into().map_err(|_| missing())?;
+        assert_eq!(request.operation, operation);
+        assert_eq!(request.actor.permission, permission);
+        assert_eq!(
+            serde_json::to_value(&request.target)?,
+            serde_json::to_value(control::Target::default())?
+        );
+        assert_eq!(request.params.0, params);
+        assert!(location.contains(&request.request_id.to_string()));
+        let invalid = signed_result(&agent_key, &request, json!({}))?;
+        let refused = internal
+            .clone()
+            .oneshot(agent_request("results", serde_json::to_value(invalid)?)?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        answer(&internal, &agent_key, request, result).await?;
+        let html = browser_get(&app, &cookie, location).await?;
+        for value in projected {
+            assert!(html.contains(value), "{value}");
+        }
+    }
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}

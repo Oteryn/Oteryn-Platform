@@ -542,3 +542,16 @@ world-ops-countdown-1-min = 1 min
 world-ops-countdown-5-min = 5 min
 world-ops-countdown-15-min = 15 min
 world-ops-countdown-30-min = 30 min
+
+agents = Katalog agentów gry
+
+analytics-catalog = Katalog analityki gry
+
+catalog-digest = Skrót katalogu
+
+last-heartbeat = Ostatni sygnał agenta w grze
+
+metric-revision = Rewizja metryki
+
+watermark = Znacznik aktualności
+agent-connected = Połączony

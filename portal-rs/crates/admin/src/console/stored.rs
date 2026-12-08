@@ -103,7 +103,9 @@ impl StoredChannel {
         };
         let mut store = control::Store::new(pool.clone(), config);
         if config.enabled {
-            store = store.with_phase2_allowlist(control::Phase2Allowlist::from_env()?);
+            store = store
+                .with_phase2_allowlist(control::Phase2Allowlist::from_env()?)
+                .with_catalog_reads(control::catalog::catalog_reads_enabled());
         }
         Ok(Self {
             store,
@@ -139,7 +141,11 @@ impl StoredChannel {
         operation: &str,
         target: Option<&str>,
     ) -> Result<control::Agent, Error> {
-        let global = control::catalog::GLOBAL_READS.contains(&operation);
+        let catalog_read = control::catalog::AGENT_CATALOG_READS.contains(&operation);
+        if catalog_read && !self.store.catalog_reads() {
+            return Err(Error::Unavailable);
+        }
+        let global = control::catalog::global_read(operation);
         if global && target.is_some() {
             return Err(Error::Read(GameReadError::InvalidTarget));
         }
@@ -201,7 +207,13 @@ impl StoredChannel {
         target: Option<&str>,
     ) -> Result<control::Target, Error> {
         let (world_id, node_id) = match (operation, target) {
-            (Operation::Database | Operation::Migrations, None) => {
+            (
+                Operation::Database
+                | Operation::Migrations
+                | Operation::Agents
+                | Operation::AnalyticsCatalog,
+                None,
+            ) => {
                 return Ok(control::Target::default());
             }
             (Operation::World, Some(id)) if owner.served_worlds.iter().any(|world| world == id) => {
@@ -229,7 +241,9 @@ impl StoredChannel {
     }
     fn ops_params(operation: Operation) -> Value {
         match operation {
-            Operation::Worlds | Operation::Nodes | Operation::Migrations => json!({"limit":100}),
+            Operation::Worlds | Operation::Nodes | Operation::Migrations | Operation::Agents => {
+                json!({"limit":100})
+            }
             _ => json!({}),
         }
     }
@@ -367,7 +381,7 @@ impl StoredChannel {
         .bind(&target.node_id)
         .bind(json!([{"operation":operation,"operation_version":1,"kind":"query"}]))
         .bind(agent_bound_search)
-        .bind(phase2)
+        .bind(phase2 || control::catalog::AGENT_CATALOG_READS.contains(&operation))
         .fetch_one(&mut *tx)
         .await?;
         if !owns || !self.has_result_authority(agent) {
@@ -443,8 +457,8 @@ impl StoredChannel {
         .bind(&params)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
-        .bind(control::catalog::GLOBAL_READS.contains(&operation) || agent_bound_search || unscoped_alerts)
-        .bind(agent_bound_search || unscoped_alerts)
+        .bind(control::catalog::global_read(operation) || agent_bound_search || unscoped_alerts)
+        .bind(agent_bound_search || unscoped_alerts || control::catalog::AGENT_CATALOG_READS.contains(&operation))
         .bind(matches!(admission, QueryAdmission::Snapshot))
         .fetch_optional(&mut *tx)
         .await?;
@@ -613,7 +627,7 @@ impl StoredChannel {
              WHERE r.actor=$1 AND r.operation=$2 AND r.target IN ($3,$9)
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
-                 AND (r.operation NOT IN ('player.search','ops.alerts.list')
+                 AND (r.operation NOT IN ('player.search','ops.alerts.list','admin.agent.list','analytics.catalog')
                       OR r.target->>'node_id' IS NOT NULL OR r.target->>'world_id' IS NOT NULL
                       OR (a.target=g.agent_id AND a.after->>'owner_epoch'=g.owner_epoch::text))
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
@@ -639,7 +653,7 @@ impl StoredChannel {
         .bind(request_id)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
-        .bind(self.phase2_enabled(operation))
+        .bind(self.phase2_enabled(operation) || control::catalog::AGENT_CATALOG_READS.contains(&operation))
         .bind(legacy_target)
         .fetch_optional(&self.pool)
         .await?;
