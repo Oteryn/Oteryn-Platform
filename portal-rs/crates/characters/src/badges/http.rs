@@ -194,7 +194,17 @@ async fn show_inner<E: Evidence>(
             last_update = last_complete(lang, *last_updated_at);
             t("unavailable")
         }
-        None => t("choose-profile"),
+        // Without a feed or a character to feature, there is no choice to make.
+        None if service.evidence.achievement_feed().is_some()
+            && view
+                .facts
+                .characters
+                .iter()
+                .any(|c| c.public && !c.ownership.is_empty()) =>
+        {
+            t("choose-profile")
+        }
+        None => t("unavailable"),
     };
     let page = Page {
         lang: lang.into(),
