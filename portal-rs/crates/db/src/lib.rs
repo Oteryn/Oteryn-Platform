@@ -128,7 +128,34 @@ impl Drop for MigrationConnection<'_> {
     }
 }
 
-/// Applies pending migrations.
+const TRY_PORTAL_MIGRATION_LOCK: &str =
+    "SELECT pg_try_advisory_lock(x'4f544552'::int, x'4d494752'::int)";
+const RELEASE_PORTAL_MIGRATION_LOCK: &str =
+    "SELECT pg_advisory_unlock(x'4f544552'::int, x'4d494752'::int)";
+// Match SQLx's PostgreSQL database lock key.
+const TRY_SQLX_MIGRATION_LOCK: &str =
+    "SELECT pg_try_advisory_lock(x'3d32ad9e'::int * crc32(convert_to(current_database(), 'UTF8')))";
+
+async fn wait_for_migration_lock(
+    connection: &mut PgConnection,
+    try_lock: &'static str,
+) -> Result<(), MigrateError> {
+    // Release each statement snapshot between attempts so an index build can
+    // finish waiting for old snapshots even when other portal migrators queue.
+    let mut retry = tokio::time::interval(Duration::from_millis(25));
+    loop {
+        retry.tick().await;
+        if sqlx::query_scalar(try_lock)
+            .fetch_one(&mut *connection)
+            .await?
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Applies pending migrations. Use this entry point for all concurrent
+/// migrators targeting the same portal schema.
 pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
     let mut retries = 0;
     loop {
@@ -138,8 +165,7 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
                     && matches!(version, 20261202101300 | 20261202101400)
                     && error.code().as_deref() == Some("40P01") =>
             {
-                // The failed attempt closed its session and released the lock.
-                // Give any waiting legacy migrator time to release its snapshot.
+                // The failed attempt closed its session and released its locks.
                 retries += 1;
                 tokio::time::sleep(Duration::from_millis(100 * retries)).await;
             }
@@ -150,26 +176,16 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
 
 async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     let mut connection = pool.acquire().await?;
-    // Closing on failure or cancellation releases the session-level migration lock.
+    // Closing on failure or cancellation releases the session-level migration locks.
     let mut guard = MigrationConnection {
         connection: &mut connection,
         unlocked: false,
     };
-    let connection = &mut **guard.connection;
-    // Match SQLx's PostgreSQL lock key and release each statement snapshot
-    // between attempts.
-    let mut retry = tokio::time::interval(std::time::Duration::from_millis(25));
-    loop {
-        retry.tick().await;
-        if sqlx::query_scalar(
-            "SELECT pg_try_advisory_lock(x'3d32ad9e'::int * crc32(convert_to(current_database(), 'UTF8')))",
-        )
-        .fetch_one(&mut *connection)
-        .await?
-        {
-            break;
-        }
-    }
+    let connection: &mut PgConnection = guard.connection;
+    // The portal lock uses a separate key space and serializes portal
+    // migrators across the periods where online DDL needs the SQLx lock free.
+    wait_for_migration_lock(connection, TRY_PORTAL_MIGRATION_LOCK).await?;
+    wait_for_migration_lock(connection, TRY_SQLX_MIGRATION_LOCK).await?;
     let migrator = Migrator {
         migrations: MIGRATOR.migrations.clone(),
         locking: false,
@@ -249,32 +265,29 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
         .bind(predicate)
         .fetch_optional(&mut *connection)
         .await?;
-        let needs_build = match existing {
-            Some((_, false, _)) => {
-                return Err(sqlx::Error::Protocol(format!(
-                    "migration {version}: index {index} has a different definition"
-                ))
-                .into());
-            }
-            Some((false, true, drop_index)) => {
+        if let Some((_, false, _)) = existing {
+            return Err(sqlx::Error::Protocol(format!(
+                "migration {version}: index {index} has a different definition"
+            ))
+            .into());
+        }
+        if !matches!(existing, Some((true, true, _))) {
+            // A blocking SQLx lock waiter can hold a snapshot that concurrent
+            // index DDL needs to drain. Release its lock for both DROP and CREATE.
+            connection.unlock().await?;
+            if let Some((false, true, drop_index)) = existing {
                 sqlx::query(sqlx::AssertSqlSafe(drop_index))
                     .execute(&mut *connection)
                     .await
                     .map_err(|error| MigrateError::ExecuteMigration(error, version))?;
-                true
             }
-            Some((true, true, _)) => false,
-            None => true,
-        };
-        if needs_build {
-            // Concurrent index DDL must run outside a transaction. The
-            // session advisory lock still serializes portal migrators.
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE INDEX CONCURRENTLY {definition}"
             )))
             .execute(&mut *connection)
             .await
             .map_err(|error| MigrateError::ExecuteMigration(error, version))?;
+            wait_for_migration_lock(connection, TRY_SQLX_MIGRATION_LOCK).await?;
         }
         // A retry can record a completed build whose receipt was interrupted.
         connection.skip(&migrator.table_name, migration).await?;
@@ -287,6 +300,9 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     }
     migrator.run_direct(None, connection, false).await?;
     connection.unlock().await?;
+    sqlx::query(RELEASE_PORTAL_MIGRATION_LOCK)
+        .execute(connection)
+        .await?;
     guard.unlocked = true;
     Ok(())
 }
