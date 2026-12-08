@@ -49,11 +49,60 @@ pub struct Character {
     /// Achievement eligibility is established exclusively by the feed.
     pub earned: Option<BTreeSet<String>>,
 }
+pub const PREMIUM_BADGE: &str = "premium";
+const BADGE_KEYS: [&str; 5] = [
+    "account-age",
+    "loyalty",
+    "total-levels",
+    "all-professions",
+    PREMIUM_BADGE,
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
-    /// Server-computed eligible badges; values are whole years, points or levels.
+    /// Server-computed eligible badges; values are whole years, points, levels or a Premium status bit.
     pub badges: Vec<(String, i64)>,
     pub characters: Vec<Character>,
+    /// An omitted character is definitive only when the adapter supplies a complete roster.
+    pub roster_complete: bool,
+}
+impl Facts {
+    fn badge_value(&self, key: &str) -> Option<i64> {
+        let mut values = self.badges.iter().filter(|(badge, _)| badge == key);
+        let (_, value) = values.next()?;
+        (*value >= 0 && values.next().is_none()).then_some(*value)
+    }
+
+    fn premium_active(&self) -> Option<bool> {
+        match self.badge_value(PREMIUM_BADGE)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn badge_unavailable(&self, key: &str) -> bool {
+        if key == PREMIUM_BADGE {
+            self.premium_active().is_none()
+        } else {
+            self.badge_value(key).is_none()
+        }
+    }
+
+    fn saved_badges_unavailable(&self, keys: &[String]) -> bool {
+        keys.iter()
+            .any(|key| BADGE_KEYS.contains(&key.as_str()) && self.badge_unavailable(key))
+    }
+
+    fn saved_character_unavailable(&self, id: Option<Uuid>) -> bool {
+        id.filter(|id| valid_id(*id)).is_some_and(|id| {
+            let mut rows = self.characters.iter().filter(|row| row.id == id);
+            match rows.next() {
+                Some(row) => row.ownership.is_empty() || rows.next().is_some(),
+                None => !self.roster_complete,
+            }
+        })
+    }
 }
 /// T45/G-4 adapter must lock current ownership and privacy through this connection.
 /// It must refuse stale, ambiguous, transferred or incomplete data. Levels must cover
@@ -85,6 +134,21 @@ fn validate(
     selection: &Selection,
     facts: &Facts,
 ) -> Result<(Option<String>, Option<String>), Error> {
+    let subjects = validate_structure(selection, facts)?;
+    if selection
+        .badges
+        .iter()
+        .any(|key| key != PREMIUM_BADGE && facts.badge_unavailable(key))
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok(subjects)
+}
+
+fn validate_structure(
+    selection: &Selection,
+    facts: &Facts,
+) -> Result<(Option<String>, Option<String>), Error> {
     if selection.badges.len() > 4
         || selection.achievements.len() > 5
         || selection.badges.iter().collect::<BTreeSet<_>>().len() != selection.badges.len()
@@ -94,13 +158,8 @@ fn validate(
         return Err(Error::Invalid);
     }
     for key in &selection.badges {
-        if !["account-age", "loyalty", "total-levels", "all-professions"].contains(&key.as_str()) {
+        if !BADGE_KEYS.contains(&key.as_str()) {
             return Err(Error::Invalid);
-        }
-        if facts.badges.iter().filter(|(k, _)| k == key).count() != 1
-            || facts.badges.iter().any(|(k, v)| k == key && *v < 0)
-        {
-            return Err(Error::Unavailable);
         }
     }
     for key in &selection.achievements {
@@ -143,6 +202,7 @@ pub struct OwnerView {
     pub selection: Selection,
     pub facts: Facts,
     pub version: i64,
+    pub editable: bool,
     pub achievements: Option<FeedView>,
 }
 /// Public achievement data contains display names and availability only.
@@ -167,7 +227,18 @@ type Stored = (
     Option<String>,
     i64,
 );
+fn saved_achievement_subject<'a>(stored: &Stored, facts: &'a Facts) -> Option<&'a Character> {
+    let subject = character(facts, stored.2.filter(|_| !stored.1.is_empty())?).ok()?;
+    (stored.3.as_deref() == Some(subject.ownership.as_str())).then_some(subject)
+}
+
 type SessionCheck<'a> = Pin<Box<dyn Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>;
+
+enum SelectionRead {
+    Owner,
+    Public,
+    LoyaltyRanking,
+}
 
 impl<E: Evidence> Service<E> {
     async fn begin(&self, account: Uuid) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
@@ -194,14 +265,10 @@ impl<E: Evidence> Service<E> {
             .bind(account).fetch_optional(connection).await?.unwrap_or_default())
     }
     pub async fn owner(&self, account: Uuid) -> Result<OwnerView, Error> {
-        self.read_selection(account, true).await
+        self.read_selection(account, SelectionRead::Owner).await
     }
 
-    async fn read_selection(
-        &self,
-        account: Uuid,
-        include_achievements: bool,
-    ) -> Result<OwnerView, Error> {
+    async fn read_selection(&self, account: Uuid, read: SelectionRead) -> Result<OwnerView, Error> {
         let mut tx = self.begin(account).await?;
         let facts = self.evidence.load(account, &mut tx).await?;
         if facts
@@ -212,36 +279,53 @@ impl<E: Evidence> Service<E> {
             return Err(Error::Denied);
         }
         let stored = Self::stored(&mut tx, account).await?;
+        // The editor must not render a default selection when ownership is
+        // unverified. Public consumers suppress it via validation below.
+        if matches!(read, SelectionRead::Owner)
+            && (facts.saved_character_unavailable(stored.2)
+                || facts.saved_character_unavailable(stored.4))
+        {
+            return Err(Error::Unavailable);
+        }
+        let saved_badges_unavailable = facts.saved_badges_unavailable(&stored.0);
+        let saved_subject = saved_achievement_subject(&stored, &facts);
         let selection = Selection {
             badges: stored.0,
             achievements: stored.1,
             profile: stored.2,
             loyalty: stored.4,
         };
-        let selection = match validate(&selection, &facts) {
+        let selection = match validate_structure(&selection, &facts) {
             Ok((p, l)) if p == stored.3 && l == stored.5 => selection,
             _ => Selection::default(),
         };
-        let achievements = match (
-            include_achievements
-                .then(|| self.evidence.achievement_feed())
-                .flatten(),
-            selection.profile.and_then(|id| character(&facts, id).ok()),
-        ) {
-            (Some(feed), Some(subject)) => Some(
-                feed.read(account, subject.id, &subject.ownership, &mut tx)
-                    .await
-                    .unwrap_or(FeedView::Unavailable {
-                        last_updated_at: None,
-                    }),
-            ),
-            _ => None,
+        let include_achievements = !matches!(read, SelectionRead::LoyaltyRanking);
+        let achievements = if include_achievements {
+            let subject = saved_subject
+                .or_else(|| selection.profile.and_then(|id| character(&facts, id).ok()));
+            match (self.evidence.achievement_feed(), subject) {
+                (Some(feed), Some(subject)) => Some(
+                    feed.read(account, subject.id, &subject.ownership, &mut tx)
+                        .await
+                        .unwrap_or(FeedView::Unavailable {
+                            last_updated_at: None,
+                        }),
+                ),
+                _ => None,
+            }
+        } else {
+            None
         };
+        let saved_achievements_unavailable = include_achievements
+            && saved_subject.is_some()
+            && !matches!(achievements, Some(FeedView::Complete { .. }));
+        let editable = !saved_badges_unavailable && !saved_achievements_unavailable;
         tx.commit().await?;
         Ok(OwnerView {
             selection,
             facts,
             version: stored.6,
+            editable,
             achievements,
         })
     }
@@ -284,8 +368,23 @@ impl<E: Evidence> Service<E> {
         {
             return Err(Error::Denied);
         }
-        let (profile, loyalty) = validate(selection, &facts)?;
         let stored = Self::stored(&mut tx, account).await?;
+        if facts.saved_badges_unavailable(&stored.0)
+            || facts.saved_character_unavailable(stored.2)
+            || facts.saved_character_unavailable(stored.4)
+        {
+            return Err(Error::Unavailable);
+        }
+        let (profile, loyalty) = validate(selection, &facts)?;
+        if selection.badges.iter().any(|key| key == PREMIUM_BADGE)
+            && !stored.0.iter().any(|key| key == PREMIUM_BADGE)
+        {
+            match facts.premium_active() {
+                Some(true) => {}
+                Some(false) => return Err(Error::Denied),
+                None => return Err(Error::Unavailable),
+            }
+        }
         // A stale form that resubmits the stored selection changes nothing, so it
         // is a no-op after the usual checks; any other stale save is a conflict.
         let unchanged = stored.0 == selection.badges
@@ -301,26 +400,23 @@ impl<E: Evidence> Service<E> {
         if version.is_none() && (!selection.achievements.is_empty() || !stored.1.is_empty()) {
             return Err(Error::Conflict);
         }
-        let subject = if !selection.achievements.is_empty() {
-            let id = selection.profile.ok_or(Error::Denied)?;
-            Some(character(&facts, id)?)
+        let subject = if selection.achievements.is_empty() {
+            None
         } else {
-            // A saved subject can lose eligibility. The versioned clear still
-            // applies, while an eligible subject requires the usual complete feed.
-            stored
-                .2
-                .filter(|_| !stored.1.is_empty())
-                .and_then(|id| character(&facts, id).ok())
-                .filter(|subject| stored.3.as_deref() == Some(subject.ownership.as_str()))
+            Some(character(&facts, selection.profile.ok_or(Error::Denied)?)?)
         };
+        // Moving a selection also replaces the old subject's achievements.
+        // Require its feed unless the same subject is checked below.
+        if let Some(previous) = saved_achievement_subject(&stored, &facts)
+            .filter(|previous| subject.is_none_or(|next| next.id != previous.id))
+        {
+            self.complete_achievements(account, previous, &mut tx)
+                .await?;
+        }
         if let Some(subject) = subject {
-            let feed = self.evidence.achievement_feed().ok_or(Error::Unavailable)?;
-            let FeedView::Complete { earned, .. } = feed
-                .read(account, subject.id, &subject.ownership, &mut tx)
-                .await?
-            else {
-                return Err(Error::Unavailable);
-            };
+            let earned = self
+                .complete_achievements(account, subject, &mut tx)
+                .await?;
             if selection.achievements.iter().any(|key| {
                 !earned
                     .iter()
@@ -339,9 +435,25 @@ impl<E: Evidence> Service<E> {
         tx.commit().await?;
         Ok(())
     }
+    async fn complete_achievements(
+        &self,
+        account: Uuid,
+        subject: &Character,
+        connection: &mut PgConnection,
+    ) -> Result<Vec<feed::EarnedAchievement>, Error> {
+        let feed = self.evidence.achievement_feed().ok_or(Error::Unavailable)?;
+        match feed
+            .read(account, subject.id, &subject.ownership, connection)
+            .await?
+        {
+            FeedView::Complete { earned, .. } => Ok(earned),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
     /// Trusted profile resolver supplies the owner; callers never accept it from public input.
     pub async fn public(&self, owner: Uuid, profile: Uuid) -> Result<PublicView, Error> {
-        let view = self.owner(owner).await?;
+        let view = self.read_selection(owner, SelectionRead::Public).await?;
         if view.selection.profile != Some(profile) {
             return Ok(PublicView::default());
         }
@@ -369,18 +481,28 @@ impl<E: Evidence> Service<E> {
                 FeaturedAchievements::Unavailable { last_updated_at }
             }
         });
+        let premium_active = view.facts.premium_active() == Some(true);
         Ok(PublicView {
             achievements,
             badges: view
                 .facts
                 .badges
-                .into_iter()
-                .filter(|(k, _)| view.selection.badges.contains(k))
+                .iter()
+                .filter(|(key, _)| {
+                    view.selection.badges.contains(key)
+                        && view.facts.badge_value(key).is_some()
+                        && (key != PREMIUM_BADGE || premium_active)
+                })
+                .cloned()
                 .collect(),
         })
     }
     /// Ranking consumers revalidate this before each materialization/serve.
     pub async fn loyalty_character(&self, owner: Uuid) -> Result<Option<Uuid>, Error> {
-        Ok(self.read_selection(owner, false).await?.selection.loyalty)
+        Ok(self
+            .read_selection(owner, SelectionRead::LoyaltyRanking)
+            .await?
+            .selection
+            .loyalty)
     }
 }

@@ -48,11 +48,24 @@
 <dt>{{ world }}</dt><dd>{{ character.world }}</dd>
 <dt>{{ level }}</dt><dd>{{ character.level }}</dd>
 <dt>{{ profession }}</dt><dd>{{ character.vocation }}</dd>
-{% if let Some(stamp) = character.observed %}<dt>{{ observed_label }}</dt><dd>{{ stamp }}</dd>{% endif %}
+{% if let Some(stamp) = character.observed %}<dt>{% if character.profile_fresh %}{{ observed_label }}{% else %}{{ last_profile_update }}{% endif %}</dt><dd>{{ stamp }}</dd>
+{% else if let Some(stamp) = verified_through %}<dt>{{ verified_label }}</dt><dd>{{ stamp }}</dd>{% endif %}
 </dl>
 </li>
 {% endfor %}
 </ul>{% endif %}
+{% if !deletion_outcomes.is_empty() %}
+<h3>{{ deletion_history_label }}</h3>
+<ul class="op-stack">
+{% for result in deletion_outcomes %}
+<li class="op-panel op-stack">
+<strong>{{ result.name }} · {{ result.action }}</strong>
+<p>{{ result.outcome }}{% if let Some(detail) = result.detail %} · {{ detail }}{% endif %}</p>
+<small>{{ result.id }}</small>
+</li>
+{% endfor %}
+</ul>
+{% endif %}
 {% if let Some(label) = create_character %}
 <p><a class="op-button op-button--secondary" href="/{{ lang }}/account/characters/new">{{ label }}</a></p>
 {% endif %}

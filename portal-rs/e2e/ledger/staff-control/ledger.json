@@ -1,0 +1,1170 @@
+{
+  "evidence_rules": 3,
+  "capture": {
+    "revision": "f80a608c200d6a8766370a39eb138191647ffb53",
+    "runId": "47c086e2-9016-4fa8-b2b4-f188d2f83574",
+    "clean": true,
+    "inventory": "29c747b5f1929c1a6debcef9672df183ffa8245c378ae35a0553e0875fc09fae"
+  },
+  "totals": {
+    "rows": 10,
+    "hit": 10,
+    "unhit": 0,
+    "unhit_by_crate": {
+      "admin": 0
+    },
+    "forms_never_submitted": 0
+  },
+  "rows": [
+    {
+      "id": "F-admin-2051149960876",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/dashboard",
+      "action": "/console/dashboard",
+      "button": null,
+      "templates": [
+        "crates/admin/src/console/templates/page.html:13"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-admin-17456964450888",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/admin/console/players",
+      "action": "/admin/console/players",
+      "button": null,
+      "templates": [
+        "crates/admin/src/console/templates/read.html:13"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-admin-38702896297808",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/database",
+      "action": "/console/database",
+      "button": null,
+      "templates": [
+        "crates/admin/src/console/templates/page.html:13"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-admin-138082345336189",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/worlds",
+      "action": "/console/worlds",
+      "button": null,
+      "templates": [
+        "crates/admin/src/console/templates/page.html:13"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-admin-253054411857215",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/nodes",
+      "action": "/console/nodes",
+      "button": null,
+      "templates": [
+        "crates/admin/src/console/templates/page.html:13"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "R-admin-1919642460343",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/database",
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 400,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 503,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": true
+    },
+    {
+      "id": "R-admin-122795670899350",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/nodes",
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 400,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 503,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": true
+    },
+    {
+      "id": "R-admin-136010976080442",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/worlds",
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 400,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 503,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": true
+    },
+    {
+      "id": "R-admin-257408427154711",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/admin/console/players",
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 400,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": true
+    },
+    {
+      "id": "R-admin-260508168334342",
+      "crate": "admin",
+      "method": "POST",
+      "route": "/console/dashboard",
+      "evidence": [
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 400,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "game_support"
+          ],
+          "credential": "session",
+          "status": 503,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "support"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/staff-console.spec.mjs",
+              "test": "staff console forms use the authenticated Admin Agent channel",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": true
+    }
+  ]
+}

@@ -297,6 +297,7 @@ pub struct Store {
     pool: PgPool,
     config: Config,
     phase2: Phase2Allowlist,
+    catalog_reads: bool,
 }
 impl Store {
     pub fn new(pool: PgPool, config: Config) -> Self {
@@ -304,12 +305,22 @@ impl Store {
             pool,
             config,
             phase2: Phase2Allowlist::default(),
+            catalog_reads: false,
         }
     }
 
     pub fn with_phase2_allowlist(mut self, phase2: Phase2Allowlist) -> Self {
         self.phase2 = phase2;
         self
+    }
+
+    pub(crate) fn with_catalog_reads(mut self, enabled: bool) -> Self {
+        self.catalog_reads = enabled;
+        self
+    }
+
+    pub(crate) fn catalog_reads(&self) -> bool {
+        self.catalog_reads
     }
 
     pub(crate) fn phase2(&self) -> &Phase2Allowlist {
@@ -963,6 +974,12 @@ impl Store {
         for (id, reason) in blocked_schedules {
             super::commands::scheduled::block_delivery(&mut tx, id, reason).await?;
         }
+        let mut reads = catalog::REGISTERED_READS.to_vec();
+        let mut global_reads = catalog::GLOBAL_READS.to_vec();
+        if self.catalog_reads {
+            reads.extend(catalog::AGENT_CATALOG_READS);
+            global_reads.extend(catalog::AGENT_CATALOG_READS);
+        }
         let select = "SELECT r.* FROM admin_control_requests r, admin_control_agents a
                 WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND r.status='queued'
                 AND r.issued_at <= clock_timestamp() AND r.expires_at > clock_timestamp()
@@ -995,6 +1012,12 @@ impl Store {
                 ))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
+                AND (r.operation NOT IN ('admin.agent.list','analytics.catalog') OR (
+                    r.operation=ANY($4) AND EXISTS (
+                        SELECT 1 FROM audit_log admission
+                        WHERE admission.request_id=r.request_id AND admission.actor=r.actor
+                          AND admission.action='console.query.admitted' AND admission.target=a.agent_id
+                          AND admission.after->>'owner_epoch'=a.owner_epoch::text)))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
                     'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind))
                 AND (
@@ -1081,13 +1104,9 @@ impl Store {
                 .bind(agent)
                 .bind(epoch)
                 .bind(i64::from(limit))
-                .bind(&super::catalog::GLOBAL_READS[..])
-                .bind(&super::catalog::REGISTERED_READS[..])
-                .bind(
-                    scope
-                        .as_ref()
-                        .map(|_| super::catalog::REGISTERED_READS.as_slice()),
-                )
+                .bind(&global_reads)
+                .bind(&reads)
+                .bind(scope.as_ref().map(|_| reads.as_slice()))
                 .bind(scope.as_ref().map(|scope| scope.worlds))
                 .bind(scope.as_ref().map(|scope| scope.nodes))
                 .bind(scope.as_ref().map(|scope| scope.validity.not_before))
@@ -1602,7 +1621,7 @@ fn normalized_reason(reason: &Value) -> Value {
 
 fn validate_request(input: &NewRequest) -> Result<(), Error> {
     let unscoped_read = input.kind == Kind::Query
-        && (super::catalog::GLOBAL_READS.contains(&input.operation.as_str())
+        && (super::catalog::global_read(&input.operation)
             || (input.operation == "ops.alerts.list"
                 && input.operation_version == 1
                 && input.target.character_id.is_none()
@@ -1624,6 +1643,13 @@ fn validate_request(input: &NewRequest) -> Result<(), Error> {
             && input.target.node_id.is_none())
         || (input.kind == Kind::Query
             && !super::catalog::valid_read_target(&input.operation, &input.target))
+        || (catalog::AGENT_CATALOG_READS.contains(&input.operation.as_str())
+            && (input.kind != Kind::Query
+                || input.operation_version != 1
+                || input.risk_class != RiskClass::R0
+                || input.dry_run
+                || input.target != Target::default()
+                || !result_schema::valid_phase2_params(&input.operation, &input.params)))
         || !input.params.is_object()
         || input.params.to_string().len() > 1048576
         || input.params_digest.len() != 32

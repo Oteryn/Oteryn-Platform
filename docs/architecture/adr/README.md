@@ -109,6 +109,7 @@ Inventory reconciled on 2026-10-11. Duplicate prefixes are intentionally shown r
 - `0045-native-gateway-recovery-and-multichannel-login.md`
 - `0046-platform-persistence-moves-to-postgresql.md`
 - `0047-admin-control-plane-channel.md`
+- `0048-generic-entitlement-identity-and-lifecycle.md`
 
 ## Preserved legacy duplicate paths
 

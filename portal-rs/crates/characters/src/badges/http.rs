@@ -25,6 +25,8 @@ struct Page {
     achievement_status: String,
     last_update: String,
     achievements_enabled: bool,
+    editable: bool,
+    read_only_status: String,
     version: i64,
     badges: Vec<(String, String, String, bool, bool)>,
     characters: Vec<(String, String, bool, bool)>,
@@ -120,20 +122,31 @@ async fn show_inner<E: Evidence>(
         Err(e) => return status(e),
     };
     let t = |key| text(lang, key);
-    let badges = ["account-age", "loyalty", "total-levels", "all-professions"]
+    let badges = BADGE_KEYS
         .into_iter()
         .map(|key| {
-            let value = view
-                .facts
-                .badges
-                .iter()
-                .find(|(k, v)| k == key && *v >= 0)
-                .map(|(_, v)| v.to_string());
+            let selected = view.selection.badges.iter().any(|k| k == key);
+            if key == PREMIUM_BADGE {
+                let active = view.facts.premium_active();
+                let status = match active {
+                    Some(true) => "premium-active",
+                    Some(false) => "premium-inactive",
+                    None => "unavailable",
+                };
+                return (
+                    key.into(),
+                    t(key),
+                    t(status),
+                    selected,
+                    !selected && active != Some(true),
+                );
+            }
+            let value = view.facts.badge_value(key).map(|value| value.to_string());
             (
                 key.into(),
                 t(key),
                 value.clone().unwrap_or_else(|| t("unavailable")),
-                view.selection.badges.iter().any(|k| k == key),
+                selected,
                 value.is_none(),
             )
         })
@@ -219,7 +232,10 @@ async fn show_inner<E: Evidence>(
         save: t("save"),
         achievement_status,
         last_update,
-        achievements_enabled: service.evidence.achievement_feed().is_some(),
+        achievements_enabled: service.evidence.achievement_feed().is_some()
+            || !view.selection.achievements.is_empty(),
+        editable: view.editable,
+        read_only_status: t("read-only"),
         version: view.version,
         badges,
         characters,

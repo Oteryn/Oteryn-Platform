@@ -540,3 +540,16 @@ world-ops-countdown-1-min = 1 min
 world-ops-countdown-5-min = 5 min
 world-ops-countdown-15-min = 15 min
 world-ops-countdown-30-min = 30 min
+
+agents = Game agent catalog
+
+analytics-catalog = Game analytics catalog
+
+catalog-digest = Catalog digest
+
+last-heartbeat = Game heartbeat
+
+metric-revision = Metric revision
+
+watermark = Watermark
+agent-connected = Connected

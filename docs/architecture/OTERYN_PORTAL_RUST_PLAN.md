@@ -931,6 +931,16 @@ Pozostałe warunki:
 | D26 | Schemat uprawnień | **Ogólny schemat uprawnień** (2026-12-06), #1467 |
 | D27 | Odznaki, lojalność i osiągnięcia na profilu | **Pełny zakres** (2026-12-06), #325, #323 |
 
+Zakres sygnałów statusu w #325
+
+| Sygnał | Realizacja |
+| --- | --- |
+| Wiek konta | Dostępny już w głównej gałęzi, używany w #2130 |
+| Lojalność | Dostępna już w głównej gałęzi, używana w #2130 |
+| Osiągnięcia | #2130 |
+| Premium | BADGE-1 w #325 |
+| Status pozostałych uprawnień | Czeka na #1467 (ENT-1) |
+
 ## 12. Otwarte pytania
 
 | # | Pytanie | Do kogo | Blokuje |

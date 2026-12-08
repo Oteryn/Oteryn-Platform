@@ -244,3 +244,14 @@ If a later approved data-removal migration is needed, delete cases that referenc
 integrity evaluations or clear their `alert_id` before removing the evaluations.
 Remove evaluations before rule versions, and remove schedules before their
 referenced command intents and requests.
+
+### Agent and analytics catalogs
+
+With `PORTAL_ADMIN_CONTROL_ENABLED=true` and
+`PORTAL_ADMIN_CONTROL_CATALOG_READS=true`, the console can submit
+`admin.agent.list` and `analytics.catalog` to an agent that advertises the
+respective v1 query. The queries have an empty signed target and the Platform
+binds each submission to the selected agent and owner epoch. The agent
+catalog uses `game.ops.read` and reports Game data. The Access page's registry
+continues to report Platform's observation of agent connections. The
+analytics catalog uses `game.analytics.read`.

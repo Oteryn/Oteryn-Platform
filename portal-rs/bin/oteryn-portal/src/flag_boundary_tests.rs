@@ -1996,6 +1996,7 @@ mod flag_boundary {
         "PORTAL_WORLD_DAILY_PUBLIC_ENABLED",
         "PORTAL_WORLD_ENABLED",
         "PORTAL_WORLD_STATS_ENABLED",
+        "PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED",
         "PRODUCTS_ENTITLEMENTS_LOYALTY_SNAPSHOT_ENABLED",
         "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_ENABLED",
         "PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED",
@@ -2171,6 +2172,17 @@ mod flag_boundary {
                     }));
                 }
             }
+        }
+        // These GM catalog routes share the OTERYN_ADMIN_CONSOLE gate with the dashboard.
+        for path in ["/console/agents", "/console/analytics-catalog"] {
+            probes.extend(['G', 'P'].map(|method| Probe {
+                listener: Listener::Public,
+                method,
+                path: path.into(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }));
         }
         // Staff invitations use the existing admin host guard. Public
         // confirmation with a missing token also returns 404.

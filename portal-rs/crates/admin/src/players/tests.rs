@@ -3482,3 +3482,134 @@ async fn postgres_configured_kick_requires_qualified_export() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_account_detail_fields_for_every_built_in_role() {
+    use crate::rbac::BuiltInRole;
+    use oteryn_identity::staff_account::Field;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let email = "visibility-target@example.invalid";
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'private-credential-marker','active','en',now())",
+    )
+    .bind(db.target)
+    .bind(email)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for &role in BuiltInRole::ALL {
+        let actor = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+             VALUES($1,$2,'fixture','active','en',now())",
+        )
+        .bind(actor)
+        .bind(format!("{actor}@example.invalid"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let assignment = sqlx::query(
+            "INSERT INTO account_roles(account_id,role_id)
+             SELECT $1,id FROM roles WHERE key=$2 AND built_in",
+        )
+        .bind(actor)
+        .bind(role.key())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(assignment.rows_affected(), 1, "{}", role.key());
+
+        let app = http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                characters: true,
+                coin_holds: true,
+                game_revocation_export: true,
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser {
+                account: actor,
+                mfa: true,
+            },
+            Staff,
+            Backend { id: db.target },
+        );
+        let response = app
+            .oneshot(
+                Request::get(format!("/admin/players/{}", db.target))
+                    .header("host", "staff.test")
+                    .header("accept-language", "en")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let permissions = role.permissions();
+        let support = permissions.contains(&Permission::ManageSupportTickets);
+        let kick = permissions.contains(&Permission::KickAccountSessions);
+        assert_eq!(
+            response.status(),
+            if support || kick {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{}",
+            role.key()
+        );
+        let bytes = to_bytes(response.into_body(), 100000).await.unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        for marker in [
+            format!("<h2>{}</h2>", db.target),
+            "<dd>pl</dd>".into(),
+            "2030-01-01".into(),
+            "id=\"note\"".into(),
+        ] {
+            assert_eq!(html.contains(&marker), support, "{} {marker}", role.key());
+        }
+        assert_eq!(html.contains("value=\"kick\""), kick, "{}", role.key());
+        assert_eq!(
+            html.contains("id=\"request\""),
+            support && permissions.contains(&Permission::ManageRoles),
+            "{}",
+            role.key()
+        );
+        assert_eq!(
+            html.contains("Outstanding coin debt"),
+            support && permissions.contains(&Permission::ReleaseCoinPurchaseHold),
+            "{}",
+            role.key()
+        );
+        for field in Field::ALL {
+            let expected = support && permissions.contains(&edit::permission(field));
+            assert_eq!(
+                html.contains(&format!("id=\"edit-{}\"", field.key())),
+                expected,
+                "{} {}",
+                role.key(),
+                field.key()
+            );
+        }
+        assert_eq!(
+            html.contains(email),
+            support && permissions.contains(&Permission::EditPlayerEmail),
+            "{}",
+            role.key()
+        );
+        assert!(
+            !html.contains("private-credential-marker"),
+            "{}",
+            role.key()
+        );
+        assert!(!html.contains(">Example ·"), "{}", role.key());
+    }
+    db.close().await;
+}

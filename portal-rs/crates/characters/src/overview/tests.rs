@@ -505,6 +505,24 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
     assert!(stale_profile.contains("data-roster-verified"));
     assert!(stale_profile.contains("<dt>Level</dt><dd>Unavailable</dd>"));
     assert!(!stale_profile.contains("Profile observed"));
+    sqlx::query("UPDATE public_snapshots SET watermark=watermark_source.stamp FROM (SELECT floor(extract(epoch FROM now())) - 40 AS stamp) AS watermark_source WHERE NOT is_watermark")
+        .execute(&pool)
+        .await?;
+    let stale_profile = load(
+        &pool,
+        Some(id),
+        "en",
+        true,
+        settings.clone(),
+        Some(authority),
+        None,
+    )
+    .await;
+    let html = axum::body::to_bytes(stale_profile.into_body(), 65536).await?;
+    let html = std::str::from_utf8(&html)?;
+    assert!(html.contains("<dt>Last profile update</dt><dd>"));
+    assert!(html.contains("<dt>Level</dt><dd>Unavailable</dd>"));
+    assert!(!html.contains("<dd>412</dd>"));
     sqlx::query("UPDATE account_character_feed SET complete_through=1793404800 WHERE id=1")
         .execute(&pool)
         .await?;

@@ -64,3 +64,6 @@ vocation-5 = Czarodziej
 native-login = Logowanie do gry
 native-login-help = Logowanie do gry na produkcji czeka na zatwierdzenie. Po jego uruchomieniu otwórz oficjalnego klienta, zaloguj się w przeglądarce i wybierz postać w kliencie.
 display-conflict = Te ustawienia zmieniły się od otwarcia formularza. Sprawdź bieżące wartości i spróbuj ponownie.
+
+deletion-history = Historia usuwania postaci
+last-profile-update = Ostatnia aktualizacja profilu

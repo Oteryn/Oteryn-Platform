@@ -204,8 +204,9 @@ async fn postgres_transfer_success_replay_refusal_and_bad_input() -> TestResult 
         .bind(sender).execute(&db.pool).await?;
     let recipient = Uuid::now_v7();
     let d = domain(db.pool.clone());
+    let adjustment = Uuid::now_v7();
     d.wallet
-        .adjust(Uuid::now_v7(), sender, 50, Uuid::now_v7(), "fixture")
+        .adjust(adjustment, sender, 50, Uuid::now_v7(), "fixture")
         .await?;
     let app = app(db.pool.clone(), Arc::new(d));
     let (cookie, csrf) = session(&db.pool, sender).await?;
@@ -279,6 +280,52 @@ async fn postgres_transfer_success_replay_refusal_and_bad_input() -> TestResult 
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let reserve = Uuid::now_v7();
+    let release = Uuid::now_v7();
+    let d = domain(db.pool.clone());
+    d.wallet.reserve(reserve, sender, 11).await?;
+    d.wallet.release(release, sender, reserve).await?;
+    let stranger = Uuid::now_v7();
+    let (stranger_cookie, _) = session(&db.pool, stranger).await?;
+    let (recipient_cookie, _) = session(&db.pool, recipient).await?;
+    for (cookie, expected) in [
+        (
+            cookie.clone(),
+            vec![
+                (key, "-20 / 0"),
+                (adjustment, "50 / 0"),
+                (reserve, "-11 / 11"),
+                (release, "11 / -11"),
+            ],
+        ),
+        (recipient_cookie, vec![(key, "20 / 0")]),
+        (stranger_cookie, vec![]),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/en/shop/history")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await?;
+        for operation in [key, adjustment, reserve, release] {
+            let marker = format!("data-wallet-operation=\"{operation}\"");
+            if let Some((_, delta)) = expected.iter().find(|(id, _)| *id == operation) {
+                let row = html
+                    .split_once(&marker)
+                    .and_then(|(_, row)| row.split_once("</article>"));
+                assert!(
+                    row.is_some_and(|(row, _)| row.contains(delta)),
+                    "{operation}: {html}"
+                );
+            } else {
+                assert!(!html.contains(&marker), "{operation}");
+            }
+        }
+    }
     let response = app
         .oneshot(
             HttpRequest::get("/en/shop/history")
@@ -989,6 +1036,7 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = body(response).await?;
+        assert_eq!(html.contains("-250 / 0"), visible);
         assert_eq!(html.contains("Awaiting Game delivery"), visible);
         assert_eq!(html.contains(&operation.to_string()), visible);
     }
@@ -1042,6 +1090,17 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
                 .unwrap(),
         )
     };
+    let list = "/en/account/store-orders";
+    assert!(
+        body(detail(list, &cookie).await?)
+            .await?
+            .contains("Order status: Awaiting delivery")
+    );
+    assert!(
+        !body(detail(list, &malformed_cookie).await?)
+            .await?
+            .contains(&order_id.to_string())
+    );
     let pending = detail(&detail_path, &cookie).await?;
     assert_eq!(pending.status(), StatusCode::OK);
     assert!(body(pending).await?.contains("<p>Awaiting delivery</p>"));
@@ -1130,6 +1189,7 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
         "pending claim and reopened operation must take precedence on order detail"
     );
     assert!(!claim_pending.contains("<p>Delivered</p>"));
+    assert!(reopened_detail.contains("Order status: Awaiting Game reconciliation after restore"));
     assert!(!reopened_detail.contains("<p>Awaiting delivery</p>"));
     let invalid = form.replace("quantity=1", "quantity=0");
     assert_eq!(

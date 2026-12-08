@@ -1875,13 +1875,13 @@ fn adm2_transport_hello_allowlist() {
         ]
     };
     assert!(
-        advertised(operations(), &Phase2Allowlist::default())
+        advertised(operations(), &Phase2Allowlist::default(), false)
             .unwrap()
             .is_empty()
     );
     let allowlist =
         Phase2Allowlist::new(vec!["world.broadcast".into(), "analytics.query".into()]).unwrap();
-    let accepted = advertised(operations(), &allowlist).unwrap();
+    let accepted = advertised(operations(), &allowlist, false).unwrap();
     assert_eq!(accepted.len(), 2);
     assert_eq!(accepted[0].operation, "world.broadcast");
     assert_eq!(accepted[0].kind, Kind::Command);

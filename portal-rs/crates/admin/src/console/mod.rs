@@ -83,6 +83,10 @@ pub enum Operation {
     Database,
     #[serde(rename = "db.migrations.list")]
     Migrations,
+    #[serde(rename = "admin.agent.list")]
+    Agents,
+    #[serde(rename = "analytics.catalog")]
+    AnalyticsCatalog,
 }
 impl Operation {
     pub const fn name(self) -> &'static str {
@@ -94,6 +98,8 @@ impl Operation {
             Self::Node => "node.get",
             Self::Database => "db.status",
             Self::Migrations => "db.migrations.list",
+            Self::Agents => "admin.agent.list",
+            Self::AnalyticsCatalog => "analytics.catalog",
         }
     }
     pub const fn permission(self) -> &'static str {
@@ -102,6 +108,8 @@ impl Operation {
             Self::Worlds | Self::World => worlds::PERMISSION,
             Self::Nodes | Self::Node => nodes::PERMISSION,
             Self::Database | Self::Migrations => database::PERMISSION,
+            Self::Agents => dashboard::PERMISSION,
+            Self::AnalyticsCatalog => Permission::GameAnalyticsRead.as_str(),
         }
     }
     fn page(self) -> &'static str {
@@ -110,6 +118,8 @@ impl Operation {
             Self::Worlds | Self::World => "worlds",
             Self::Nodes | Self::Node => "nodes",
             Self::Database | Self::Migrations => "database",
+            Self::Agents => "agents",
+            Self::AnalyticsCatalog => "analytics-catalog",
         }
     }
     fn title(self) -> &'static str {
@@ -121,6 +131,7 @@ impl Operation {
             Self::Node => "node",
             Self::Database => "database",
             Self::Migrations => "migrations",
+            Self::Agents | Self::AnalyticsCatalog => self.page(),
         }
     }
 }
@@ -296,6 +307,11 @@ pub enum FieldLabel {
     Pending,
     Drift,
     OnlineSample,
+    CatalogDigest,
+    Connected,
+    LastHeartbeat,
+    MetricRevision,
+    Watermark,
 }
 impl FieldLabel {
     fn key(self) -> &'static str {
@@ -329,6 +345,11 @@ impl FieldLabel {
             Self::Pending => "migration-pending",
             Self::Drift => "drift",
             Self::OnlineSample => "online-sample",
+            Self::CatalogDigest => "catalog-digest",
+            Self::Connected => "agent-connected",
+            Self::LastHeartbeat => "last-heartbeat",
+            Self::MetricRevision => "metric-revision",
+            Self::Watermark => "watermark",
         }
     }
 }
@@ -561,7 +582,18 @@ async fn section_navigation<P: Permissions>(
             },
         );
     }
-    registry.links(Panel::Gm, language, |_| true)
+    let mut links = registry.links(Panel::Gm, language, |_| true);
+    if crate::control::catalog::catalog_reads_enabled() {
+        for operation in [Operation::Agents, Operation::AnalyticsCatalog] {
+            if permissions.check(context, operation).await.is_ok() {
+                links.push(panels::Link {
+                    url: format!("/console/{}?lang={language}", operation.page()),
+                    label: text(language, operation.title()),
+                });
+            }
+        }
+    }
+    links
 }
 
 async fn navigation<P: Permissions>(
@@ -647,6 +679,14 @@ fn routes<P: Permissions, C: Channel>(console: Console<P, C>) -> Router {
         .route(
             "/console/database",
             get(database_page::<P, C>).post(submit::<P, C>),
+        )
+        .route(
+            "/console/agents",
+            get(agents_page::<P, C>).post(submit::<P, C>),
+        )
+        .route(
+            "/console/analytics-catalog",
+            get(analytics_catalog_page::<P, C>).post(submit::<P, C>),
         )
         .with_state(Arc::new(console))
 }
@@ -810,6 +850,7 @@ struct Page {
     revision_label: String,
     agent_label: String,
     target_label: String,
+    show_target: bool,
     select_label: String,
     query_label: String,
     poll_label: String,
@@ -1109,6 +1150,7 @@ async fn render<P: Permissions, C: Channel>(
         revision_label: text(language, "revision"),
         agent_label: text(language, "agent"),
         target_label: text(language, "target"),
+        show_target: !matches!(op, Operation::Agents | Operation::AnalyticsCatalog),
         select_label: text(language, "select"),
         query_label: text(language, "query"),
         poll_label: text(language, "poll"),
@@ -1183,6 +1225,12 @@ macro_rules! page_handler {
     };
 }
 page_handler!(dashboard_page, Operation::Overview, Operation::Overview);
+page_handler!(agents_page, Operation::Agents, Operation::Agents);
+page_handler!(
+    analytics_catalog_page,
+    Operation::AnalyticsCatalog,
+    Operation::AnalyticsCatalog
+);
 page_handler!(worlds_page, Operation::Worlds, Operation::World);
 page_handler!(nodes_page, Operation::Nodes, Operation::Node);
 async fn database_page<P: Permissions, C: Channel>(

@@ -69,6 +69,7 @@ struct Order {
 
 #[derive(sqlx::FromRow)]
 struct Unit {
+    order_id: Uuid,
     product_id: String,
     quantity: i32,
     state: String,
@@ -89,7 +90,7 @@ const DETAIL: &str = "SELECT o.order_id,l.offer_key,l.quantity,o.total_price,
     WHERE o.account_id=$1 AND o.order_id=$2";
 
 // Match shop history: a reopened operation can predate a pending claim.
-const UNITS: &str = "SELECT u.product_id,u.quantity,COALESCE(op.display_state,u.state) AS state,
+const UNITS: &str = "SELECT o.order_id,u.product_id,u.quantity,COALESCE(op.display_state,u.state) AS state,
     to_char(GREATEST(u.updated_at, r.updated_at, op.updated_at)
         AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
     r.outcome AS receipt
@@ -109,7 +110,7 @@ const UNITS: &str = "SELECT u.product_id,u.quantity,COALESCE(op.display_state,u.
         WHERE s.entitlement_id=u.entitlement_id AND r.superseded_by_restore_event_id IS NULL
         ORDER BY s.source_revision DESC LIMIT 1
     ) r ON true
-    WHERE o.account_id=$1 AND u.account_id=$1 AND o.order_id=$2 ORDER BY u.unit_index";
+    WHERE o.account_id=$1 AND u.account_id=$1 AND o.order_id=ANY($2) ORDER BY o.order_id,u.unit_index";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,6 +132,7 @@ struct Paging {
 <h2>{% if detail %}{{ order.offer_key }}{% else %}<a href="/{{ chrome.lang }}/account/store-orders/{{ order.order_id }}">{{ order.offer_key }}</a>{% endif %}</h2>
 <p>{{ order.quantity }} × · {{ order.total_price }} COINS</p>
 <p>{{ order.placed_at }} UTC</p>
+<p>{{ chrome.text("commerce-order-status") }}: {{ order.state_label(chrome, units) }}</p>
 </article>
 {% else %}<p>{{ chrome.text("commerce-no-orders") }}</p>{% endfor %}
 {% if detail %}
@@ -157,28 +159,26 @@ struct Page {
     next: Option<Uuid>,
 }
 
+impl Order {
+    fn state_label(&self, chrome: &Chrome, units: &[Unit]) -> String {
+        let mut states = units
+            .iter()
+            .filter(|unit| unit.order_id == self.order_id)
+            .map(|unit| unit.state.as_str());
+        let Some(first) = states.next() else {
+            return chrome.text("commerce-state-unknown");
+        };
+        if states.all(|state| state == first) {
+            state_label(first, chrome)
+        } else {
+            chrome.text("commerce-state-mixed")
+        }
+    }
+}
+
 impl Unit {
     fn state_label(&self, chrome: &Chrome) -> String {
-        if self.state == "REOPENED"
-            && let Ok(locale) = Locale::parse(&chrome.lang)
-        {
-            return locale.text("delivery-reopened");
-        }
-        chrome.text(self.state_key())
-    }
-
-    fn state_key(&self) -> &'static str {
-        match self.state.as_str() {
-            "DELIVERY_PENDING" => "commerce-state-delivery-pending",
-            "DELIVERED" => "commerce-state-delivered",
-            "CLAIM_PENDING" => "commerce-state-claim-pending",
-            "CLAIMED" => "commerce-state-claimed",
-            "REVOKED" => "commerce-state-revoked",
-            "RECLAIMED" => "commerce-state-reclaimed",
-            "MANUAL_REVIEW" => "commerce-state-manual-review",
-            "REVERSAL_PARTIAL" => "commerce-state-reversal-partial",
-            _ => "commerce-state-unknown",
-        }
+        state_label(&self.state, chrome)
     }
 
     fn receipt_key(&self) -> Option<&'static str> {
@@ -188,6 +188,25 @@ impl Unit {
             _ => None,
         }
     }
+}
+
+fn state_label(state: &str, chrome: &Chrome) -> String {
+    if state == "REOPENED"
+        && let Ok(locale) = Locale::parse(&chrome.lang)
+    {
+        return locale.text("delivery-reopened");
+    }
+    chrome.text(match state {
+        "DELIVERY_PENDING" => "commerce-state-delivery-pending",
+        "DELIVERED" => "commerce-state-delivered",
+        "CLAIM_PENDING" => "commerce-state-claim-pending",
+        "CLAIMED" => "commerce-state-claimed",
+        "REVOKED" => "commerce-state-revoked",
+        "RECLAIMED" => "commerce-state-reclaimed",
+        "MANUAL_REVIEW" => "commerce-state-manual-review",
+        "REVERSAL_PARTIAL" => "commerce-state-reversal-partial",
+        _ => "commerce-state-unknown",
+    })
 }
 
 async fn history(
@@ -224,13 +243,18 @@ async fn history(
     } else {
         None
     };
+    let ids: Vec<_> = orders.iter().map(|order| order.order_id).collect();
+    let units = match load_units(&mut tx, account, &ids).await {
+        Ok(units) => units,
+        Err(_) => return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE),
+    };
     if tx.commit().await.is_err() {
         return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE);
     }
     oteryn_web::render(&Page {
         chrome,
         orders,
-        units: vec![],
+        units,
         detail: false,
         next,
     })
@@ -263,12 +287,7 @@ async fn detail(
         Ok(None) => return oteryn_ui::error(&chrome, StatusCode::NOT_FOUND),
         Err(_) => return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE),
     };
-    let units = match sqlx::query_as(UNITS)
-        .bind(account)
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-    {
+    let units = match load_units(&mut tx, account, &[id]).await {
         Ok(units) => units,
         Err(_) => return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE),
     };
@@ -282,6 +301,18 @@ async fn detail(
         detail: true,
         next: None,
     })
+}
+
+async fn load_units(
+    db: &mut sqlx::PgConnection,
+    account: Uuid,
+    orders: &[Uuid],
+) -> Result<Vec<Unit>, sqlx::Error> {
+    sqlx::query_as(UNITS)
+        .bind(account)
+        .bind(orders)
+        .fetch_all(db)
+        .await
 }
 
 async fn order_reader<'a>(

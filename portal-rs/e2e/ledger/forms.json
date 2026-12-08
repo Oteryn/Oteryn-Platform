@@ -292,7 +292,7 @@
   },
   {
     "template": "crates/admin/src/commerce/panels/catalog.html",
-    "line": 42,
+    "line": 47,
     "action": "/admin/store-catalog",
     "method": "POST",
     "route_pattern": "/admin/store-catalog",
@@ -300,6 +300,7 @@
     "fields": [
       "_csrf",
       "current",
+      "new_offer",
       "offer",
       "price",
       "reason"
@@ -2058,7 +2059,7 @@
     "line": 19,
     "action": "/admin/charts",
     "method": "GET",
-    "route_pattern": null,
+    "route_pattern": "/admin/charts",
     "crate": "admin",
     "fields": [
       "from",

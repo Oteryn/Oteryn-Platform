@@ -195,6 +195,7 @@ impl Services {
         Ok("accepted")
     }
     /// Discover the existing owner view using the same qualified state as its GET handler.
+    #[cfg(test)]
     pub(crate) async fn has_owner_view(&self, account: Uuid, character: Uuid) -> bool {
         if !self.settings.enabled || !self.settings.projection_ready() {
             return false;
@@ -229,6 +230,41 @@ impl Services {
         account: Uuid,
         character: Uuid,
     ) -> Result<State, Error> {
+        let (parsed, current) = self.projected_state(tx, account, character, true).await?;
+        let uncertainty = u64::from(
+            self.settings
+                .clock_uncertainty_seconds
+                .ok_or(Error::Unavailable)?,
+        );
+        let freshness = u64::from(self.settings.freshness_seconds.ok_or(Error::Unavailable)?);
+        if !matches!(parsed.lifecycle.as_str(), "ACTIVE" | "DELETION_PENDING") {
+            return Err(Error::Denied);
+        }
+        // Independent LCFA freshness and ownership association also have to agree.
+        let lcfa:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_characters c JOIN account_character_snapshots s USING(account_id) CROSS JOIN account_character_feed f WHERE c.account_id=$1 AND c.character_id=$2 AND NOT s.invalid AND s.projection_epoch=f.highest_epoch AND f.watermark_epoch=f.highest_epoch AND f.complete_through IS NOT NULL AND f.observed_at<=$3 AND f.complete_through>=$4
+            AND NOT EXISTS (
+                SELECT 1 FROM character_commands t
+                WHERE t.command='TransferCharacterOwnership' AND t.state='TERMINAL'
+                  AND t.account_id=c.account_id AND t.receipt_json::jsonb->>'character_id'=c.character_id::text
+                  AND t.receipt_json::jsonb->>'outcome'='COMMITTED'
+                  AND ((t.receipt_json::jsonb->>'projection_epoch')::numeric,
+                       (t.receipt_json::jsonb->>'from_projection_revision')::numeric)
+                      > (s.projection_epoch::numeric,s.projection_revision::numeric)
+            ))")
+            .bind(account).bind(character).bind(i64::try_from(current.saturating_add(uncertainty)).map_err(|_|Error::Unavailable)?).bind(i64::try_from(current.saturating_sub(freshness.saturating_sub(uncertainty))).map_err(|_|Error::Unavailable)?).fetch_one(&mut **tx).await?;
+        if !lcfa {
+            return Err(Error::Unavailable);
+        }
+        Ok(parsed)
+    }
+
+    pub(super) async fn projected_state(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+        require_fresh: bool,
+    ) -> Result<(State, u64), Error> {
         if !self.settings.projection_ready() {
             return Err(Error::Unavailable);
         }
@@ -279,7 +315,8 @@ impl Services {
         let freshness = u64::from(self.settings.freshness_seconds.ok_or(Error::Unavailable)?);
         if complete > observed
             || observed > current.saturating_add(uncertainty)
-            || current.saturating_sub(complete).saturating_add(uncertainty) > freshness
+            || (require_fresh
+                && current.saturating_sub(complete).saturating_add(uncertainty) > freshness)
         {
             return Err(Error::Unavailable);
         }
@@ -290,30 +327,13 @@ impl Services {
         let raw: String = row.try_get("snapshot_json")?;
         let v = wire::decode_value(raw.as_bytes(), 2048)?;
         source(&v, &self.settings.projection_authority)?;
-        if wire::number(wire::string(&v, "source_observed_at")?, false)?
-            > current.saturating_add(uncertainty)
+        let snapshot_observed = wire::number(wire::string(&v, "source_observed_at")?, false)?;
+        if snapshot_observed > current.saturating_add(uncertainty)
+            || (!require_fresh && snapshot_observed > complete)
         {
             return Err(Error::Unavailable);
         }
         let parsed = state(&v)?;
-        if !matches!(parsed.lifecycle.as_str(), "ACTIVE" | "DELETION_PENDING") {
-            return Err(Error::Denied);
-        }
-        // Independent LCFA freshness and ownership association also have to agree.
-        let lcfa:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_characters c JOIN account_character_snapshots s USING(account_id) CROSS JOIN account_character_feed f WHERE c.account_id=$1 AND c.character_id=$2 AND NOT s.invalid AND s.projection_epoch=f.highest_epoch AND f.watermark_epoch=f.highest_epoch AND f.complete_through IS NOT NULL AND f.observed_at<=$3 AND f.complete_through>=$4
-            AND NOT EXISTS (
-                SELECT 1 FROM character_commands t
-                WHERE t.command='TransferCharacterOwnership' AND t.state='TERMINAL'
-                  AND t.account_id=c.account_id AND t.receipt_json::jsonb->>'character_id'=c.character_id::text
-                  AND t.receipt_json::jsonb->>'outcome'='COMMITTED'
-                  AND ((t.receipt_json::jsonb->>'projection_epoch')::numeric,
-                       (t.receipt_json::jsonb->>'from_projection_revision')::numeric)
-                      > (s.projection_epoch::numeric,s.projection_revision::numeric)
-            ))")
-            .bind(account).bind(character).bind(i64::try_from(current.saturating_add(uncertainty)).map_err(|_|Error::Unavailable)?).bind(i64::try_from(current.saturating_sub(freshness.saturating_sub(uncertainty))).map_err(|_|Error::Unavailable)?).fetch_one(&mut **tx).await?;
-        if !lcfa {
-            return Err(Error::Unavailable);
-        }
-        Ok(parsed)
+        Ok((parsed, current))
     }
 }

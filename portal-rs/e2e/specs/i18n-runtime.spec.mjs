@@ -70,6 +70,15 @@ for (const [route, actor, status] of [
   ['/admin/announcements/{id}/edit', 'staff', 404],
   ['/admin/charts/{file}', 'staff', 404],
   ['/admin/console/{title}', 'staff', 404],
+  // The stock stack has no Game enforcement peers or pinned world import directory.
+  ['/admin/console/enforcement', 'staff', 404],
+  ['/{lang}/admin/moderation/enforcement/confirm', 'staff', 404],
+  ['/admin/world/import', 'staff', 404],
+  // These probes omit the OAuth return URL and the wiki sitemap page number.
+  ['/mfa/oauth', 'anonymous', 400],
+  ['/{lang}/mfa/oauth', 'anonymous', 400],
+  ['/sitemap-wiki.xml', 'anonymous', 404],
+  ['/wiki/{slug}', 'anonymous', 404],
   ['/denied', 'anonymous', 404],
   ['/invalid', 'anonymous', 404],
   ['/admin/support/tickets', 'staff', 200],

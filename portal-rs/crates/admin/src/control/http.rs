@@ -214,6 +214,17 @@ pub(crate) fn router_with_dispatch(
     phase2: store::Phase2Allowlist,
     registry: Option<Arc<dispatch::Registry>>,
 ) -> Result<Router, guard::ConfigError> {
+    router_with_catalog_reads(pool, enabled, bindings, phase2, registry, false)
+}
+
+pub(crate) fn router_with_catalog_reads(
+    pool: PgPool,
+    enabled: bool,
+    bindings: Vec<AgentBinding>,
+    phase2: store::Phase2Allowlist,
+    registry: Option<Arc<dispatch::Registry>>,
+    catalog_reads: bool,
+) -> Result<Router, guard::ConfigError> {
     let identities = Arc::new(IdentityMap::new(
         bindings
             .iter()
@@ -244,7 +255,8 @@ pub(crate) fn router_with_dispatch(
         let context = Context {
             pool: pool.clone(),
             store: store::Store::new(pool.clone(), store::Config { enabled })
-                .with_phase2_allowlist(phase2.clone()),
+                .with_phase2_allowlist(phase2.clone())
+                .with_catalog_reads(catalog_reads),
             binding: binding.clone(),
             registry: registry.clone(),
             gate: gate.clone(),
@@ -435,6 +447,7 @@ struct HelloOperation {
 fn advertised(
     operations: Vec<HelloOperation>,
     phase2: &store::Phase2Allowlist,
+    catalog_reads: bool,
 ) -> Result<Vec<store::AdvertisedOperation>, HttpError> {
     if operations.len() > store::MAX_ADVERTISED_OPERATIONS {
         return Err(HttpError::invalid());
@@ -447,7 +460,12 @@ fn advertised(
             };
             Some(entry.kind)
         } else {
-            catalog::advertised_kind(&op.operation, op.version)
+            catalog::advertised_kind(&op.operation, op.version).or_else(|| {
+                (catalog_reads
+                    && op.version == 1
+                    && catalog::AGENT_CATALOG_READS.contains(&op.operation.as_str()))
+                .then_some(signer::Kind::Query)
+            })
         };
         let kind = match kind {
             Some(signer::Kind::Command) => store::Kind::Command,
@@ -487,7 +505,8 @@ async fn hello(
         return Err(HttpError::forbidden());
     }
     valid_clock(&h.clock)?;
-    let advertised_operations = advertised(h.operations, ctx.store.phase2())?;
+    let advertised_operations =
+        advertised(h.operations, ctx.store.phase2(), ctx.store.catalog_reads())?;
     let digest = URL_SAFE_NO_PAD
         .decode(&h.catalog_digest)
         .map_err(|_| HttpError::invalid())?;
@@ -1358,12 +1377,13 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     }
     let bindings = configured_bindings()?;
     let evidence = super::recovery::router(pool.clone(), &bindings)?;
-    Ok(router_with_dispatch(
+    Ok(router_with_catalog_reads(
         pool,
         true,
         bindings,
         store::Phase2Allowlist::from_env()?,
         dispatch::Registry::from_env()?.map(Arc::new),
+        catalog::catalog_reads_enabled(),
     )?
     .merge(evidence))
 }
