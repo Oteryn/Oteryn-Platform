@@ -7,7 +7,7 @@ use axum::{
     extract::ConnectInfo,
     http::Request,
 };
-use oteryn_admin::rbac::{AccountState, AccountStateUnavailable};
+use oteryn_admin::rbac::{AccountState, AccountStateUnavailable, Error as RbacError};
 use oteryn_admin::web::StaffIdentity;
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
@@ -789,14 +789,35 @@ async fn database_history_immutable_and_audit_atomic() {
         );
     }
     sqlx::raw_sql("CREATE FUNCTION fail_wiki_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit unavailable'; END; $$; CREATE TRIGGER fail_wiki_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_wiki_audit();").execute(&db.pool).await.unwrap();
+    let publish_error = repo
+        .transition_with_reason(c, id, 2, Action::Publish, "Review wiki change")
+        .await
+        .expect_err("the audit trigger must reject publication");
     assert!(
-        repo.transition_with_reason(c, id, 2, Action::Publish, "Review wiki change")
-            .await
-            .is_err()
+        matches!(&publish_error, Error::Authorization(RbacError::Storage(sqlx::Error::Database(error)))
+            if error.message() == "audit unavailable"),
+        "unexpected publication error: {publish_error:?}"
     );
     assert_eq!(repo.get(c, id).await.unwrap().0.status, "in_review");
-    assert!(repo.edit(c, id, 2, &input(), "").await.is_err());
-    assert_eq!(repo.history(c, id, None).await.unwrap().len(), 2);
+    let edit_error = repo
+        .edit(c, id, 2, &input(), "Clarify the guide during review")
+        .await
+        .expect_err("the audit trigger must reject the edit");
+    assert!(
+        matches!(&edit_error, Error::Authorization(RbacError::Storage(sqlx::Error::Database(error)))
+            if error.message() == "audit unavailable"),
+        "unexpected edit error: {edit_error:?}"
+    );
+    let revision_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM wiki_revisions WHERE guide_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        revision_rows, 2,
+        "the edit must roll back its revision rows"
+    );
     db.close().await;
 }
 #[tokio::test]
