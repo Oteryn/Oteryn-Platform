@@ -270,6 +270,16 @@ impl Mfa {
         Self::audit(&mut tx, id, "mfa.refused").await?;
         tx.commit().await
     }
+    async fn refuse_browser(
+        mut tx: Tx<'_>,
+        actor: &crate::mutation_actor::MutationActor,
+    ) -> Result<(), sqlx::Error> {
+        Self::audit(&mut tx, Some(actor.account), "mfa.refused").await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            return tx.rollback().await;
+        }
+        tx.commit().await
+    }
     async fn password(plain: &str, hash: &str) -> Result<bool, sqlx::Error> {
         if plain.len() > 1024 {
             return Ok(false);
@@ -312,13 +322,17 @@ impl Mfa {
             || state.is_some_and(|s| s.confirmed)
             || !Self::password(password, hash.as_deref().unwrap_or("")).await?
         {
-            Self::refuse(tx, Some(id)).await?;
+            Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
         }
         let encoded = totp_rs::Secret::from(secret).to_base32();
         let encrypted = self.encrypt(id, &secret)?;
         sqlx::query("INSERT INTO account_mfa_totp(account_id,secret) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET secret=$2,last_step=-1,generation=uuidv7(),updated_at=now()").bind(id).bind(encrypted).execute(&mut *tx).await?;
         Self::audit(&mut tx, Some(id), "mfa.enrollment_started").await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
         Ok(Some(Enrollment { secret: encoded }))
     }
@@ -385,18 +399,32 @@ impl Mfa {
             || step.is_none()
             || !Self::password(password, hash.as_deref().unwrap_or("")).await?
         {
-            Self::refuse(tx, Some(id)).await?;
+            Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
         }
+        let codes = Self::new_codes(&mut tx, id).await?;
+        Self::revoke_non_browser(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.enrolled").await?;
+        sqlx::query("SELECT account_id FROM account_mfa_totp WHERE account_id=$1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::mutation_actor::lock_browser_sessions(&mut tx, id).await?;
+        let Some(deadline) = actor.before_rotation(&mut tx).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
         sqlx::query("UPDATE account_mfa_totp SET confirmed=true,last_step=$2,updated_at=now() WHERE account_id=$1").bind(id).bind(step).execute(&mut *tx).await?;
         // The import/login guard remains the authoritative password-only denial.
         sqlx::query("UPDATE accounts SET login_mfa_required=true,updated_at=now() WHERE id=$1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        let codes = Self::new_codes(&mut tx, id).await?;
-        Self::revoke(&mut tx, id).await?;
-        Self::audit(&mut tx, Some(id), "mfa.enrolled").await?;
+        Self::delete_browser_sessions(&mut tx, id).await?;
+        if !deadline.still_live(&mut tx).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
         Ok(Some(codes))
     }
@@ -463,7 +491,7 @@ impl Mfa {
         }
         let Some(hash) = hash else { return Ok(None) };
         if !Self::password(password, &hash).await? {
-            Self::refuse(tx, Some(id)).await?;
+            Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
         }
         // Logout does not take the account lock. Recheck and lock the browser
@@ -472,7 +500,7 @@ impl Mfa {
             return Ok(None);
         };
         if !self.verify_totp_in_connection(&mut tx, id, code).await? {
-            Self::refuse(tx, Some(id)).await?;
+            Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
         }
 
@@ -491,11 +519,32 @@ impl Mfa {
                 )
             }
             ManagementAction::Remove => {
-                sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
+                sqlx::query("DELETE FROM account_recovery_codes WHERE account_id=$1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("DELETE FROM account_recovery_codes WHERE account_id=$1")
+                (ManagementResult::Removed, "mfa.removed")
+            }
+            ManagementAction::RotateCodes => {
+                let codes = Self::new_codes(&mut tx, id).await?;
+                (ManagementResult::Codes(codes), "mfa.recovery_codes_rotated")
+            }
+        };
+        Self::audit(&mut tx, Some(id), audit).await?;
+        if matches!(action, ManagementAction::Replace) {
+            if !actor.live_before_commit(&mut tx).await? {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        } else {
+            Self::revoke_non_browser(&mut tx, id).await?;
+            crate::mutation_actor::lock_browser_sessions(&mut tx, id).await?;
+            let Some(deadline) = actor.before_rotation(&mut tx).await? else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
+            if matches!(action, ManagementAction::Remove) {
+                sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
                     .bind(id)
                     .execute(&mut *tx)
                     .await?;
@@ -505,16 +554,13 @@ impl Mfa {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
-                Self::revoke(&mut tx, id).await?;
-                (ManagementResult::Removed, "mfa.removed")
             }
-            ManagementAction::RotateCodes => {
-                let codes = Self::new_codes(&mut tx, id).await?;
-                Self::revoke(&mut tx, id).await?;
-                (ManagementResult::Codes(codes), "mfa.recovery_codes_rotated")
+            Self::delete_browser_sessions(&mut tx, id).await?;
+            if !deadline.still_live(&mut tx).await? {
+                tx.rollback().await?;
+                return Ok(None);
             }
-        };
-        Self::audit(&mut tx, Some(id), audit).await?;
+        }
         tx.commit().await?;
         Ok(Some(result))
     }
@@ -546,33 +592,50 @@ impl Mfa {
             || step.is_none()
             || !Self::password(password, hash.as_deref().unwrap_or("")).await?
         {
-            Self::refuse(tx, Some(id)).await?;
+            Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
         }
+        let codes = Self::new_codes(&mut tx, id).await?;
+        Self::revoke_non_browser(&mut tx, id).await?;
+        Self::audit(&mut tx, Some(id), "mfa.replaced").await?;
+        sqlx::query("SELECT account_id FROM account_mfa_totp WHERE account_id=$1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        crate::mutation_actor::lock_browser_sessions(&mut tx, id).await?;
+        let Some(deadline) = actor.before_rotation(&mut tx).await? else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
         let updated = sqlx::query("UPDATE account_mfa_totp SET secret=$3,replacement_secret=NULL,replacement_expires_at=NULL,generation=uuidv7(),last_step=$2,updated_at=now() WHERE account_id=$1 AND replacement_expires_at>clock_timestamp()")
             .bind(id).bind(step).bind(replacement.secret).execute(&mut *tx).await?;
         if updated.rows_affected() != 1 {
             return Ok(None);
         }
-        let codes = Self::new_codes(&mut tx, id).await?;
-        Self::revoke(&mut tx, id).await?;
-        Self::audit(&mut tx, Some(id), "mfa.replaced").await?;
+        Self::delete_browser_sessions(&mut tx, id).await?;
+        if !deadline.still_live(&mut tx).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
         Ok(Some(codes))
     }
 
-    async fn revoke(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
+    async fn revoke_non_browser(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
         sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
             .bind(id)
             .execute(&mut **tx)
             .await?;
         // A game OAuth code approved before MFA carries no MFA proof; the
         // families it would open get the new generation, so refuse it here.
         sqlx::query("UPDATE oauth_authorization_codes SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL")
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+    async fn delete_browser_sessions(tx: &mut Tx<'_>, id: AccountId) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
             .bind(id)
             .execute(&mut **tx)
             .await?;
@@ -671,6 +734,14 @@ impl Mfa {
     }
     /// Password validation never creates an authenticated session. Unknown accounts do equal-cost hashing.
     pub async fn begin_login(&self, input: &Credentials) -> Result<Option<Challenge>, sqlx::Error> {
+        self.begin_login_for(input, None).await
+    }
+
+    pub async fn begin_login_for(
+        &self,
+        input: &Credentials,
+        actor: Option<&crate::mutation_actor::MutationActor>,
+    ) -> Result<Option<Challenge>, sqlx::Error> {
         if !input.valid() {
             let tx = self.pool.begin().await?;
             Self::refuse(tx, None).await?;
@@ -691,6 +762,9 @@ impl Mfa {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
+        if actor.is_some_and(|actor| actor.account != account.id) {
+            return Ok(None);
+        }
         let current = Self::lock(&mut tx, account.id).await?;
         let generation_current: bool =
             sqlx::query_scalar("SELECT native_security_generation=$2 FROM accounts WHERE id=$1")
@@ -707,6 +781,12 @@ impl Mfa {
         };
         let token = Self::token(&mut tx, account.id, &state, &hash, "challenge", None, 300).await?;
         Self::audit(&mut tx, Some(account.id), "mfa.challenge_started").await?;
+        if let Some(actor) = actor
+            && !actor.live_before_commit(&mut tx).await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         tx.commit().await?;
         Ok(Some(Challenge {
             token,
@@ -1059,13 +1139,24 @@ impl Mfa {
         code: &str,
     ) -> Result<Option<String>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let Some((hash, state)) = self.consume_totp(&mut tx, id, code).await? else {
-            Self::refuse(tx, Some(id)).await?;
+        let grant = self.refresh_browser_grant_in(&mut tx, id, code).await?;
+        tx.commit().await?;
+        Ok(grant)
+    }
+
+    pub async fn refresh_browser_grant_in(
+        &self,
+        tx: &mut Tx<'_>,
+        id: AccountId,
+        code: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let Some((hash, state)) = self.consume_totp(tx, id, code).await? else {
+            Self::audit(tx, Some(id), "mfa.refused").await?;
             return Ok(None);
         };
-        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
-        tx.commit().await?;
-        Ok(Some(grant))
+        Ok(Some(
+            Self::token(tx, id, &state, &hash, "grant", None, 86400).await?,
+        ))
     }
 
     async fn consume_totp(
@@ -1128,9 +1219,16 @@ impl Mfa {
         identifier: &str,
     ) -> Result<bool, sqlx::Error> {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        let removed = self
+        let removed = match self
             .remove_device_in_transaction(&mut tx, id, identifier)
-            .await?;
+            .await
+        {
+            Err(sqlx::Error::RowNotFound) => {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            result => result?,
+        };
         tx.commit().await?;
         Ok(removed)
     }
@@ -1164,6 +1262,9 @@ impl Mfa {
             },
         )
         .await?;
+        if !actor.live_before_commit(tx).await? {
+            return Err(sqlx::Error::RowNotFound);
+        }
         Ok(removed)
     }
 }

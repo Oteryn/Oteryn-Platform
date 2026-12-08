@@ -926,8 +926,7 @@ async fn postgres_mfa_http_refusal_records_only_the_session_account()
     let cookie = "a".repeat(64);
     let csrf = "b".repeat(64);
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-         VALUES (sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))",
     ).bind(cookie.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
     let response = app
         .oneshot(
@@ -1068,7 +1067,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
         .fetch_one(&db.pool).await?;
     let cookie = "c".repeat(64);
     let csrf = "d".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES (sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(cookie.as_bytes()).bind(account).bind(&csrf).execute(&db.pool).await?;
     let app = compose(
         Router::new(),
@@ -1575,7 +1574,7 @@ async fn enrollment_renders_recovery_codes_after_transactional_session_revocatio
         .to_string();
     let cookie = "a".repeat(64);
     let csrf = "b".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(cookie.as_bytes()).bind(id).bind(&csrf).execute(&db.pool).await?;
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_redundant_session_delete() RETURNS trigger LANGUAGE plpgsql AS $$
