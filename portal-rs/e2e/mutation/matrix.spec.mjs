@@ -4783,13 +4783,13 @@ test('legacy support queues preserve actor permissions, private notes and report
     expect(await ticket()).toEqual([expected]);
     for (const internal of [false, true]) {
       const body = internal ? 'Private support matrix comment.' : 'Public support matrix reply.';
-      const proposal = await prepareChecks(reply, { body, ...(internal ? { internal: 'true' } : {}) }, ticket, [
+      const proposal = await prepareChecks(reply, { body, reason: 'Document the ticket review', ...(internal ? { internal: 'true' } : {}) }, ticket, [
         { name: 'empty reply', patch: { body: '' } },
         { name: 'overlong reply', patch: { body: 'x'.repeat(8001) } },
         { name: 'wrong lock version type', patch: { lock_version: 'text' } },
         { name: 'reply below the minimum non-whitespace length', patch: { body: ' ' } },
       ]);
-      await submit(staff.screen, reply, { body, internal });
+      await submit(staff.screen, reply, { body, internal, reason: 'Document the ticket review' });
       await expect(staff.screen.getByText(body, { exact: true })).toBeVisible();
       expected = { status: 'waiting_user', version: expected.version + 1,
         messages: [...expected.messages, { body, internal, author: 'staff' }] };
@@ -4801,14 +4801,14 @@ test('legacy support queues preserve actor permissions, private notes and report
     }
     const statusForm = 'main form:has([name=action][value=ticket_status])';
     for (const status of ['waiting_staff', 'waiting_user', 'resolved', 'closed', 'open']) {
-      const proposal = await prepareChecks(statusForm, { status }, ticket, [
+      const proposal = await prepareChecks(statusForm, { status, reason: 'Update the reviewed ticket' }, ticket, [
         { name: 'empty status', patch: { status: '' } },
         { name: 'overlong status', patch: { status: 'x'.repeat(128) } },
         { name: 'wrong version type', patch: { lock_version: 'v1' } },
         { name: 'version below one', patch: { lock_version: '0' } },
       ]);
       await staff.screen.locator(`${statusForm} [name=status]`).selectOption(status);
-      await submit(staff.screen, statusForm);
+      await submit(staff.screen, statusForm, { reason: 'Update the reviewed ticket' });
       await expect(staff.screen).toHaveURL(new URL(staffTicket, proposal.url).href);
       expected = { ...expected, status, version: expected.version + 1 };
       expect(await ticket()).toEqual([expected]);

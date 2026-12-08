@@ -108,7 +108,7 @@ ownership('support ticket detail, read acknowledgement, reply and status', async
   const id = path.split('/').at(-1);
   const replyBody = `Public staff reply ${randomUUID()}`;
   await view(operator, `/admin/support/tickets/${id}`);
-  await action(operator, 'form:has(input[value=reply])', {body: replyBody});
+  await action(operator, 'form:has(input[value=reply])', {body: replyBody, reason: 'Answer the owner’s ticket'});
   await expect(operator.locator('main')).toContainText(replyBody);
   const [ticket] = await query('SELECT account_id, lock_version, unread_reply FROM tickets WHERE id=$1', [id]);
   expect(ticket).toMatchObject({account_id: a.id, unread_reply: true});

@@ -203,11 +203,11 @@ test('staff publish content and handle a player’s support, safety and account 
       await expect(support.locator('main')).toContainText(subject);
       const form = 'main form:has(input[value=reply])';
       const reply = pl ? 'Klient jest dostępny na stronie pobierania.' : 'The client is available on the download page.';
-      await denied(support, form, { body: reply }, page, visitor);
-      expect((await responseForForm(support, form, { body: ' ' })).status()).toBe(422);
-      await action(support, form, { body: reply });
+      await denied(support, form, { body: reply, reason: 'Answer the download question' }, page, visitor);
+      expect((await responseForForm(support, form, { body: ' ', reason: 'Answer the download question' })).status()).toBe(422);
+      await action(support, form, { body: reply, reason: 'Answer the download question' });
       await expect(support.locator('main')).toContainText(reply);
-      await action(support, 'main form:has(input[value=ticket_status])', { status: 'resolved' });
+      await action(support, 'main form:has(input[value=ticket_status])', { status: 'resolved', reason: 'Resolve the answered ticket' });
       await followAccountLink(page, `${base}/tickets`);
       await main.getByRole('link', { name: subject, exact: true }).click();
       await expect(main).toContainText(reply);

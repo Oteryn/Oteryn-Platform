@@ -35,4 +35,4 @@ screenshot-full = This ticket already has 5 screenshots.
 screenshot-invalid = Choose a valid PNG, JPEG or WebP screenshot.
 screenshot-size = The screenshot must be 8 MiB or smaller.
 screenshot-busy = Screenshot processing is busy. Try again shortly.
-reason = Staff reason (up to 500 characters)
+reason = Staff reason (8–500 characters)

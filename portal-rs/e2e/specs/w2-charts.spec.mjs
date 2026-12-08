@@ -69,8 +69,8 @@ test('staff dashboard charts reflect a player ticket and its support resolution'
     await expect(page).toHaveURL(/support\/tickets\/[a-f0-9-]+$/);
     const ticket = new URL(page.url()).pathname.split('/').at(-1);
     expect((await staff.goto(`/admin/support/tickets/${ticket}`)).status()).toBe(200);
-    await action(staff, 'form:has(input[value=reply])', {body: 'First public response.'});
-    await action(staff, 'form:has(input[value=ticket_status])', {status: 'resolved'});
+    await action(staff, 'form:has(input[value=reply])', {body: 'First public response.', reason: 'Answer the reported issue'});
+    await action(staff, 'form:has(input[value=ticket_status])', {status: 'resolved', reason: 'Resolve the answered ticket'});
     expect((await query('SELECT status FROM tickets WHERE id=$1', [ticket]))[0].status).toBe('resolved');
     await staff.goto('/admin/moderation/enforcement/create');
     const now = Math.floor(Date.now() / 1000);

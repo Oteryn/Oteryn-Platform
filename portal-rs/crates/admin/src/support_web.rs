@@ -73,11 +73,11 @@ struct Input {
 
 impl Input {
     fn reason(&self) -> Result<Option<&str>, Error> {
-        match self.reason.as_deref().map(str::trim) {
-            None | Some("") => Ok(None),
-            Some(reason) if reason.chars().count() >= 8 && super::text(reason, 500, false) => {
-                Ok(Some(reason))
-            }
+        let reason = self.reason.as_deref().map(str::trim);
+        let required = self.command.area() == Area::Tickets;
+        match reason {
+            None | Some("") if !required => Ok(None),
+            Some(reason) if super::valid_staff_reason(reason) => Ok(Some(reason)),
             _ => Err(Error::Invalid),
         }
     }
@@ -1071,8 +1071,8 @@ async fn render_record(
                 ));
             } else if *field == "reason" {
                 body.push_str(&format!(
-                    "<p><label>{}<br><textarea class=\"op-input\" name=\"reason\" rows=\"3\" cols=\"24\" minlength=\"8\" maxlength=\"500\"></textarea></label></p>",
-                    text(lang, field)
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"reason\" rows=\"3\" cols=\"24\" minlength=\"8\" maxlength=\"500\"{}></textarea></label></p>",
+                    text(lang, field), if area == Area::Tickets { " required" } else { "" }
                 ));
             } else if *field == "appeal_outcome" {
                 body.push_str(&format!(
