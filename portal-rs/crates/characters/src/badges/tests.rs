@@ -304,10 +304,17 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
         last_updated_at: Some(1790000000),
     };
     let public = service.public(account, id).await?;
-    assert_eq!(public.achievements, Some(FeaturedAchievements::Unavailable));
+    assert_eq!(
+        public.achievements,
+        Some(FeaturedAchievements::Unavailable {
+            last_updated_at: Some(1790000000)
+        })
+    );
     let public_html = http::render_featured("pl", public.achievements.as_ref())?;
     assert!(public_html.contains("Niedostępne"));
-    assert!(!public_html.contains("1790000000"));
+    assert!(public_html.contains("1790000000"));
+    assert!(!public_html.contains("1790000002"));
+    assert!(!public_html.contains("Earned 0"));
     let response = http::show(&service, Some(account), "en", Ok("csrf-safe".into())).await;
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(html.contains("Unavailable"));

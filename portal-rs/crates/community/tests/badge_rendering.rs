@@ -38,11 +38,18 @@ impl AchievementFeed for FixtureEvidence {
             Ok(FeedView::Complete {
                 catalogue_revision: "fixture-revision".into(),
                 updated_at: 1790000000,
-                earned: vec![EarnedAchievement {
-                    achievement_id: ACHIEVEMENT.into(),
-                    name: "Private evidence".into(),
-                    featureable: true,
-                }],
+                earned: vec![
+                    EarnedAchievement {
+                        achievement_id: ACHIEVEMENT.into(),
+                        name: "Public distinction".into(),
+                        featureable: true,
+                    },
+                    EarnedAchievement {
+                        achievement_id: "oteryn:achievement/unselected".into(),
+                        name: "Private evidence".into(),
+                        featureable: true,
+                    },
+                ],
             })
         })
     }
@@ -299,7 +306,9 @@ async fn profile_publishes_only_current_badges_on_the_selected_character() -> Re
     let path = "/en/characters/Aldric";
     let ok = StatusCode::OK;
     let label = "<dt>Account age (whole years)</dt><dd>7</dd>";
-    assert!(fixture.page(path, ok, true).await?.contains(label));
+    let selected = fixture.page(path, ok, true).await?;
+    assert!(selected.contains(label));
+    assert!(selected.contains("<li>Public distinction</li>"));
     assert!(!fixture.page(path, ok, false).await?.contains(label));
     assert!(
         !fixture

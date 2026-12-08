@@ -49,6 +49,13 @@ fn text(lang: &str, key: &str) -> String {
         .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
+fn last_complete(lang: &str, last_updated_at: Option<i64>) -> String {
+    match last_updated_at {
+        Some(seconds) => format!("{} {seconds}", text(lang, "last-complete")),
+        None => text(lang, "no-success"),
+    }
+}
+
 fn status(error: Error) -> Response {
     match error {
         Error::Disabled => StatusCode::NOT_FOUND,
@@ -184,10 +191,7 @@ async fn show_inner<E: Evidence>(
             }
             | FeedView::Unavailable { last_updated_at },
         ) => {
-            last_update = match last_updated_at {
-                Some(seconds) => format!("{} {seconds}", t("last-complete")),
-                None => t("no-success"),
-            };
+            last_update = last_complete(lang, *last_updated_at);
             t("unavailable")
         }
         None => t("choose-profile"),
@@ -303,7 +307,7 @@ async fn save_inner<E: Evidence>(
 #[template(path = "badges/featured.html", config = "src/badges/askama.toml")]
 struct FeaturedSection {
     title: String,
-    unavailable: Option<String>,
+    unavailable: Option<(String, String)>,
     names: Vec<String>,
 }
 
@@ -314,7 +318,13 @@ pub fn render_featured(
 ) -> Result<String, askama::Error> {
     let (names, unavailable) = match featured {
         Some(FeaturedAchievements::Names(names)) if !names.is_empty() => (names.clone(), None),
-        Some(FeaturedAchievements::Unavailable) => (Vec::new(), Some(text(lang, "unavailable"))),
+        Some(FeaturedAchievements::Unavailable { last_updated_at }) => (
+            Vec::new(),
+            Some((
+                text(lang, "unavailable"),
+                last_complete(lang, *last_updated_at),
+            )),
+        ),
         _ => return Ok(String::new()),
     };
     FeaturedSection {

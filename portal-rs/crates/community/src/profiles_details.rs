@@ -1,7 +1,7 @@
 //! Narrow read interface for accepted G-4 families. No identity is a public URL.
 use super::Unavailable;
 use crate::world_directories::world_id as valid_id;
-use oteryn_characters::badges::{Evidence, Service};
+use oteryn_characters::badges::{Evidence, PublicView, Service};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use std::{future::Future, pin::Pin, time::Duration};
@@ -153,24 +153,17 @@ impl Config {
     }
 }
 
-type BadgeValues = Vec<(String, i64)>;
-
 /// The account id is resolved internally. The concrete reader is also used by
 /// the account badges page, so serving follows its current evidence policy.
 pub(super) trait Selections: Send + Sync {
-    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, BadgeValues>;
+    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, PublicView>;
     fn loyalty_character(&self, owner: Uuid) -> SelectionFuture<'_, Option<Uuid>>;
 }
 type SelectionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 impl<E: Evidence> Selections for Service<E> {
-    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, BadgeValues> {
-        Box::pin(async move {
-            self.public(owner, profile)
-                .await
-                .map(|public| public.badges)
-                .unwrap_or_default()
-        })
+    fn public_badges(&self, owner: Uuid, profile: Uuid) -> SelectionFuture<'_, PublicView> {
+        Box::pin(async move { self.public(owner, profile).await.unwrap_or_default() })
     }
 
     fn loyalty_character(&self, owner: Uuid) -> SelectionFuture<'_, Option<Uuid>> {
@@ -180,7 +173,7 @@ impl<E: Evidence> Selections for Service<E> {
 
 /// A candidate selection is never itself permission to publish. Its row
 /// version lets the final profile fence discard changes during revalidation.
-pub(super) type BadgeCandidate = (Uuid, String, String);
+pub(super) type BadgeCandidate = (Uuid, String, String, Option<i64>);
 
 pub(super) async fn badge_candidate(
     db: &mut PgConnection,
@@ -189,7 +182,10 @@ pub(super) async fn badge_candidate(
     name: &str,
 ) -> Result<Option<BadgeCandidate>, sqlx::Error> {
     let rows = sqlx::query_as(
-        "SELECT s.account_id,s.xmin::text,owner_snapshot.xmin::text
+        "SELECT s.account_id,s.xmin::text,owner_snapshot.xmin::text,
+             CASE WHEN cardinality(s.achievement_keys)>0 THEN
+                 (SELECT activation_id FROM achievement_catalogue_revisions WHERE activated_at IS NOT NULL)
+             END
          FROM account_characters c
          JOIN account_badge_selections s ON s.account_id=c.account_id AND s.profile_id=c.character_id
          JOIN account_character_snapshots owner_snapshot ON owner_snapshot.account_id=c.account_id
@@ -199,7 +195,7 @@ pub(super) async fn badge_candidate(
              AND f.complete_through BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
                                        AND floor(extract(epoch FROM statement_timestamp()))::bigint+1
          WHERE c.character_id=$1 AND c.world_id::text=$2 AND c.name=$3
-           AND c.availability='AVAILABLE' AND cardinality(s.badge_keys)>0
+           AND c.availability='AVAILABLE' AND (cardinality(s.badge_keys)>0 OR cardinality(s.achievement_keys)>0)
          LIMIT 2",
     )
     .bind(profile)
@@ -218,7 +214,7 @@ pub(super) async fn profile_badges(
     id: &str,
     world: &str,
     name: &str,
-) -> Option<(Uuid, BadgeCandidate, BadgeValues)> {
+) -> Option<(Uuid, BadgeCandidate, PublicView)> {
     let profile = Uuid::parse_str(id).ok()?;
     tokio::time::timeout(Duration::from_secs(1), async {
         let candidate = {
@@ -228,7 +224,7 @@ pub(super) async fn profile_badges(
                 .ok()??
         };
         let values = selections.public_badges(candidate.0, profile).await;
-        (!values.is_empty()).then_some((profile, candidate, values))
+        (values != PublicView::default()).then_some((profile, candidate, values))
     })
     .await
     .ok()

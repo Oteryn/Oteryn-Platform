@@ -359,12 +359,19 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 .await
         },
     );
+    type BadgeService = std::sync::Arc<
+        oteryn_characters::badges::Service<oteryn_characters::badges::LocalEvidence>,
+    >;
     let badge_routes = get(
         |State(state): State<AppState>,
+         badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>| async move {
+            let service = badges.map(|b| b.0).unwrap_or_else(|| {
+                std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
+            });
             oteryn_characters::badges::http::show(
-                &oteryn_characters::badges::http::configured(state.db),
+                &service,
                 session.account_id().await,
                 lang.code(),
                 session.csrf_token().await,
@@ -374,16 +381,32 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     )
     .post(
         |State(state): State<AppState>,
+         badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>,
+         axum::Extension(limiter): axum::Extension<ratelimit::RateLimiter>,
+         source: Option<ratelimit::ClientSource>,
          axum::Form(fields): axum::Form<Vec<(String, String)>>| async move {
-            oteryn_characters::badges::http::save(
-                &oteryn_characters::badges::http::configured(state.db),
-                session.account_id().await,
-                lang.code(),
-                fields,
-            )
-            .await
+            let service = badges.map(|b| b.0).unwrap_or_else(|| {
+                std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
+            });
+            let account = session.account_id().await;
+            if service.enabled
+                && let Some(account) = account
+            {
+                let Some(ratelimit::ClientSource(source)) = source else {
+                    return ratelimit::Denial::Unavailable.response(lang, false);
+                };
+                let mut keys = ratelimit::Keys::source(source);
+                keys.account = Some(account.to_string());
+                if let Err(error) = limiter
+                    .check(ratelimit::NamedPolicy::CharacterProfileUpdate, &[keys])
+                    .await
+                {
+                    return error.response(lang, false);
+                }
+            }
+            oteryn_characters::badges::http::save(&service, account, lang.code(), fields).await
         },
     );
     let router = Router::new()

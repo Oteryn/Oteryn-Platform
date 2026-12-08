@@ -2,7 +2,7 @@
 use super::{Family, ServingConfig, now, storage, wire};
 use oteryn_playerdata::authority::{Ownership, OwnershipCut, ownership};
 use serde::{Deserialize, Deserializer, Serialize, de};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 const MAX_BYTES: usize = 262_144;
@@ -199,6 +199,7 @@ pub struct Evidence {
     pub contract: ReadContract,
     pub catalogue: Vec<CatalogueEntry>,
     pub ownership: OwnershipCut,
+    pub last_complete_at: Option<i64>,
 }
 
 pub async fn read(
@@ -215,7 +216,7 @@ pub async fn read(
 
 /// Use inside a transaction to keep the evidence locked through a selection save.
 pub async fn read_on(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     scope: ViewerScope<'_>,
     character_id: Uuid,
 ) -> Result<Evidence, Refusal> {
@@ -229,7 +230,7 @@ pub async fn read_on(
     let active: Option<bool> =
         sqlx::query_scalar("SELECT status='active' FROM accounts WHERE id=$1 FOR SHARE")
             .bind(scope.account)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await?;
     if active != Some(true) {
         return Err(Refusal::OutsideScope);
@@ -248,20 +249,22 @@ pub async fn read_on(
     )
     .bind(scope.account)
     .bind(character_id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await?;
     if eligible != Some(true) {
         return Err(Refusal::OutsideScope);
     }
     sqlx::query("SELECT id FROM public_projection_state WHERE id=1 FOR SHARE")
-        .fetch_one(&mut **tx)
+        .fetch_one(&mut *tx)
         .await?;
     let authority = &scope.config.source_authority;
-    let (contract, catalogue) = projection(tx, authority, character_id, &cut).await?;
+    let (contract, catalogue, last_complete_at) =
+        projection(tx, authority, character_id, &cut).await?;
     Ok(Evidence {
         contract,
         catalogue,
         ownership: cut,
+        last_complete_at,
     })
 }
 
@@ -288,7 +291,7 @@ async fn projection(
     authority: &str,
     character_id: Uuid,
     cut: &OwnershipCut,
-) -> Result<(ReadContract, Vec<CatalogueEntry>), Refusal> {
+) -> Result<(ReadContract, Vec<CatalogueEntry>, Option<i64>), Refusal> {
     let generation = serde_json::json!([
         cut.account,
         cut.world,
@@ -369,7 +372,7 @@ async fn projection(
             watermark = Some(mark);
         }
     }
-    Ok(result.unwrap_or_else(|| {
+    let (contract, catalogue) = result.unwrap_or_else(|| {
         (
             ReadContract::Unavailable {
                 contract_version: 1,
@@ -379,7 +382,8 @@ async fn projection(
             },
             Vec::new(),
         )
-    }))
+    });
+    Ok((contract, catalogue, last_updated_at))
 }
 
 fn valid_earned(record: &wire::Achievements) -> bool {

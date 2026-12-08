@@ -387,7 +387,7 @@ async fn run_configured(
                         .is_ok_and(|value| value == "true"),
                 },
             ));
-            let app = app.merge(oteryn_community::profiles::configured_router(db.clone()));
+            let app = featured_achievements::mount(app, db.clone());
             let app = app.merge(oteryn_community::rankings::configured_router(db.clone()));
             let app = app.merge(oteryn_wiki::calculators::configured_router(db.clone()));
             let app = app.merge(oteryn_community::party::configured_router(db.clone())?);
@@ -1353,6 +1353,7 @@ mod tests {
 mod admin_cli;
 mod bootstrap_intent;
 mod coin_purchases;
+mod featured_achievements;
 mod first_admin_cli;
 mod game_ingress;
 mod game_login;

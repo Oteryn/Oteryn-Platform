@@ -116,7 +116,7 @@ pub fn configured_router(db: PgPool) -> Router {
     )
 }
 
-fn configured_serving() -> ServingConfig {
+pub fn configured_serving() -> ServingConfig {
     let on = |key: &str| std::env::var(key).as_deref() == Ok("true");
     let base = on("PORTAL_PUBLIC_PROJECTIONS_ENABLED")
         && oteryn_core::restricted_environment(|key| std::env::var(key).ok());

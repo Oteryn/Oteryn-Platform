@@ -149,7 +149,7 @@ pub struct OwnerView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeaturedAchievements {
     Names(Vec<String>),
-    Unavailable,
+    Unavailable { last_updated_at: Option<i64> },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -330,8 +330,11 @@ impl<E: Evidence> Service<E> {
                     })
                     .collect(),
             ),
-            FeedView::Partial { .. } | FeedView::Unavailable { .. } => {
-                FeaturedAchievements::Unavailable
+            FeedView::Partial {
+                last_updated_at, ..
+            }
+            | FeedView::Unavailable { last_updated_at } => {
+                FeaturedAchievements::Unavailable { last_updated_at }
             }
         });
         Ok(PublicView {

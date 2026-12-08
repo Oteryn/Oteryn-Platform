@@ -19,10 +19,13 @@ be selected. The selection is bound to the ownership receipt where present
 and otherwise to the current roster revision. Refreshing a receiptless
 roster to a new revision requires reselection.
 
-Complete level and profession totals remain unavailable. Achievement selection
-requires an injected local `feed::AchievementFeed` adapter. The adapter
-validates the Game ownership cut and active catalogue in the caller's
-transaction. The default configuration has no achievement adapter.
+Complete level and profession totals remain unavailable. When
+`OTERYN_ACCOUNT_BADGES_ENABLED=true`, the portal mounts the same selection
+service on the owner page and public profile. Its Community adapter uses
+`PORTAL_PUBLIC_PROJECTIONS_ENABLED`, `PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED`
+and `PORTAL_PUBLIC_PROJECTIONS_AUTHORITY` under the existing restricted
+environment policy. It validates the Game ownership cut, feed watermark and
+active catalogue in the caller's transaction.
 
 The form submits ordered achievement IDs and a selection version. Under the
 account lock, a mismatched version returns HTTP 409. A save that adds, reorders,
@@ -42,8 +45,8 @@ Raw preference rows are not permission to publish. The service rechecks
 eligibility and the saved ownership generation. A hidden, transferred,
 unknown or unavailable character suppresses the selection. Pass the resulting
 `PublicView::achievements` to `http::render_featured` after profile privacy
-checks. It renders selected eligible names or localized unavailability.
-Owner views can show the generation-scoped last successful update.
+checks. It renders selected eligible names or localized unavailability with the
+generation-scoped last successful update when available.
 
 PostgreSQL tests create an isolated schema and read
 `PORTAL_TEST_DATABASE_URL`; an unset variable prints a skip notice.

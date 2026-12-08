@@ -178,12 +178,13 @@ pub fn router_with_badges<E: Evidence + 'static>(
     db: PgPool,
     profiles_enabled: bool,
     privacy: Arc<dyn Privacy>,
-    service: BadgeService<E>,
+    service: impl Into<Arc<BadgeService<E>>>,
     rankings_enabled: bool,
 ) -> Router {
+    let service = service.into();
     let badges = service
         .enabled
-        .then(|| Arc::new(service) as Arc<dyn details::Selections>);
+        .then_some(service as Arc<dyn details::Selections>);
     routes(
         Directory {
             db,
@@ -275,6 +276,7 @@ fn localized(en: bool, key: &str, [english, polish]: [&str; 2]) -> String {
 #[template(path = "profiles/page.html", config = "src/profiles.askama.toml")]
 struct Page {
     lang: &'static str,
+    featured: String,
     title: String,
     name_label: String,
     search: String,
@@ -305,8 +307,13 @@ fn page(en: bool, status: StatusCode, message: &str, character: Option<Character
             text(en, "recent-deaths"),
         )
     });
+    let Ok(featured) = oteryn_characters::badges::http::render_featured(lang, c.featured.as_ref())
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let page = Page {
         lang,
+        featured,
         title: text(en, "title"),
         name_label: text(en, "name"),
         search: text(en, "search"),
@@ -402,6 +409,8 @@ struct Character {
     comment: String,
     #[serde(skip)]
     badges: Vec<(String, i64)>,
+    #[serde(skip)]
+    featured: Option<oteryn_characters::badges::FeaturedAchievements>,
 }
 async fn profile(
     State(state): State<Directory>,
@@ -574,7 +583,8 @@ async fn load(
             .as_ref()
             == Some(&candidate)
     {
-        character.badges = values;
+        character.badges = values.badges;
+        character.featured = values.achievements;
     }
     final_cut.commit().await.map_err(|_| Unavailable)?;
     let current = time::OffsetDateTime::now_utc().unix_timestamp();

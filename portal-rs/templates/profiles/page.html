@@ -30,6 +30,7 @@
       </dl>
       {% if !comment.is_empty() %}<p>{{ comment }}</p>{% endif %}
     </section>
+    {{ featured|safe }}
   {% endif %}
 </main>
 </body>
