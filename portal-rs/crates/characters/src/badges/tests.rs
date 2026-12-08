@@ -391,6 +391,9 @@ async fn postgres_selections_privacy_and_http() -> Result<(), Box<dyn std::error
     *source.1.lock().map_err(|_| "lock")? = FeedView::Unavailable {
         last_updated_at: None,
     };
+    let public = service.public(account, id).await?;
+    assert_eq!(public.achievements, None);
+    assert_eq!(public.badges, vec![("account-age".into(), 3)]);
     let response = http::show(&service, Some(account), "en", Ok("csrf-safe".into())).await;
     let unavailable = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(unavailable.contains("No successful update yet."));

@@ -316,7 +316,10 @@ impl<E: Evidence> Service<E> {
         if view.selection.profile != Some(profile) {
             return Ok(PublicView::default());
         }
-        let achievements = view.achievements.map(|feed| match feed {
+        let featured_feed = view
+            .achievements
+            .filter(|_| !view.selection.achievements.is_empty());
+        let achievements = featured_feed.map(|feed| match feed {
             FeedView::Complete { earned, .. } => FeaturedAchievements::Names(
                 view.selection
                     .achievements
