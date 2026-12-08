@@ -190,9 +190,13 @@ impl Sessions {
             Revocation::Others => (None, true, false, "other_sessions_revoked"),
             Revocation::All => (None, false, true, "all_sessions_revoked"),
         };
-        let (removed, signed_out): (i64, bool) = sqlx::query_as("WITH removed AS (DELETE FROM web_sessions WHERE account_id=$1 AND (session_id=$2 OR ($3 AND session_id<>$4) OR $5) RETURNING session_id=$4 AS current) SELECT count(*),coalesce(bool_or(current),false) FROM removed")
-            .bind(actor.account).bind(target).bind(others).bind(current).bind(all).fetch_one(&mut *tx).await?;
-        if target.is_some() && removed == 0 {
+        // Keep the initiating row until the other revocations and the audit
+        // write have finished, including when the selection includes itself.
+        let signed_out = all || target == Some(current);
+        let removed = sqlx::query("DELETE FROM web_sessions WHERE account_id=$1 AND session_id<>$2 AND (session_id=$3 OR $4 OR $5)")
+            .bind(actor.account).bind(current).bind(target).bind(others).bind(all)
+            .execute(&mut *tx).await?.rows_affected();
+        if target.is_some() && removed == 0 && !signed_out {
             return Ok(Outcome::Inactive);
         }
         sqlx::query("INSERT INTO security_events(account_id,session_id,kind) VALUES($1,$2,$3)")
@@ -201,6 +205,23 @@ impl Sessions {
             .bind(kind)
             .execute(&mut *tx)
             .await?;
+        let Some(deadline) =
+            crate::mutation_actor::SessionDeadline::lock(&mut tx, actor.account, &actor.hash)
+                .await?
+        else {
+            tx.rollback().await?;
+            return Err(denied());
+        };
+        if signed_out {
+            sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+                .bind(&actor.hash)
+                .execute(&mut *tx)
+                .await?;
+            if !deadline.still_live(&mut tx).await? {
+                tx.rollback().await?;
+                return Err(denied());
+            }
+        }
         tx.commit().await?;
         Ok(if signed_out {
             Outcome::SignedOut
