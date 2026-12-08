@@ -2,6 +2,8 @@
 
 The [coverage delta](DELTA.md) lists the request pattern for each row. These reasons describe the fixtures and browser actions used to produce it.
 
+The [staff control ledger](staff-control/LEDGER.md) records the nine staff control gaps and the player-search POST route across all four browser projects.
+
 ## Forms without passing submission evidence
 
 | Rows | Reason |
@@ -17,8 +19,6 @@ The [coverage delta](DELTA.md) lists the request pattern for each row. These rea
 
 | Rows | Reason |
 | --- | --- |
-| `F-admin-2051149960876`, `F-admin-38702896297808`, `F-admin-138082345336189`, `F-admin-253054411857215`, `R-admin-1919642460343`, `R-admin-122795670899350`, `R-admin-136010976080442`, `R-admin-260508168334342` | The console only renders these POST controls when a connected, fresh Admin Agent owns the target and advertises the operation. The fixture has no such connected agent. |
-| `F-admin-17456964450888` | The player search POST form requires a connected Admin Agent advertising `player.search`. |
 | `F-atlas-161391314177223` | The bestiary form requires the owner's progress. The configured Atlas source returns unavailable. |
 | `F-bazaar-249147474695525` | The filter requires a signed Game snapshot with an item list. The pinned character fixture omits items. |
 | `F-community-3881337848774`, `F-community-16287300610837`, `F-community-193593469157960`, `F-community-219222581560817`, `F-community-4730707544746`, `F-community-274165327503467`, `F-community-71546943467822` | The deaths, guild and ranking pages require fresh, complete Game projections to render their filters. The available Game fixture cannot supply those cuts. |
