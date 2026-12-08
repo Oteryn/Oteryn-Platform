@@ -621,6 +621,7 @@ async fn channel(
         }
         if item.is_some() || reference.is_some() {
             tx.commit().await?;
+            ctx.store.heartbeat(&p.agent_id, p.owner_epoch).await?;
             return Ok(dispatch_items(item.into_iter()));
         }
     } else if ctx.registry.is_some() && headers.contains_key(super::replay::HEADER) {
