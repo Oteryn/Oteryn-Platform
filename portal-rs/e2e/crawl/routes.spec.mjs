@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { test as base, expect } from '@playwright/test';
 import { disposableDatabaseUrl, login, password, seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
-import { enrollMfa, loginWithRecoveryCode, query, seededStaff } from '../staff-rbac-helpers.mjs';
+import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 import { localeOf, projectionPaths, redirectDestination, routeOf, staffDenied, unavailableView } from './contracts.mjs';
 
 const test = base.extend({
@@ -116,19 +116,19 @@ async function seedPrivateAccount(locale) {
 }
 
 async function authenticate(page, locale, actor, account) {
-  const admin = actor === 'platform_admin';
-  if (admin) {
+  const staff = actor === 'platform_admin' || actor === 'game_master_senior';
+  if (staff) {
     const rows = await query(`
       INSERT INTO account_roles(account_id, role_id)
-      SELECT a.id, r.id FROM accounts a CROSS JOIN roles r WHERE a.email=$1 AND r.key='platform_admin'
+      SELECT a.id, r.id FROM accounts a CROSS JOIN roles r WHERE a.email=$1 AND r.key=$2
       RETURNING account_id
-    `, [account.email]);
-    expect(rows.length, 'staff fixture uses the built-in platform admin role').toBe(1);
+    `, [account.email, actor]);
+    expect(rows.length, `staff fixture uses the built-in ${actor} role`).toBe(1);
   }
   let step = 'password sign-in';
   try {
     await login(page, locale, account);
-    if (admin) {
+    if (staff) {
       step = 'MFA enrollment';
       await enrollMfa(page, locale, account);
       const recovery = page.locator('main textarea[readonly]').first();
@@ -361,7 +361,8 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
 
 test('Game Masters can open the Game catalog pages without a producer', async ({ page }, info) => {
   const locale = info.project.metadata.locale;
-  await seededStaff(page, locale, 'game_master_senior');
+  const { account } = await seedPrivateAccount(locale);
+  await authenticate(page, locale, 'game_master_senior', account);
   for (const path of catalogPaths) {
     const target = `${path}?lang=${locale}`;
     const response = await page.goto(target);
