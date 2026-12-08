@@ -356,16 +356,27 @@ impl TopUps for PaymentTopUps {
             };
             let intent = self
                 .payments
-                .ensure_intent(
+                .ensure_intent_for_session(
                     id,
                     account,
                     Amount {
                         minor_units: row.try_get("minor_units").map_err(|_| Error::Unavailable)?,
                         currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
                     },
+                    session,
                 )
                 .await
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| match error {
+                    oteryn_payments::Error::SessionExpired => Error::Denied,
+                    _ => Error::Unavailable,
+                })?;
+            // New intents publish their link in the same transaction. Only a
+            // recovered intent from the old flow needs the separate link write.
+            let linked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM store_web_topups WHERE operation_id=$1 AND payment_intent_id=$2)")
+                .bind(operation).bind(intent.id).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?;
+            if linked {
+                return Ok(intent.id);
+            }
             let mut tx = self.pool.begin().await.map_err(|_| Error::Unavailable)?;
             oteryn_db::mutation_budget(&mut tx)
                 .await

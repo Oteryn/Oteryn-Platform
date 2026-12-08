@@ -1470,6 +1470,15 @@ async fn postgres_signed_test_topup_requires_topups_and_wallet_to_settle() -> Te
 
 #[tokio::test]
 async fn postgres_top_up_revoked_during_claim_lock_rolls_back() -> TestResult {
+    top_up_wait_rechecks_browser_session(false).await
+}
+
+#[tokio::test]
+async fn postgres_top_up_revoked_during_payment_intent_wait_rolls_back() -> TestResult {
+    top_up_wait_rechecks_browser_session(true).await
+}
+
+async fn top_up_wait_rechecks_browser_session(wait_for_intent: bool) -> TestResult {
     use axum::http::StatusCode;
     use tower::ServiceExt;
 
@@ -1479,8 +1488,9 @@ async fn postgres_top_up_revoked_during_claim_lock_rolls_back() -> TestResult {
     let operation = Uuid::now_v7();
     sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'revoked-topup@example.invalid',now(),'test','active','en')")
         .bind(account).execute(&pool).await?;
-    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency) VALUES($1,$2,'fixture',100,250,'PLN')")
-        .bind(operation).bind(account).execute(&pool).await?;
+    let reserved = wait_for_intent.then(Uuid::now_v7);
+    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'fixture',100,250,'PLN',$3)")
+        .bind(operation).bind(account).bind(reserved).execute(&pool).await?;
     let topups = recovery_topups(&pool, vec![recovery_package()])?;
     let app = oteryn_store::web::router(
         pool.clone(),
@@ -1495,10 +1505,18 @@ async fn postgres_top_up_revoked_during_claim_lock_rolls_back() -> TestResult {
     for revoke in [true, false] {
         let (cookie, csrf) = browser_session(&pool, account).await?;
         let mut blocker = pool.begin().await?;
-        sqlx::query("SELECT operation_id FROM store_web_topups WHERE operation_id=$1 FOR UPDATE")
+        if wait_for_intent {
+            sqlx::query("LOCK TABLE payment_intents IN SHARE MODE")
+                .execute(&mut *blocker)
+                .await?;
+        } else {
+            sqlx::query(
+                "SELECT operation_id FROM store_web_topups WHERE operation_id=$1 FOR UPDATE",
+            )
             .bind(operation)
             .execute(&mut *blocker)
             .await?;
+        }
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
             .await?;
@@ -1525,8 +1543,9 @@ async fn postgres_top_up_revoked_during_claim_lock_rolls_back() -> TestResult {
                 .await?;
         }
         blocker.rollback().await?;
+        let response = task.await??;
         assert_eq!(
-            task.await??.status(),
+            response.status(),
             if revoke {
                 StatusCode::FORBIDDEN
             } else {
@@ -1536,8 +1555,24 @@ async fn postgres_top_up_revoked_during_claim_lock_rolls_back() -> TestResult {
         let claim: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
             "SELECT intended_payment_intent_id,payment_intent_id FROM store_web_topups WHERE operation_id=$1",
         ).bind(operation).fetch_one(&pool).await?;
-        assert_eq!(claim.0, claim.1);
-        assert_eq!(claim.0.is_none(), revoke);
+        if revoke {
+            assert_eq!(claim, (reserved, None));
+        } else {
+            assert!(claim.0.is_some());
+            assert_eq!(claim.0, claim.1);
+            let location = response.headers()[axum::http::header::LOCATION].to_str()?;
+            let checkout = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(location)
+                        .header(axum::http::header::COOKIE, &cookie)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(checkout.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(checkout.into_body(), 100_000).await?;
+            assert!(String::from_utf8_lossy(&body).contains(&format!("action=\"{location}\"")));
+        }
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_intents")
                 .fetch_one(&pool)

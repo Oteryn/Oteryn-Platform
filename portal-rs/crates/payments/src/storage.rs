@@ -127,7 +127,19 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         account_id: Uuid,
         amount: Amount,
     ) -> Result<Intent, Error> {
-        self.ensure_intent_with_session(id, account_id, amount, None, async |id, amount| {
+        self.ensure_intent_for_session(id, account_id, amount, None)
+            .await
+    }
+
+    /// Revalidate the caller's browser session before publishing a new intent.
+    pub async fn ensure_intent_for_session(
+        &self,
+        id: Uuid,
+        account_id: Uuid,
+        amount: Amount,
+        session: Option<&BrowserSession>,
+    ) -> Result<Intent, Error> {
+        self.ensure_intent_with_session(id, account_id, amount, session, async |id, amount| {
             self.provider.create_intent(id, amount).await
         })
         .await
