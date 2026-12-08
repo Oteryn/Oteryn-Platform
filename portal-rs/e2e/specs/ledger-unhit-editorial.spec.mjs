@@ -18,7 +18,7 @@ test('staff creates a page through the finder, publishes it and deletes it', asy
     await finder.locator('[name=locale]').selectOption('en');
     await finder.getByRole('button').click();
     await expect(page).toHaveURL(new RegExp(`${escapeRegex(edit)}$`));
-    const form = page.locator('main form[method=post]');
+    const form = page.locator('main form[method=post]:has(button[value=save])');
     await form.locator('[name=title]').fill(title);
     await form.locator('[name=body]').fill('Published through the editorial browser.');
     await form.locator('[name=published_at]').fill(new Date(Date.now() - 60_000).toISOString());
@@ -121,7 +121,7 @@ test('staff uses the editorial PUT endpoints to edit news and publish an event',
     const newsPath = await news.getAttribute('action');
     const headers = {origin: new URL(page.url()).origin};
     const updatedNews = await page.request.put(newsPath, {
-      form: {...newsData, body: 'News updated with PUT.'}, headers, maxRedirects: 0,
+      form: {...newsData, reason: 'Update article through the PUT endpoint', body: 'News updated with PUT.'}, headers, maxRedirects: 0,
     });
     expect(updatedNews.status()).toBe(303);
     expect((await page.goto(`/en/news/${slug}`)).status()).toBe(200);
