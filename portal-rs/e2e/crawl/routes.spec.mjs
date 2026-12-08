@@ -361,6 +361,12 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
 
 test('Game Masters can open the Game catalog pages without a producer', async ({ page }, info) => {
   const locale = info.project.metadata.locale;
+  for (const path of catalogPaths) {
+    const response = await page.request.get(`${path}?lang=${locale}`, { maxRedirects: 0 });
+    expect(response.status(), path).toBe(303);
+    expect(response.headers().location, path).toBe('/login?next=%2Fadmin');
+    await response.dispose();
+  }
   const { account } = await seedPrivateAccount(locale);
   await authenticate(page, locale, 'game_master_senior', account);
   for (const path of catalogPaths) {
