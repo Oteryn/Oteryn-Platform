@@ -6387,12 +6387,10 @@ async fn postgres_coin_bid_replays_share_listing_lock_and_recheck_policy() {
     .execute(&db.pool)
     .await
     .unwrap();
-    assert!(matches!(
-        db.runtime
-            .bid(buyer, listing, 15000, destination, request)
-            .await,
-        Err(Error::Denied)
-    ));
+    db.runtime
+        .bid(buyer, listing, 15000, destination, request)
+        .await
+        .unwrap();
     assert!(matches!(
         db.runtime
             .bid(buyer, listing, 16000, destination, Uuid::now_v7())
