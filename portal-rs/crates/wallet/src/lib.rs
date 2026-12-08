@@ -11,7 +11,9 @@ mod market_inventory;
 mod outgoing;
 pub use debt::{check_payer_in, credit_in, debit_in, outstanding_debt, unlocked_in};
 pub use domain::*;
-pub use ledger::{Ledger, read_snapshot_in, reverse_transfer_in, transfer_parties_in};
+pub use ledger::{
+    Ledger, TransferSession, read_snapshot_in, reverse_transfer_in, transfer_parties_in,
+};
 pub use outgoing::{
     freeze_outgoing_in, lift_recovery_hold_in, recovery_events_in, unfreeze_outgoing_in,
 };
