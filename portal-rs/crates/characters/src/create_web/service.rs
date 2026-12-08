@@ -99,6 +99,8 @@ pub struct Creation {
     pool: PgPool,
     settings: Settings,
     commands: Commands,
+    #[cfg(test)]
+    submission_barrier: Option<Arc<tokio::sync::Barrier>>,
 }
 /// Eligibility is deliberately separate from projections, which never authorize mutations.
 struct Eligible(Uuid);
@@ -117,7 +119,14 @@ impl Creation {
             commands: Commands::new(pool.clone(), settings.commands.clone()),
             pool,
             settings,
+            #[cfg(test)]
+            submission_barrier: None,
         }
+    }
+    #[cfg(test)]
+    pub(super) fn with_submission_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
+        self.submission_barrier = Some(barrier);
+        self
     }
     pub fn available(&self) -> bool {
         self.settings.available()
@@ -266,7 +275,13 @@ impl Creation {
         let input = self.prepare(input)?;
         self.eligible(account).await?;
         let roster = self.current_roster(account).await;
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        // Let the saturation test fill the pool before any budget starts.
+        #[cfg(test)]
+        if let Some(barrier) = &self.submission_barrier {
+            barrier.wait().await;
+        }
+        oteryn_db::transaction::arm_mutation_budget(&mut tx).await?;
         let result = self
             .submit_prepared_in(
                 &mut tx,
