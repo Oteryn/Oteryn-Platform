@@ -490,7 +490,11 @@ async fn superseded_oauth_authorization_can_be_reloaded_with_successor_cookie() 
             .bind(account)
             .fetch_one(&db.pool)
             .await?;
-    rotate(&session, PrivilegeChange::AuthorizedLogin(account, generation)).await?;
+    rotate(
+        &session,
+        PrivilegeChange::AuthorizedLogin(account, generation),
+    )
+    .await?;
     let successor = token().await?;
     let config = oteryn_gameauth::oauth::Config {
         enabled: true,
