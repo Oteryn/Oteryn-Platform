@@ -152,7 +152,37 @@ impl Restore {
                 0
             };
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT DISTINCT ON (r.operation_id) $1,r.operation_id,r.superseded_receipt_id FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id WHERE r.new_receipt_id IS NULL AND c.state='PENDING' ORDER BY r.operation_id,r.created_at,r.restore_event_id ON CONFLICT DO NOTHING").bind(notice.id).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT $1,c.id,r.id FROM character_commands c JOIN character_restore_receipts r ON r.operation_id=c.id AND r.superseded_at IS NULL WHERE c.state='TERMINAL' AND r.recovery_generation >= $2 ON CONFLICT DO NOTHING").bind(notice.id).bind(&notice.restored).execute(&mut *tx).await?;
+            // Held placement still needs a qualified replacement and staff review
+            // even if its conflict or unreviewed replacement predates this cut.
+            sqlx::query(
+                "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+                 SELECT $1,c.id,r.id FROM character_commands c
+                 JOIN character_restore_receipts r ON r.operation_id=c.id AND r.superseded_at IS NULL
+                 WHERE c.state='TERMINAL' AND (r.recovery_generation >= $2 OR (
+                     c.command IN ('TransferCharacterWorld','ChangeCharacterSex')
+                     AND r.recovery_generation < $3
+                     AND EXISTS(SELECT FROM character_restore_queue q WHERE q.operation_id=c.id
+                       AND q.reason='character_authority.operation_conflict' AND q.resolved_at IS NULL)
+                 )) ON CONFLICT DO NOTHING",
+            ).bind(notice.id).bind(&notice.restored).bind(&notice.new_generation).execute(&mut *tx).await?;
+            // A pre-fix pending placement may recover its lost history by
+            // authenticated conflict replay. An explicit notice can then
+            // authorize a replacement without treating that old replay as current.
+            sqlx::query(
+                "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+                 SELECT DISTINCT ON (c.id) $1,c.id,r.id FROM character_commands c
+                 JOIN character_restore_receipts r ON r.operation_id=c.id
+                 WHERE c.state='PENDING' AND c.command IN ('TransferCharacterWorld','ChangeCharacterSex')
+                   AND r.superseded_at IS NOT NULL AND r.recovery_generation<$2
+                   AND CASE WHEN r.receipt_json IS JSON OBJECT
+                       THEN r.receipt_json::jsonb->>'result_code'='CHAR_CMD_OPERATION_CONFLICT'
+                       ELSE false END
+                   AND EXISTS(SELECT FROM character_restore_queue q WHERE q.operation_id=c.id
+                     AND q.reason='character_authority.operation_conflict' AND q.resolved_at IS NULL)
+                   AND NOT EXISTS(SELECT FROM character_restore_reopens x WHERE x.operation_id=c.id
+                     AND x.new_receipt_id IS NULL)
+                 ORDER BY c.id,r.id DESC ON CONFLICT DO NOTHING",
+            ).bind(notice.id).bind(&notice.new_generation).execute(&mut *tx).await?;
             let creates: Vec<(Uuid, String)> = sqlx::query_as(
                 "SELECT c.id,c.intent_json FROM character_restore_reopens r
                  JOIN character_commands c ON c.id=r.operation_id
@@ -174,7 +204,7 @@ impl Restore {
             let (count, v1, v2): (i64, i64, i64) = sqlx::query_as(
                 "SELECT count(*),
                         count(*) FILTER (WHERE c.command IN ('CreateCharacter','TransferCharacterOwnership')),
-                        count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion','CancelCharacterDeletion'))
+                        count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion','CancelCharacterDeletion','TransferCharacterWorld','ChangeCharacterSex'))
                  FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id
                  WHERE r.restore_event_id=$1",
             )

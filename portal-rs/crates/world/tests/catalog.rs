@@ -264,3 +264,107 @@ async fn verified_catalogue_is_idempotent_and_cannot_publish()
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_private_achievement_catalogue_import_and_activation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_world::catalog::achievements;
+    use sha2::{Digest, Sha256};
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED private achievement catalogue test: PORTAL_TEST_DATABASE_URL unset");
+        return Ok(());
+    };
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let schema = format!("achievement_catalogue_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&db)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET search_path TO {schema}")))
+        .execute(&db)
+        .await?;
+    oteryn_db::migrate(&db).await?;
+    let directory = tempfile::tempdir()?;
+    let test_local_source = |label: &str, name: &str, featureable| {
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "contract_version": 1,
+            "source_revision": "a".repeat(40),
+            "catalogue_revision": format!("sha256:{}", label.repeat(64)),
+            "achievements": [{
+                "achievement_id": "oteryn:achievement/hunting_permit",
+                "name": name, "version": "1", "featureable": featureable
+            }]
+        }))?;
+        let digest = format!("{:x}", Sha256::digest(&raw));
+        let file = directory.path().join(format!("{label}.json"));
+        std::fs::write(&file, raw)?;
+        std::fs::write(
+            directory.path().join(format!("{label}.json.sha256")),
+            format!("{digest}\n"),
+        )?;
+        Ok::<_, Box<dyn std::error::Error>>(achievements::Source::local(
+            file,
+            "a".repeat(40),
+            digest,
+        )?)
+    };
+    let first = test_local_source("b", "Hunting Permit", true)?
+        .fetch()
+        .await?;
+    let conflicting = test_local_source("b", "Different Name", true)?
+        .fetch()
+        .await?;
+    let second = test_local_source("c", "Retired Permit", false)?
+        .fetch()
+        .await?;
+    let mut tx = db.begin().await?;
+    assert_eq!(
+        first.activate(&mut tx).await,
+        Err(Error::ProvenanceConflict)
+    );
+    first.persist_inactive(&mut tx).await?;
+    first.persist_inactive(&mut tx).await?;
+    assert_eq!(
+        conflicting.persist_inactive(&mut tx).await,
+        Err(Error::ProvenanceConflict)
+    );
+    let active = |db: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT catalogue_revision FROM achievement_catalogue_revisions WHERE activated_at IS NOT NULL")
+            .fetch_optional(&db).await
+    };
+    tx.commit().await?;
+    assert_eq!(active(db.clone()).await?, None);
+    let mut tx = db.begin().await?;
+    first.activate(&mut tx).await?;
+    second.persist_inactive(&mut tx).await?;
+    tx.commit().await?;
+    assert_eq!(
+        active(db.clone()).await?.as_deref(),
+        Some(first.catalogue_revision())
+    );
+    let mut tx = db.begin().await?;
+    second.activate(&mut tx).await?;
+    tx.commit().await?;
+    assert_eq!(
+        active(db.clone()).await?.as_deref(),
+        Some(second.catalogue_revision())
+    );
+    let wiki_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM world_entities")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(wiki_rows, 0);
+    let retired: bool = sqlx::query_scalar(
+        "SELECT NOT featureable FROM achievement_catalogue_entries WHERE catalogue_revision=$1",
+    )
+    .bind(second.catalogue_revision())
+    .fetch_one(&db)
+    .await?;
+    assert!(retired);
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&db)
+        .await?;
+    Ok(())
+}

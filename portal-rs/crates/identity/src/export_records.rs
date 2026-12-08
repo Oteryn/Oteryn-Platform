@@ -338,6 +338,15 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "recipient_id=$1"
     ),
     rows!(
+        "character_placement_requests",
+        "operation_id, request_id, character_id, source_world_id, destination_world_id, requested_sex, expected_character_revision, policy_revision, expires_at, created_at"
+    ),
+    rows!(
+        "character_placement_orders",
+        "operation_id, character_id, amount, state, character_revision, refusal_code",
+        "operation_id IN (SELECT operation_id FROM character_placement_requests WHERE account_id=$1)"
+    ),
+    rows!(
         "character_service_orders",
         "operation_id, character_id, product_id, product_version, amount, financial_state, created_at, updated_at"
     ),

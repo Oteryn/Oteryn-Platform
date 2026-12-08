@@ -429,3 +429,155 @@ fn r7_reject_invalid_snapshot_pin() {
         );
     }
 }
+
+fn test_local_achievement_record(index: usize) -> Value {
+    serde_json::json!({
+        "achievement_id": format!("oteryn:achievement/permit_{index:04}"),
+        "name": "Hunting Permit",
+        "version": "1",
+        "featureable": false
+    })
+}
+
+fn test_local_achievement_artifact() -> Value {
+    serde_json::json!({
+        "contract_version": 1,
+        "source_revision": "a".repeat(40),
+        "catalogue_revision": format!("sha256:{}", "b".repeat(64)),
+        "achievements": [test_local_achievement_record(0)]
+    })
+}
+
+fn verify_test_local_achievement(raw: &[u8]) -> Result<achievements::Candidate> {
+    let digest = format!("{:x}", Sha256::digest(raw));
+    achievements::verify(
+        raw,
+        format!("{digest}\n").as_bytes(),
+        &"a".repeat(40),
+        &digest,
+    )
+}
+
+#[test]
+fn achievement_test_local_vectors_enforce_exact_artifact() {
+    let valid = test_local_achievement_artifact();
+    let check = |v: &Value| verify_test_local_achievement(&serde_json::to_vec(v).unwrap());
+    assert!(check(&valid).is_ok());
+    for (key, bad) in [
+        ("achievement_id", "oteryn:achievement/"),
+        ("achievement_id", "oteryn:achievement/_leading"),
+        ("achievement_id", "oteryn:achievement/trailing_"),
+        ("achievement_id", "oteryn:achievement/double__word"),
+        ("achievement_id", "oteryn:achievement/Upper"),
+        ("achievement_id", "oteryn:achievement/with-dash"),
+        ("achievement_id", "wrong:achievement/permit"),
+        ("name", ""),
+        ("name", "line\nfeed"),
+        ("name", "delete\u{7f}"),
+        ("version", ""),
+        ("version", ".1"),
+        ("version", "1/2"),
+        ("version", "é"),
+        ("featureable", "false"),
+        ("secret", "false"),
+    ] {
+        let mut v = valid.clone();
+        v["achievements"][0][key] = bad.into();
+        assert_eq!(check(&v).err(), Some(Error::InvalidInput), "{key}={bad:?}");
+    }
+    for (key, at_bound) in [
+        (
+            "achievement_id",
+            format!("oteryn:achievement/{}", "z".repeat(141)),
+        ),
+        ("name", "é".repeat(64)),
+        ("version", "A".repeat(128)),
+    ] {
+        let mut v = valid.clone();
+        v["achievements"][0][key] = at_bound.clone().into();
+        assert!(check(&v).is_ok(), "{key}");
+        v["achievements"][0][key] = format!("{at_bound}a").into();
+        assert_eq!(check(&v).err(), Some(Error::InvalidInput), "{key}");
+    }
+    for (key, bad) in [
+        ("contract_version", serde_json::json!(2)),
+        ("source_revision", serde_json::json!("A".repeat(40))),
+        ("source_revision", serde_json::json!("b".repeat(40))),
+        (
+            "catalogue_revision",
+            serde_json::json!(format!("sha256:{}", "B".repeat(64))),
+        ),
+        (
+            "catalogue_revision",
+            serde_json::json!(format!("sha256:{}", "b".repeat(63))),
+        ),
+        ("unexpected", serde_json::json!(null)),
+    ] {
+        let mut v = valid.clone();
+        v[key] = bad;
+        assert!(check(&v).is_err(), "{key}");
+    }
+    for count in [0, 1, 4096, 4097] {
+        let mut v = valid.clone();
+        v["achievements"] = Value::Array((0..count).map(test_local_achievement_record).collect());
+        assert_eq!(check(&v).is_ok(), (1..=4096).contains(&count), "{count}");
+    }
+    for indices in [[1, 0], [0, 0]] {
+        let mut v = valid.clone();
+        v["achievements"] = Value::Array(
+            indices
+                .into_iter()
+                .map(test_local_achievement_record)
+                .collect(),
+        );
+        assert_eq!(check(&v).err(), Some(Error::InvalidInput));
+    }
+    let raw = serde_json::to_string(&valid).unwrap();
+    for duplicate in [
+        raw.replacen('{', r#"{"contract_version":1,"#, 1),
+        raw.replacen(
+            r#""name":"Hunting Permit""#,
+            r#""name":"one","name":"two""#,
+            1,
+        ),
+    ] {
+        assert_eq!(
+            verify_test_local_achievement(duplicate.as_bytes()).err(),
+            Some(Error::InvalidInput)
+        );
+    }
+    let mut sized = raw.into_bytes();
+    sized.resize(2 * 1024 * 1024, b' ');
+    assert!(verify_test_local_achievement(&sized).is_ok());
+    sized.push(b' ');
+    assert_eq!(
+        verify_test_local_achievement(&sized).err(),
+        Some(Error::CapacityExceeded)
+    );
+}
+
+#[test]
+fn achievement_test_local_vectors_require_exact_sidecar_and_digest_pin() {
+    let mut raw = serde_json::to_vec(&test_local_achievement_artifact()).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    for sidecar in [
+        digest.clone(),
+        format!("{digest}\r\n"),
+        format!("{}\n", digest.to_uppercase()),
+    ] {
+        assert_eq!(
+            achievements::verify(&raw, sidecar.as_bytes(), &"a".repeat(40), &digest).err(),
+            Some(Error::IntegrityMismatch)
+        );
+    }
+    let sidecar = format!("{digest}\n");
+    assert_eq!(
+        achievements::verify(&raw, sidecar.as_bytes(), &"a".repeat(40), &"0".repeat(64)).err(),
+        Some(Error::IntegrityMismatch)
+    );
+    raw.push(b'\n');
+    assert_eq!(
+        achievements::verify(&raw, sidecar.as_bytes(), &"a".repeat(40), &digest).err(),
+        Some(Error::IntegrityMismatch)
+    );
+}

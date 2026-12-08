@@ -545,6 +545,8 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
     // Character Authority ownership cut at character revision 19.
     db.exec("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation) VALUES($2::uuid,$1::uuid,$3::uuid,19,1,1,1,1)", &[&owner, CHARACTER, WORLD]).await;
 
+    let catalogue = test_local_digest('a');
+    test_local_activate(&db, &catalogue, "Test Permit", true).await;
     let app = ingest(db.pool.clone(), true);
     let now = now();
     for (family, raw) in [
@@ -552,10 +554,15 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
         (Family::Equipment, EQUIPMENT),
         (Family::Outfit, OUTFIT),
     ] {
-        assert_eq!(
-            post(&app, family.path(), raw.to_vec(), true).await.0,
-            StatusCode::OK
-        );
+        let raw = if family == Family::Achievements {
+            std::str::from_utf8(raw)
+                .unwrap()
+                .replace("fixture-v1", &catalogue)
+                .into_bytes()
+        } else {
+            raw.to_vec()
+        };
+        assert_eq!(post(&app, family.path(), raw, true).await.0, StatusCode::OK);
         assert_eq!(
             post(&app, "watermark", watermark(family, now), true)
                 .await
@@ -590,7 +597,7 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
     let other_cookie = login(&site, &other).await;
     let staff_cookie = login(&site, &staff).await;
     for (segment, expected) in [
-        ("achievements", "oteryn:achievement/fixture_earned"),
+        ("achievements", "Test Permit"),
         ("equipment", "oteryn:item.fixture-helmet"),
         ("outfit", "outfit.citizen"),
     ] {
@@ -603,6 +610,9 @@ async fn postgres_owner_only_families_serve_only_the_current_owner() {
         let (status, body) = get_page(&site, &path, Some(&owner_cookie)).await;
         assert_eq!(status, StatusCode::OK, "{segment}");
         assert!(body.contains(expected), "{body}");
+        if segment == "achievements" {
+            assert!(!body.contains("oteryn:achievement/"));
+        }
         assert!(body.contains("width=device-width"));
         for cookie in [&other_cookie, &staff_cookie] {
             let (status, body) = get_page(&site, &path, Some(cookie)).await;
@@ -939,6 +949,8 @@ async fn audit_w2_c02_owner_body_wait_rechecks_epoch_for_every_family() {
     db.exec("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation) VALUES($2::uuid,$1::uuid,$3::uuid,19,1,1,1,1)", &[&owner,CHARACTER,WORLD]).await;
     let site = site(&db.pool, Some(true), true);
     let cookie = login(&site, &owner).await;
+    let catalogue = test_local_digest('a');
+    test_local_activate(&db, &catalogue, "Test Permit", true).await;
     for (family, raw) in [
         (Family::Achievements, ACHIEVEMENTS),
         (Family::Equipment, EQUIPMENT),
@@ -947,10 +959,15 @@ async fn audit_w2_c02_owner_body_wait_rechecks_epoch_for_every_family() {
         db.exec("UPDATE public_projection_state SET highest_epoch=1", &[])
             .await;
         let app = ingest(db.pool.clone(), true);
-        assert_eq!(
-            post(&app, family.path(), raw.to_vec(), true).await.0,
-            StatusCode::OK
-        );
+        let raw = if family == Family::Achievements {
+            std::str::from_utf8(raw)
+                .unwrap()
+                .replace("fixture-v1", &catalogue)
+                .into_bytes()
+        } else {
+            raw.to_vec()
+        };
+        assert_eq!(post(&app, family.path(), raw, true).await.0, StatusCode::OK);
         assert_eq!(
             post(&app, "watermark", watermark(family, now()), true)
                 .await
@@ -958,10 +975,18 @@ async fn audit_w2_c02_owner_body_wait_rechecks_epoch_for_every_family() {
             StatusCode::OK
         );
         let mut lock = db.pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE public_character_families_v2 IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *lock)
-            .await
-            .unwrap();
+        let (lock_sql, blocked_query) = if family == Family::Achievements {
+            (
+                "SELECT id FROM public_projection_state WHERE id=1 FOR UPDATE",
+                "SELECT id FROM public_projection_state%",
+            )
+        } else {
+            (
+                "LOCK TABLE public_character_families_v2 IN ACCESS EXCLUSIVE MODE",
+                "SELECT body,%",
+            )
+        };
+        sqlx::query(lock_sql).execute(&mut *lock).await.unwrap();
         let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *lock)
             .await
@@ -982,7 +1007,7 @@ async fn audit_w2_c02_owner_body_wait_rechecks_epoch_for_every_family() {
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            let blocked:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock' AND query LIKE 'SELECT body,%')").bind(blocker_pid).fetch_one(&db.admin).await.unwrap();
+            let blocked:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock' AND query LIKE $2)").bind(blocker_pid).bind(blocked_query).fetch_one(&db.admin).await.unwrap();
             if blocked {
                 break;
             }
@@ -992,8 +1017,15 @@ async fn audit_w2_c02_owner_body_wait_rechecks_epoch_for_every_family() {
             );
             tokio::task::yield_now().await;
         }
-        db.exec("UPDATE public_projection_state SET highest_epoch=2", &[])
-            .await;
+        if family == Family::Achievements {
+            sqlx::query("UPDATE public_projection_state SET highest_epoch=2")
+                .execute(&mut *lock)
+                .await
+                .unwrap();
+        } else {
+            db.exec("UPDATE public_projection_state SET highest_epoch=2", &[])
+                .await;
+        }
         lock.commit().await.unwrap();
         assert_eq!(read.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -1264,5 +1296,319 @@ async fn postgres_owner_equipment_waits_for_transfer_issuance() {
         "owner-only read bypassed the transfer issuance fence"
     );
     assert_eq!(request.await.unwrap().0, StatusCode::OK);
+    db.close().await;
+}
+
+fn test_local_digest(hex: char) -> String {
+    format!("sha256:{}", hex.to_string().repeat(64))
+}
+
+const TEST_LOCAL_ACHIEVEMENT: &str = "oteryn:achievement/fixture_earned";
+
+async fn test_local_activate(db: &Db, digest: &str, name: &str, featureable: bool) {
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE achievement_catalogue_revisions SET activated_at=NULL,activation_id=NULL WHERE activated_at IS NOT NULL")
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO achievement_catalogue_revisions(catalogue_revision,source_revision,artifact_sha256,activated_at,activation_id)
+                 VALUES($1,repeat('a',40),repeat('b',64),clock_timestamp(),nextval('achievement_catalogue_activation_id'))
+                 ON CONFLICT(catalogue_revision) DO UPDATE SET activated_at=EXCLUDED.activated_at,activation_id=EXCLUDED.activation_id")
+        .bind(digest).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO achievement_catalogue_entries(catalogue_revision,achievement_id,name,version,featureable)
+                 VALUES($1,$2,$3,'1',$4) ON CONFLICT DO NOTHING")
+        .bind(digest).bind(TEST_LOCAL_ACHIEVEMENT).bind(name).bind(featureable)
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+fn test_local_head_body(digest: &str, floor: u64, earned: serde_json::Value) -> serde_json::Value {
+    serde_json::json!([{"world_id": WORLD, "character_revision": floor.to_string(),
+        "catalogue_revision": digest, "earned": earned}])
+}
+
+#[test]
+fn achievement_test_local_read_contract_has_exact_members_and_types() {
+    use achievement_feed::ReadContract;
+
+    let unavailable = format!(
+        r#"{{"contract_version":1,"character_id":"{CHARACTER}","completeness":"unavailable","watermark":null,"last_updated_at":null}}"#
+    );
+    let complete = format!(
+        r#"{{"contract_version":1,"character_id":"{CHARACTER}","completeness":"complete","catalogue_revision":"{}","watermark":{{"epoch":"1","revision":"8"}},"updated_at":"1790000000","complete_through":"1790000002","earned":[{{"achievement_id":"{TEST_LOCAL_ACHIEVEMENT}","earned_at":"1789990000"}}]}}"#,
+        test_local_digest('a')
+    );
+    for example in [&unavailable, &complete] {
+        let contract = ReadContract::from_json(example.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(contract).unwrap(),
+            serde_json::from_str::<serde_json::Value>(example).unwrap()
+        );
+    }
+    for invalid in [
+        unavailable.replace(r#","watermark":null"#, ""),
+        unavailable.replace(r#","last_updated_at":null"#, ""),
+        unavailable.replace(
+            r#""watermark":null"#,
+            r#""watermark":null,"watermark":null"#,
+        ),
+        complete.replace(r#""epoch":"1""#, r#""epoch":"01""#),
+        complete.replace(r#""revision":"8""#, r#""revision":"18446744073709551616""#),
+        complete.replace(r#""earned_at":"1789990000""#, r#""earned_at":"0""#),
+        complete.replace(r#""updated_at":"1790000000""#, r#""updated_at":1790000000"#),
+        complete.replace(
+            r#""completeness":"complete""#,
+            r#""completeness":"partial""#,
+        ),
+        complete.replace(CHARACTER, &CHARACTER.to_uppercase()),
+        complete.replace(TEST_LOCAL_ACHIEVEMENT, "oteryn:achievement/invalid__key"),
+        complete.replace(
+            r#""contract_version":1"#,
+            r#""contract_version":1,"extra":null"#,
+        ),
+    ] {
+        assert!(
+            ReadContract::from_json(invalid.as_bytes()).is_err(),
+            "{invalid}"
+        );
+    }
+    let mut oversize = complete.into_bytes();
+    oversize.resize(262_145, b' ');
+    assert!(ReadContract::from_json(&oversize).is_err());
+}
+
+#[tokio::test]
+async fn postgres_achievement_feed_transitions_are_ownership_and_catalogue_fenced() {
+    use achievement_feed::{ReadContract, ViewerScope, read, read_on};
+
+    let Some(db) = Db::open().await else { return };
+    let owner = Uuid::now_v7();
+    let buyer = Uuid::now_v7();
+    let character = CHARACTER.parse().unwrap();
+    let prior = test_local_digest('a');
+    let next = test_local_digest('b');
+    let config = serving(true);
+    let scope = |account| ViewerScope {
+        account,
+        config: &config,
+    };
+    let moment = i64::try_from(now()).unwrap();
+    db.account(&owner.to_string()).await;
+    db.account(&buyer.to_string()).await;
+    db.exec("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1::uuid,$2::uuid,$3::uuid,'Aldric','AVAILABLE')", &[&owner.to_string(), CHARACTER, WORLD]).await;
+    db.exec("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation) VALUES($2::uuid,$1::uuid,$3::uuid,19,1,1,1,1)", &[&owner.to_string(), CHARACTER, WORLD]).await;
+
+    let mark = |epoch, through| {
+        storage::watermark(&db.pool, Family::Achievements, AUTHORITY, epoch, through)
+    };
+    let read_owner = || read(&db.pool, scope(owner), character);
+    macro_rules! publish {
+        ($epoch:expr, $revision:expr, $observed:expr, $body:expr) => {
+            storage::snapshot(
+                &db.pool,
+                &storage::Publication {
+                    family: Family::Achievements,
+                    authority: AUTHORITY,
+                    character,
+                    epoch: $epoch,
+                    revision: $revision,
+                    observed: $observed,
+                    body: $body,
+                },
+            )
+            .await
+            .unwrap()
+        };
+    }
+    let earned =
+        serde_json::json!([{"key":TEST_LOCAL_ACHIEVEMENT,"earned_at":(moment-60).to_string()}]);
+    let old_body = test_local_head_body(&prior, 19, earned.clone());
+    let new_body = test_local_head_body(&next, 19, earned.clone());
+
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Unavailable {
+            watermark: None,
+            last_updated_at: None,
+            ..
+        }
+    ));
+    test_local_activate(&db, &prior, "Hunting Permit", true).await;
+    assert_eq!(publish!("1", "8", moment, old_body.clone()), "accepted");
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Unavailable {
+            watermark: Some(_),
+            last_updated_at: None,
+            ..
+        }
+    ));
+    mark("1", moment - 1).await.unwrap();
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Partial { .. }
+    ));
+    mark("1", moment).await.unwrap();
+    let complete = read_owner().await.unwrap();
+    assert!(
+        matches!(&complete, ReadContract::Complete { earned: rows, .. }
+        if rows.len() == 1 && rows[0].earned_at == (moment - 60).to_string())
+    );
+    assert_eq!(publish!("1", "8", moment + 1, old_body.clone()), "accepted");
+    assert_eq!(read_owner().await.unwrap(), complete);
+
+    db.exec(
+        "UPDATE public_character_families_v2_watermarks SET complete_through=$1::bigint",
+        &[&(moment - 30).to_string()],
+    )
+    .await;
+    assert!(
+        matches!(read_owner().await.unwrap(), ReadContract::Unavailable { last_updated_at: Some(t), .. } if t == moment.to_string())
+    );
+    mark("1", moment).await.unwrap();
+    assert_eq!(publish!("1", "9", moment + 1, new_body.clone()), "accepted");
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Unavailable { .. }
+    ));
+    test_local_activate(&db, &next, "Renamed and retired", false).await;
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Unavailable {
+            last_updated_at: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(publish!("1", "9", moment + 1, new_body.clone()), "accepted");
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Unavailable { .. }
+    ));
+    assert_eq!(publish!("1", "10", moment + 1, new_body), "accepted");
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Partial { .. }
+    ));
+    mark("1", moment + 1).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let evidence = read_on(&mut tx, scope(owner), character).await.unwrap();
+    assert_eq!(evidence.catalogue[0].name, "Renamed and retired");
+    assert!(!evidence.catalogue[0].featureable);
+    assert!(
+        matches!(evidence.contract, ReadContract::Complete { earned: rows, .. }
+        if rows[0].earned_at == (moment - 60).to_string())
+    );
+    tx.commit().await.unwrap();
+
+    test_local_activate(&db, &prior, "Hunting Permit", true).await;
+    assert_eq!(
+        publish!("1", "8", moment + 1, old_body.clone()),
+        "superseded"
+    );
+    assert!(matches!(
+        read_owner().await.unwrap(),
+        ReadContract::Unavailable { .. }
+    ));
+    publish!(
+        "1",
+        "11",
+        moment,
+        test_local_head_body(&prior, 19, serde_json::json!([]))
+    );
+    assert!(
+        matches!(read_owner().await.unwrap(), ReadContract::Complete { earned, .. } if earned.is_empty())
+    );
+
+    publish!("1", "12", moment, serde_json::json!([]));
+    assert!(
+        matches!(read_owner().await.unwrap(), ReadContract::Unavailable { watermark: Some(w), .. } if w.revision == "12")
+    );
+    assert_eq!(publish!("1", "11", moment, old_body.clone()), "superseded");
+    assert!(matches!(
+        read(&db.pool, scope(buyer), character).await,
+        Err(achievement_feed::Refusal::OutsideScope)
+    ));
+
+    let receipt = serde_json::json!({
+        "outcome":"COMMITTED", "result_code":"CHAR_CMD_OK", "from_account_id":owner,
+        "to_account_id":buyer, "character_revision":"20", "from_projection_revision":"2",
+        "to_projection_revision":"2", "projection_epoch":"1", "recovery_generation":"1",
+        "decided_at":moment.to_string()
+    });
+    let binding = serde_json::json!({"character_id":character});
+    db.exec("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json,receipt_json,state)
+             VALUES($1::uuid,$1::uuid,'g4-transfer','TransferCharacterOwnership',$2::uuid,$3::uuid,$4,'{}',$5,'TERMINAL')",
+             &[&Uuid::now_v7().to_string(),&owner.to_string(),&buyer.to_string(),&binding.to_string(),&receipt.to_string()]).await;
+    db.exec(
+        "UPDATE account_character_snapshots SET projection_revision='2'",
+        &[],
+    )
+    .await;
+    db.exec(
+        "UPDATE account_characters SET account_id=$1::uuid WHERE character_id=$2::uuid",
+        &[&buyer.to_string(), CHARACTER],
+    )
+    .await;
+    assert!(matches!(
+        read_owner().await,
+        Err(achievement_feed::Refusal::OutsideScope)
+    ));
+    let read_buyer = || read(&db.pool, scope(buyer), character);
+    assert!(matches!(
+        read_buyer().await.unwrap(),
+        ReadContract::Unavailable {
+            watermark: None,
+            last_updated_at: None,
+            ..
+        }
+    ));
+    publish!("1", "13", moment, old_body);
+    assert!(matches!(
+        read_buyer().await.unwrap(),
+        ReadContract::Unavailable {
+            watermark: None,
+            last_updated_at: None,
+            ..
+        }
+    ));
+
+    let buyer_body = test_local_head_body(&prior, 20, earned);
+    publish!("1", "14", moment, buyer_body.clone());
+    assert!(matches!(
+        read_buyer().await.unwrap(),
+        ReadContract::Complete { .. }
+    ));
+    mark("2", moment).await.unwrap();
+    assert!(
+        matches!(read_buyer().await.unwrap(), ReadContract::Unavailable { watermark: Some(w), last_updated_at: Some(_), .. } if w.epoch == "1")
+    );
+    assert_eq!(
+        publish!("1", "15", moment, buyer_body.clone()),
+        "superseded"
+    );
+    publish!("2", "1", moment, buyer_body);
+    assert!(
+        matches!(read_buyer().await.unwrap(), ReadContract::Complete { watermark: w, .. } if w.epoch == "2" && w.revision == "1")
+    );
+
+    for bad_rows in [
+        serde_json::json!([{"key":"oteryn:achievement/unknown","earned_at":moment.to_string()}]),
+        serde_json::json!([{"key":TEST_LOCAL_ACHIEVEMENT,"earned_at":"0"}]),
+        serde_json::Value::Array((0..1025).map(|i| serde_json::json!({
+            "key":format!("oteryn:achievement/permit_{i:04}"),"earned_at":moment.to_string()
+        })).collect()),
+    ] {
+        let revision = match db.stored(Family::Achievements).await.unwrap().0.as_str() {
+            "1" => "2",
+            "2" => "3",
+            _ => "4",
+        };
+        publish!("2", revision, moment, test_local_head_body(&prior, 20, bad_rows));
+        assert!(matches!(read_buyer().await.unwrap(), ReadContract::Unavailable { last_updated_at: Some(_), .. }));
+    }
+    db.exec(
+        "DELETE FROM account_characters WHERE character_id=$1::uuid",
+        &[CHARACTER],
+    )
+    .await;
+    assert!(read_buyer().await.is_err());
     db.close().await;
 }

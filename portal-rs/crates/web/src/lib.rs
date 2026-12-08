@@ -161,6 +161,25 @@ fn public_sessions(db: sqlx::PgPool, origin: Option<String>) -> session::Session
 
 pub use oteryn_characters::services::configure_exchange as configure_character_services_exchange;
 
+async fn submit_character_service(
+    State(state): State<AppState>,
+    axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>,
+    axum::Extension(session): axum::Extension<session::BrowserSession>,
+    headers: axum::http::HeaderMap,
+    axum::Form(fields): axum::Form<Vec<(String, String)>>,
+) -> axum::response::Response {
+    let actor = session.account_id().await;
+    let session_hash = session.identity_hash().await;
+    let recent = oteryn_characters::services::recent(&state.db, actor, &headers)
+        .await
+        .filter(|proof| {
+            session_hash
+                .as_deref()
+                .is_some_and(|hash| proof.matches_session(hash))
+        });
+    oteryn_characters::services::submit(&state.db, actor, &character, &lang, recent, fields).await
+}
+
 /// Builds the public router. Module routers are merged here as their tasks land.
 pub fn router(state: AppState, static_dir: &str) -> Router {
     router_with_entry_owners(state, static_dir, false)
@@ -359,12 +378,19 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 .await
         },
     );
+    type BadgeService = std::sync::Arc<
+        oteryn_characters::badges::Service<oteryn_characters::badges::LocalEvidence>,
+    >;
     let badge_routes = get(
         |State(state): State<AppState>,
+         badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>| async move {
+            let service = badges.map(|b| b.0).unwrap_or_else(|| {
+                std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
+            });
             oteryn_characters::badges::http::show(
-                &oteryn_characters::badges::http::configured(state.db),
+                &service,
                 session.account_id().await,
                 lang.code(),
                 session.csrf_token().await,
@@ -374,15 +400,21 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
     )
     .post(
         |State(state): State<AppState>,
+         badges: Option<axum::Extension<BadgeService>>,
          axum::Extension(session): axum::Extension<session::BrowserSession>,
          axum::Extension(lang): axum::Extension<Language>,
          axum::Form(fields): axum::Form<Vec<(String, String)>>| async move {
-            use oteryn_characters::badges::http::{configured, save};
-            let service = configured(state.db);
+            let service = badges.map(|b| b.0).unwrap_or_else(|| {
+                std::sync::Arc::new(oteryn_characters::badges::http::configured(state.db))
+            });
             let account = session.account_id().await;
-            save(&service, account, lang.code(), fields, move |tx| {
-                Box::pin(async move { session.live_in(tx).await })
-            })
+            oteryn_characters::badges::http::save(
+                &service,
+                account,
+                lang.code(),
+                fields,
+                move |tx| Box::pin(async move { session.live_in(tx).await }),
+            )
             .await
         },
     );
@@ -549,7 +581,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
             profile_routes.clone(),
         )
         .route("/en/account/characters/{name}/profile", profile_routes)
-        .route("/{lang}/account/characters/{character}/services", get(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { oteryn_characters::services::show(&state.db, session.account_id().await, &character, &lang, session.csrf_token().await.unwrap_or_default()).await }).post(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>, headers: axum::http::HeaderMap, axum::Form(fields): axum::Form<Vec<(String, String)>>| async move { let actor = session.account_id().await; let recent = oteryn_characters::services::recent(&state.db, actor, &headers).await; oteryn_characters::services::submit(&state.db, actor, &character, &lang, recent, fields).await }))
+        .route("/{lang}/account/characters/{character}/services", get(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { oteryn_characters::services::show(&state.db, session.account_id().await, &character, &lang, session.csrf_token().await.unwrap_or_default()).await }).post(submit_character_service))
         .route_layer(axum::middleware::from_fn_with_state(
             state.db.clone(),
             oteryn_identity::abuse::http::protect,
