@@ -149,6 +149,7 @@ async fn settings(
     let mut current = staff_account::details(&mut tx, id)
         .await?
         .ok_or(Error::Denied)?;
+    let updating = edits.is_some();
     if let Some((expected, edits)) = edits {
         if expected.as_deref() != Some(&baseline(&current)) {
             return Ok((current, true));
@@ -162,6 +163,9 @@ async fn settings(
                 .await?
                 .ok_or(Error::Denied)?;
         }
+    }
+    if updating && !oteryn_db::live_browser_session(&mut tx, id, &session.hash).await? {
+        return Err(Error::Denied);
     }
     tx.commit().await?;
     Ok((current, false))
