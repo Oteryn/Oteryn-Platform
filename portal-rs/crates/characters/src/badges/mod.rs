@@ -234,6 +234,12 @@ fn saved_achievement_subject<'a>(stored: &Stored, facts: &'a Facts) -> Option<&'
 
 type SessionCheck<'a> = Pin<Box<dyn Future<Output = Result<bool, sqlx::Error>> + Send + 'a>>;
 
+enum SelectionRead {
+    Owner,
+    Public,
+    LoyaltyRanking,
+}
+
 impl<E: Evidence> Service<E> {
     async fn begin(&self, account: Uuid) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
         if !self.enabled {
@@ -259,14 +265,10 @@ impl<E: Evidence> Service<E> {
             .bind(account).fetch_optional(connection).await?.unwrap_or_default())
     }
     pub async fn owner(&self, account: Uuid) -> Result<OwnerView, Error> {
-        self.read_selection(account, true).await
+        self.read_selection(account, SelectionRead::Owner).await
     }
 
-    async fn read_selection(
-        &self,
-        account: Uuid,
-        include_achievements: bool,
-    ) -> Result<OwnerView, Error> {
+    async fn read_selection(&self, account: Uuid, read: SelectionRead) -> Result<OwnerView, Error> {
         let mut tx = self.begin(account).await?;
         let facts = self.evidence.load(account, &mut tx).await?;
         if facts
@@ -277,8 +279,11 @@ impl<E: Evidence> Service<E> {
             return Err(Error::Denied);
         }
         let stored = Self::stored(&mut tx, account).await?;
-        if facts.saved_character_unavailable(stored.2)
-            || facts.saved_character_unavailable(stored.4)
+        // The editor must not render a default selection when ownership is
+        // unverified. Public consumers suppress it via validation below.
+        if matches!(read, SelectionRead::Owner)
+            && (facts.saved_character_unavailable(stored.2)
+                || facts.saved_character_unavailable(stored.4))
         {
             return Err(Error::Unavailable);
         }
@@ -294,6 +299,7 @@ impl<E: Evidence> Service<E> {
             Ok((p, l)) if p == stored.3 && l == stored.5 => selection,
             _ => Selection::default(),
         };
+        let include_achievements = !matches!(read, SelectionRead::LoyaltyRanking);
         let achievements = if include_achievements {
             let subject = saved_subject
                 .or_else(|| selection.profile.and_then(|id| character(&facts, id).ok()));
@@ -447,7 +453,7 @@ impl<E: Evidence> Service<E> {
 
     /// Trusted profile resolver supplies the owner; callers never accept it from public input.
     pub async fn public(&self, owner: Uuid, profile: Uuid) -> Result<PublicView, Error> {
-        let view = self.owner(owner).await?;
+        let view = self.read_selection(owner, SelectionRead::Public).await?;
         if view.selection.profile != Some(profile) {
             return Ok(PublicView::default());
         }
@@ -493,6 +499,10 @@ impl<E: Evidence> Service<E> {
     }
     /// Ranking consumers revalidate this before each materialization/serve.
     pub async fn loyalty_character(&self, owner: Uuid) -> Result<Option<Uuid>, Error> {
-        Ok(self.read_selection(owner, false).await?.selection.loyalty)
+        Ok(self
+            .read_selection(owner, SelectionRead::LoyaltyRanking)
+            .await?
+            .selection
+            .loyalty)
     }
 }
