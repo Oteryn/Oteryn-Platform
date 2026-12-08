@@ -70,7 +70,10 @@ test('coverage requires a response from the matching passing attempt', t => {
     (row.action ?? row.route) === '/admin/console/enforcement/step-up')
     .map(row => [row.id[0], row.hit]).sort(), [['F', true], ['R', true]]);
   assert.deepEqual(rows.filter(row => row.id.startsWith('R-') && row.method === 'POST' &&
-    row.route.startsWith('/admin/pages/{slug}/')).map(row => row.route), ['/admin/pages/{slug}/{lang}']);
+    row.route.startsWith('/admin/pages/{slug}/')).map(row => row.route), [
+    '/admin/pages/{slug}/{lang}',
+    '/admin/pages/{slug}/{lang}/revisions/{source}/restore',
+  ]);
 
   saveResults(candidateCapture);
   rejects('Ledger captures do not match the Playwright run.', '--delta');

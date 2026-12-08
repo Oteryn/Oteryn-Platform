@@ -7,6 +7,8 @@ import https from 'node:https';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {expect} from '@playwright/test';
+import {submit} from './helpers.mjs';
+import {uuid7} from './support/bazaar-game.mjs';
 import {localPostgresUrl} from './postgres-url.mjs';
 
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -23,6 +25,7 @@ const epoch = '1';
 export class GamePublishers {
   constructor(reportFile) {
     this.report = json(reportFile);
+    this.watermarks = new Map();
     this.env = json(path.join(this.report.outputDirectory, 'secrets', 'env.json'));
     this.internal = new URL(this.report.baseUrls.internal);
     this.origin = this.env.OTERYN_PUBLIC_ORIGIN;
@@ -43,7 +46,7 @@ export class GamePublishers {
   cli(args, label) {
     try {
       return JSON.parse(execFileSync(this.report.binary, args, {
-        env: this.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
+        cwd: new URL('../', import.meta.url), env: this.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000,
       }));
     } catch {
       // Seed arguments and captured output can contain disposable credentials.
@@ -87,6 +90,19 @@ export class GamePublishers {
     });
   }
 
+  async createBrowserCharacter(page, lang, worldId) {
+    const surname = Array.from(crypto.randomBytes(9), byte => String.fromCharCode(97 + byte % 26)).join('');
+    const name = `Publisher ${surname[0].toUpperCase()}${surname.slice(1)}`;
+    const characterId = uuid7();
+    expect((await page.goto(`${this.origin}/${lang}/account/characters/new`)).status()).toBe(200);
+    await page.selectOption('select[name=world]', worldId);
+    await page.locator('input[name=sex][value=Male]').check();
+    await page.locator('input[name=vocation][value=Knight]').check();
+    await submit(page, 'main form[method=post]', {name});
+    await expect(page).toHaveURL(/\/account\/characters\/requests\/[a-f0-9-]+$/);
+    return {characterId, name, operationId: new URL(page.url()).pathname.split('/').at(-1)};
+  }
+
   async completeCreation(operationId, characterId, expectedIntent) {
     const source_authority = this.env.PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY;
     const send = (step, payload) => this.post('character-commands', `${commands}/${step}`, {
@@ -127,6 +143,7 @@ export class GamePublishers {
   }
 
   async portfolio({accountId, characterId, worldId, name}) {
+    const { characters: [reference] } = fixture('native-characters-v1/characters-response.json');
     const source_authority = this.env.OTERYN_LCFA_SOURCE_AUTHORITY;
     const observed = String(seconds());
     const route = '/internal/v1/game-auth/native-account-characters';
@@ -134,7 +151,7 @@ export class GamePublishers {
       contract_version: 1, operation: 'PublishAccountCharactersV1', source_authority,
       account_id: accountId, projection_epoch: epoch, projection_revision: '1',
       source_observed_at: observed,
-      characters: [{character_id: characterId, world_id: worldId, name, availability: 'AVAILABLE'}],
+      characters: [{...reference, character_id: characterId, world_id: worldId, name}],
     });
     await this.portfolioWatermark(observed);
   }
@@ -149,7 +166,70 @@ export class GamePublishers {
     this.portfolioWatermarkAt = observed;
   }
 
-  async publicCharacter({characterId, worldId, name}, deathId) {
+  async publicWatermark(family, version, observed = String(seconds())) {
+    const key = `${version}/${family}`;
+    if (this.watermarks.get(key) === observed) return;
+    const payload = fixture('public-game-families-v2/valid-character-skills-watermark.json');
+    await this.publish('public-projections', `/internal/v${version}/game-public/watermark`, {
+      ...payload, contract_version: version, operation: `PublishPublicProjectionWatermarkV${version}`,
+      source_authority: this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
+      family, projection_epoch: epoch, complete_through: observed, observed_at: observed,
+    });
+    this.watermarks.set(key, observed);
+  }
+
+  async guilds({guildId, worldId, characterId, name}, count) {
+    const payload = fixture('public-game-families-v2/valid-guild.json');
+    const [guild] = payload.guild;
+    const observed = String(seconds());
+    const founded = String(Number(observed) - 86400);
+    const primary = guild.name + ' ' + name.split(' ').at(-1);
+    const names = [primary];
+    for (let index = 1; index < count; index += 1) {
+      names.push(`${primary} Chapter ${String(index).padStart(2, '0')}`);
+    }
+    for (const [index, guildName] of names.entries()) {
+      await this.publish('public-projections', `${publicV2}/guild`, {
+        ...payload,
+        source_authority: this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
+        guild_id: index === 0 ? guildId : uuid7(),
+        source_observed_at: observed,
+        guild: [{
+          ...guild, world_id: worldId, name: guildName, founded_at: founded,
+          state: index === 0 ? guild.state : 'FORMING',
+          members: index === 0
+            ? [{...guild.members[0], character_id: characterId, name, joined_at: founded}]
+            : [],
+        }],
+      });
+    }
+    await this.publicWatermark('guild', 2, observed);
+    return names;
+  }
+
+  async highscores({worldId, rows, category, filter}) {
+    const observed = String(seconds());
+    await this.publish('public-projections', `${publicV1}/highscores`, {
+      contract_version: 1, operation: 'PublishWorldHighscoresV1',
+      source_authority: this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
+      world_id: worldId, category, filter, projection_epoch: epoch, projection_revision: '1',
+      source_observed_at: observed, computed_at: observed, rows,
+    });
+    await this.publicWatermark('highscores', 1, observed);
+  }
+
+  async skills({characterId, worldId}) {
+    const payload = fixture('public-game-families-v2/valid-character-skills.json');
+    const observed = String(seconds());
+    await this.publish('public-projections', `${publicV2}/character-skills`, {
+      ...payload, source_authority: this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
+      character_id: characterId, source_observed_at: observed,
+      skills: [{...payload.skills[0], world_id: worldId}],
+    });
+    await this.publicWatermark('character_skills', 2, observed);
+  }
+
+  async publicCharacter({characterId, worldId, name}, deathId, guildId) {
     const source_authority = this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY;
     const observed = String(seconds());
     const publish = (route, payload) => this.publish('public-projections', route, payload);
@@ -158,7 +238,10 @@ export class GamePublishers {
       contract_version: 1, operation: 'PublishCharacterProfileV1', source_authority,
       character_id: characterId, projection_epoch: epoch, projection_revision: '1',
       source_observed_at: observed,
-      profile: [{world_id: worldId, ...reference, guild: [], guild_visible: false}],
+      profile: [{
+        world_id: worldId, ...reference, guild_visible: Boolean(guildId),
+        guild: guildId ? [{guild_id: guildId, rank_level: 1}] : [],
+      }],
     });
     await publish(`${publicV1}/world-online`, {
       contract_version: 1, operation: 'PublishWorldOnlineV1', source_authority,
@@ -173,11 +256,7 @@ export class GamePublishers {
     });
     for (const family of ['character_profile', 'world_online', 'character_deaths']) {
       const version = family === 'character_deaths' ? 2 : 1;
-      await publish(`${version === 2 ? publicV2 : publicV1}/watermark`, {
-        contract_version: version, operation: `PublishPublicProjectionWatermarkV${version}`,
-        source_authority, family, projection_epoch: epoch, complete_through: observed,
-        observed_at: observed,
-      });
+      await this.publicWatermark(family, version, observed);
     }
   }
 }

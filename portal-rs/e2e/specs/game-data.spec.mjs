@@ -15,9 +15,6 @@ test('Game confirms character creation and publishes the public profile, presenc
   const {worldId} = game.seed('world', {
     worldId: '01934f10-7c02-7001-805b-3b1122334401', name: 'Publisher World',
   });
-  const surname = Array.from(crypto.randomBytes(9), byte => String.fromCharCode(97 + byte % 26)).join('');
-  const name = `Publisher ${surname[0].toUpperCase()}${surname.slice(1)}`;
-  const characterId = uuid7();
   const open = async (screen, suffix) => {
     const response = await screen.goto(`${game.origin}/${lang}/${suffix}`);
     expect(response.status(), suffix).toBe(200);
@@ -26,17 +23,11 @@ test('Game confirms character creation and publishes the public profile, presenc
   await open(page, 'login');
   await submit(page, 'main form', {email: account.email, password: account.password});
   await expect(page).toHaveURL(`${game.origin}/${lang}/`);
-  await open(page, 'account/characters/new');
-  await page.selectOption('select[name=world]', worldId);
-  await page.locator('input[name=sex][value=Male]').check();
-  await page.locator('input[name=vocation][value=Knight]').check();
-  await submit(page, 'main form[method=post]', {name});
-  await expect(page).toHaveURL(/\/account\/characters\/requests\/[a-f0-9-]+$/);
+  const {characterId, name, operationId} = await game.createBrowserCharacter(page, lang, worldId);
   await expect(page.locator('main [role=status]')).toHaveText(lang === 'pl'
     ? 'Trwa przetwarzanie prośby. Bez wyniku z gry rezultat pozostaje nieznany. Odśwież stronę, aby sprawdzić ponownie.'
     : 'Your request is being processed. Without a result from Game, its outcome is still unknown. Refresh this page to check again.');
-  const requestPath = new URL(page.url()).pathname;
-  const character = await game.completeCreation(requestPath.split('/').at(-1), characterId, {
+  const character = await game.completeCreation(operationId, characterId, {
     account_id: accountId, target_world_id: worldId, requested_name: name,
     requested_sex: 'Male', requested_vocation: 'Knight',
   });
