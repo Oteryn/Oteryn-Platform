@@ -1467,12 +1467,12 @@ async fn postgres_mfa_native_device_revocation_expires_only_the_owners_family_ti
         sqlx::query(
             "WITH account AS (
                  INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
-                 VALUES($1,'fixture','active','en',now()) RETURNING id
+                 VALUES($1,'fixture','active','en',now()) RETURNING id,native_security_generation
              )
              INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
-                                      idle_expires_at,absolute_expires_at,sudo_until)
+                                      idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
              SELECT sha256($2::bytea),id,$3,'test',now()+interval '1 hour',
-                    now()+interval '1 day',now()+interval '10 minutes' FROM account",
+                    now()+interval '1 day',now()+interval '10 minutes',native_security_generation FROM account",
         )
         .bind(email)
         .bind(cookie.as_bytes())
@@ -1780,8 +1780,9 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
     let checkout = oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7());
     let data = serde_json::json!({"oauth_return": checkout,
         "native_login_attempts": [{"id": selected, "target": target, "step_up": owner}]});
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
-        VALUES(sha256(convert_to($1,'UTF8')),$2,$3,'native login test',now()+interval '1 hour',now()+interval '2 hours',$4)")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data,authorization_generation)
+        SELECT sha256(convert_to($1,'UTF8')),id,$3,'native login test',now()+interval '1 hour',now()+interval '2 hours',$4,native_security_generation
+        FROM accounts WHERE id=$2")
         .bind(&raw).bind(owner).bind(&csrf).bind(data).execute(&db.pool).await?;
     let cookie = format!("{}={raw}; {TRUSTED}={trusted}", session::COOKIE_NAME);
     let login = format!("/en/login?native_login={selected}");
@@ -2229,7 +2230,9 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     assert_eq!(guest.status(), StatusCode::SEE_OTHER);
     let cookie = oauth_cookie(&guest)?.to_owned();
     let csrf: String = sqlx::query_scalar(
-        "UPDATE web_sessions SET account_id=$1 WHERE account_id IS NULL RETURNING csrf_token",
+        "UPDATE web_sessions SET account_id=$1,
+            authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1)
+         WHERE account_id IS NULL RETURNING csrf_token",
     )
     .bind(id)
     .fetch_one(&db.pool)
@@ -2408,7 +2411,9 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
     );
     let cookie = oauth_cookie(&guest)?;
     let guest_csrf: String = sqlx::query_scalar(
-        "UPDATE web_sessions SET account_id=$1 WHERE account_id IS NULL RETURNING csrf_token",
+        "UPDATE web_sessions SET account_id=$1,
+            authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$1)
+         WHERE account_id IS NULL RETURNING csrf_token",
     )
     .bind(account)
     .fetch_one(&db.pool)

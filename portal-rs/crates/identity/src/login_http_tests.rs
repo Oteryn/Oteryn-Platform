@@ -627,8 +627,9 @@ async fn stale_logout_response_order(logout_first: bool) -> TestResult {
     let raw = "a".repeat(64);
     let csrf = "b".repeat(64);
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-         VALUES($1,$2,$3,'logout race',now()+interval '1 hour',now()+interval '1 day')",
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT $1,id,$3,'logout race',now()+interval '1 hour',now()+interval '1 day',native_security_generation
+         FROM accounts WHERE id=$2",
     )
     .bind(Sha256::digest(raw.as_bytes()).to_vec())
     .bind(account)
