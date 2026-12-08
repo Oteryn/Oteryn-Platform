@@ -846,6 +846,15 @@ async fn list(
     if !KINDS.contains(&kind.as_str()) {
         return error(StatusCode::NOT_FOUND, lang);
     }
+    // Historical articles can still own a slug now reserved for an entity kind.
+    if uri.path().starts_with("/wiki/") {
+        let repo = PublicRepository::new(state.pool.clone());
+        match crate::web::legacy_article_redirect(&repo, &uri, lang).await {
+            Ok(response) => return response,
+            Err(domain::Error::NotFound) => {}
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        }
+    }
     let mut filters = match query {
         Ok(Query(v)) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST, lang),
