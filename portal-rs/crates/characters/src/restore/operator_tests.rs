@@ -33,9 +33,7 @@ async fn records_authorized_dispositions_once_and_leaves_unproven_holds() -> Tes
         .await?;
     let result = exercise(&pool).await;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    crate::test_support::drop_migrated_schema(&root, &schema).await?;
     result
 }
 

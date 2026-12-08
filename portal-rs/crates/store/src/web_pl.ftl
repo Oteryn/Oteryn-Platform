@@ -98,3 +98,10 @@ op-invalid-code = Kod został odrzucony. Sprawdź aktualny kod i spróbuj ponown
 op-confirm-submit = Potwierdź
 gift-code-redeemed = Kod został zrealizowany.
 gift-code-refused = Nie udało się zrealizować kodu.
+
+redemption-history = Historia realizacji kodów
+redemption-history-empty = Brak zrealizowanych kodów.
+redemption-coins = Coiny Oteryn
+redemption-premium-days = Dni Premium
+redemption-items = Przedmioty
+redemption-granted = Przyznano

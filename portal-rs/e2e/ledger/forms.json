@@ -6321,6 +6321,47 @@
     ]
   },
   {
+    "template": "templates/services/manage.html",
+    "line": 76,
+    "action": "/{lang}/account/characters/{character}/services",
+    "method": "POST",
+    "route_pattern": "/{lang}/account/characters/{character}/services",
+    "crate": "web",
+    "fields": [
+      "_csrf",
+      "action",
+      "character_revision",
+      "confirm",
+      "request_id",
+      "requested_sex",
+      "source_world_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/services/manage.html",
+    "line": 96,
+    "action": "/{lang}/account/characters/{character}/services",
+    "method": "POST",
+    "route_pattern": "/{lang}/account/characters/{character}/services",
+    "crate": "web",
+    "fields": [
+      "_csrf",
+      "accepted_price",
+      "action",
+      "character_revision",
+      "confirm",
+      "destination_world_id",
+      "request_id",
+      "source_world_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/stats/character/index.html",
     "line": 5,
     "action": "/{lang}/stats/characters/{id}/{tab}",

@@ -8,12 +8,7 @@ The [staff control ledger](staff-control/LEDGER.md) records the nine staff contr
 
 | Rows | Reason |
 | --- | --- |
-| `F-admin-45079342387959`, `F-admin-137657189881775`, `F-admin-151927750828134`, `F-admin-223893554250958` | The console navigation checks open the pages directly, leaving the agent and target selector unsubmitted. |
-| `F-admin-58876857851269`, `F-admin-215839569153342` | The console access checks open the audit and player read pages directly, leaving the audit filter and the read-only character lookup unsubmitted. |
-| `F-admin-169544806443708` | The Analytics test opens the economy report with a prefilled URL, leaving the economy filter unsubmitted. |
-| `F-content-21985737393666` | The content suite submits the event creation and status forms. The branch case edits an existing event with `PUT`. The edit form itself submits with `POST`. |
 | `F-web-15366296186789` | The unprefixed badge POST and localized redirect have evidence from a Rust integration test. The badge selection form remains unsubmitted in both browser captures. |
-| `F-wiki-22599257223435`, `F-wiki-65456549216585`, `F-wiki-71042775092727` | The Wiki browser flows create a draft, change its review and publication states, and open history. Existing article edit, archive, and revision restore have no browser submission evidence. |
 
 ## Authority and fixture gaps
 

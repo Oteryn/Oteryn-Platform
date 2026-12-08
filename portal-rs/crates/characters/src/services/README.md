@@ -3,8 +3,8 @@
 T46 implements G-3 v2 with the owner's amendments: the game chooses the deletion
 deadline, which must be strictly later than scheduling. Cancellation is strictly
 before that deadline; Game rechecks session eligibility in its deciding transaction.
-Released-name holds are Game's 30-day policy. Sex change and world transfer have no
-submission path and appear unavailable.
+Released-name holds are Game's 30-day policy. World transfer and sex change
+share the rev 2 command exchange and are disabled by default.
 
 The browser route is `/{lang}/account/characters/{character}/services` (GET/POST,
 `pl` or `en`). Web's session middleware enforces synchronizer CSRF and origin checks
@@ -12,7 +12,7 @@ before form extraction. POST also checks sudo against that same live session.
 Current account permission, independent LCFA/service freshness, the shared epoch,
 restore readiness, lifecycle and pending conflicts are checked again in the request
 transaction. Old owners, absent facts and inconsistent projections are denied.
-Owner responses are private/no-store. The page lists the latest 20 operation states.
+Owner responses are private/no-store. The page lists recent operation states.
 Forms require an available sudo route and no outstanding Bazaar custody. Browser
 submissions also require the qualified private v2 exchange with the same command
 authority as the browser settings.
@@ -34,6 +34,8 @@ composition. Browser configuration reads:
 - `OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED`
 - `OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED`
 - `OTERYN_CHARACTER_SERVICES_RENAME_ENABLED`
+- `OTERYN_CHARACTER_SERVICES_WORLD_TRANSFER_ENABLED` and `PORTAL_CHARACTER_SERVICES_WORLD_TRANSFER_CAPABILITY`
+- `OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED` and `PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY`
 - `OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED`
 - `OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED`
 - `OTERYN_WALLET_ENABLED`
@@ -44,8 +46,25 @@ composition. Browser configuration reads:
 - `OTERYN_CHARACTER_RENAME_PRODUCT_VERSION`
 - `OTERYN_CHARACTER_RENAME_PRICE` (positive integer coin units)
 
-No price is invented. The browser quote must match the transaction's configured
-price; a stale quote refuses. Browser freshness is qualified only in `OTERYN_ENV`
+Each placement service requires both its submission flag and its selected Game
+capability. World transfer requires an eligible source and at least one distinct
+eligible destination, plus Wallet for the 750-Coin charge. Sex change is free
+and depends on its own capability. See the [World transfer amendment](../../../../../docs/contracts/OTERYN_V2_WORLD_TRANSFER_AMENDMENT_2026-11-29.md)
+for Game rollout and restore prerequisites. Placement decisions that require
+restore reopening still require the qualified Game recovery and Platform PITR
+procedures in that amendment. A reopened refusal or compensation is listed by
+operation ID so Game can re-attest its terminal refusal in the new generation.
+Reading that operation does not return executable intent bytes. A surviving
+commit preserves its capture. A replacement terminal refusal can compensate a
+lost captured transfer only on the authorized reopen.
+
+A later submission clears a committed placement fence after the current
+service projection and LCFA agree with the receipt. World transfer also
+requires a ready, assigned destination route under admission's Registry and
+runtime checks. The owner page previews the same qualification.
+
+The transaction checks the browser quote against the current service price
+and refuses stale quotes. Browser freshness is qualified only in `OTERYN_ENV`
 `testing`/`preprod`, with a 30-second bound and explicitly configured clock
 uncertainty. Production has no implicit clock/freshness allowance. Producer support,
 private listener identities, product approval, clock/retention policy and exact

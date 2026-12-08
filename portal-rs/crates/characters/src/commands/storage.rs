@@ -72,7 +72,7 @@ impl Commands {
         if let Intent::Transfer { character_id, .. } = &intent {
             // V2 services and ownership transfer share one issuance fence. V1
             // wire bytes and ordinary v1-only issuance keep their existing behavior.
-            let service_pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_commands WHERE state='PENDING' AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter') AND binding_json::jsonb->>'character_id'=$1)").bind(character_id.to_string()).fetch_one(&mut *conn).await?;
+            let service_pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_commands WHERE state='PENDING' AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter','TransferCharacterWorld','ChangeCharacterSex') AND binding_json::jsonb->>'character_id'=$1)").bind(character_id.to_string()).fetch_one(&mut *conn).await?;
             if service_pending {
                 return Err(Error::Conflict);
             }

@@ -1884,6 +1884,8 @@ mod flag_boundary {
         "OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED",
         "OTERYN_CHARACTER_SERVICES_RENAME_ENABLED",
         "OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED",
+        "OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED",
+        "OTERYN_CHARACTER_SERVICES_WORLD_TRANSFER_ENABLED",
         "OTERYN_COIN_MATURITY_ENABLED",
         "OTERYN_COINS_V2_WIRE",
         "OTERYN_COIN_OP_AUTH_ENABLED",
@@ -2014,14 +2016,22 @@ mod flag_boundary {
     }
 
     fn route_probes() -> TestResult<BTreeSet<Probe>> {
-        let mut probes = BTreeSet::from(["/admin/system", "/admin/system/data"].map(|path| Probe {
-            listener: Listener::Public,
-            method: 'G',
-            path: path.to_owned(),
-            status: 404,
-            location: None,
-            fallback: false,
-        }));
+        let mut probes = BTreeSet::from(
+            [
+                "/admin/system",
+                "/admin/system/data",
+                "/en/shop/history/redemptions",
+                "/pl/shop/history/redemptions",
+            ]
+            .map(|path| Probe {
+                listener: Listener::Public,
+                method: 'G',
+                path: path.to_owned(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }),
+        );
         probes.insert(Probe {
             listener: Listener::Public,
             method: 'G',
