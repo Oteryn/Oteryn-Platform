@@ -118,7 +118,7 @@ async fn exercise(db: &PgPool) -> Result {
     let csrf = "b".repeat(64);
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
         VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
-        .bind(Sha256::digest(session.as_bytes()).as_slice()).bind(owner).bind(&csrf).execute(db).await?;
+        .bind(Sha256::digest(session.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(db).await?;
     let cookie = format!("{}={session}", oteryn_web::session::COOKIE_NAME);
     let web = || oteryn_web::router_with_portal_entry_points(AppState { db: db.clone() }, "static");
     let app = featured_achievements::mount(web(), db.clone());
