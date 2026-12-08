@@ -95,3 +95,10 @@ op-invalid-code = The code was refused. Check the current code and try again.
 op-confirm-submit = Confirm
 gift-code-redeemed = Gift code redeemed.
 gift-code-refused = The gift code could not be redeemed.
+
+redemption-history = Code redemption history
+redemption-history-empty = No code redemptions.
+redemption-coins = Oteryn Coins
+redemption-premium-days = Premium days
+redemption-items = Items
+redemption-granted = Granted
