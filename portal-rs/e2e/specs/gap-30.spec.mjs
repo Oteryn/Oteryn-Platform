@@ -126,7 +126,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
     await expect(page.getByRole('img', {name: updated, exact: true})).toBeVisible();
     expect((await page.request.post(altAction, {
       headers: {origin: new URL(page.url()).origin},
-      form: {...fields, alt_text: original},
+      form: {...fields, reason: 'Check stale image description guard', alt_text: original},
       maxRedirects: 0,
     })).status()).toBe(409);
     await reader.reload();
