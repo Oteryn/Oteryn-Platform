@@ -1455,8 +1455,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         Err(Error::Denied)
     ));
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     root.close().await;

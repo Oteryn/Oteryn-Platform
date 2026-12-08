@@ -60,9 +60,7 @@ async fn backlog(state: &str) -> Result {
             .await?;
         assert_eq!(remaining, 19000);
     }
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     assert!(
         read <= bound,
         "visited {read} tuples for a single batch (limit {bound})"
@@ -137,8 +135,6 @@ async fn scheduled_failure_remains_visible_until_health_window_expires() -> Resu
     .await?;
     assert_eq!(dead, (20_000, 0));
 
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     Ok(())
 }

@@ -435,8 +435,7 @@ async fn postgres_admission_requires_current_audited_unconflicted_receipts() {
     }
     tx.rollback().await.unwrap();
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&mut root)
+    oteryn_db::test_support::drop_fixture_schema(&mut root, &schema)
         .await
         .unwrap();
 }

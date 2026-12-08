@@ -181,9 +181,7 @@ async fn with_schema(run: impl AsyncFnOnce(&PgPool) -> TestResult) -> TestResult
         .await?;
     let result = run(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 

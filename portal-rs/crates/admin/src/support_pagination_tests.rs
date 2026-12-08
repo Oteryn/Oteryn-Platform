@@ -509,9 +509,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
     }
     .await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     results
 }
 

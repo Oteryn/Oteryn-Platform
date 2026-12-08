@@ -2908,6 +2908,7 @@ name = "oteryn-db"
 version = "0.1.0"
 dependencies = [
  "oteryn-core",
+ "oteryn-db",
  "sqlx",
  "tokio",
  "tracing",

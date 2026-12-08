@@ -332,9 +332,7 @@ async fn postgres_preferences_and_private_tabs() -> Result<(), Box<dyn std::erro
         Err(Error::InvalidInput)
     ));
     db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     Ok(())
 }

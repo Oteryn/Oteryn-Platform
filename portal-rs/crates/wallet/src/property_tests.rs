@@ -252,9 +252,7 @@ async fn wallet_sequences_preserve_balances_and_keyed_effects() -> TestResult {
         }
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     eprintln!(
         "wallet_sequences_preserve_balances_and_keyed_effects: {:?}",
         started.elapsed()

@@ -269,9 +269,7 @@ async fn postgres_owner_assessment_and_refusal() -> Result<(), Box<dyn std::erro
         .execute(&pool)
         .await?;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

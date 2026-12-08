@@ -225,9 +225,7 @@ async fn oracle_first_install_migrates_an_empty_schema_and_preserves_legal_gate(
     assert!(!oracle("migrate")?.status.success());
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 
@@ -320,8 +318,6 @@ async fn live_signup_preflight_requires_staged_bilingual_editions_before_migrati
         4
     );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }

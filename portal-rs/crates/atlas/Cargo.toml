@@ -29,6 +29,7 @@ getrandom = "0.4.2"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
+oteryn-db = { workspace = true, features = ["test-support"] }
 tower = { version = "0.5.3", features = ["util"] }
 tempfile = "3.27"
 

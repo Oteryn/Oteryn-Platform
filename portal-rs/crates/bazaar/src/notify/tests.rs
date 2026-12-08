@@ -145,12 +145,7 @@ impl Harness {
     }
     async fn finish(self) -> TestResult {
         self.api.pool.close().await;
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;
         Ok(())
     }
@@ -790,8 +785,6 @@ async fn auction_database() -> TestResult<(PgPool, PgPool, String)> {
 
 async fn drop_auction_database(pool: PgPool, admin: PgPool, schema: String) -> TestResult {
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }

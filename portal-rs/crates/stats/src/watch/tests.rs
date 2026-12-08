@@ -70,9 +70,7 @@ async fn dispose(pool: PgPool) -> Result<()> {
     let schema: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(&pool)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     Ok(())
 }

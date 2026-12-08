@@ -153,9 +153,7 @@ async fn database() -> Result<Option<(sqlx::PgPool, String)>, Box<dyn std::error
     Ok(Some((pool, schema)))
 }
 async fn cleanup(pool: &sqlx::PgPool, schema: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(pool, schema).await?;
     pool.close().await;
     Ok(())
 }

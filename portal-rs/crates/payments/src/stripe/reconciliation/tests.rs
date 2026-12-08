@@ -564,9 +564,7 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
         0
     );
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -685,9 +683,7 @@ async fn postgres_round_two_reconciliation_bridges_outage_from_completed_window(
     assert_eq!(following, (bridged.0, current_cutoff(&pool).await?));
     assert!(following.1 > bridged.1);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -754,9 +750,7 @@ async fn postgres_round_three_reconciliation_rechecks_old_open_disputes_and_pend
             .await?;
     assert_eq!(count, 0);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -827,9 +821,7 @@ async fn postgres_round_three_reconciliation_resumes_before_first_provider_page(
     .await?;
     assert_eq!(start, original);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -879,9 +871,7 @@ async fn postgres_round_three_reconciliation_revisits_old_open_disputes_and_pend
             .await?;
     assert_eq!(pending, 0);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -936,9 +926,7 @@ async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult
     );
     job.scan(window).await?;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -988,9 +976,7 @@ async fn reconciliation_db() -> TestResult<(PgPool, PgPool, String)> {
 
 async fn close_reconciliation_db(root: PgPool, pool: PgPool, schema: String) -> TestResult {
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -1194,9 +1180,7 @@ async fn postgres_reconciliation_resumes_a_window_over_page_and_lookup_limits() 
     ).fetch_one(&pool).await?;
     assert_eq!(result, (1001, 33, 33, 0));
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 

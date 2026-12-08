@@ -433,8 +433,7 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
     assert!(audited);
     news_replacement(&pool, &auth, context, &processed).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     root.close().await;
@@ -1422,7 +1421,7 @@ fn postgres_a3_processing_releases_rbac_for_other_mutations() {
         drop(held_decoder);
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM media").fetch_one(&pool).await.unwrap(),1);
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE"))).execute(&root).await.unwrap();
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await.unwrap();
         root.close().await;
         eprintln!("postgres_a3_processing_releases_rbac_for_other_mutations duration: {:?}",started.elapsed());
     });

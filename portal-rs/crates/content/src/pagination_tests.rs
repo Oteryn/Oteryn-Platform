@@ -153,9 +153,7 @@ async fn postgres_a3_staff_libraries_reach_records_beyond_each_cap()
         );
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     eprintln!(
         "postgres_a3_staff_libraries_reach_records_beyond_each_cap duration: {:?}",

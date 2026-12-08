@@ -528,9 +528,7 @@ mod store_catalog_upgrade_tests {
             .execute(&pool)
             .await?;
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        crate::test_support::drop_fixture_schema(&root, &schema).await?;
         Ok(())
     }
 }

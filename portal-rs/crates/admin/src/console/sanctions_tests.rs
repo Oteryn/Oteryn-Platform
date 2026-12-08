@@ -82,9 +82,7 @@ async fn persists_scoped_reviews_and_audits() -> Result<(), Box<dyn std::error::
         .await?;
     let result = exercise_review(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 

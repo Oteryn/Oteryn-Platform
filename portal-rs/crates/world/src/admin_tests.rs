@@ -550,8 +550,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
         StatusCode::FORBIDDEN
     );
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     root.close().await;
@@ -602,8 +601,7 @@ async fn postgres_native_review_authorizes_only_current_pin() {
     publish_fixture(&pool, &fixture).await.unwrap();
     native_review_authorizes_only_current_pin(&pool, &identity, &fixture).await;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     root.close().await;

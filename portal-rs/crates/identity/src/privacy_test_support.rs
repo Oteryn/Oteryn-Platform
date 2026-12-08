@@ -27,9 +27,7 @@ pub async fn database(url: &str) -> Result<(PgPool, PgPool, String), sqlx::Error
 }
 pub async fn close(pool: PgPool, admin: PgPool, schema: String) -> Result<(), sqlx::Error> {
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

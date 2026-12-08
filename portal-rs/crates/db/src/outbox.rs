@@ -455,9 +455,7 @@ mod tests {
         );
         assert!(schedule(&pool, "recurring", 0).await.is_err());
         pool.close().await;
-        query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        crate::test_support::drop_fixture_schema(&root, &schema).await?;
         Ok(())
     }
 }

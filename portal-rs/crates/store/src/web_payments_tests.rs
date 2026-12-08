@@ -401,9 +401,7 @@ async fn browser_payment_replay(retry_dead: bool) -> TestResult {
         .await?;
     assert_eq!(count, 5);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }
@@ -661,9 +659,7 @@ async fn postgres_dummy_checkout_browser_360px() -> TestResult {
     server.abort();
     worker.abort();
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     assert!(result?.success());
     Ok(())
@@ -774,9 +770,7 @@ async fn postgres_concurrent_legacy_checkout_retries_keep_original_binding() -> 
         .await?;
     assert_eq!(count, 3);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }
@@ -864,9 +858,7 @@ async fn postgres_checkout_resumes_after_claim_and_after_intent_commit() -> Test
         .await?;
     assert_eq!(count, 2);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     eprintln!(
         "PG postgres_checkout_resumes_after_claim_and_after_intent_commit {:.3}s",
@@ -938,9 +930,7 @@ async fn postgres_checkout_replays_after_package_change_and_removal() -> TestRes
         .await?;
     assert_eq!(count, 1);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     eprintln!(
         "PG postgres_checkout_replays_after_package_change_and_removal {:.3}s",
@@ -987,9 +977,7 @@ async fn postgres_non_rfc_v7_checkout_keys_never_claim_payments() -> TestResult 
         0
     );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     eprintln!(
         "PG postgres_non_rfc_v7_checkout_keys_never_claim_payments duration={:.3}s",
@@ -1047,9 +1035,7 @@ async fn postgres_single_connection_and_saturated_settlement() -> TestResult {
             1
         );
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     }
     Ok(())
 }
@@ -1108,9 +1094,7 @@ async fn l6_01_refund_retains_identity_rules_while_acquisition_is_restricted() -
         .await?;
     assert_eq!(entries, 0);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     eprintln!(
         "PG l6_01_refund_retains_identity_rules_while_acquisition_is_restricted {:.3}s",
@@ -1145,9 +1129,7 @@ async fn postgres_payment_account_state_held_lock_sheds_within_read_budget() -> 
     sqlx::query("ROLLBACK").execute(&mut blocker).await?;
     blocker.close().await?;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
 
     let observed = observed.map_err(|_| "account state still waiting at 10 s on a held lock")?;
@@ -1219,9 +1201,7 @@ async fn checkout_observes_wallet_capacity() -> TestResult {
         );
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 
@@ -1333,9 +1313,7 @@ async fn postgres_competing_checkout_decisions_conflict_and_winner_replays() -> 
     }
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }
@@ -1462,9 +1440,7 @@ async fn postgres_signed_test_topup_requires_topups_and_wallet_to_settle() -> Te
     assert_eq!(effects().await?, ("succeeded".into(), 1, 1));
 
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 
@@ -1581,9 +1557,7 @@ async fn top_up_wait_rechecks_browser_session(wait_for_intent: bool) -> TestResu
         );
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

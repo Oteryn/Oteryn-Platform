@@ -938,9 +938,7 @@ mod tests {
         assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
 
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         Ok(())
     }
 
@@ -1036,9 +1034,7 @@ mod tests {
             ("pending".into(), Some(intent.id), TOP_UP_ATTEMPTS, 1, 1)
         );
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         Ok(())
     }
 
@@ -1209,9 +1205,7 @@ mod tests {
         assert_eq!(wallet.wallet(payer).await?.available, 5);
 
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         Ok(())
     }
 
@@ -1382,9 +1376,7 @@ mod tests {
         }
 
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         Ok(())
     }
 }

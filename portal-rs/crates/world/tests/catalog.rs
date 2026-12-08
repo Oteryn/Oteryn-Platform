@@ -259,9 +259,7 @@ async fn verified_catalogue_is_idempotent_and_cannot_publish()
     .execute(&db)
     .await?;
     candidate.persist_inactive(&db).await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     Ok(())
 }
 
@@ -363,8 +361,6 @@ async fn postgres_private_achievement_catalogue_import_and_activation()
     .fetch_one(&db)
     .await?;
     assert!(retired);
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     Ok(())
 }

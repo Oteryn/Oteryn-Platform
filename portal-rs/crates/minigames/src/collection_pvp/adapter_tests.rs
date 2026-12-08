@@ -142,9 +142,7 @@ async fn postgres_t90_decks_complete_tournament_only_with_current_eligible_evide
         .await?;
     let result = play_tournament(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result
 }
 

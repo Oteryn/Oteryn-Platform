@@ -343,9 +343,7 @@ async fn postgres_phase2_staff_command_workflow() -> Result<(), Box<dyn std::err
     }
     .await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 

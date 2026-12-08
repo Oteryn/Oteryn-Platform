@@ -318,11 +318,8 @@ async fn postgres_private_reads() {
         StatusCode::FORBIDDEN
     );
     pool.close().await;
-    outbox::query(outbox::AssertSqlSafe(format!(
-        "DROP SCHEMA {schema} CASCADE"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap();
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema)
+        .await
+        .unwrap();
     admin.close().await;
 }

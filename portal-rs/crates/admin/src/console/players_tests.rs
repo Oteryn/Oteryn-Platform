@@ -355,12 +355,7 @@ impl Database {
     }
     pub(in crate::console) async fn close(self) -> Result<(), sqlx::Error> {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.root)
-        .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema).await?;
         self.root.close().await;
         Ok(())
     }

@@ -255,9 +255,7 @@ mod tests {
         oteryn_db::migrate(&db).await?;
         let result = check_projection(&db).await;
         db.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         result
     }
 }

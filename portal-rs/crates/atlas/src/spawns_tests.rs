@@ -651,9 +651,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         StatusCode::SERVICE_UNAVAILABLE
     );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }
@@ -882,9 +880,7 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
     }
     holder.rollback().await?;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 
@@ -1002,8 +998,6 @@ async fn postgres_annotation_writes_roll_back_if_session_revoked_during_row_wait
         }
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }

@@ -224,9 +224,7 @@ async fn online_real_privacy_owner_mutations_and_missing_state() -> Result {
         .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }
 
@@ -387,12 +385,7 @@ impl RankingFixture {
     }
     async fn finish(self) -> Result {
         self.db.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;
         Ok(())
     }

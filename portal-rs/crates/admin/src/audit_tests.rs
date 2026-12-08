@@ -32,8 +32,7 @@ pub(crate) async fn database() -> Option<(PgPool, PgPool, String)> {
 }
 pub(crate) async fn close(pool: PgPool, root: PgPool, schema: String) {
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     root.close().await;

@@ -346,9 +346,7 @@ mod tests {
             result
         }
         .await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         result
     }
 

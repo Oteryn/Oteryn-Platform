@@ -412,12 +412,7 @@ impl Database {
 
     async fn close(self) -> Result<()> {
         self.pool.close().await;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE; DROP SCHEMA {} CASCADE",
-            self.ledger, self.platform
-        )))
-        .execute(&self.admin)
-        .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.platform).await?;
         self.admin.close().await;
         Ok(())
     }
