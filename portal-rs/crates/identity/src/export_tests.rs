@@ -185,7 +185,7 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,display_name) VALUES ('owner@example.invalid','private-password-hash','active','en',now(),'Żółty Lis') RETURNING id").fetch_one(&pool).await?;
     sqlx::query("INSERT INTO accounts(email,password_hash,status,locale) VALUES ('other@example.invalid','other-private-hash','active','pl')").execute(&pool).await?;
     let token = "a".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,data) VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes','{\"secret\":\"private-session-state\"}')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,data,authorization_generation) VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes','{\"secret\":\"private-session-state\"}',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(id).bind("c".repeat(64)).execute(&pool).await?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) SELECT $1,id,$2,'other-private-device',now()+interval '1 hour',now()+interval '1 day' FROM accounts WHERE email='other@example.invalid'")
         .bind(Sha256::digest("b".repeat(64).as_bytes()).to_vec()).bind("d".repeat(64)).execute(&pool).await?;
@@ -421,7 +421,7 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
     let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('deadline@example.test',$1,'active','en',now()) RETURNING id")
         .bind(crate::password::hash("deadline test password")?).fetch_one(&pool).await?;
     let raw = "e".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES($1,$2,$3,'deadline test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES($1,$2,$3,'deadline test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes',(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind("f".repeat(64)).execute(&pool).await?;
     // Exercise the real producer with a bounded test deadline; the owner-export
     // regression above also exercises the production 30-second deadline.
@@ -667,8 +667,7 @@ async fn journal_owner(
     .await?;
     let token = cookie.to_string().repeat(64);
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
-         VALUES($1,$2,$3,'journal export test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES($1,$2,$3,'journal export test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes',(SELECT native_security_generation FROM accounts WHERE id=$2))",
     )
     .bind(Sha256::digest(token.as_bytes()).to_vec())
     .bind(id)
