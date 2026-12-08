@@ -3,9 +3,9 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use chrono::Utc;
 use oteryn_reference_content::{ExtractError, ExtractionMode, SourceProfile, extract};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 #[derive(Debug, Error)]
 enum CommandError {
@@ -38,7 +38,12 @@ fn run() -> Result<(), CommandError> {
         return Err(CommandError::OpenArchive);
     }
     let archive = File::open(path).map_err(|_| CommandError::OpenArchive)?;
-    let snapshot = extract(ExtractionMode::Enabled, archive, profile, Utc::now())?;
+    let snapshot = extract(
+        ExtractionMode::Enabled,
+        archive,
+        profile,
+        OffsetDateTime::now_utc(),
+    )?;
     let mut json = serde_json::to_vec(&snapshot).map_err(|_| CommandError::Output)?;
     json.push(b'\n');
     io::stdout()
