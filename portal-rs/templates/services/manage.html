@@ -15,7 +15,7 @@
 <h2>{{ name }}</h2>
 <p role="status">{{ self.t(lifecycle) }}</p>
 <p>{{ self.t("authority") }}</p>
-{% if sudo && (schedule || cancel || rename) %}
+{% if sudo && (schedule || cancel || rename || sex_change || !worlds.is_empty()) %}
 <p><a href="/{{ lang }}/account/sudo">{{ self.t("recent-auth") }}</a></p>
 {% endif %}
 {% if !deadline.is_empty() %}
@@ -70,8 +70,47 @@
 <section class="op-panel op-stack" aria-labelledby="other">
 <h2 id="other">{{ self.t("other") }}</h2>
 <dl>
-<dt>{{ self.t("sex-change") }}</dt><dd>{{ self.t("unavailable") }}</dd>
-<dt>{{ self.t("world-transfer") }}</dt><dd>{{ self.t("unavailable") }}</dd>
+<dt>{{ self.t("sex-change") }}</dt>
+<dd>
+{% if sex_change %}
+<form class="op-stack" method="post" action="/{{ lang }}/account/characters/{{ character }}/services">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="request_id" value="{{ sex_change_id }}">
+<input type="hidden" name="action" value="sex-change">
+<input type="hidden" name="source_world_id" value="{{ world_id }}">
+<input type="hidden" name="character_revision" value="{{ character_revision }}">
+<label for="requested-sex">{{ self.t("requested-sex") }}</label>
+<select class="op-input" id="requested-sex" name="requested_sex" required>
+<option value="">{{ self.t("choose-sex") }}</option>
+<option value="1">{{ self.t("female") }}</option>
+<option value="2">{{ self.t("male") }}</option>
+</select>
+<label><input type="checkbox" name="confirm" value="yes" required> {{ self.t("confirm-sex-change") }}</label>
+<button class="op-button" type="submit">{{ self.t("sex-change") }}</button>
+</form>
+{% else %}{{ self.t("unavailable") }}{% endif %}
+</dd>
+<dt>{{ self.t("world-transfer") }}</dt>
+<dd>
+{% if !worlds.is_empty() %}
+<form class="op-stack" method="post" action="/{{ lang }}/account/characters/{{ character }}/services">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="request_id" value="{{ world_transfer_id }}">
+<input type="hidden" name="action" value="world-transfer">
+<input type="hidden" name="source_world_id" value="{{ world_id }}">
+<input type="hidden" name="character_revision" value="{{ character_revision }}">
+<input type="hidden" name="accepted_price" value="{{ transfer_price }}">
+<p>{{ self.t("price") }} {{ transfer_price }} {{ self.t("coins") }}</p>
+<label for="destination-world">{{ self.t("destination-world") }}</label>
+<select class="op-input" id="destination-world" name="destination_world_id" required>
+<option value="">{{ self.t("choose-world") }}</option>
+{% for (id, name) in worlds %}<option value="{{ id }}">{{ name }}</option>{% endfor %}
+</select>
+<label><input type="checkbox" name="confirm" value="yes" required> {{ self.t("confirm-world-transfer") }}</label>
+<button class="op-button" type="submit">{{ self.t("world-transfer") }}</button>
+</form>
+{% else %}{{ self.t("unavailable") }}{% endif %}
+</dd>
 <dt>{{ self.t("channel-transfer") }}</dt><dd>{{ self.t("unavailable") }}</dd>
 </dl>
 </section>

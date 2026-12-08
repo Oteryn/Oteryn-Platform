@@ -65,24 +65,7 @@ pub async fn operator_status(
         if !mfa.satisfied_in_transaction(&mut tx, actor, &grant).await? {
             return Err(Error::Denied);
         }
-        let (pending, overdue, reopened, conflicts, credits): (i64, i64, i64, i64, i64) =
-            sqlx::query_as(
-                "SELECT
-                   count(*) FILTER (WHERE c.state='PENDING'),
-                   count(*) FILTER (WHERE c.state='PENDING' AND c.updated_at<=now()-interval '300 seconds'),
-                   count(*) FILTER (WHERE EXISTS (
-                       SELECT 1 FROM character_restore_reopens r
-                       WHERE r.operation_id=c.id AND r.new_receipt_id IS NULL
-                   )),
-                   count(*) FILTER (WHERE EXISTS (
-                       SELECT 1 FROM character_restore_queue q
-                       WHERE q.operation_id=c.id AND q.resolved_at IS NULL
-                   )),
-                   count(*) FILTER (WHERE o.financial_state='RECOVERY_REQUIRED' AND o.credit_used_by IS NULL)
-                 FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
+        let [pending, overdue, reopened, conflicts, credits] = counts(&mut tx).await?;
         tx.commit().await?;
         Ok(Page {
             lang,
@@ -110,4 +93,30 @@ pub async fn operator_status(
         ),
         Err(error) => browser::error(lang, error),
     }
+}
+
+pub(super) async fn counts(db: &mut PgConnection) -> Result<[i64; 5], sqlx::Error> {
+    let (pending, overdue, reopened, conflicts, credits) = sqlx::query_as(
+                "SELECT
+                   count(*) FILTER (WHERE c.state='PENDING'),
+                   count(*) FILTER (WHERE c.state='PENDING' AND CASE WHEN p.operation_id IS NULL
+                     THEN c.updated_at<=now()-interval '300 seconds'
+                     ELSE p.expires_at<=extract(epoch FROM clock_timestamp()) END),
+                   count(*) FILTER (WHERE EXISTS (
+                       SELECT 1 FROM character_restore_reopens r
+                       WHERE r.operation_id=c.id AND r.new_receipt_id IS NULL
+                   )),
+                   count(*) FILTER (WHERE EXISTS (
+                       SELECT 1 FROM character_restore_queue q
+                       WHERE q.operation_id=c.id AND q.resolved_at IS NULL
+                   )),
+                   count(*) FILTER (WHERE o.financial_state='RECOVERY_REQUIRED' AND o.credit_used_by IS NULL)
+                 FROM character_commands c
+                 LEFT JOIN character_service_orders o ON o.operation_id=c.id
+                 LEFT JOIN character_placement_requests p ON p.operation_id=c.id
+                 WHERE o.operation_id IS NOT NULL OR p.operation_id IS NOT NULL",
+            )
+            .fetch_one(db)
+            .await?;
+    Ok([pending, overdue, reopened, conflicts, credits])
 }

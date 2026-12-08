@@ -205,6 +205,21 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
                  VALUES(uuidv7(),$1,'fixture','owner payment reference',123,'EUR','succeeded')")
         .bind(id).execute(&pool).await?;
+    sqlx::query(
+        "WITH requests AS (
+             INSERT INTO character_placement_requests(operation_id,account_id,request_id,character_id,
+                  source_world_id,requested_sex,expected_character_revision,policy_revision,expires_at)
+             SELECT uuidv7(),id,uuidv7(),uuidv7(),uuidv7(),1,8,1,100 FROM accounts
+             RETURNING operation_id,character_id
+         ) INSERT INTO character_placement_orders(operation_id,character_id)
+           SELECT operation_id,character_id FROM requests",
+    ).execute(&pool).await?;
+    let placement: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM character_placement_requests WHERE account_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
     let config = ExportConfig { enabled: true };
     assert_eq!(confirmation_access(&pool, &config, &token).await, Ok(true));
     assert_eq!(
@@ -252,6 +267,17 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     assert_eq!(data["ticket_messages"].as_array().map(Vec::len), Some(1));
     assert_eq!(data["ticket_messages"][0]["body"], "visible staff reply");
     assert_eq!(data["payment_intents"][0]["amount"], 123);
+    for section in ["character_placement_requests", "character_placement_orders"] {
+        assert_eq!(data[section].as_array().map(Vec::len), Some(1));
+        assert_eq!(data[section][0]["operation_id"], placement.to_string());
+    }
+    assert_eq!(data["character_placement_requests"][0]["requested_sex"], 1);
+    assert_eq!(data["character_placement_orders"][0]["state"], "PENDING");
+    assert!(
+        data["character_placement_orders"][0]
+            .get("capture_id")
+            .is_none()
+    );
 
     use tower::ServiceExt;
     for (locale, password_confirmation) in [("pl", true), ("en", false)] {

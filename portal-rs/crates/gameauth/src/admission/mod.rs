@@ -30,6 +30,22 @@ pub use tickets::NativeTickets;
 pub(crate) use tickets::listing;
 pub use wire::{AdmissionRequest, Channel, Endpoint, Error, Material, Recovery, channel_key_valid};
 
+/// Qualify the World's current route using the same Registry and assigned
+/// runtime evidence used by admission. Keep the publication fence until commit.
+pub async fn has_ready_world_route(
+    tx: &mut sqlx::PgConnection,
+    world: uuid::Uuid,
+    now: i64,
+) -> Result<bool, Error> {
+    let runtime = crate::runtime::configured_settings(|key| std::env::var(key).ok());
+    grant::lock_world_routes(tx, world).await?;
+    match grant::select3(tx, &runtime, world, None, now).await {
+        Ok(_) => Ok(true),
+        Err(Error::RouteUnavailable) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 #[path = "protocol3_tests.rs"]
 mod protocol3_tests;

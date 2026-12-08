@@ -202,7 +202,7 @@ impl Services {
         };
         let mut entries = vec![];
         if let Ok(revision) = i64::try_from(revision) {
-            for row in sqlx::query("SELECT id,command,source_revision FROM character_commands WHERE state='PENDING' AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter') AND (source_revision,id)>($1,$2) ORDER BY source_revision,id LIMIT $3").bind(revision).bind(id).bind(limit).fetch_all(&self.pool).await? {
+            for row in sqlx::query("SELECT id,command,source_revision FROM character_commands WHERE state='PENDING' AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter','TransferCharacterWorld','ChangeCharacterSex') AND (source_revision,id)>($1,$2) ORDER BY source_revision,id LIMIT $3").bind(revision).bind(id).bind(limit).fetch_all(&self.pool).await? {
                 entries.push(Value::Object(vec![("command".into(),Value::String(row.try_get("command")?)),("operation_id".into(),Value::String(row.try_get::<Uuid,_>("id")?.to_string())),("source_revision".into(),Value::String(row.try_get::<i64,_>("source_revision")?.to_string()))]));
             }
         }
@@ -232,9 +232,14 @@ impl Services {
             return Err(Error::NotFound);
         }
         let id = wire::identifier(wire::string(&v, "operation_id")?)?;
-        let row=sqlx::query("SELECT command,intent_json FROM character_commands WHERE id=$1 AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter')").bind(id).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
+        // Reopened tombstones are discoverable by operation ID for
+        // re-attestation, but must never hand Game an executable intent.
+        let row=sqlx::query("SELECT command,intent_json FROM character_commands WHERE id=$1 AND NOT EXISTS (SELECT FROM character_placement_orders o WHERE o.operation_id=character_commands.id AND o.state IN ('REFUSED','COMPENSATED')) AND command IN ('ScheduleCharacterDeletion','CancelCharacterDeletion','RenameCharacter','TransferCharacterWorld','ChangeCharacterSex')").bind(id).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)?;
         if row.try_get::<String, _>("command")? != wire::string(&v, "command")? {
             return Err(Error::Conflict);
+        }
+        if wire::OptionalCommand::from_wire(wire::string(&v, "command")?).is_some() {
+            self.reconcile_expired_placement(id).await?;
         }
         Ok(row.try_get("intent_json")?)
     }
