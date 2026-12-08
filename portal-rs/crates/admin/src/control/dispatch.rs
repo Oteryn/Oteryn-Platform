@@ -16,7 +16,7 @@ pub(super) const HEADER: &str = "oteryn-admin-dispatch";
 pub(super) const MAX_EPOCH: i64 = 9_007_199_254_740_991;
 const MAX_REQUEST: usize = 256 * 1024;
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED").as_deref() == Ok("true")
 }
 
@@ -76,7 +76,7 @@ impl Entry {
     }
 }
 
-pub(super) struct Registry(Vec<(Entry, VerifyingKey)>);
+pub(crate) struct Registry(Vec<(Entry, VerifyingKey)>);
 
 impl Registry {
     pub(super) fn from_env() -> Result<Option<Self>, oteryn_internal_api::guard::ConfigError> {
@@ -89,7 +89,7 @@ impl Registry {
             .transpose()
     }
 
-    pub(super) fn parse(raw: &str) -> Result<Self, oteryn_internal_api::guard::ConfigError> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, oteryn_internal_api::guard::ConfigError> {
         use oteryn_internal_api::guard::ConfigError;
         // Discard parser errors. They can contain supplied key material.
         let entries: Vec<Entry> = serde_json::from_str(raw).map_err(|_| ConfigError)?;
@@ -292,6 +292,37 @@ pub(super) async fn revoke_negotiation(
     Ok(())
 }
 
+/// Worlds on which a current negotiated session can take a Players search.
+pub(crate) async fn player_search_worlds<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+    agent: Option<(&str, i64)>,
+) -> Result<Option<Vec<String>>, sqlx::Error> {
+    if !enabled() {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        r#"SELECT ARRAY(
+            SELECT substring(o.route from 7)
+            FROM admin_control_route_owners o
+            JOIN admin_control_agents a ON a.agent_id=o.agent_id AND a.owner_epoch=o.owner_epoch
+            JOIN admin_control_dispatch_sessions s ON s.environment=o.environment
+              AND s.agent_id=o.agent_id AND s.session_epoch=o.owner_epoch
+            WHERE o.environment=d.environment AND NOT d.draining
+              AND s.enabled AND s.version=$1 AND s.admission_generation=d.admission_generation
+              AND a.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
+              AND a.advertised_operations @> '[{"operation":"player.search","operation_version":1,"kind":"query"}]'::jsonb
+              AND o.route LIKE 'world/%' AND substring(o.route from 7)=ANY(a.served_worlds)
+              AND ($2::text IS NULL OR (o.agent_id=$2 AND o.owner_epoch=$3))
+            ORDER BY o.route
+        ) FROM admin_control_admission d WHERE d.activation_confirmed OR d.draining"#,
+    )
+    .bind(CONTRACT)
+    .bind(agent.map(|(id, _)| id))
+    .bind(agent.map(|(_, epoch)| epoch))
+    .fetch_optional(executor)
+    .await
+}
+
 pub(super) async fn check_bare_admission(
     connection: &mut PgConnection,
 ) -> Result<(), store::Error> {
@@ -397,7 +428,7 @@ pub(super) async fn session(
     }))
 }
 
-pub(super) async fn ingress_lock(
+pub(crate) async fn ingress_lock(
     connection: &mut PgConnection,
     shared: bool,
 ) -> Result<(), sqlx::Error> {
