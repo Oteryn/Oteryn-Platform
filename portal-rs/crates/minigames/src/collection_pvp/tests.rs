@@ -1131,3 +1131,93 @@ async fn assert_tournaments_can_close_after_catalogue_rotation(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_pvp_action_budget_rolls_back_if_session_revoked_during_row_wait()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let pool = database()
+        .await?
+        .ok_or("PostgreSQL is required for session lock regression")?;
+    let actor = account(&pool).await?;
+    let app = http::router(
+        Service::new(
+            pool.clone(),
+            Flags {
+                pvp: true,
+                sets: false,
+            },
+            Rules,
+            Rules,
+        ),
+        oteryn_web::csrf::CsrfConfig {
+            trusted_origins: vec!["https://portal.example.invalid".into()],
+            ..Default::default()
+        },
+    );
+    for revoked in [true, false] {
+        let (cookie, csrf) = browser_login(&pool, actor).await?;
+        // Cover either side of a minute boundary during the request.
+        sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+            SELECT 'collection-pvp-action',sha256(uuid_send($1)),date_trunc('minute',clock_timestamp()) + offset_min * interval '1 minute',1
+            FROM generate_series(-1,1) AS offset_min ON CONFLICT DO NOTHING")
+            .bind(actor).execute(&pool).await?;
+        let mut blocker = pool.begin().await?;
+        sqlx::query("SELECT count FROM web_rate_limits WHERE limiter_name='collection-pvp-action' FOR UPDATE")
+            .fetch_all(&mut *blocker).await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await?;
+        let request = app.clone().oneshot(
+            Request::post("/en/collection-pvp")
+                .header("cookie", cookie)
+                .header("origin", "https://portal.example.invalid")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("op=create&capacity=2&_csrf={csrf}")))?,
+        );
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))")
+                        .bind(pid).fetch_one(&pool).await?;
+                    if waiting { return Ok::<_, sqlx::Error>(()); }
+                    tokio::task::yield_now().await;
+                }
+            }).await??;
+            if revoked {
+                sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+                    .bind(actor)
+                    .execute(&pool)
+                    .await?;
+            }
+            blocker.rollback().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (response, released) = tokio::join!(request, release);
+        released?;
+        assert_eq!(
+            response?.status(),
+            if revoked {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::SEE_OTHER
+            }
+        );
+        let charged: i64 = sqlx::query_scalar("SELECT count(*) FROM web_rate_limits WHERE limiter_name='collection-pvp-action' AND count=2")
+            .fetch_one(&pool).await?;
+        let tournaments: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM collection_pvp_tournaments")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(charged, i64::from(!revoked));
+        assert_eq!(tournaments, i64::from(!revoked));
+    }
+    cleanup(pool).await?;
+    Ok(())
+}
