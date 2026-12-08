@@ -779,7 +779,7 @@ async fn browser_proof(
             .await?;
         sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) SELECT $1,$2,generation,$3,'grant',clock_timestamp()+interval '1 hour' FROM account_mfa_totp WHERE account_id=$2").bind(hash(&grant)).bind(owner).bind(hash(&password)).execute(&db.pool).await?;
     }
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data) VALUES($1,$2,$3,'OAuth regression',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours',jsonb_build_object('mfa_grant',$4::text))").bind(&session_hash).bind(account).bind("a".repeat(64)).bind(if mfa.is_some() {Some(grant)} else {None}).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data,authorization_generation) SELECT $1,id,$3,'OAuth regression',clock_timestamp()+interval '1 hour',clock_timestamp()+interval '2 hours',jsonb_build_object('mfa_grant',$4::text),native_security_generation FROM accounts WHERE id=$2").bind(&session_hash).bind(account).bind("a".repeat(64)).bind(if mfa.is_some() {Some(grant)} else {None}).execute(&db.pool).await?;
     Ok(BrowserProof {
         session_hash,
         mfa_grant_hash,
@@ -1190,14 +1190,9 @@ async fn consent_response(
     language: &str,
     scope: &str,
 ) -> Result<axum::response::Response, Box<dyn std::error::Error>> {
-    let browser = Browser {
-        account: Some(db.account().await?),
-        csrf: "a".repeat(64),
-        language: language.into(),
-        login_enabled: true,
-    };
-    let app = browser_routes(db.pool.clone(), config())
-        .layer(Extension(browser))
+    let account = db.account().await?;
+    let app = browser_app(db, account, language, None)
+        .await?
         .layer(axum::middleware::from_fn(secure_response));
     let fields = query_fields(Authorization {
         scope: scope.into(),
@@ -1555,6 +1550,120 @@ async fn postgres_token_route_refuses_credentials_pruned_while_waiting_for_accou
             (status, &body["error"]),
             (StatusCode::BAD_REQUEST, &serde_json::json!("invalid_grant"))
         );
+    }
+    db.close().await
+}
+
+pub(super) async fn expire_browser_while_blocked(
+    pool: &PgPool,
+    blocker: &mut Transaction<'_, Postgres>,
+    session_hash: &[u8],
+    expire: bool,
+) -> TestResult {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **blocker)
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let (waiting, expired): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))),
+                        EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$2
+                               AND absolute_expires_at<=clock_timestamp())",
+            )
+            .bind(pid)
+            .bind(session_hash)
+            .fetch_one(pool)
+            .await?;
+            if waiting && expired == expire {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_browser_consent_rechecks_session_after_last_write_wait() -> TestResult {
+    let db = Database::open().await?.ok_or("test PostgreSQL required")?;
+    let account = db.account().await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION block_consent() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(1888); RETURN NEW; END $$;
+         CREATE TRIGGER block_consent BEFORE INSERT ON oauth_security_events
+         FOR EACH ROW WHEN (NEW.event IN ('consent_presented','consent_denied','authorization_approved'))
+         EXECUTE FUNCTION block_consent()",
+    )
+    .execute(&db.pool)
+    .await?;
+    for (decision, event, status) in [
+        ("show", "consent_presented", StatusCode::OK),
+        ("deny", "consent_denied", StatusCode::FOUND),
+        ("approve", "authorization_approved", StatusCode::FOUND),
+    ] {
+        for expire in [true, false] {
+            let proof = browser_proof(&db, account, None).await?;
+            let app = browser_routes(db.pool.clone(), config())
+                .layer(Extension(Browser {
+                    account: Some(account),
+                    csrf: "a".repeat(64),
+                    language: "en".into(),
+                    login_enabled: true,
+                }))
+                .layer(Extension(proof.clone()));
+            let mut blocker = db.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(1888)")
+                .execute(&mut *blocker)
+                .await?;
+            if expire {
+                sqlx::query("UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '1 second' WHERE id_hash=$1")
+                    .bind(&proof.session_hash).execute(&db.pool).await?;
+            }
+            let fields = authorize_query();
+            let request = if decision == "show" {
+                Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?
+            } else {
+                Request::post("/oauth/authorize")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "{fields}&_csrf={}&decision={decision}",
+                        "a".repeat(64)
+                    )))?
+            };
+            let (response, wait) = tokio::join!(app.oneshot(request), async {
+                let result = expire_browser_while_blocked(
+                    &db.pool,
+                    &mut blocker,
+                    &proof.session_hash,
+                    expire,
+                )
+                .await;
+                blocker.rollback().await?;
+                result
+            });
+            wait?;
+            let events: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM oauth_security_events WHERE account_id=$1 AND event=$2",
+            )
+            .bind(account)
+            .bind(event)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(events, i64::from(!expire), "{decision}");
+            assert_eq!(
+                codes(&db, account).await?,
+                i64::from(decision == "approve" && !expire)
+            );
+            assert_eq!(
+                response?.status(),
+                if expire {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    status
+                },
+            );
+        }
     }
     db.close().await
 }

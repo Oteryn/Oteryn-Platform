@@ -230,6 +230,7 @@ async fn show(
     State(state): State<HttpState>,
     Extension(browser): Extension<Browser>,
     mfa: Option<Extension<MfaSession>>,
+    proof: Option<Extension<BrowserProof>>,
     OriginalUri(uri): OriginalUri,
     query: Result<Query<Authorization>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
@@ -248,15 +249,24 @@ async fn show(
             uri.path_and_query().map_or("", |value| value.as_str()),
         );
     };
+    let Some(Extension(proof)) = proof else {
+        return refused(&state, Some(account), Error::InvalidGrant).await;
+    };
     let mfa = mfa_proven(mfa, account);
     let login_browser = browser.clone();
     let result = async {
         let mut tx = state.pool.begin().await?;
         if step_up(&mut tx, account, mfa).await?.is_none() {
+            if !proof.live_in(&mut tx, account).await? {
+                return Err(Error::InvalidGrant);
+            }
             tx.commit().await?;
             return Ok(None);
         }
         event(&mut tx, Some(account), "consent_presented").await?;
+        if !proof.live_in(&mut tx, account).await? {
+            return Err(Error::InvalidGrant);
+        }
         tx.commit().await?;
         let [title, description, approve, deny, skip] = texts(&browser.language, &request.scope)?;
         let origin = url::Url::parse(&request.redirect_uri)
@@ -323,21 +333,28 @@ async fn consent(
         Ok(u) => u,
         Err(_) => return refused(&state, Some(account), Error::InvalidRequest).await,
     };
+    let Some(Extension(proof)) = proof else {
+        return refused(&state, Some(account), Error::InvalidGrant).await;
+    };
     if decision == "deny" {
-        if audit(&state.pool, Some(account), "consent_denied")
-            .await
-            .is_err()
-        {
-            return response(Error::Unavailable);
+        let result = async {
+            let mut tx = state.pool.begin().await?;
+            event(&mut tx, Some(account), "consent_denied").await?;
+            if !proof.live_in(&mut tx, account).await? {
+                return Err(Error::InvalidGrant);
+            }
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            return response(error);
         }
         redirect
             .query_pairs_mut()
             .append_pair("error", "access_denied")
             .append_pair("state", &request.state);
     } else {
-        let Some(Extension(proof)) = proof else {
-            return refused(&state, Some(account), Error::InvalidGrant).await;
-        };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
             Ok(None) => {
                 let query = url::form_urlencoded::Serializer::new(String::new())
@@ -738,4 +755,18 @@ pub async fn secure_response(
         );
     }
     response
+}
+
+impl BrowserProof {
+    pub(super) async fn live_in(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        account: Uuid,
+    ) -> Result<bool, Error> {
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+        Ok(oteryn_db::live_browser_session(tx, account, &self.session_hash).await?)
+    }
 }
