@@ -7,6 +7,8 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 
+type AchievementOption = (String, String, bool);
+
 #[derive(Template)]
 #[template(path = "badges/selection.html", config = "src/badges/askama.toml")]
 struct Page {
@@ -20,10 +22,13 @@ struct Page {
     loyalty_label: String,
     none: String,
     save: String,
-    unavailable: String,
+    achievement_status: String,
+    last_update: String,
+    achievements_enabled: bool,
+    version: i64,
     badges: Vec<(String, String, String, bool, bool)>,
     characters: Vec<(String, String, bool, bool)>,
-    earned: Vec<(String, String, bool)>,
+    slots: Vec<(usize, Vec<AchievementOption>)>,
 }
 fn text(lang: &str, key: &str) -> String {
     let source = if lang == "en" {
@@ -44,11 +49,19 @@ fn text(lang: &str, key: &str) -> String {
         .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
+fn last_complete(lang: &str, last_updated_at: Option<i64>) -> String {
+    match last_updated_at {
+        Some(seconds) => format!("{} {seconds}", text(lang, "last-complete")),
+        None => text(lang, "no-success"),
+    }
+}
+
 fn status(error: Error) -> Response {
     match error {
         Error::Disabled => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Denied => StatusCode::FORBIDDEN,
+        Error::Conflict => StatusCode::CONFLICT,
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
     .into_response()
@@ -139,29 +152,60 @@ async fn show_inner<E: Evidence>(
             )
         })
         .collect();
-    let earned = view
-        .selection
-        .profile
-        .and_then(|id| character(&view.facts, id).ok())
-        .and_then(|c| c.earned.as_ref())
-        .map(|keys| {
-            keys.iter()
-                .filter_map(|k| {
-                    view.facts.achievement_names.get(k).map(|names| {
-                        (
-                            k.clone(),
-                            if lang == "en" {
-                                names.0.clone()
-                            } else {
-                                names.1.clone()
-                            },
-                            view.selection.achievements.contains(k),
-                        )
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut slots = Vec::new();
+    let mut last_update = String::new();
+    let achievement_status = match &view.achievements {
+        Some(FeedView::Complete { earned, .. }) => {
+            let eligible: Vec<_> = earned.iter().filter(|row| row.featureable).collect();
+            let selected: Vec<_> = view
+                .selection
+                .achievements
+                .iter()
+                .map(String::as_str)
+                .filter(|id| eligible.iter().any(|row| row.achievement_id == *id))
+                .collect();
+            if eligible.is_empty() {
+                t("no-featureable")
+            } else {
+                for index in 0..5 {
+                    let options = eligible
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.achievement_id.clone(),
+                                row.name.clone(),
+                                selected
+                                    .get(index)
+                                    .is_some_and(|id| *id == row.achievement_id),
+                            )
+                        })
+                        .collect();
+                    slots.push((index + 1, options));
+                }
+                String::new()
+            }
+        }
+        Some(
+            FeedView::Partial {
+                last_updated_at, ..
+            }
+            | FeedView::Unavailable { last_updated_at },
+        ) => {
+            last_update = last_complete(lang, *last_updated_at);
+            t("unavailable")
+        }
+        // Without a feed or a character to feature, there is no choice to make.
+        None if service.evidence.achievement_feed().is_some()
+            && view
+                .facts
+                .characters
+                .iter()
+                .any(|c| c.public && !c.ownership.is_empty()) =>
+        {
+            t("choose-profile")
+        }
+        None => t("unavailable"),
+    };
     let page = Page {
         lang: lang.into(),
         csrf,
@@ -173,26 +217,41 @@ async fn show_inner<E: Evidence>(
         loyalty_label: t("ranking"),
         none: t("none"),
         save: t("save"),
-        unavailable: t("unavailable"),
+        achievement_status,
+        last_update,
+        achievements_enabled: service.evidence.achievement_feed().is_some(),
+        version: view.version,
         badges,
         characters,
-        earned,
+        slots,
     };
     match page.render() {
         Ok(html) => Html(html).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-fn parse(fields: Vec<(String, String)>) -> Result<Selection, Error> {
+fn parse(fields: Vec<(String, String)>) -> Result<(Selection, Option<i64>), Error> {
     if fields.len() > 14 {
         return Err(Error::Invalid);
     }
     let mut selection = Selection::default();
+    let mut version = None;
     let mut singular = BTreeSet::new();
     for (key, value) in fields {
         match key.as_str() {
             "badge" => selection.badges.push(value),
-            "achievement" => selection.achievements.push(value),
+            "achievement" => {
+                if !value.is_empty() {
+                    selection.achievements.push(value);
+                }
+            }
+            "version" => {
+                let parsed = value.parse::<i64>().map_err(|_| Error::Invalid)?;
+                if version.is_some() || parsed < 0 || parsed.to_string() != value {
+                    return Err(Error::Invalid);
+                }
+                version = Some(parsed);
+            }
             "profile" | "ranking" | "_csrf" => {
                 if !singular.insert(key.clone()) {
                     return Err(Error::Invalid);
@@ -218,7 +277,7 @@ fn parse(fields: Vec<(String, String)>) -> Result<Selection, Error> {
             _ => return Err(Error::Invalid),
         }
     }
-    Ok(selection)
+    Ok((selection, version))
 }
 /// Mounted exclusively inside authenticated session/CSRF middleware.
 pub async fn save<E: Evidence>(
@@ -241,15 +300,57 @@ async fn save_inner<E: Evidence>(
         Ok(a) => a,
         Err(r) => return *r,
     };
-    let selection = match parse(fields) {
+    let (selection, version) = match parse(fields) {
         Ok(s) => s,
         Err(e) => return status(e),
     };
-    match service.save(account, &selection, live_in).await {
+    let result = match version {
+        Some(version) => {
+            service
+                .save_versioned(account, &selection, version, live_in)
+                .await
+        }
+        None if service.evidence.achievement_feed().is_some() => Err(Error::Conflict),
+        None => service.save(account, &selection, live_in).await,
+    };
+    match result {
         Ok(()) => Redirect::to(&format!("/{lang}/account/badges")).into_response(),
+        Err(Error::Conflict) => (StatusCode::CONFLICT, text(lang, "stale-edit")).into_response(),
         Err(e) => status(e),
     }
 }
+#[derive(Template)]
+#[template(path = "badges/featured.html", config = "src/badges/askama.toml")]
+struct FeaturedSection {
+    title: String,
+    unavailable: Option<(String, String)>,
+    names: Vec<String>,
+}
+
+/// Render the public section only after the profile's privacy checks pass.
+pub fn render_featured(
+    lang: &str,
+    featured: Option<&FeaturedAchievements>,
+) -> Result<String, askama::Error> {
+    let (names, unavailable) = match featured {
+        Some(FeaturedAchievements::Names(names)) if !names.is_empty() => (names.clone(), None),
+        Some(FeaturedAchievements::Unavailable { last_updated_at }) => (
+            Vec::new(),
+            Some((
+                text(lang, "unavailable"),
+                last_complete(lang, *last_updated_at),
+            )),
+        ),
+        _ => return Ok(String::new()),
+    };
+    FeaturedSection {
+        title: text(lang, "featured"),
+        names,
+        unavailable,
+    }
+    .render()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +371,16 @@ mod tests {
             ]),
             Err(Error::Invalid)
         );
+        for value in ["-1", "01", "+1", "9223372036854775808"] {
+            assert_eq!(
+                parse(vec![("version".into(), value.into())]),
+                Err(Error::Invalid)
+            );
+        }
+        assert_eq!(
+            parse(vec![("version".into(), "0".into()); 2]),
+            Err(Error::Invalid)
+        );
         for lang in ["en", "pl"] {
             for key in [
                 "title",
@@ -279,6 +390,9 @@ mod tests {
                 "all-professions",
                 "unavailable",
                 "introduction",
+                "featured",
+                "no-success",
+                "stale-edit",
             ] {
                 assert!(!text(lang, key).is_empty());
             }

@@ -5,7 +5,7 @@ import {password, submit} from '../helpers.mjs';
 import {uuid7} from '../support/bazaar-game.mjs';
 import {GamePublishers} from '../game-publishers.mjs';
 
-test('Game confirms character creation and publishes the public profile, presence and death', async ({page, browser}, info) => {
+test('Game confirms character creation and publishes the public profile, featured achievements, presence and death', async ({page, browser}, info) => {
   const report = process.env.PORTAL_E2E_GAME_DATA_REPORT;
   if (!report) throw new Error('Set PORTAL_E2E_GAME_DATA_REPORT to the report from harness.mjs --game-data');
   const game = new GamePublishers(report);
@@ -54,6 +54,62 @@ test('Game confirms character creation and publishes the public profile, presenc
     await open(publicPage, `characters/${encodeURIComponent(name)}`);
     await expect(publicPage.locator('main').getByRole('heading', {name, exact: true})).toBeVisible();
     await expect(publicPage.locator('main')).toContainText('412');
+
+    await test.step('Owner chooses, reorders and clears featured achievements', async () => {
+      const revision = `sha256:${'a'.repeat(64)}`;
+      const keys = ['oteryn:achievement/browser_first', 'oteryn:achievement/browser_second'];
+      const names = ['First Expedition', 'Second Expedition'];
+      const db = new pg.Client({connectionString: game.env.OTERYN_DATABASE_URL});
+      await db.connect();
+      try {
+        // The disposable Game harness seeds the pinned catalogue. Earned facts
+        // still enter through the real authenticated V2 publisher below.
+        await db.query(`INSERT INTO achievement_catalogue_revisions
+          (catalogue_revision,source_revision,artifact_sha256,activated_at,activation_id)
+          VALUES($1,repeat('b',40),repeat('c',64),clock_timestamp(),nextval('achievement_catalogue_activation_id'))
+          ON CONFLICT(catalogue_revision) DO NOTHING`, [revision]);
+        for (const [index, key] of keys.entries()) {
+          await db.query(`INSERT INTO achievement_catalogue_entries
+            (catalogue_revision,achievement_id,name,version,featureable)
+            VALUES($1,$2,$3,'1',true) ON CONFLICT DO NOTHING`, [revision, key, names[index]]);
+        }
+      } finally {
+        await db.end();
+      }
+      await game.earnedAchievements(character, revision, keys);
+      await open(page, 'account/badges');
+      const form = page.locator('main form');
+      const save = async () => {
+        const response = page.waitForResponse(r => r.request().method() === 'POST' &&
+          new URL(r.url()).pathname === `/${lang}/account/badges`);
+        await form.getByRole('button', {name: lang === 'pl' ? 'Zapisz wybór' : 'Save selections'}).click();
+        expect((await response).status()).toBe(303);
+        await page.waitForLoadState('domcontentloaded');
+      };
+      await form.locator('[name=profile]').selectOption(characterId);
+      await save();
+      const slots = form.locator('select[name=achievement]');
+      await expect(slots).toHaveCount(5);
+      await slots.nth(0).selectOption(keys[0]);
+      await slots.nth(1).selectOption(keys[1]);
+      await save();
+      const featured = publicPage.getByRole('region', {
+        name: lang === 'pl' ? 'Wyróżnione osiągnięcia' : 'Featured achievements',
+      });
+      await open(publicPage, `characters/${encodeURIComponent(name)}`);
+      await expect(featured.getByRole('listitem')).toHaveText(names);
+      await slots.nth(0).selectOption(keys[1]);
+      await slots.nth(1).selectOption(keys[0]);
+      await save();
+      await open(publicPage, `characters/${encodeURIComponent(name)}`);
+      await expect(featured.getByRole('listitem')).toHaveText([names[1], names[0]]);
+      await slots.nth(0).selectOption('');
+      await slots.nth(1).selectOption('');
+      await save();
+      await open(publicPage, `characters/${encodeURIComponent(name)}`);
+      await expect(featured).toHaveCount(0);
+    });
+
     await open(publicPage, 'online');
     await expect(publicPage.locator('main').getByRole('listitem').filter({hasText: name})).toContainText('412');
     // The composed binary admits the V2 contract but gates public serving

@@ -1212,3 +1212,174 @@ async fn exact_snapshot_rollback(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_achievement_catalogue_rolls_back_if_staff_proof_expires_after_write() {
+    use sha2::{Digest, Sha256};
+
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!(
+            "SKIPPED achievement catalogue PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset"
+        );
+        return;
+    };
+    let source_revision = "a".repeat(40);
+    let catalogue_revision = format!("sha256:{}", "b".repeat(64));
+    let data = serde_json::to_vec(&json!({
+        "contract_version": 1,
+        "source_revision": source_revision,
+        "catalogue_revision": catalogue_revision,
+        "achievements": [{
+            "achievement_id": "oteryn:achievement/expedition",
+            "name": "Expedition",
+            "version": "1",
+            "featureable": true
+        }]
+    }))
+    .unwrap();
+    if std::env::var_os("OTERYN_WORLD_ACHIEVEMENT_EXPIRY_TEST").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("achievements.json");
+        let digest = format!("{:x}", Sha256::digest(&data));
+        std::fs::write(&artifact, &data).unwrap();
+        std::fs::write(
+            dir.path().join("achievements.json.sha256"),
+            format!("{digest}\n"),
+        )
+        .unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "admin::tests::postgres_achievement_catalogue_rolls_back_if_staff_proof_expires_after_write",
+                "--nocapture",
+            ])
+            .env("OTERYN_WORLD_ACHIEVEMENT_EXPIRY_TEST", "1")
+            .env("OTERYN_G4_ACHIEVEMENT_CATALOG_ADMIN", "true")
+            .env("OTERYN_G4_ACHIEVEMENT_CATALOG_FILE", artifact)
+            .env("OTERYN_G4_ACHIEVEMENT_CATALOG_SOURCE_REVISION", source_revision)
+            .env("OTERYN_G4_ACHIEVEMENT_CATALOG_SHA256", digest)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        return;
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let root = PgPool::connect(&url).await.unwrap();
+    let schema = format!("achievement_authority_{}", Uuid::now_v7().simple());
+    oteryn_db::test_support::create_fixture_schema(&root, &schema)
+        .await
+        .unwrap();
+    let pool = PgPool::connect_with(
+        root.connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", schema.as_str())]),
+    )
+    .await
+    .unwrap();
+    oteryn_db::migrate(&pool).await.unwrap();
+
+    let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'world-staff@example.invalid','fixture','active','en',now())")
+        .bind(actor).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&pool).await.unwrap();
+    let grant = "a".repeat(64);
+    let session = "b".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,'fixture',true)",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+        SELECT sha256(convert_to($2,'UTF8')),account_id,generation,sha256(convert_to('fixture','UTF8')),'grant',now()+interval '1 hour'
+        FROM account_mfa_totp WHERE account_id=$1")
+        .bind(actor).bind(&grant).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,data,idle_expires_at,absolute_expires_at,authorization_generation)
+        SELECT sha256(convert_to($2,'UTF8')),id,$3,'fixture',jsonb_build_object('mfa_grant',$4::text),now()+interval '1 hour',now()+interval '1 day',native_security_generation
+        FROM accounts WHERE id=$1")
+        .bind(actor).bind(&session).bind(&csrf).bind(&grant).execute(&pool).await.unwrap();
+
+    // Expire the durable proof during the final write, without racing wall-clock
+    // time or waiting behind the session locks held by the mutation.
+    sqlx::raw_sql(
+        "CREATE FUNCTION expire_catalogue_proof() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF NEW.action = 'world.achievement_catalogue.import' THEN
+                UPDATE account_mfa_tokens SET expires_at=clock_timestamp() WHERE account_id=NEW.actor;
+            ELSIF NEW.action = 'world.achievement_catalogue.activate' THEN
+                UPDATE web_sessions SET absolute_expires_at=clock_timestamp() WHERE account_id=NEW.actor;
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER expire_catalogue_proof AFTER INSERT ON audit_log
+         FOR EACH ROW EXECUTE FUNCTION expire_catalogue_proof();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = app(
+        pool.clone(),
+        Identity {
+            account: actor,
+            mfa: true,
+            state: oteryn_admin::rbac::AccountState::Active,
+        },
+    );
+    let cookie = format!("{}={session}", oteryn_web::session::COOKIE_NAME);
+    let path = "/admin/world/achievement-catalogue";
+    let import = post_to(app.clone(), path, &cookie, &csrf, "action=import".into())
+        .await
+        .status();
+    let imported: i64 = sqlx::query_scalar("SELECT count(*) FROM achievement_catalogue_entries")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Stage directly so the activation case also runs against the unfixed handler.
+    let candidate = catalog::achievements::Source::configured()
+        .unwrap()
+        .read()
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    candidate.persist_inactive(&mut tx).await.unwrap();
+    sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '1 hour' WHERE account_id=$1")
+        .bind(actor).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let activate = post_to(
+        app,
+        path,
+        &cookie,
+        &csrf,
+        format!("action=activate&catalogue_revision={catalogue_revision}"),
+    )
+    .await
+    .status();
+    let active: bool = sqlx::query_scalar("SELECT activated_at IS NOT NULL FROM achievement_catalogue_revisions WHERE catalogue_revision=$1")
+        .bind(catalogue_revision).fetch_one(&pool).await.unwrap();
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action LIKE 'world.achievement_catalogue.%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (import, imported, activate, active, audit_count),
+        (StatusCode::FORBIDDEN, 0, StatusCode::FORBIDDEN, false, 0),
+        "expired staff proof must roll back the catalogue and audit writes"
+    );
+}

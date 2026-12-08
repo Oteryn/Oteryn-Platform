@@ -1,4 +1,5 @@
 //! Verified CATALOG_EXPORT_V1 read cache with independently gated public projection.
+pub mod achievements;
 mod cache;
 mod json;
 mod payload;

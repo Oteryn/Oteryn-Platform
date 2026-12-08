@@ -28,11 +28,11 @@ Jira synchronization remains with the coordinator.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T18:28:49Z
+updated_at: 2026-12-08T16:05:58Z
 head: c6fdc5438a4afa91f32d547b7cfc61f22bf21139
 branch: claude/happy-davinci-ijz3wy-fix-a2-l6
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/bin/oteryn-portal/
@@ -48,6 +48,7 @@ owned_paths:
   - portal-rs/Cargo.lock
   - docs/agents/tasks/active/OTERYN-20261115-audit-a2-l6.md
 proven:
+  - Delivery merged into Platform main in PR #1885 at 54ba5aaa9778a24980683221de738c517cd5e3ba. This packet releases ownership while governing issue #536 remains open.
   - All five findings confirmed against the requested integration base and fixed
   - Nine PostgreSQL regressions fail against the original implementations
   - Final crate suites total 934 passed, zero failed and three pre-existing ignored browser checks
@@ -112,9 +113,8 @@ validation:
   - command: PostgreSQL regression red/green verification
     result: PASS
     evidence: original implementation failures retained in local logs; final measured PostgreSQL durations recorded below
-blockers:
-  - none
-next_action: Coordinator reviews the requested fix branch after publication
+blockers: []
+next_action: none, delivered by PR #1885 and archived
 ```
 
 Partial account fixtures now use real migrations. Their duplicate session DDL
@@ -141,3 +141,11 @@ their existing optional Chromium/browser-module ignore attributes.
 | `l6_05_minigame_wallet_bridges_have_readable_store_history` | 1.686 |
 | `paid_topup_webhook_outbox_worker_balance` | 2.030 |
 | `postgres_delivery_refusal_allows_return_and_refunds_fenced_coins` | 0.344 |
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a2-l6 resolves to 4dc1664e0ea81e809662fa258abbe055ab345828. PR #1885 integrated the delivery at 54ba5aaa9778a24980683221de738c517cd5e3ba.
+```

@@ -23,11 +23,11 @@ Jira synchronization is pending coordinator handling.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:32:43Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-l6
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/bin/oteryn-portal/src/code_routes.rs
@@ -43,6 +43,7 @@ owned_paths:
   - portal-rs/crates/wallet/
   - portal-rs/migrations/20261115225000_fix_a3-l6_incoming_capacity.sql
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - all findings confirmed against requested base
   - repository identity and open governing issue verified
 unknown:
@@ -84,13 +85,12 @@ validation:
   - command: cargo test --locked -p each touched crate -- --test-threads=1 --nocapture
     result: PASS
     evidence: 794 passed, 0 failed, 2 pre-existing optional Chromium tests ignored; no PostgreSQL skip markers
-blockers:
-  - none
+blockers: []
 first_failure:
   marker: none
   evidence: none
 rejected_hypotheses: []
-next_action: coordinator reviews the retained requested fix branch for integration
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Final validation evidence
@@ -120,6 +120,6 @@ this task. Contract bytes and existing flags remain unchanged.
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: owner requested this branch for coordinator audit integration review
-source_branch_evidence: explicit task instruction; no PR or merge requested
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-l6 resolves to 48b77595ed34bc3678ddbbc192a13f91aaf9898c. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```

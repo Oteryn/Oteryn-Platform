@@ -3815,7 +3815,8 @@
       "achievement",
       "badge",
       "profile",
-      "ranking"
+      "ranking",
+      "version"
     ],
     "buttons": [
       null

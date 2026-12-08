@@ -51,17 +51,18 @@ Before/after and full-check logs remain in /tmp/a215-*, /tmp/m01-before.log and
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T17:21:45Z
+updated_at: 2026-12-08T16:05:58Z
 head: c6fdc5438a4afa91f32d547b7cfc61f22bf21139
 branch: claude/happy-davinci-ijz3wy-fix-a2-15-migrations
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/playerdata/src/reminders/tests.rs
   - portal-rs/crates/support/src/sanctions/export_tests.rs
   - portal-rs/migrations/20261115120016_fix_a2-15-migrations_reminders_and_expiry.sql
 proven:
+  - Delivery merged into Platform main in PR #1885 at 54ba5aaa9778a24980683221de738c517cd5e3ba. This packet releases ownership while governing issue #536 remains open.
   - W2-M01 regression fails on base with scoped intent uniqueness violation
   - W2-M02 regression fails with old reconciliation under authoritative history lock
   - Both focused PostgreSQL regressions pass with the additive migration
@@ -98,15 +99,14 @@ validation:
   - command: external runtime E2E
     result: NOT_APPLICABLE
     evidence: local PostgreSQL API-to-database integration seams; no production reminder scheduler or outbound game operation
-blockers:
-  - none
-next_action: coordinator review and integration of the requested published fix branch
+blockers: []
+next_action: none, delivered by PR #1885 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: owner requests this branch for coordinator audit integration, without a PR
-source_branch_evidence: explicit task instruction; coordinator review/integration is the release trigger
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a2-15-migrations resolves to 66643a74f1021db4d86d9b6fc7a81a4c8a6e0513. PR #1885 integrated the delivery at 54ba5aaa9778a24980683221de738c517cd5e3ba.
 ```

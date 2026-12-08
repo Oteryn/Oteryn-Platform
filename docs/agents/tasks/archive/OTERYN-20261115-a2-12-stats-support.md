@@ -18,17 +18,18 @@ All six findings confirmed against the base. Scope: fair statistics batches; sta
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T17:22:46Z
+updated_at: 2026-12-08T16:05:58Z
 head: c6fdc5438a4afa91f32d547b7cfc61f22bf21139
 branch: claude/happy-davinci-ijz3wy-fix-a2-12-stats-support
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/stats
   - portal-rs/crates/support
   - portal-rs/crates/admin
 proven:
+  - Delivery merged into Platform main in PR #1885 at 54ba5aaa9778a24980683221de738c517cd5e3ba. This packet releases ownership while governing issue #536 remains open.
   - All six findings are present on the admitted base
   - SW-01 PostgreSQL regression fails with 100 of 205 subjects and passes after fair scheduling
   - Every finding reproduced with old behavior restored individually, including both SW-03 paths and legacy sanction paths
@@ -76,15 +77,15 @@ validation:
     result: PASS
     evidence: Configured production staff router exercises authenticated, MFA-guarded SSR pagination and CSRF-protected moderation/enforcement mutations; report router exercises replay 409 then 429; PostgreSQL exercises polling and owner read boundaries
 blockers: []
-next_action: Publish the requested branch for coordinator review; no PR, merge or deployment authorized
+next_action: none, delivered by PR #1885 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Owner-requested fix branch for coordinator review; no PR or merge requested
-source_branch_evidence: Exact publication SHA and push result will be reported at closeout
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a2-12-stats-support resolves to 60d22c9852070fe535095fdcf581ef66d5039495. PR #1885 integrated the delivery at 54ba5aaa9778a24980683221de738c517cd5e3ba.
 ```
 
 All implementation paths are within the owner-listed crates. The only extra path is this required repository task packet. No migration, contract, workflow, dependency or feature-flag changes. No tests were weakened, skipped, ignored or removed. The checkpoint head records the admitted base; validation covers its final candidate. Git publication reports the resulting commit SHA, avoiding a self-referential packet SHA. The owner requests a branch push without a PR, so no PR exact-head CI gate or merge readiness is claimed. Retain the source branch for coordinator review until the coordinator decides its integration disposition.

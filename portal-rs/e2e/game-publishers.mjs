@@ -229,6 +229,25 @@ export class GamePublishers {
     await this.publicWatermark('character_skills', 2, observed);
   }
 
+  async earnedAchievements({characterId, worldId}, catalogueRevision, keys) {
+    const source_authority = this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY;
+    const observed = String(seconds());
+    await this.publish('public-projections', `${publicV2}/character-achievements`, {
+      contract_version: 2, operation: 'PublishCharacterAchievementsV2', source_authority,
+      character_id: characterId, projection_epoch: epoch, projection_revision: '1',
+      source_observed_at: observed,
+      achievements: [{
+        world_id: worldId, character_revision: '1', catalogue_revision: catalogueRevision,
+        earned: keys.map(key => ({key, earned_at: observed})),
+      }],
+    });
+    await this.publish('public-projections', `${publicV2}/watermark`, {
+      contract_version: 2, operation: 'PublishPublicProjectionWatermarkV2', source_authority,
+      family: 'character_achievements', projection_epoch: epoch, complete_through: observed,
+      observed_at: observed,
+    });
+  }
+
   async publicCharacter({characterId, worldId, name}, deathId, guildId) {
     const source_authority = this.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY;
     const observed = String(seconds());
@@ -319,6 +338,9 @@ export async function startGameDataBrowser({server, caFile, publicPort, authorit
       OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY: authority,
       OTERYN_CHARACTER_COMMAND_CREATE_ENABLED: 'true',
       OTERYN_CHARACTER_PROFILES_ENABLED: 'true',
+      OTERYN_ACCOUNT_BADGES_ENABLED: 'true',
+      PORTAL_G4_ACHIEVEMENTS_INGEST_ENABLED: 'true',
+      PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED: 'true',
       OTERYN_ACTIVE_CHARACTER_LIMIT: '10',
       OTERYN_TOTAL_CHARACTER_LIMIT: '20',
       PORTAL_PUBLIC_PROFILES_ENABLED: 'true',

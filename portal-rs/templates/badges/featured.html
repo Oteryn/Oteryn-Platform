@@ -1,0 +1,8 @@
+<section aria-label="{{ title }}">
+<h2>{{ title }}</h2>
+{% if let Some((message, last_update)) = unavailable %}
+<p>{{ message }}. {{ last_update }}</p>
+{% else %}
+<ul>{% for name in names %}<li>{{ name }}</li>{% endfor %}</ul>
+{% endif %}
+</section>
