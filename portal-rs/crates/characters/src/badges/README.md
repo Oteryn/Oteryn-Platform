@@ -19,10 +19,16 @@ be selected. The selection is bound to the ownership receipt where present
 and otherwise to the current roster revision. Refreshing a receiptless
 roster to a new revision requires reselection.
 
-Complete level and profession totals remain unavailable. Earned facts remain
-unavailable until G-4 attribution, catalogue compatibility, source
-completeness and the durable ownership-transition revision floor are proven.
-LCFA and public projections alone cannot qualify those facts.
+Complete level and profession totals remain unavailable. Achievement selection
+requires an injected local `feed::AchievementFeed` adapter. The adapter
+validates the Game ownership cut and active catalogue in the caller's
+transaction. The default configuration has no achievement adapter.
+
+The form submits ordered achievement IDs and a selection version. Under the
+account lock, a mismatched version returns HTTP 409. A save that adds, reorders,
+or clears achievements requires a complete feed. Selection rows retain stable
+IDs across catalogue changes. The feed resolves the canonical display name
+and determines whether each ID is currently featureable.
 
 Badge values represent whole years, consumed Premium days, the complete sum
 of owned character levels, and the minimum level across every profession.
@@ -34,9 +40,10 @@ Profile and ranking consumers must use `Service::public` and
 `Service::loyalty_character` at serving time, using a trusted owner resolver.
 Raw preference rows are not permission to publish. The service rechecks
 eligibility and the saved ownership generation. A hidden, transferred,
-unknown or unavailable character suppresses the selection. Public output
-contains only explicitly selected eligible Platform badge values. G-4
-earned achievement keys, earned times and totals stay owner-only.
+unknown or unavailable character suppresses the selection. Pass the resulting
+`PublicView::achievements` to `http::render_featured` after profile privacy
+checks. It renders selected eligible names or localized unavailability.
+Owner views can show the generation-scoped last successful update.
 
 PostgreSQL tests create an isolated schema and read
 `PORTAL_TEST_DATABASE_URL`; an unset variable prints a skip notice.

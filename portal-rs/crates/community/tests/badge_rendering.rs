@@ -7,7 +7,10 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use oteryn_characters::{
-    badges::{Character, Error, Evidence, Facts, Selection, Service},
+    badges::{
+        Character, Error, Evidence, Facts, Selection, Service,
+        feed::{AchievementFeed, EarnedAchievement, FeedView},
+    },
     lcfa::Settings,
     profile::authority::Authority,
 };
@@ -23,7 +26,33 @@ const ACHIEVEMENT: &str = "oteryn:achievement/private_evidence";
 // Stand-in for B03's evidence. The real badge service still reads and
 // revalidates the persisted selection, including the stored ownership cut.
 struct FixtureEvidence;
+impl AchievementFeed for FixtureEvidence {
+    fn read<'a>(
+        &'a self,
+        _: Uuid,
+        _: Uuid,
+        _: &'a str,
+        _: &'a mut PgConnection,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<FeedView, Error>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(FeedView::Complete {
+                catalogue_revision: "fixture-revision".into(),
+                updated_at: 1790000000,
+                earned: vec![EarnedAchievement {
+                    achievement_id: ACHIEVEMENT.into(),
+                    name: "Private evidence".into(),
+                    featureable: true,
+                }],
+            })
+        })
+    }
+}
+
 impl Evidence for FixtureEvidence {
+    fn achievement_feed(&self) -> Option<&dyn AchievementFeed> {
+        Some(self)
+    }
+
     fn load<'a>(
         &'a self,
         owner: Uuid,
@@ -49,14 +78,9 @@ impl Evidence for FixtureEvidence {
                         name,
                         ownership,
                         public,
-                        earned: Some([ACHIEVEMENT.to_owned()].into()),
+                        earned: None,
                     })
                     .collect(),
-                achievement_names: [(
-                    ACHIEVEMENT.into(),
-                    ("Private evidence".into(), "Prywatne dane".into()),
-                )]
-                .into(),
             })
         })
     }
@@ -137,7 +161,7 @@ impl Fixture {
         };
         fixture
             .badges(true)
-            .save(
+            .save_versioned(
                 owner,
                 &Selection {
                     badges: vec!["account-age".into()],
@@ -145,6 +169,7 @@ impl Fixture {
                     profile: Some(selected),
                     loyalty: Some(selected),
                 },
+                0,
             )
             .await?;
         Ok(fixture)
@@ -294,13 +319,14 @@ async fn profile_publishes_only_current_badges_on_the_selected_character() -> Re
     assert!(!fixture.page(path, ok, true).await?.contains(label));
     fixture
         .badges(true)
-        .save(
+        .save_versioned(
             fixture.owner,
             &Selection {
                 badges: vec!["account-age".into()],
                 profile: Some(fixture.selected),
                 ..Selection::default()
             },
+            1,
         )
         .await?;
     assert!(fixture.page(path, ok, true).await?.contains(label));
@@ -357,12 +383,13 @@ async fn loyalty_ranking_publishes_only_current_world_representatives() -> Resul
     assert!(!fixture.page(&path, ok, true).await?.contains("Aldric"));
     fixture
         .badges(true)
-        .save(
+        .save_versioned(
             fixture.owner,
             &Selection {
                 loyalty: Some(fixture.selected),
                 ..Selection::default()
             },
+            1,
         )
         .await?;
     assert!(fixture.page(&path, ok, true).await?.contains("Aldric"));
