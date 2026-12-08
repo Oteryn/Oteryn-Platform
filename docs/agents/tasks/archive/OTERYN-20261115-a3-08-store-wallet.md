@@ -47,17 +47,18 @@ committing ahead of activation. Local logs: /tmp/sw3-red-wallet.log and
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T21:22:27Z
+updated_at: 2026-12-08T16:05:58Z
 head: 90234d8d2d0a51a654b8ff6947d38372a740acba
 branch: claude/happy-davinci-ijz3wy-fix-a3-08-store-wallet
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/bin/oteryn-portal
   - portal-rs/crates/wallet
   - portal-rs/crates/store
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - All three findings reproduced and focused regressions pass
   - Public/native coin paths are absent with flags enabled and disabled
   - Catalog authorization retains the shared RBAC fence through commit
@@ -89,9 +90,8 @@ validation:
   - command: cargo test --locked -p oteryn-wallet -p oteryn-store -p oteryn-portal
     result: PASS
     evidence: /tmp/sw3-tests-final.log; 344 passed, zero failed, two unchanged browser ignores; --test-threads=1 with real local PostgreSQL
-blockers:
-  - none
-next_action: Coordinator reviews the authorized fix branch; no PR or merge requested
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 
@@ -111,3 +111,11 @@ Clippy also passed after adding listener integration coverage. Final PostgreSQL
 regression durations: `sw3_02_suspended_seller_cancels_through_coin_router` 1.246s;
 `sw3_06_catalog_activation_fences_set_permissions` 1.369s. Final full test log:
 /tmp/sw3-tests-final.log. All tests ran with the repository-pinned Rust 1.97.
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-08-store-wallet resolves to 73cf0d58803f7d32bc4de8e1e92f75fd71a6f4d9. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
+```

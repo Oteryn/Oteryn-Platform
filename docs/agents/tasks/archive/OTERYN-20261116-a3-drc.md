@@ -357,11 +357,11 @@ cause. No further test attempt was made for this follow-up.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-16T07:36:09Z
+updated_at: 2026-12-08T16:05:58Z
 head: 8dd4e622f18d273d80a5f5014c790e530e095cad
 branch: claude/happy-davinci-ijz3wy-fix-a3-drc-b
 pr: none
-status: blocked
+status: completed
 context_routes: []
 owned_paths:
   - "docs/agents/tasks/active/OTERYN-20261116-a3-drc.md"
@@ -399,6 +399,7 @@ owned_paths:
   - "portal-rs/crates/world/src/admin_pool_tests.rs"
   - "portal-rs/crates/world/src/admin_tests.rs"
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - PostgreSQL server version is 180006 and validation selected Rust 1.97.0
   - All seven new PostgreSQL regressions have observed red and green results
   - Recorded completed full suites passed 1082 tests at the stages listed above
@@ -462,17 +463,16 @@ validation:
   - command: required and touched full crate suites
     result: BLOCKED
     evidence: 1082 passing completed full-suite tests; Portal 187 passed and two failed; League second attempt failed
-blockers:
-  - Owner two-attempt stop rule triggered by repeated League large-page failure
-next_action: Owner root-causes both Portal failures locally using the as-is delivered branch and the recorded clean-base reproduction
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: owner requested branch delivery for coordinator review
-source_branch_evidence: owner explicitly requested as-is commit and branch publication despite blocked validation
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-drc-b resolves to de0f913dd22b3ee338aacd1da1146a67879c2a30. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```
 
 ## Review notes for ordering edges

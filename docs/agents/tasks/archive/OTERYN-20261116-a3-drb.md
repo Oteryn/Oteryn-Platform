@@ -159,11 +159,11 @@ additional participant regression; the final combined run includes that test.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-16T03:27:16Z
+updated_at: 2026-12-08T16:05:58Z
 head: 256a5f42e5367c049dc6b2ee7e1250b13fed9ed0
 branch: claude/happy-davinci-ijz3wy-fix-a3-drb
 pr: none
-status: waiting
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/admin/
@@ -175,6 +175,7 @@ owned_paths:
   - portal-rs/crates/support/
   - docs/agents/tasks/active/OTERYN-20261116-a3-drb.md
 proven:
+  - Delivery merged into Platform main in PR #1890 at 85336fc6be4145028864693a8e5dadd78c87c3f2. This packet releases ownership while governing issue #536 remains open.
   - PID-barrier regressions fail on predecessor implementations
   - pinned Rust workspace Clippy and formatting pass
   - PostgreSQL version is 180006
@@ -199,17 +200,16 @@ validation:
   - command: full touched-crate tests on PostgreSQL 18
     result: PASS
     evidence: /tmp/drb-delivery-tests.log plus /tmp/drb-store-delivery.log and explicit browser runs; 648 touched-crate tests passed
-blockers:
-  - none
-next_action: owner or coordinator reviews the delivered task branch; no merge requested
+blockers: []
+next_action: none, delivered by PR #1890 and archived
 ```
 
 ## Source branch closeout
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: owner requested branch delivery for audit review; no merge requested
-source_branch_evidence: this task request and final push readback
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a3-drb resolves to f74eb95f91d28feefba8d02278ff5db1c4afe61d. PR #1890 integrated the delivery at 85336fc6be4145028864693a8e5dadd78c87c3f2.
 ```
 
 ### Validation corrections and final environment

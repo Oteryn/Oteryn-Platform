@@ -24,17 +24,18 @@ Source branch disposition: retain for coordinator review of requested fix branch
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T13:55:00Z
+updated_at: 2026-12-08T16:05:58Z
 head: d37a93d38e0175b3f12ba099e3cd0112a5457fac
 branch: claude/happy-davinci-ijz3wy-fix-bza
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/crates/bazaar/src/game/
   - portal-rs/crates/characters/src/commands/mod.rs
   - portal-rs/migrations/20261115110034_fix_bza_compensation.sql
 proven:
+  - Delivery merged into Platform main in PR #1883 at febcc1713619434435a0d0daa8e88ace9de9316e. This packet releases ownership while governing issue #536 remains open.
   - L2-04 already fixed by the base publication barrier and legacy exact-byte publication
   - L2-07 regression failed before repair and passes with all eleven non-expiry terminal rejection codes
   - L4-11 regression failed before repair and passes with audited return, coin refund, Gold release and ambiguous-evidence fences
@@ -76,9 +77,17 @@ validation:
     result: NOT_APPLICABLE
     evidence: internal durable saga repair; real PostgreSQL authority-to-wallet regressions exercise the changed actor-to-result path
 blockers: []
-next_action: Publish the owner-requested branch for coordinator review; no PR or merge authorized by this task
+next_action: none, delivered by PR #1883 and archived
 ```
 
 The checkpoint head names the admitted base. Validation covers the uncommitted candidate derived from it; the publication commit is reported by Git rather than embedding a self-referential SHA here. No exact-head PR gate is claimed: the owner explicitly requested a branch push without a PR.
 
 Final focused PostgreSQL durations are measured by the test bodies (all cited tests exceed 0.05 seconds). Before-fix failures: ownership rejection retained the old operation (0.69s); audited delivery refusal blocked return publication (0.12s). A preliminary Rust 1.100 Clippy run hit a newer lint in untouched identity code; final checks use the installed repository pin and pass.
+
+## Source branch closeout
+
+```yaml
+source_branch_disposition: retain
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-bza resolves to c38f0f58d864974191fcdf968b8a5566eb545ae2. PR #1883 integrated the delivery at febcc1713619434435a0d0daa8e88ace9de9316e.
+```

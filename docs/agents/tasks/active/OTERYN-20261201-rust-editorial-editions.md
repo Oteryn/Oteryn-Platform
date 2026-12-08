@@ -20,7 +20,8 @@ and the production and Game dependencies.
 - [x] Qualify the draft, publication, audit and localized readback path in disposable PostgreSQL.
 - [x] Inspect the rendered editions at desktop and mobile widths.
 - [ ] Publish the approved revisions in production and verify public readback.
-- [ ] Qualify a native Game catalogue snapshot under #330.
+
+Retired criterion: qualify a native Game catalogue snapshot under #330. GitHub closed #330 as completed on 2026-12-06.
 
 Base commit `462b799ae8259ad4636983494502c42656bf1d14`.
 
@@ -39,14 +40,14 @@ dependencies:
 blockers:
   - Exact production publication requires operator approval.
 cross_repository_tasks:
-  - Game producer contract and canonical catalogue snapshot under #330
+  - none
 ```
 
 ## Context checkpoint
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-12-01T09:59:19Z
+updated_at: 2026-12-08T16:05:58Z
 head: UNKNOWN
 branch: codex/editorial
 pr: none
@@ -97,7 +98,6 @@ validation:
     evidence: Eight localized pages and two Help aliases at 390px and 1280px, localized headings and links, no horizontal overflow, and navigation between Help, the bug guide and the account recovery FAQ.
 blockers:
   - Operator approval for production publication and live readback.
-  - Game catalogue producer evidence under issue 330.
 next_action: Operator reviews the exact editions and approves the publisher, target and cutover window before the production CMS changes.
 ```
 

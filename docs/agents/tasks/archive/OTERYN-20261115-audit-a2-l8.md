@@ -78,11 +78,11 @@ reconciliation permits their independent existing assertions to continue.
 
 ```yaml
 checkpoint_version: 1
-updated_at: 2026-11-15T17:49:27Z
+updated_at: 2026-12-08T16:05:58Z
 head: c6fdc5438a4afa91f32d547b7cfc61f22bf21139
 branch: claude/happy-davinci-ijz3wy-fix-a2-l8
 pr: none
-status: ready
+status: completed
 context_routes: []
 owned_paths:
   - portal-rs/README.md
@@ -95,6 +95,7 @@ owned_paths:
   - portal-rs/Cargo.lock
   - portal-rs/migrations/20261115120019_fix_a2-l8_projection_conflicts.sql
 proven:
+  - Delivery merged into Platform main in PR #1885 at 54ba5aaa9778a24980683221de738c517cd5e3ba. This packet releases ownership while governing issue #536 remains open.
   - All six findings reproduced on the admitted base behavior and repaired
   - Current permission is required for all three wallet mutation replays
   - G-9 goldens traverse the binary router and real PostgreSQL
@@ -177,7 +178,7 @@ validation:
     result: NOT_APPLICABLE
     evidence: Internal wire, ledger and projection-fence changes; real router and PostgreSQL actor-to-result regressions cover the affected paths
 blockers: []
-next_action: Push the owner-requested branch for coordinator review without creating a PR
+next_action: none, delivered by PR #1885 and archived
 ```
 
 The checkpoint head is the admitted base; the publication SHA is reported by
@@ -197,6 +198,6 @@ container's psql was used without installing tools or printing connection data.
 
 ```yaml
 source_branch_disposition: retain
-source_branch_reason: Owner-requested fix branch retained for coordinator review; no PR or merge requested
-source_branch_evidence: Branch publication and remote SHA verification are reported in the task result
+source_branch_reason: Platform owner blakinio retains the original delivery ref for audit provenance until the owner reviews it for branch cleanup.
+source_branch_evidence: Origin refs/heads/claude/happy-davinci-ijz3wy-fix-a2-l8 resolves to 2c9989763b5647cd9a948d266d6cb6c146851505. PR #1885 integrated the delivery at 54ba5aaa9778a24980683221de738c517cd5e3ba.
 ```
