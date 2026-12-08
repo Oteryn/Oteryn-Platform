@@ -70,7 +70,7 @@ test('ticket attachment and staff reply through the player and support panels', 
 
     const reply = staff.locator('form:has(input[value=reply])');
     const body = 'Support reviewed the screenshot.';
-    const fields = { ...await formFields(reply), body };
+    const fields = { ...await formFields(reply), body, reason: 'Review the attached screenshot' };
     const effects = () => query(`
       SELECT lock_version::int AS lock_version,
         (SELECT count(*)::int FROM ticket_messages WHERE ticket_id=tickets.id AND author_kind='staff') AS replies,
@@ -87,6 +87,7 @@ test('ticket attachment and staff reply through the player and support panels', 
     expect(await effects()).toEqual([initial]);
 
     await reply.locator('[name=body]').fill(body);
+    await reply.locator('[name=reason]').fill(fields.reason);
     await reply.getByRole('button').click();
     await expect(staff.locator('main')).toContainText(body);
     expect((await post(staff, staffPath, { form: fields })).status()).toBe(409);

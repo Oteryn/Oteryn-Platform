@@ -89,9 +89,9 @@ export async function exerciseSupport(request, locale, token, definition, routes
   const staffPath = `/${locale}/admin/support/tickets/${ticket}`;
   const cases = [
     ['GET', '', null, 200],
-    ['POST', '/reply', { body: 'Local staff authorization reply.' }, 302],
-    ['POST', '/status', { status: 'closed' }, 302],
-    ['PUT', '/status', { status: 'open' }, 303],
+    ['POST', '/reply', { body: 'Local staff authorization reply.', reason: 'Answer the support request' }, 302],
+    ['POST', '/status', { status: 'closed', reason: 'Close the reviewed ticket' }, 302],
+    ['PUT', '/status', { status: 'open', reason: 'Reopen for further review' }, 303],
   ];
   for (const [method, suffix, fields, successStatus] of cases) {
     const pattern = `/{lang}/admin/support/tickets/{id}${suffix}`;
@@ -123,7 +123,7 @@ export async function exerciseSupport(request, locale, token, definition, routes
   const staffForms = [
     {
       base: '/admin/support/tickets', id: ticket,
-      form: { action: 'reply', body: 'Local staff reply through the moderation panel.' },
+      form: { action: 'reply', body: 'Local staff reply through the moderation panel.', reason: 'Answer the support request' },
       lockVersion: revision,
     },
     {

@@ -367,14 +367,14 @@ supportTest.describe('support email and ticket errors', () => {
     const replyForm = staffPage.locator('form:has(input[value=reply])');
     const stale = await replyForm.evaluate(form => Object.fromEntries(new FormData(form)));
     const reply = unique();
-    await action(staffPage, 'form:has(input[value=reply])', { body: reply });
+    await action(staffPage, 'form:has(input[value=reply])', { body: reply, reason: 'Answer the support ticket' });
     await expect(staffPage.locator('main')).toContainText(reply);
     expect(await staffPage.locator('form:has(input[value=reply]) [name=lock_version]').inputValue())
       .not.toBe(stale.lock_version);
     const staleBody = unique();
     const conflict = await staffPage.request.post(`/admin/support/tickets/${id}`, {
       headers: { accept: 'text/html', 'accept-language': lang, origin: new URL(staffPage.url()).origin },
-      form: { ...stale, body: staleBody },
+      form: { ...stale, body: staleBody, reason: 'Follow up on the support ticket' },
       maxRedirects: 0,
     });
     expect(conflict.status()).toBe(409);
@@ -403,7 +403,7 @@ supportTest.describe('support email and ticket errors', () => {
           accept: 'text/html;q=1, application/json;q=0.1',
           origin: new URL(browserPage.url()).origin,
         },
-        form: { ...fields, body: attempted },
+        form: { ...fields, body: attempted, ...(path === staffTicket ? { reason: 'Follow up on the support ticket' } : {}) },
         maxRedirects: 0,
       });
       expect(refusal.status()).toBe(409);
@@ -428,7 +428,7 @@ supportTest.describe('support email and ticket errors', () => {
       await expect(browserPage.locator('main')).toContainText(reply);
       await expect(browserPage.locator('main')).not.toContainText(attempted);
     }
-    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'resolved' });
+    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'resolved', reason: 'Resolve the answered ticket' });
     const ticketSnapshot = async () => (await query(
       `SELECT status, lock_version::text,
               (SELECT count(*)::int FROM ticket_messages WHERE ticket_id=tickets.id) AS messages
@@ -448,7 +448,7 @@ supportTest.describe('support email and ticket errors', () => {
     const refusedReply = unique();
     const stateConflict = await staffPage.request.post(`/admin/support/tickets/${id}`, {
       headers: { accept: 'text/html', 'accept-language': lang, origin: new URL(staffPage.url()).origin },
-      form: { ...latest, body: refusedReply },
+      form: { ...latest, body: refusedReply, reason: 'Follow up on the support ticket' },
       maxRedirects: 0,
     });
     expect(stateConflict.status()).toBe(409);
@@ -493,13 +493,13 @@ supportTest.describe('support email and ticket errors', () => {
       unsubscribeLink(page, message);
     }
 
-    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'open' });
+    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'open', reason: 'Reopen for a follow-up' });
     await expect.poll(ticketSnapshot).toMatchObject({ status: 'open' });
     expect((await page.goto(ticket)).status()).toBe(200);
     const draftForm = page.locator(replySelector);
     await expect(draftForm).toBeVisible();
     const draft = await draftForm.evaluate(form => Object.fromEntries(new FormData(form)));
-    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'closed' });
+    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'closed', reason: 'Close the reviewed ticket' });
     await expect.poll(ticketSnapshot).toMatchObject({ status: 'closed' });
     const closed = await ticketSnapshot();
     expect(closed.lock_version).not.toBe(draft.lock_version);
@@ -619,9 +619,9 @@ supportTest.describe('support email and ticket errors', () => {
     const { id } = await createSupportTicket(page, lang);
     expect((await staffPage.goto(`/admin/support/tickets/${id}`)).status()).toBe(200);
     const reply = unique();
-    await action(staffPage, 'form:has(input[value=reply])', { body: reply });
+    await action(staffPage, 'form:has(input[value=reply])', { body: reply, reason: 'Answer the support ticket' });
     await expect(staffPage.locator('main')).toContainText(reply);
-    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'resolved' });
+    await action(staffPage, 'form:has(input[value=ticket_status])', { status: 'resolved', reason: 'Resolve the answered ticket' });
 
     const messages = [];
     for (const copy of [replyCopy, statusCopy]) {

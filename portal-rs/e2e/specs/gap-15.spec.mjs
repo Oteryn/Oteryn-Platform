@@ -172,7 +172,7 @@ test('ticket owner and support staff complete the ticket mutation matrix', async
     const beforeBadInput = await ticketState(id);
     const csrf = await page.locator('main form[action$="/reply"] input[name="_csrf"]').inputValue();
     const forbidden = await page.request.post(`${staffPath}/reply`, {
-      form: {_csrf: csrf, body: 'Staff-only action', lock_version: beforeBadInput.lock_version},
+      form: {_csrf: csrf, body: 'Staff-only action', reason: 'Review the support request', lock_version: beforeBadInput.lock_version},
       headers: {origin: new URL(page.url()).origin},
       maxRedirects: 0,
     });
