@@ -3295,6 +3295,51 @@
       ]
     },
     {
+      "source": "templates/services/manage.html:76",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/characters/{{ character }}/services",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action",
+        "source_world_id",
+        "character_revision",
+        "requested_sex",
+        "confirm"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "sex-change"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/services/manage.html:96",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/characters/{{ character }}/services",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action",
+        "source_world_id",
+        "character_revision",
+        "accepted_price",
+        "destination_world_id",
+        "confirm"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "world-transfer"
+        },
+        {}
+      ]
+    },
+    {
       "source": "templates/stats/readiness/watches.html:23",
       "ordinal": 1,
       "action": "/{{ lang }}/account/stats-watches",
@@ -5453,7 +5498,7 @@
       "route": "/account/badges",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:543",
+          "source": "crates/web/src/lib.rs:562",
           "handler": "inline closure"
         }
       ]
@@ -5463,7 +5508,7 @@
       "route": "/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:546",
+          "source": "crates/web/src/lib.rs:565",
           "handler": "inline closure"
         }
       ]
@@ -6993,11 +7038,11 @@
       "route": "/{lang}/account/badges",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:544",
+          "source": "crates/web/src/lib.rs:563",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:545",
+          "source": "crates/web/src/lib.rs:564",
           "handler": "inline closure"
         }
       ]
@@ -7085,8 +7130,8 @@
       "route": "/{lang}/account/characters/{character}/services",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:552",
-          "handler": "inline closure"
+          "source": "crates/web/src/lib.rs:571",
+          "handler": "submit_character_service"
         }
       ]
     },
@@ -7095,11 +7140,11 @@
       "route": "/{lang}/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:547",
+          "source": "crates/web/src/lib.rs:566",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:551",
+          "source": "crates/web/src/lib.rs:570",
           "handler": "inline closure"
         }
       ]
@@ -7109,7 +7154,7 @@
       "route": "/{lang}/account/consents",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:397",
+          "source": "crates/web/src/lib.rs:416",
           "handler": "inline closure"
         }
       ]
@@ -8295,7 +8340,7 @@
       "route": "/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:546",
+          "source": "crates/web/src/lib.rs:565",
           "handler": "inline closure"
         }
       ]
@@ -8345,11 +8390,11 @@
       "route": "/{lang}/account/characters/{name}/profile",
       "sources": [
         {
-          "source": "crates/web/src/lib.rs:547",
+          "source": "crates/web/src/lib.rs:566",
           "handler": "inline closure"
         },
         {
-          "source": "crates/web/src/lib.rs:551",
+          "source": "crates/web/src/lib.rs:570",
           "handler": "inline closure"
         }
       ]
