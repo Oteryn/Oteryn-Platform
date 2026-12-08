@@ -3075,6 +3075,7 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         web::{Access, Buy, FutureResult},
     };
     use oteryn_wallet::{AdjustmentKind, Ledger, Refusal, WalletFlags};
+    use oteryn_web::session::{SessionLayer, signed_in_session};
     use sqlx::PgConnection;
 
     struct CatalogAdmin;
@@ -3190,8 +3191,20 @@ async fn postgres_signed_pending_loss_blocks_premium_time_and_own_use_reservatio
         unit_price: "60".into(),
         quantity: 1,
     };
+    let (_, cookie) = checkout_browser(&h.pool, h.coins.clone(), h.payer).await?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(axum::http::header::COOKIE, cookie.parse()?);
+    let session = signed_in_session(
+        &SessionLayer::new(h.pool.clone()),
+        &mut *h.pool.acquire().await?,
+        &headers,
+    )
+    .await?
+    .ok_or("signed-in checkout session")?;
     assert_eq!(
-        store.buy(serde_json::to_vec(&request)?, &target).await,
+        store
+            .buy(serde_json::to_vec(&request)?, &target, &session)
+            .await,
         Err(oteryn_store::web::Error::Denied)
     );
     let mut wire_request = request;
