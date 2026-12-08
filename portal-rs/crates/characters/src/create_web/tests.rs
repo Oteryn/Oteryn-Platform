@@ -923,35 +923,19 @@ async fn db_all_pool_connections_can_submit_concurrently() -> TestResult {
     for _ in 0..8 {
         accounts.push(db.account("active").await?);
     }
-    // Hold all account rows from a separate pool until every submission owns
-    // its transaction connection and is waiting at the account lock.
-    let mut fence = db.admin.begin().await?;
-    sqlx::query("SELECT set_config('search_path',$1,true)")
-        .bind(&db.schema)
-        .execute(&mut *fence)
-        .await?;
-    sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) FOR UPDATE")
-        .bind(&accounts)
-        .fetch_all(&mut *fence)
-        .await?;
+    // Each submission has to own one of the eight transaction connections
+    // before any submission enters the budgeted part of the mutation.
+    let service = Creation::new(db.pool.clone(), settings())
+        .with_submission_barrier(Arc::new(tokio::sync::Barrier::new(accounts.len())));
     let mut submissions = Vec::new();
     for account in accounts {
-        let service = Creation::new(db.pool.clone(), settings());
+        let service = service.clone();
         submissions.push(tokio::spawn(async move {
             service
                 .submit(account, &session_hash(account), input(world))
                 .await
         }));
     }
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'").bind(&db.schema).fetch_one(&db.admin).await?;
-            if waiting == 8 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        Ok::<(), sqlx::Error>(())
-    }).await??;
-    fence.commit().await?;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         for submission in submissions {
             submission.await??;
