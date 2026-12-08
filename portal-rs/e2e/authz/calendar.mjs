@@ -95,7 +95,7 @@ export async function exerciseCalendar(request, token, definition, routes, snaps
   const slug = `local-authz-${randomUUID()}`;
   const pageTarget = `/admin/pages/${slug}/en`;
   const saved = await checked('POST', '/admin/pages/{slug}/{locale}', pageTarget, {
-    action: 'save', title: 'Local authorization draft', body: 'Local authorization fixture.',
+    action: 'save', reason: 'Check page publication authorization', title: 'Local authorization draft', body: 'Local authorization fixture.',
   });
   if (saved) expect((await query('SELECT id FROM pages WHERE slug=$1', [slug])).length).toBe(1);
 }

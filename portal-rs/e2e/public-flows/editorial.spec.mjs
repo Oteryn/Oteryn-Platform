@@ -21,6 +21,7 @@ test('published bilingual news reaches the archive and article, then disappears 
     await seededStaff(editor, lang, 'platform_admin');
     await editor.goto('/admin/news/create');
     await submit(editor, 'main form', {
+      reason: 'Publish public news fixture',
       slug, title: title.en, body: body.en, published_at: published,
       title_pl: title.pl, body_pl: body.pl, translation_published_at: published,
     });
@@ -65,7 +66,7 @@ test('published bilingual news reaches the archive and article, then disappears 
     await expect(digest.getByRole('link')).toHaveAttribute('href', `/${lang}/news/${slug}`);
 
     await editor.goto(edit);
-    await submit(editor, 'main form[action$="/delete"]');
+    await submit(editor, 'main form[action$="/delete"]', { reason: 'Exercise public editorial publication' });
     await expect(editor).toHaveURL(url => url.pathname === '/admin/news');
     expect(await query('SELECT id FROM news WHERE slug=$1', [slug])).toEqual([]);
     await openPage(page, lang, `/${lang}/news/${slug}`, 404);
@@ -100,13 +101,13 @@ test('an editorial wiki article is publicly readable only while published', asyn
     await openPage(page, lang, path, 404);
     await expect(page.getByRole('main')).not.toContainText(body[lang]);
 
-    await submit(editor, 'main form[action$="/submit-review"]');
-    await submit(editor, 'main form[action$="/publish"]');
+    await submit(editor, 'main form[action$="/submit-review"]', { reason: 'Exercise public editorial publication' });
+    await submit(editor, 'main form[action$="/publish"]', { reason: 'Exercise public editorial publication' });
     await openPage(page, lang, path);
     await heading(page, title[lang]);
     await expect(page.getByRole('main')).toContainText(body[lang]);
 
-    await submit(editor, 'main form[action$="/unpublish"]');
+    await submit(editor, 'main form[action$="/unpublish"]', { reason: 'Exercise public editorial publication' });
     await openPage(page, lang, path, 404);
     await expect(page.getByRole('main')).not.toContainText(body[lang]);
   } finally {
