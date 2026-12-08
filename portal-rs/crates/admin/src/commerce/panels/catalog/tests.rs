@@ -333,6 +333,7 @@ fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
             }],
         }],
         proposals: vec![],
+        offer_proposals: vec![],
         revisions: vec![],
         next_revision: None,
         activation: false,

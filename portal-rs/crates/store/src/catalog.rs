@@ -206,6 +206,34 @@ impl Catalog {
             return Err(Error::InvalidDocument);
         }
         offer.unit_price = unit_price.to_string();
+        Self::proposal(offers)
+    }
+
+    /// Draft a new offer using the grant bindings of an imported offer.
+    pub fn with_new_offer(&self, source: &str, key: &str, price: i64) -> Result<Self, Error> {
+        if !crate::purchase::offer_key(key)
+            || self.offers.len() >= MAX_OFFERS
+            || self.offers.iter().any(|offer| offer.offer_key == key)
+        {
+            return Err(Error::InvalidDocument);
+        }
+        let mut offer = self
+            .offers
+            .iter()
+            .find(|offer| offer.offer_key == source)
+            .cloned()
+            .ok_or(Error::InvalidDocument)?;
+        if price <= 0 || price.checked_mul(i64::from(offer.max_quantity)).is_none() {
+            return Err(Error::InvalidDocument);
+        }
+        offer.offer_key = key.to_owned();
+        offer.unit_price = price.to_string();
+        let mut offers = self.offers.clone();
+        offers.push(offer);
+        Self::proposal(offers)
+    }
+
+    fn proposal(offers: Vec<Offer>) -> Result<Self, Error> {
         let bytes = serde_json::to_vec(&Document {
             contract_version: 1,
             offers,

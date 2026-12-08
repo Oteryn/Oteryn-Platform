@@ -32,6 +32,11 @@
 <p>{{ chrome.text("commerce-price-proposals-note") }}</p>
 <ul>{% for (offer, price) in proposals %}<li>{{ offer }} · {{ price }} COINS</li>{% endfor %}</ul></section>
 {% endif %}
+{% if !offer_proposals.is_empty() %}
+<section><h2>{{ chrome.text("commerce-offer-proposals") }}</h2>
+<p>{{ chrome.text("commerce-price-proposals-note") }}</p>
+<ul>{% for (offer, source, price) in offer_proposals %}<li>{{ offer }} · {{ price }} COINS · {{ chrome.text("commerce-source-offer") }} {{ source }}</li>{% endfor %}</ul></section>
+{% endif %}
 {% for offer in offers %}
 <article class="op-card"><h2>{{ offer.offer_key }}</h2>
 <p>{{ chrome.text("commerce-price") }} {{ offer.unit_price }} {{ offer.currency }}</p>
@@ -43,8 +48,9 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="current" value="{{ current }}">
 <input type="hidden" name="offer" value="{{ offer.offer_key }}">
+<label class="op-field">{{ chrome.text("commerce-new-offer") }} <input class="op-input" name="new_offer" maxlength="128" pattern="[a-z0-9][a-z0-9_.:\-]{0,127}"></label>
 <label class="op-field">{{ chrome.text("commerce-new-price") }} <input class="op-input" type="number" name="price" min="1" required></label>
-<label class="op-field">{{ chrome.text("staff-action-reason") }} <select class="op-input" name="reason" required><option value=""></option><option value="price_correction">{{ chrome.text("commerce-confirm-price") }}</option></select></label>
+<label class="op-field">{{ chrome.text("staff-action-reason") }} <select class="op-input" name="reason" required><option value=""></option><option value="price_correction">{{ chrome.text("commerce-confirm-price") }}</option><option value="new_offer">{{ chrome.text("commerce-confirm-offer") }}</option></select></label>
 <button class="op-button">{{ chrome.text("commerce-stage") }}</button>
 </form></article>
 {% else %}<p>{{ chrome.text("commerce-no-offers") }}</p>{% endfor %}
