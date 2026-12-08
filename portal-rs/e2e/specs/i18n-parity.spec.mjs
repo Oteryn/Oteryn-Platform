@@ -8,7 +8,7 @@ import { escapeRegex } from '../regex.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForColdPublicProfiles, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
 import { actor as bazaarActor, listing, publishFixturePortfolio } from '../game-sim-helpers.mjs';
-import { action, freshTotpCode, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, unique } from '../staff-rbac-helpers.mjs';
+import { action, freshTotpCode, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, seededStaff, unique } from '../staff-rbac-helpers.mjs';
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const inventory = JSON.parse(read('../inventory.json'));
@@ -733,7 +733,7 @@ async function addLinkedPages(page, targets, knownRoutes, locale, actor) {
   }
 }
 
-const localeQueryRoute = /^\/(?:news(?:\/[^/]+)?|today(?:\/(?:data|widget))?|announcements\/ticker|admin\/(?:news(?:\/.*)?|media|console\/(?:access|approvals|audit|players|sanctions)))$/u;
+const localeQueryRoute = /^\/(?:news(?:\/[^/]+)?|today(?:\/(?:data|widget))?|announcements\/ticker|console\/(?:agents|analytics-catalog)|admin\/(?:news(?:\/.*)?|media|console\/(?:access|approvals|audit|players|sanctions)))$/u;
 
 const validationMessages = 'main [role=alert], main .op-error, main [aria-live]:not([aria-live=off])';
 
@@ -1367,6 +1367,32 @@ const crawls = [
   ...[...Object.keys(playerGroups), 'general'].map((group) => ({ actor: 'player', group })),
   { actor: 'staff' },
 ];
+
+test('Game catalogs use the requested language', async ({ page }, info) => {
+  const locale = info.project.metadata.locale;
+  await seededStaff(page, locale, 'game_master_senior');
+  for (const [target, pl, en] of [
+    ['/console/agents', 'Katalog agentów gry', 'Game agent catalog'],
+    ['/console/analytics-catalog', 'Katalog analityki gry', 'Game analytics catalog'],
+  ]) {
+    await assertRouteResponse(await page.goto(`${target}?lang=${locale}`), target);
+    await assertDocument(page, locale, target, 'staff');
+    await expect(page.locator('main h1')).toHaveText(locale === 'pl' ? pl : en);
+  }
+});
+
+test('Code redemption history uses the requested language', async ({ page }, info) => {
+  const locale = info.project.metadata.locale;
+  await login(page, locale, await seededAccount(locale));
+  const target = `/${locale}/shop/history/redemptions`;
+  await assertRouteResponse(await page.goto(target), target);
+  await assertDocument(page, locale, target, 'player');
+  await expect(page.locator('main h1')).toHaveText(locale === 'pl'
+    ? 'Historia realizacji kodów' : 'Code redemption history');
+  await expect(page.locator('main')).toContainText(locale === 'pl'
+    ? 'Brak zrealizowanych kodów.' : 'No code redemptions.');
+});
+
 for (const { actor, group } of crawls) {
   const scope = group ? `${actor} ${group}` : actor;
   test(`${scope} HTML pages use the requested language`, async ({ page, browser, context }, info) => {

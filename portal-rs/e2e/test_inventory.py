@@ -1,4 +1,5 @@
 """Regression coverage for the documented source inventory command."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +10,8 @@ import unittest
 
 
 class InventoryTest(unittest.TestCase):
-    def scan_inventory(self):
+    @contextmanager
+    def fixture(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory)
@@ -18,13 +20,50 @@ class InventoryTest(unittest.TestCase):
             (fixture / "e2e/mutation").symlink_to(root / "e2e/mutation", target_is_directory=True)
             for source in ("bin", "crates"):
                 (fixture / source).symlink_to(root / source, target_is_directory=True)
-            result = subprocess.run(
-                [sys.executable, "e2e/inventory.py"], cwd=fixture,
-                capture_output=True, text=True,
-            )
+            yield fixture
+
+    def run_inventory(self, fixture, *args):
+        return subprocess.run(
+            [sys.executable, "-B", "e2e/inventory.py", *args], cwd=fixture,
+            capture_output=True, text=True,
+        )
+
+    def scan_inventory(self):
+        with self.fixture() as fixture:
+            result = self.run_inventory(fixture)
             self.assertEqual(result.returncode, 0, result.stderr)
             inventory = json.loads((fixture / "e2e/inventory.json").read_text())
             return inventory, (fixture / "e2e/COVERAGE.md").read_text()
+
+    def test_check_detects_drift_without_writing(self):
+        with self.fixture() as fixture:
+            generated = self.run_inventory(fixture)
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            paths = [fixture / "e2e" / name for name in ("inventory.json", "COVERAGE.md")]
+            snapshots = {path: path.read_bytes() for path in paths}
+            for path in paths:
+                with self.subTest(artifact=path.name):
+                    stale = snapshots[path] + b"\n"
+                    path.write_bytes(stale)
+                    checked = self.run_inventory(fixture, "--check")
+                    self.assertEqual(checked.returncode, 1, checked.stderr)
+                    self.assertIn(path.name, checked.stderr)
+                    self.assertEqual(path.read_bytes(), stale)
+                    path.write_bytes(snapshots[path])
+
+            missing = paths[1]
+            missing.unlink()
+            checked = self.run_inventory(fixture, "--check")
+            self.assertEqual(checked.returncode, 1, checked.stderr)
+            self.assertIn(missing.name, checked.stderr)
+            self.assertFalse(missing.exists())
+            missing.write_bytes(snapshots[missing])
+
+            timestamps = {path: path.stat().st_mtime_ns for path in paths}
+            checked = self.run_inventory(fixture, "--check")
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertEqual({path: path.read_bytes() for path in paths}, snapshots)
+            self.assertEqual({path: path.stat().st_mtime_ns for path in paths}, timestamps)
 
     def test_keeps_methods_on_bound_routers(self):
         inventory, _ = self.scan_inventory()

@@ -72,6 +72,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/console/worlds` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/nodes` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/database` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/console/agents` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/console/analytics-catalog` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/reports/{report}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/monitoring/nodes` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/commands/{request_id}/authorize-recovery` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -469,6 +471,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/shop` | store | OTERYN_LCFA_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED, OTERYN_SHOP_TEST_PAYMENTS_ENABLED, OTERYN_SHOP_TOP_UPS_ENABLED, OTERYN_SHOP_TRANSFERS_ENABLED, OTERYN_STORE_CODES_ENABLED, OTERYN_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/shop/coins` | store | OTERYN_LCFA_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED, OTERYN_SHOP_TEST_PAYMENTS_ENABLED, OTERYN_SHOP_TOP_UPS_ENABLED, OTERYN_SHOP_TRANSFERS_ENABLED, OTERYN_STORE_CODES_ENABLED, OTERYN_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/shop/history` | store | OTERYN_LCFA_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED, OTERYN_SHOP_TEST_PAYMENTS_ENABLED, OTERYN_SHOP_TOP_UPS_ENABLED, OTERYN_SHOP_TRANSFERS_ENABLED, OTERYN_STORE_CODES_ENABLED, OTERYN_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/shop/history/redemptions` | store | OTERYN_LCFA_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED, OTERYN_SHOP_TEST_PAYMENTS_ENABLED, OTERYN_SHOP_TOP_UPS_ENABLED, OTERYN_SHOP_TRANSFERS_ENABLED, OTERYN_STORE_CODES_ENABLED, OTERYN_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/shop/transfer` | store | OTERYN_LCFA_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED, OTERYN_SHOP_TEST_PAYMENTS_ENABLED, OTERYN_SHOP_TOP_UPS_ENABLED, OTERYN_SHOP_TRANSFERS_ENABLED, OTERYN_STORE_CODES_ENABLED, OTERYN_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/account/store-orders` | store | OTERYN_PANEL_STORE_ORDERS_ENABLED | owner | pending | NOT_RUN |
 | `/{lang}/account/store-orders/{id}` | store | OTERYN_PANEL_STORE_ORDERS_ENABLED | owner | pending | NOT_RUN |

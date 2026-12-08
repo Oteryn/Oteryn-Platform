@@ -52,7 +52,7 @@ try {
   // The runner and its workers need the fixture login, never the admin DSN
   // or other credentials inherited by the launcher.
   const runnerEnvironment = {};
-  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'CHROMIUM_PATH', 'CI', 'TERM']) {
+  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'CHROMIUM_PATH', 'PORTAL_E2E_CHROMIUM_HOME', 'CI', 'TERM']) {
     if (process.env[key] !== undefined) runnerEnvironment[key] = process.env[key];
   }
   runner = spawn(process.execPath, [

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { test as base, expect } from '@playwright/test';
 import { disposableDatabaseUrl, login, password, seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
-import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
+import { enrollMfa, loginWithRecoveryCode, query, seededStaff } from '../staff-rbac-helpers.mjs';
 import { localeOf, projectionPaths, redirectDestination, routeOf, staffDenied, unavailableView } from './contracts.mjs';
 
 const test = base.extend({
@@ -21,12 +21,13 @@ const test = base.extend({
 
 const { sections } = JSON.parse(fs.readFileSync(new URL('../inventory.json', import.meta.url)));
 const expectations = JSON.parse(fs.readFileSync(new URL('../route-expectations.json', import.meta.url)));
+const catalogPaths = ['/console/agents', '/console/analytics-catalog'];
 const staffPages = expectations.filter(row => row.actor === 'staff' && row.method === 'GET' && row.status === 200
   && !row.route.replaceAll('{lang}', '').replace('{slug}', '').includes('{'));
 // Diagnostics omit URL query values, request headers and rendered account data.
 const label = url => url.pathname.replace(/(\/(?:reset-password|email-change\/(?:confirm|revert))\/)[^/]+$/, '$1[token]')
   + (url.search ? '?' + [...url.searchParams.keys()].sort().join('&') : '');
-const staffLocaleQuery = pathname => /^\/admin\/(?:console|news|media)(?:\/|$)/.test(pathname);
+const staffLocaleQuery = pathname => catalogPaths.includes(pathname) || /^\/admin\/(?:console|news|media)(?:\/|$)/.test(pathname);
 
 function documentLocale(url, browserLocale) {
   const localizedStaff = url.pathname.match(/^\/admin\/(pl|en)\//)?.[1]
@@ -182,6 +183,8 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
     enqueue('/admin', 'staff panel');
     enqueue('/account/game-logins', 'game login history alias');
     enqueue(`/${locale}/account/passkeys`, 'passkey access');
+    enqueue(`/${locale}/shop/history/redemptions`, 'shop history');
+    for (const path of catalogPaths) enqueue(`${path}?lang=${locale}`, 'Game catalog');
     for (const { route } of staffPages) {
       const target = new URL(route.replaceAll('{lang}', locale).replace('{slug}', 'rules'), origin);
       if (target.pathname.endsWith('/data')) {
@@ -266,7 +269,8 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
         const route = routeOf(url);
         const view = unavailableView(url, actor, locale);
         const forbidden = staffDenied(route, actor)
-          || (actor === 'platform_admin' && ['account/passkeys', 'account/passkeys/manage'].includes(route));
+          || (actor === 'platform_admin' && (catalogPaths.includes(url.pathname)
+            || ['account/passkeys', 'account/passkeys/manage'].includes(route)));
         const redirectPath = redirectDestination(url, actor, locale);
         const expectedStatus = forbidden && !redirectPath ? 403 : view ? 503 : 200;
         const target = redirectPath ? new URL(redirectPath, origin) : url;
@@ -354,6 +358,22 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
     expect(covered.length, 'verified route coverage').toBeGreaterThan(sections.length);
   });
 }
+
+test('Game Masters can open the Game catalog pages without a producer', async ({ page }, info) => {
+  const locale = info.project.metadata.locale;
+  await seededStaff(page, locale, 'game_master_senior');
+  for (const path of catalogPaths) {
+    const target = `${path}?lang=${locale}`;
+    const response = await page.goto(target);
+    expect(response.status(), target).toBe(200);
+    expect(response.request().redirectedFrom(), target).toBeNull();
+    expect(response.headers()['content-type'], target).toContain('text/html');
+    await expect(page.locator('html')).toHaveAttribute('lang', locale);
+    await expect(page.locator('header#portal-header')).toBeVisible();
+    await expect(page.locator('main h1')).toBeVisible();
+    await expect(page.locator('footer.foot')).toBeVisible();
+  }
+});
 
 test('Today exposes only the declared empty-Game JSON and widget', async ({ request }, info) => {
   const locale = info.project.metadata.locale;
