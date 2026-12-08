@@ -1520,6 +1520,7 @@ async fn t43_wiki_alias_inventory_on_composed_router() -> Result<(), Box<dyn std
         db.get("/pl/wiki/articles/creatures", true).await.0,
         StatusCode::OK
     );
+    assert_eq!(db.get("/pl/wiki/creatures", true).await.0, StatusCode::OK);
     db.entity("items", "t43-sword", json!({"name":"Sword"}), true, true)
         .await;
     db.entity(
@@ -1542,6 +1543,10 @@ async fn t43_wiki_alias_inventory_on_composed_router() -> Result<(), Box<dyn std
     ));
     for (alias, target) in [
         ("/wiki/t43-guide", "/pl/wiki/articles/t43-guide"),
+        (
+            "/wiki/creatures?page=2",
+            "/pl/wiki/articles/creatures?page=2",
+        ),
         ("/wiki/items/t43-sword", "/pl/wiki/items/t43-sword"),
         (
             "/wiki/creatures/t43-dragon",
