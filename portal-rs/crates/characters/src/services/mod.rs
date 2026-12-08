@@ -6,6 +6,7 @@ mod projection;
 #[cfg(test)]
 mod tests;
 mod transport;
+pub mod world_transfer;
 pub use crate::commands::services::{Action, Intent};
 use crate::{
     commands::{self, Error, services as wire},
