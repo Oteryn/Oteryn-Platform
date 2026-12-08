@@ -51,3 +51,6 @@ pub mod newsletter_mail;
 pub mod notification_preferences;
 
 pub mod native_devices;
+
+#[cfg(test)]
+mod last_wait_tests;

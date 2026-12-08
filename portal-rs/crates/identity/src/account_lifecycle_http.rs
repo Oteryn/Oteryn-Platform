@@ -37,6 +37,8 @@ struct Services {
 #[derive(Debug)]
 pub(crate) struct TerminationBoundary;
 impl termination::Boundary for TerminationBoundary {
+    // Intake and cancellation both require a recently confirmed password.
+    // The transaction keeps the session row locked across the lifecycle writes.
     fn authorize<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
@@ -44,29 +46,27 @@ impl termination::Boundary for TerminationBoundary {
         proof: &'a ActorProof,
     ) -> BoundaryFuture<'a> {
         Box::pin(async move {
-            // Evaluate expiry after the row lock has been acquired, including after any wait.
-            let valid: bool = sqlx::query_scalar(
-                "WITH locked_session AS MATERIALIZED (
-                     SELECT idle_expires_at, absolute_expires_at, sudo_until
-                     FROM web_sessions WHERE id_hash=$1 AND account_id=$2 FOR UPDATE
-                 )
-                 SELECT EXISTS(SELECT 1 FROM locked_session
-                     WHERE idle_expires_at>clock_timestamp()
-                       AND absolute_expires_at>clock_timestamp()
-                       AND sudo_until>clock_timestamp()
-                       AND sudo_until<=clock_timestamp()+interval '15 minutes')",
-            )
-            .bind(Sha256::digest(proof.0.as_bytes()).to_vec())
-            .bind(account)
-            .fetch_one(&mut **tx)
-            .await?;
-            if valid {
-                Ok(())
-            } else {
-                Err(termination::Error::Unauthorized)
-            }
+            lock_closure_sudo(tx, account, proof).await?;
+            Ok(())
         })
     }
+
+    // Intake revokes the initiating session. Keep its locked deadline so
+    // the transaction can check the database clock after revocation.
+    // The account lock keeps the validated security generation stable until
+    // the intake transaction advances it.
+    fn before_revocation<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        account: Uuid,
+        proof: &'a ActorProof,
+    ) -> termination::RevocationAuthorization<'a> {
+        Box::pin(async move {
+            let deadline = lock_closure_sudo(tx, account, proof).await?;
+            Ok(Some(deadline))
+        })
+    }
+
     fn requested<'a>(
         &'a self,
         _: &'a mut Transaction<'_, Postgres>,
@@ -204,6 +204,28 @@ pub(super) fn router(
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024));
     oteryn_web::ratelimit::finish_routes(routes)
         .layer(axum::middleware::from_fn(unsubscribe_referrer))
+}
+
+async fn lock_closure_sudo(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    proof: &ActorProof,
+) -> Result<oteryn_identity::mutation_actor::SessionDeadline, termination::Error> {
+    let hash = Sha256::digest(proof.0.as_bytes());
+    // Evaluate both deadlines once the session lock has been acquired.
+    let deadline = oteryn_identity::mutation_actor::SessionDeadline::lock(tx, account, &hash)
+        .await?
+        .ok_or(termination::Error::Unauthorized)?;
+    let sudo: bool = sqlx::query_scalar(
+        "SELECT coalesce(sudo_until>clock_timestamp()
+                    AND sudo_until<=clock_timestamp()+interval '15 minutes',false)
+         FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(&hash[..])
+    .fetch_one(&mut **tx)
+    .await?;
+    sudo.then_some(deadline)
+        .ok_or(termination::Error::Unauthorized)
 }
 
 async fn unsubscribe_referrer(request: Request, next: axum::middleware::Next) -> Response {
@@ -1176,8 +1198,7 @@ mod deletion_tests {
             .await?;
             let token = oteryn_identity::mfa::random_token()?;
             let hash = Sha256::digest(token.as_bytes()).to_vec();
-            sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-                         VALUES($1,$2,$3,'closure sudo',now()+interval '1 hour',now()+interval '1 day')")
+            sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'closure sudo',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
                 .bind(&hash).bind(account).bind(&csrf).execute(pool).await?;
             let termination = if intake {
                 test_game_terminations(pool)?

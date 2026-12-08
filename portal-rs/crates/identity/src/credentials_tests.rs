@@ -91,7 +91,7 @@ async fn postgres_change_revocation_rollback_and_sudo() -> Result<(), Box<dyn st
     }
     let token = vec![1u8; 32];
     for n in [1u8, 2] {
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')").bind(vec![n;32]).bind(id).bind("a".repeat(64)).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(vec![n;32]).bind(id).bind("a".repeat(64)).execute(&pool).await?;
     }
     let notifications = Arc::new(oteryn_notify::Notifications {
         pool: pool.clone(),
@@ -251,7 +251,7 @@ async fn integrated_change(
     let other: AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,'unusable','active','en',now()) RETURNING id")
         .bind(format!("{}@example.test",AccountId::now_v7())).fetch_one(&pool).await?;
     for (account, n) in [(id, 1u8), (id, 2u8), (other, 3u8)] {
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')").bind(vec![n;32]).bind(account).bind("a".repeat(64)).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(vec![n;32]).bind(account).bind("a".repeat(64)).execute(&pool).await?;
     }
     for account in [id, other] {
         sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash) VALUES(uuidv7(),$1,'test',decode(repeat('00',32),'hex'))").bind(account).execute(&pool).await?;
@@ -373,4 +373,103 @@ async fn postgres_range_outage_refuses_password_change() -> Result<(), Box<dyn s
         Outcome::Unavailable,
     )
     .await
+}
+
+#[tokio::test]
+async fn postgres_password_change_rechecks_session_after_email_change_wait()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let old_hash = password::hash("old password")?;
+    let account: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('password@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(&old_hash)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until)
+         VALUES($1,'primary','password@example.test','pending@example.test',$2,$3,false,now()+interval '7 days',now()+interval '8 days',now()+interval '30 days')",
+    )
+    .bind(account)
+    .bind([3u8; 32].as_slice())
+    .bind([4u8; 32].as_slice())
+    .execute(pool)
+    .await?;
+    let service = Credentials {
+        pool: pool.clone(),
+        enabled: true,
+        revoker: Arc::new(TransactionalRevoker),
+        notifications: Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(Accounts(crate::accounts::Accounts { pool: pool.clone() })),
+            unsubscribe: oteryn_notify::Unsubscribe::new(
+                vec![7; 32],
+                "https://example.test/unsubscribe".into(),
+            )
+            .map_err(|e| e.to_string())?,
+        }),
+    };
+    let range = Mock::start(Reply::Ok(range("new password", false))).await?;
+    for (session, expire) in [(1u8, true), (2u8, false)] {
+        let token = vec![session; 32];
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,repeat('a',64),'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
+            .bind(&token).bind(account).execute(pool).await?;
+        let mut blocker = pool.begin().await?;
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM account_email_changes WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_one(&mut *blocker)
+        .await?;
+        let checker = range.checker(pool);
+        let service = service.clone();
+        let request_token = token.clone();
+        let request = tokio::spawn(async move {
+            service
+                .change_with(
+                    &checker,
+                    &request_token,
+                    input("old password", "new password"),
+                )
+                .await
+        });
+        crate::last_wait_tests::wait_for_blocker(pool, pid).await?;
+        if expire {
+            sqlx::query(
+                "UPDATE web_sessions SET idle_expires_at=clock_timestamp() WHERE id_hash=$1",
+            )
+            .bind(token)
+            .execute(pool)
+            .await?;
+        }
+        blocker.rollback().await?;
+        assert_eq!(
+            request.await??,
+            if expire {
+                Outcome::Refused
+            } else {
+                Outcome::Changed
+            }
+        );
+        let (hash, cancelled, events): (String, bool, i64) = sqlx::query_as(
+            "SELECT a.password_hash, c.cancelled_at IS NOT NULL,
+                    (SELECT count(*) FROM credential_security_events WHERE account_id=a.id)
+             FROM accounts a JOIN account_email_changes c ON c.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!((cancelled, events), (!expire, i64::from(!expire)));
+        if expire {
+            assert_eq!(hash, old_hash);
+        } else {
+            assert!(password::verify("new password", &hash));
+        }
+    }
+    db.close().await
 }

@@ -165,7 +165,7 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
         .fallback(oteryn_web::redirects::redirect);
     let raw = "b".repeat(64);
     let csrf = "c".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES (sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT sha256($1::bytea),id,$3,'test',now()+interval '1 hour',now()+interval '2 hours',native_security_generation FROM accounts WHERE id=$2")
         .bind(raw.as_bytes()).bind(id).bind(&csrf).execute(&db.pool).await?;
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
     let settings = "/en/account/security/email";
@@ -400,7 +400,7 @@ async fn backup_confirmation_and_removal_preserve_authenticated_settings_flow() 
     let csrf = "b".repeat(64);
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active','en',now())")
         .bind(id).bind(oteryn_identity::password::hash("test-password")?).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT sha256($1::bytea),id,$3,'test',now()+interval '1 hour',now()+interval '2 hours',native_security_generation FROM accounts WHERE id=$2")
         .bind(raw.as_bytes()).bind(id).bind(&csrf).execute(&db.pool).await?;
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
     let service = Service {

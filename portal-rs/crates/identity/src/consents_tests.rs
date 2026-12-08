@@ -27,7 +27,7 @@ impl Fixture {
         let account = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES ('consent-owner@example.invalid','unused','active','en',now()) RETURNING id").fetch_one(&pool).await?;
         let token = "a".repeat(64);
         let csrf = "c".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until) VALUES ($1,$2,$3,'consent test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES($1,$2,$3,'consent test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes',(SELECT native_security_generation FROM accounts WHERE id=$2))")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf).execute(&pool).await?;
         Ok(Some(Self {
             pool,

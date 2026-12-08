@@ -613,9 +613,29 @@ async fn sudo(
     let until = credentials::record_sudo_confirmation(&mut tx, id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let player = matches!(
+        return_to,
+        SudoReturn::Security
+            | SudoReturn::Export
+            | SudoReturn::Closure
+            | SudoReturn::Mfa
+            | SudoReturn::NativeDevices
+    );
+    if player && !session.live_in(&mut tx).await.map_err(unavailable)? {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let rotation = session::rotate_in_transaction(&session, &mut tx, until)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if player
+        && !oteryn_db::live_browser_session(&mut tx, id, &rotation.identity_hash())
+            .await
+            .map_err(unavailable)?
+    {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     tx.commit()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

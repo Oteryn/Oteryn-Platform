@@ -207,6 +207,10 @@ async fn save(
             .bind(owner).bind(owner.to_string()).bind(!old.is_empty()).bind(!name.is_empty()).bind(uuid::Uuid::now_v7())
             .execute(&mut *tx).await.map_err(unavailable)?;
     }
+    if !session.live_in(&mut tx).await.map_err(unavailable)? {
+        tx.rollback().await.map_err(unavailable)?;
+        return Err(StatusCode::FORBIDDEN);
+    }
     tx.commit().await.map_err(unavailable)?;
     Ok(Redirect::to(&format!("/{lang}/account/profile")).into_response())
 }
@@ -245,7 +249,7 @@ mod tests {
         let owner: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('profile-owner@example.test','unused','active','en',now()) RETURNING id").fetch_one(&db.pool).await?;
         let cookie = "a".repeat(64);
         let csrf = "b".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
             .bind(cookie.as_bytes()).bind(owner).bind(&csrf).execute(&db.pool).await?;
         let app = router(db.pool.clone());
         let path = "/en/account/profile";
@@ -421,7 +425,7 @@ mod tests {
             .fetch_one(&db.pool).await?;
         let cookie = "a".repeat(64);
         let csrf = "b".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
             .bind(cookie.as_bytes()).bind(owner).bind(&csrf).execute(&db.pool).await?;
 
         let schema: String = sqlx::query_scalar("SELECT current_schema()")
