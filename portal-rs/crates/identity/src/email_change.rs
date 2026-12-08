@@ -327,6 +327,10 @@ pub(crate) fn valid_origin(origin: &str) -> bool {
         && url::Url::parse(origin).is_ok()
 }
 
+fn delivery_dispositions_enabled() -> bool {
+    std::env::var("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED").as_deref() == Ok("true")
+}
+
 impl Service {
     pub fn ready(&self) -> bool {
         self.enabled && valid_origin(&self.origin)
@@ -416,11 +420,11 @@ impl Service {
             }
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        // The address claim precedes the account row, as on registration.
-        crate::accounts::claim_lock(&mut tx, &new).await?;
-        if input.recovery {
+        if input.recovery && delivery_dispositions_enabled() {
             oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         }
+        // The address claim precedes the account row, as on registration.
+        crate::accounts::claim_lock(&mut tx, &new).await?;
         let row: Option<(Uuid, String, String, String)> = sqlx::query_as(
             "SELECT id,email,password_hash,locale FROM accounts
              WHERE (id=$1 OR lower(email)=$2) AND status='active' AND email_verified_at IS NOT NULL
@@ -600,12 +604,11 @@ impl Service {
         let Some((account, address, primary)) = id else {
             return Ok(Outcome::Refused);
         };
-        // The immutable target address is claimed before the account row; the
-        // claims taken below reacquire this same lock.
-        crate::accounts::claim_lock(&mut tx, &address).await?;
-        if primary {
+        if primary && delivery_dispositions_enabled() {
             oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         }
+        // Claim the immutable target address before locking the account row.
+        crate::accounts::claim_lock(&mut tx, &address).await?;
         // Every path locks account first, then the change, including the worker.
         let active: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
             "SELECT email,email_verified_at,
@@ -793,15 +796,7 @@ impl Service {
         {
             return Ok(false);
         }
-        sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
-                     UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
-                         email_change_blocked_until=stamp.applied+interval '72 hours',
-                         native_security_generation=native_security_generation+1,updated_at=stamp.applied
-                     FROM stamp WHERE id=$1")
-            .bind(c.account_id)
-            .bind(email)
-            .execute(&mut **tx)
-            .await?;
+        let mut previous_backup: Option<(String, OffsetDateTime)> = None;
         if revert {
             // Legacy requests used the transaction start timestamp for both
             // the change and its mail. The database generated those mail IDs
@@ -828,7 +823,7 @@ impl Service {
             if let Some((email, verified_at)) = removed {
                 // Follow the verified installations back to the start of the
                 // primary change. Legacy gaps terminate the chain.
-                let prior: Option<(String, OffsetDateTime)> = sqlx::query_as(
+                previous_backup = sqlx::query_as(
                     "WITH RECURSIVE history(email,verified_at) AS (
                         SELECT $2::text,$3::timestamptz
                         UNION ALL
@@ -847,10 +842,25 @@ impl Service {
                 .bind(c.created_at)
                 .fetch_optional(&mut **tx)
                 .await?;
-                if let Some((email, verified_at)) = prior {
-                    restore_backup(tx, c.account_id, Some(&email), Some(verified_at)).await?;
-                }
             }
+        }
+        // The primary update takes the security revocation counter. Claim any
+        // backup first because a correction can hold that claim while updating
+        // the same counter.
+        if let Some((backup, _)) = &previous_backup {
+            crate::accounts::claim_lock(tx, backup).await?;
+        }
+        sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
+                     UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
+                         email_change_blocked_until=stamp.applied+interval '72 hours',
+                         native_security_generation=native_security_generation+1,updated_at=stamp.applied
+                     FROM stamp WHERE id=$1")
+            .bind(c.account_id)
+            .bind(email)
+            .execute(&mut **tx)
+            .await?;
+        if let Some((backup, verified_at)) = previous_backup {
+            restore_backup(tx, c.account_id, Some(&backup), Some(verified_at)).await?;
         }
         // Swapping with a verified backup preserves the previous primary as backup.
         sqlx::query("UPDATE account_backup_emails b SET email=$3,verified_at=a.email_verified_at,updated_at=a.email_verified_at FROM accounts a WHERE b.account_id=$1 AND b.email=$2 AND a.id=b.account_id").bind(c.account_id).bind(email).bind(if revert { &c.new_email } else { &c.old_email }).execute(&mut **tx).await?;
@@ -907,9 +917,11 @@ impl Service {
 
     async fn apply_one(&self, id: Uuid, account: Uuid, address: &str) -> Result<bool, sqlx::Error> {
         let mut tx = crate::account_sweep::begin(&self.pool).await?;
+        if delivery_dispositions_enabled() {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         // Address claim before the account row, as in request and confirmation.
         crate::accounts::claim_lock(&mut tx, address).await?;
-        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let current: Option<String> = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND email_change_blocked_until<=clock_timestamp() FOR UPDATE").bind(account).fetch_optional(&mut *tx).await?;
         let c: Option<Change> =
             sqlx::query_as("SELECT * FROM account_email_changes WHERE id=$1 FOR UPDATE")

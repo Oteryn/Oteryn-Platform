@@ -546,6 +546,21 @@ async fn pending_signup_email_correction_replaces_the_link()
 -> Result<(), Box<dyn std::error::Error>> {
     use oteryn_identity::accounts::Accounts;
 
+    const FLAG: &str = "PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED";
+    if std::env::var(FLAG).as_deref() != Ok("true") {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "verify::budget_tests::pending_signup_email_correction_replaces_the_link",
+            ])
+            .env(FLAG, "true")
+            .status()?;
+        assert!(
+            status.success(),
+            "email correction with delivery dispositions"
+        );
+        return Ok(());
+    }
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = database::Database::open()
         .await?

@@ -626,3 +626,193 @@ async fn browser_email_change_and_revert_complete_with_login_disabled() -> TestR
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn pending_email_correction_and_primary_revert_share_address_without_deadlock() -> TestResult
+{
+    const CHILD: &str = "OTERYN_TEST_EMAIL_AUTHORITY_CONTENTION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        for flag in ["true", "false"] {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "email_change_http::tests::pending_email_correction_and_primary_revert_share_address_without_deadlock",
+                ])
+                .env(CHILD, "1")
+                .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", flag)
+                .status()?;
+            assert!(
+                status.success(),
+                "contention with delivery dispositions {flag}"
+            );
+        }
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let token = "a".repeat(64);
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('changed@example.test','unused','active','en',now()-interval '2 days')
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_email_changes
+            (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
+             created_at,confirmed_at,applied_at,apply_after,expires_at,revert_until,
+             previous_backup_email,previous_backup_verified_at)
+         VALUES
+            ($1,'primary','original@example.test','changed@example.test',
+             decode(repeat('01',32),'hex'),$2,true,now()-interval '3 days',
+             now()-interval '2 days',(SELECT email_verified_at FROM accounts WHERE id=$1),
+             now()-interval '3 days',
+             now()+interval '1 day',now()+interval '1 day',NULL,NULL),
+            ($1,'backup','changed@example.test','latest-backup@example.test',
+             decode(repeat('02',32),'hex'),decode(repeat('03',32),'hex'),false,
+             now()-interval '1 day',now()-interval '1 day',now()-interval '1 day',
+             now()-interval '1 day',now()+interval '1 day',now()+interval '1 day',
+             'shared@example.test',now()-interval '4 days')",
+    )
+    .bind(owner)
+    .bind(oteryn_identity::verify::token_hash(&token))
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at)
+         SELECT account_id,new_email,applied_at FROM account_email_changes
+         WHERE account_id=$1 AND kind='backup'",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    let pending: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale)
+         VALUES('pending@example.test',$1,'en') RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test-password")?)
+    .fetch_one(pool)
+    .await?;
+
+    let correction = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static").layer(
+        Extension(oteryn_identity::consents::FeatureFlags::from([
+            "pending-signup-email-correction".to_owned(),
+        ])),
+    );
+    let revert = test_router(
+        Service {
+            pool: pool.clone(),
+            enabled: true,
+            origin: "https://portal.example.test".into(),
+            security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+                pool.clone(),
+                [0; 32],
+            ))),
+        },
+        SessionLayer::new(pool.clone()),
+        true,
+    );
+    let revert_path = format!("/en/email-change/revert/{token}");
+    let mut requests = Vec::new();
+    for (app, path, fields) in [
+        (
+            correction,
+            "/en/verify-email/correct",
+            "email=pending%40example.test&new_email=shared%40example.test&password=test-password&",
+        ),
+        (revert, revert_path.as_str(), ""),
+    ] {
+        let form = app.clone().oneshot(req("GET", path, "", "")?).await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let cookie = form.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing cookie")?
+            .to_owned();
+        let html = to_bytes(form.into_body(), 100_000).await?;
+        let csrf = std::str::from_utf8(&html)?
+            .split_once("name=\"_csrf\" value=\"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .ok_or("missing CSRF")?
+            .0;
+        requests.push(app.oneshot(req(
+            "POST",
+            path,
+            &cookie,
+            &format!("{fields}_csrf={csrf}"),
+        )?));
+    }
+    let [correction, revert]: [_; 2] = requests.try_into().map_err(|_| "expected two requests")?;
+
+    // Queue correction on the shared address, then queue revert behind either
+    // correction itself (authority fence) or its address claim.
+    let mut gate = pool.begin().await?;
+    oteryn_identity::accounts::claim_lock(&mut gate, "shared@example.test").await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    let correction = tokio::spawn(correction);
+    let correction_pid = blocked_email_writer(pool, &[gate_pid], gate_pid).await?;
+    let revert = tokio::spawn(revert);
+    blocked_email_writer(pool, &[gate_pid, correction_pid], correction_pid).await?;
+    gate.commit().await?;
+
+    let correction = correction.await??;
+    let revert = revert.await??;
+    assert_eq!(correction.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        correction.headers()[header::LOCATION],
+        "/en/register/check-inbox"
+    );
+    assert_eq!(revert.status(), StatusCode::FOUND);
+    assert_eq!(revert.headers()[header::LOCATION], "/en/login");
+    let state: (String, String, bool) = sqlx::query_as(
+        "SELECT a.email, p.email,
+            NOT EXISTS (SELECT FROM account_backup_emails WHERE account_id=a.id)
+         FROM accounts a CROSS JOIN accounts p WHERE a.id=$1 AND p.id=$2",
+    )
+    .bind(owner)
+    .bind(pending)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        state,
+        (
+            "original@example.test".into(),
+            "shared@example.test".into(),
+            true
+        )
+    );
+    db.close().await
+}
+
+async fn blocked_email_writer(
+    pool: &PgPool,
+    blockers: &[i32],
+    excluded: i32,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(pid) = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity
+                 WHERE pid<>$2 AND wait_event_type='Lock'
+                 AND pg_blocking_pids(pid) && $1",
+                )
+                .bind(blockers)
+                .bind(excluded)
+                .fetch_optional(pool)
+                .await?
+                {
+                    return Ok::<i32, sqlx::Error>(pid);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await??,
+    )
+}

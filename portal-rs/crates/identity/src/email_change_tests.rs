@@ -106,8 +106,22 @@ fn validation_and_translations() {
     }
     assert!(mail::text("unknown", "title").is_err());
 }
+fn run_with_delivery_dispositions(test: &str) -> TestResult {
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env("PORTAL_ADMIN_DELIVERY_DISPOSITIONS_ENABLED", "true")
+        .status()?;
+    assert!(status.success(), "{test} with delivery dispositions");
+    Ok(())
+}
+
 #[tokio::test]
 async fn immediate_change_revert_and_cooldown() -> TestResult {
+    if !delivery_dispositions_enabled() {
+        return run_with_delivery_dispositions(
+            "email_change::tests::immediate_change_revert_and_cooldown",
+        );
+    }
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some((db, s, id)) = setup().await? else {
         return Ok(());
@@ -156,6 +170,11 @@ async fn immediate_change_revert_and_cooldown() -> TestResult {
 }
 #[tokio::test]
 async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
+    if !delivery_dispositions_enabled() {
+        return run_with_delivery_dispositions(
+            "email_change::tests::delayed_change_requires_confirmation_and_worker",
+        );
+    }
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some((db, s, id)) = setup().await? else {
         return Ok(());
