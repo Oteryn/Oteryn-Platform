@@ -50,3 +50,16 @@ generation-scoped last successful update when available.
 
 PostgreSQL tests create an isolated schema and read
 `PORTAL_TEST_DATABASE_URL`; an unset variable prints a skip notice.
+
+## Issue #323 verification
+
+The PostgreSQL router test in
+`bin/oteryn-portal/tests/featured_achievements.rs` verifies selection, order,
+stale edits, clearing, catalogue retirement, feed unavailability and flag-off
+refusal. It passed on `a11e69595a420f9c01138833e09bd125bc69d7b8` with PostgreSQL
+18.6, alongside workspace formatting and Clippy on the four changed crates.
+
+The Playwright Game-data spec in `e2e/specs/game-data.spec.mjs` passed in
+English and Polish at desktop and mobile widths. It publishes earned achievements
+through the authenticated G-4 endpoint before exercising selection, reorder and
+clear in the browser.
