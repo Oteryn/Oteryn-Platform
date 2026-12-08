@@ -2016,14 +2016,22 @@ mod flag_boundary {
     }
 
     fn route_probes() -> TestResult<BTreeSet<Probe>> {
-        let mut probes = BTreeSet::from(["/admin/system", "/admin/system/data"].map(|path| Probe {
-            listener: Listener::Public,
-            method: 'G',
-            path: path.to_owned(),
-            status: 404,
-            location: None,
-            fallback: false,
-        }));
+        let mut probes = BTreeSet::from(
+            [
+                "/admin/system",
+                "/admin/system/data",
+                "/en/shop/history/redemptions",
+                "/pl/shop/history/redemptions",
+            ]
+            .map(|path| Probe {
+                listener: Listener::Public,
+                method: 'G',
+                path: path.to_owned(),
+                status: 404,
+                location: None,
+                fallback: false,
+            }),
+        );
         probes.insert(Probe {
             listener: Listener::Public,
             method: 'G',

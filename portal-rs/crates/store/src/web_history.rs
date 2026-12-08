@@ -1,9 +1,19 @@
 use std::collections::HashMap;
 
+use askama::Template;
+use axum::{
+    Extension,
+    extract::{Path, Query, State, rejection::QueryRejection},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use oteryn_wallet::HistoryEntry;
 use sqlx::Row;
 
-use super::{Locale, PgPool, Uuid};
+use super::{
+    BrowserSession, Error, HISTORY_PAGE_SIZE, Locale, Paging, PgPool, Shop, Uuid, account, failure,
+    uuid7,
+};
 
 pub(super) struct Entry {
     pub(super) wallet: HistoryEntry,
@@ -171,3 +181,135 @@ fn delivery_evidence_states() {
         }
     }
 }
+
+#[derive(Template)]
+#[template(path = "store/redemptions.html", config = "src/web_askama.toml")]
+struct RedemptionsPage {
+    lang: &'static str,
+    title: String,
+    history: String,
+    skip: String,
+    date: String,
+    empty: String,
+    next: String,
+    entries: Vec<Redemption>,
+    before: Option<Uuid>,
+}
+
+struct Redemption {
+    code: String,
+    redeemed_at: time::OffsetDateTime,
+    reward: String,
+    amount: i64,
+    state: String,
+}
+
+pub(super) fn redemptions_title(lang: &str) -> String {
+    Locale::parse(lang)
+        .map(|locale| locale.text("redemption-history"))
+        .unwrap_or_default()
+}
+
+pub(super) async fn codes(
+    State(shop): State<Shop>,
+    Extension(session): Extension<BrowserSession>,
+    Path(lang): Path<String>,
+    query: Result<Query<Paging>, QueryRejection>,
+) -> Response {
+    let locale = match Locale::parse(&lang) {
+        Ok(locale) => locale,
+        Err(status) => return status.into_response(),
+    };
+    let owner = match account(&shop, &session, locale).await {
+        Ok(owner) => owner,
+        Err(response) => return *response,
+    };
+    let invalid_cursor = || {
+        let mut response = failure(locale, Error::Invalid);
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        response
+    };
+    let Ok(Query(query)) = query else {
+        return invalid_cursor();
+    };
+    if query.before.is_some_and(|id| !uuid7(id)) {
+        return invalid_cursor();
+    }
+
+    let (entries, before) = match redemption_page(&shop.pool, locale, owner, query.before).await {
+        Ok(page) => page,
+        Err(_) => return failure(locale, Error::Unavailable),
+    };
+    oteryn_web::render(&RedemptionsPage {
+        lang: locale.0,
+        title: locale.text("redemption-history"),
+        history: locale.text("history"),
+        skip: locale.text("skip"),
+        date: locale.text("date"),
+        empty: locale.text("redemption-history-empty"),
+        next: locale.text("next"),
+        entries,
+        before,
+    })
+}
+
+async fn redemption_page(
+    pool: &PgPool,
+    locale: Locale,
+    owner: Uuid,
+    before: Option<Uuid>,
+) -> Result<(Vec<Redemption>, Option<Uuid>), sqlx::Error> {
+    let mut rows = sqlx::query(
+        "SELECT r.id, r.created_at, c.support_prefix, b.kind, b.amount, g.status
+         FROM code_redemptions r
+         JOIN gift_codes c ON c.id = r.code_id
+         JOIN code_batches b ON b.id = c.batch_id
+         LEFT JOIN code_game_commands g ON g.redemption_id = r.id
+         WHERE r.account_id = $1 AND ($2::uuid IS NULL OR r.id < $2)
+         ORDER BY r.id DESC
+         LIMIT $3",
+    )
+    .bind(owner)
+    .bind(before)
+    .bind(HISTORY_PAGE_SIZE as i64 + 1)
+    .fetch_all(pool)
+    .await?;
+    let mut next = None;
+    if rows.len() > HISTORY_PAGE_SIZE {
+        rows.truncate(HISTORY_PAGE_SIZE);
+        next = rows.last().map(|row| row.try_get("id")).transpose()?;
+    }
+
+    let entries = rows
+        .into_iter()
+        .map(|row| {
+            let prefix: &str = row.try_get("support_prefix")?;
+            let (reward, state) = match row.try_get::<&str, _>("kind")? {
+                // The redemption and its account grant commit in the same transaction.
+                "coins" => ("redemption-coins", "redemption-granted"),
+                "premium_days" => ("redemption-premium-days", "redemption-granted"),
+                "item_grant" => {
+                    let status: Option<&str> = row.try_get("status")?;
+                    let state = match status {
+                        Some("pending") => "delivery-pending",
+                        _ => "unavailable",
+                    };
+                    ("redemption-items", state)
+                }
+                _ => ("unavailable", "unavailable"),
+            };
+            Ok(Redemption {
+                code: format!("{prefix}-****-****-****"),
+                redeemed_at: row.try_get("created_at")?,
+                reward: locale.text(reward),
+                amount: row.try_get("amount")?,
+                state: locale.text(state),
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    Ok((entries, next))
+}
+
+#[cfg(test)]
+#[path = "web_redemptions_tests.rs"]
+mod redemption_tests;
