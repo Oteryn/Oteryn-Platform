@@ -259,6 +259,8 @@ public S /static/{*__private__axum_nest_tail_param}
 shared-internal P /internal/v1/admin-analytics/commit
 shared-internal P /internal/v1/admin-analytics/page
 shared-internal P /internal/v1/admin-analytics/watermark
+shared-internal P /internal/v1/admin-control/delivery-dispositions
+shared-internal P /internal/v1/admin-control/delivery-evidence
 shared-internal P /internal/v1/admin-control/{endpoint}
 shared-internal P /internal/v1/game-auth/native-evidence
 shared-internal P /internal/v1/game-auth/native-recovery-locators
