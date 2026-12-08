@@ -1,15 +1,13 @@
 //! Explicit profile selections. Missing authority or source facts never imply eligibility.
 use sqlx::{PgConnection, PgPool};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    future::Future,
-    pin::Pin,
-};
+use std::{collections::BTreeSet, future::Future, pin::Pin};
 use uuid::Uuid;
 
 mod evidence;
 pub use evidence::LocalEvidence;
+pub mod feed;
 pub mod http;
+use feed::{AchievementFeed, FeedView};
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +19,8 @@ pub enum Error {
     Invalid,
     #[error("selection denied")]
     Denied,
+    #[error("selection changed")]
+    Conflict,
     #[error("facts unavailable")]
     Unavailable,
 }
@@ -45,7 +45,8 @@ pub struct Character {
     /// Durable ownership generation, not a display name or family watermark.
     pub ownership: String,
     pub public: bool,
-    /// None until G-4 attribution, catalogue and ownership-transition floor are proven.
+    /// Legacy roster field retained for callers inspecting roster availability.
+    /// Achievement eligibility is established exclusively by the feed.
     pub earned: Option<BTreeSet<String>>,
 }
 #[derive(Debug, Clone, Default)]
@@ -53,14 +54,16 @@ pub struct Facts {
     /// Server-computed eligible badges; values are whole years, points or levels.
     pub badges: Vec<(String, i64)>,
     pub characters: Vec<Character>,
-    /// Exact compatible catalogue names, English then Polish; never client text.
-    pub achievement_names: BTreeMap<String, (String, String)>,
 }
 /// T45/G-4 adapter must lock current ownership and privacy through this connection.
 /// It must refuse stale, ambiguous, transferred or incomplete data. Levels must cover
 /// all owned characters/professions; loyalty must use consumed Premium ledger days.
 /// No public projection or client-supplied fact can implement this authority.
 pub trait Evidence: Send + Sync {
+    fn achievement_feed(&self) -> Option<&dyn AchievementFeed> {
+        None
+    }
+
     fn load<'a>(
         &'a self,
         account: Uuid,
@@ -105,10 +108,12 @@ fn validate(
             .strip_prefix("oteryn:achievement/")
             .ok_or(Error::Invalid)?;
         if key.len() > 160
-            || slug.is_empty()
-            || !slug
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            || slug.split('_').any(|part| {
+                part.is_empty()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
         {
             return Err(Error::Invalid);
         }
@@ -117,29 +122,6 @@ fn validate(
         .profile
         .map(|id| character(facts, id))
         .transpose()?;
-    if !selection.achievements.is_empty() {
-        let earned = profile
-            .ok_or(Error::Denied)?
-            .earned
-            .as_ref()
-            .ok_or(Error::Unavailable)?;
-        if selection
-            .achievements
-            .iter()
-            .any(|key| !earned.contains(key))
-        {
-            return Err(Error::Denied);
-        }
-    }
-    for key in &selection.achievements {
-        if !facts
-            .achievement_names
-            .get(key)
-            .is_some_and(|names| !names.0.is_empty() && !names.1.is_empty())
-        {
-            return Err(Error::Unavailable);
-        }
-    }
     let loyalty = selection
         .loyalty
         .map(|id| character(facts, id))
@@ -160,11 +142,20 @@ pub struct Service<E> {
 pub struct OwnerView {
     pub selection: Selection,
     pub facts: Facts,
+    pub version: i64,
+    pub achievements: Option<FeedView>,
 }
-/// Explicitly selected Platform badge values.
+/// Public achievement data contains display names and availability only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeaturedAchievements {
+    Names(Vec<String>),
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PublicView {
     pub badges: Vec<(String, i64)>,
+    pub achievements: Option<FeaturedAchievements>,
 }
 
 type Stored = (
@@ -174,6 +165,7 @@ type Stored = (
     Option<String>,
     Option<Uuid>,
     Option<String>,
+    i64,
 );
 impl<E: Evidence> Service<E> {
     async fn begin(&self, account: Uuid) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Error> {
@@ -196,10 +188,18 @@ impl<E: Evidence> Service<E> {
         Ok(tx)
     }
     async fn stored(connection: &mut PgConnection, account: Uuid) -> Result<Stored, Error> {
-        Ok(sqlx::query_as("SELECT badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership FROM account_badge_selections WHERE account_id=$1")
+        Ok(sqlx::query_as("SELECT badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership,version FROM account_badge_selections WHERE account_id=$1")
             .bind(account).fetch_optional(connection).await?.unwrap_or_default())
     }
     pub async fn owner(&self, account: Uuid) -> Result<OwnerView, Error> {
+        self.read_selection(account, true).await
+    }
+
+    async fn read_selection(
+        &self,
+        account: Uuid,
+        include_achievements: bool,
+    ) -> Result<OwnerView, Error> {
         let mut tx = self.begin(account).await?;
         let facts = self.evidence.load(account, &mut tx).await?;
         if facts
@@ -216,16 +216,55 @@ impl<E: Evidence> Service<E> {
             profile: stored.2,
             loyalty: stored.4,
         };
-        // Revalidate at every read; a changed owner/hidden character cannot revive a selection.
         let selection = match validate(&selection, &facts) {
             Ok((p, l)) if p == stored.3 && l == stored.5 => selection,
             _ => Selection::default(),
         };
+        let achievements = match (
+            include_achievements
+                .then(|| self.evidence.achievement_feed())
+                .flatten(),
+            selection.profile.and_then(|id| character(&facts, id).ok()),
+        ) {
+            (Some(feed), Some(subject)) => Some(
+                feed.read(account, subject.id, &subject.ownership, &mut tx)
+                    .await
+                    .unwrap_or(FeedView::Unavailable {
+                        last_updated_at: None,
+                    }),
+            ),
+            _ => None,
+        };
         tx.commit().await?;
-        Ok(OwnerView { selection, facts })
+        Ok(OwnerView {
+            selection,
+            facts,
+            version: stored.6,
+            achievements,
+        })
     }
-    /// Caller must authenticate the browser session and verify synchronizer CSRF before calling.
+
+    /// Compatibility for badge-only callers. Achievement edits require a version.
     pub async fn save(&self, account: Uuid, selection: &Selection) -> Result<(), Error> {
+        self.save_selection(account, selection, None).await
+    }
+
+    /// Caller must authenticate the browser session and verify synchronizer CSRF.
+    pub async fn save_versioned(
+        &self,
+        account: Uuid,
+        selection: &Selection,
+        version: i64,
+    ) -> Result<(), Error> {
+        self.save_selection(account, selection, Some(version)).await
+    }
+
+    async fn save_selection(
+        &self,
+        account: Uuid,
+        selection: &Selection,
+        version: Option<i64>,
+    ) -> Result<(), Error> {
         let mut tx = self.begin(account).await?;
         let facts = self.evidence.load(account, &mut tx).await?;
         if facts
@@ -236,7 +275,37 @@ impl<E: Evidence> Service<E> {
             return Err(Error::Denied);
         }
         let (profile, loyalty) = validate(selection, &facts)?;
-        sqlx::query("INSERT INTO account_badge_selections(account_id,badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(account_id) DO UPDATE SET badge_keys=$2,achievement_keys=$3,profile_id=$4,profile_ownership=$5,loyalty_id=$6,loyalty_ownership=$7,updated_at=now()")
+        let stored = Self::stored(&mut tx, account).await?;
+        if version.is_some_and(|version| version != stored.6) {
+            return Err(Error::Conflict);
+        }
+        if !selection.achievements.is_empty() || !stored.1.is_empty() {
+            if version.is_none() {
+                return Err(Error::Conflict);
+            }
+            let id = if selection.achievements.is_empty() {
+                selection.profile.or(stored.2)
+            } else {
+                selection.profile
+            }
+            .ok_or(Error::Denied)?;
+            let subject = character(&facts, id)?;
+            let feed = self.evidence.achievement_feed().ok_or(Error::Unavailable)?;
+            let FeedView::Complete { earned, .. } = feed
+                .read(account, subject.id, &subject.ownership, &mut tx)
+                .await?
+            else {
+                return Err(Error::Unavailable);
+            };
+            if selection.achievements.iter().any(|key| {
+                !earned
+                    .iter()
+                    .any(|row| row.featureable && row.achievement_id == *key)
+            }) {
+                return Err(Error::Denied);
+            }
+        }
+        sqlx::query("INSERT INTO account_badge_selections(account_id,badge_keys,achievement_keys,profile_id,profile_ownership,loyalty_id,loyalty_ownership,version) VALUES($1,$2,$3,$4,$5,$6,$7,1) ON CONFLICT(account_id) DO UPDATE SET badge_keys=$2,achievement_keys=$3,profile_id=$4,profile_ownership=$5,loyalty_id=$6,loyalty_ownership=$7,updated_at=now(),version=account_badge_selections.version+1")
             .bind(account).bind(&selection.badges).bind(&selection.achievements).bind(selection.profile).bind(profile).bind(selection.loyalty).bind(loyalty).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
@@ -247,7 +316,26 @@ impl<E: Evidence> Service<E> {
         if view.selection.profile != Some(profile) {
             return Ok(PublicView::default());
         }
+        let achievements = view.achievements.map(|feed| match feed {
+            FeedView::Complete { earned, .. } => FeaturedAchievements::Names(
+                view.selection
+                    .achievements
+                    .iter()
+                    .take(5)
+                    .filter_map(|key| {
+                        earned
+                            .iter()
+                            .find(|row| row.featureable && row.achievement_id == *key)
+                            .map(|row| row.name.clone())
+                    })
+                    .collect(),
+            ),
+            FeedView::Partial { .. } | FeedView::Unavailable { .. } => {
+                FeaturedAchievements::Unavailable
+            }
+        });
         Ok(PublicView {
+            achievements,
             badges: view
                 .facts
                 .badges
@@ -258,6 +346,6 @@ impl<E: Evidence> Service<E> {
     }
     /// Ranking consumers revalidate this before each materialization/serve.
     pub async fn loyalty_character(&self, owner: Uuid) -> Result<Option<Uuid>, Error> {
-        Ok(self.owner(owner).await?.selection.loyalty)
+        Ok(self.read_selection(owner, false).await?.selection.loyalty)
     }
 }
