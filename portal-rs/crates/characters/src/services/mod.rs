@@ -80,6 +80,13 @@ pub struct Request {
     pub character_id: Uuid,
     pub action: Action,
 }
+/// The character name and revision the owner saw and confirmed.
+#[derive(Debug, Clone)]
+pub struct OwnerConfirmation {
+    pub name: String,
+    pub revision: u64,
+}
+
 #[derive(serde::Serialize)]
 struct DeletionConfirmation {
     name: String,
@@ -228,6 +235,35 @@ impl Services {
         request: Request,
     ) -> Result<commands::CommandStatus, Error> {
         self.request_in_session(actor, request, None, None).await
+    }
+
+    /// Issues a request bound to the owner-confirmed name and revision, as the browser
+    /// does. Rename binds them as a [`RenameConfirmation`]; schedule and cancel bind
+    /// them as a [`DeletionConfirmation`]. Used by trusted non-browser callers.
+    pub async fn request_with_owner_confirmation(
+        &self,
+        actor: Uuid,
+        request: Request,
+        confirmation: OwnerConfirmation,
+    ) -> Result<commands::CommandStatus, Error> {
+        let OwnerConfirmation { name, revision } = confirmation;
+        if request.is_deletion() {
+            self.request_confirmed(
+                actor,
+                request,
+                None,
+                Some(DeletionConfirmation { name, revision }),
+            )
+            .await
+        } else {
+            self.request_in_session(
+                actor,
+                request,
+                None,
+                Some(&RenameConfirmation { name, revision }),
+            )
+            .await
+        }
     }
 
     async fn request_in_session(

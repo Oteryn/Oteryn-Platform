@@ -1086,6 +1086,70 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
     db.close().await;
 }
 #[tokio::test]
+async fn postgres_owner_confirmation_api_issues_rename() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let s = Services::new(db.pool.clone(), settings());
+    let (a, c) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&s, a, c, 100).await;
+    let confirmed = |name: &str, revision| super::OwnerConfirmation {
+        name: name.into(),
+        revision,
+    };
+    // Without a confirmation the public request refuses every action.
+    assert!(matches!(
+        s.request(a, rename(c)).await,
+        Err(Error::BadInput)
+    ));
+    // A stale name or revision is refused like the browser path.
+    assert!(
+        s.request_with_owner_confirmation(a, rename(c), confirmed("Aldric", 7))
+            .await
+            .is_err()
+    );
+    let renamed = s
+        .request_with_owner_confirmation(a, rename(c), confirmed("Aldric", 8))
+        .await
+        .unwrap();
+    assert_eq!(renamed.command, "RenameCharacter");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_owner_confirmation_api_issues_schedule() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let s = Services::new(db.pool.clone(), settings());
+    let (b, d) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&s, b, d, 100).await;
+    let confirmed = |name: &str, revision| super::OwnerConfirmation {
+        name: name.into(),
+        revision,
+    };
+    let schedule = |character| super::Request {
+        accepted_price: None,
+        request_id: Uuid::now_v7(),
+        character_id: character,
+        action: Action::Schedule,
+    };
+    assert!(
+        s.request_with_owner_confirmation(b, schedule(d), confirmed("Other", 8))
+            .await
+            .is_err()
+    );
+    let scheduled = s
+        .request_with_owner_confirmation(b, schedule(d), confirmed("Aldric", 8))
+        .await
+        .unwrap();
+    assert_eq!(scheduled.command, "ScheduleCharacterDeletion");
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {

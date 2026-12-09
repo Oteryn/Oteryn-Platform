@@ -267,7 +267,14 @@ async fn character_service_order(pool: &PgPool, args: &Args<'_>) -> Result<Value
         args.uuid(key, true)?
             .ok_or_else(|| bad(format!("{key} is required")))
     };
-    let mut allowed = vec!["accountId", "characterId", "requestId", "action"];
+    let mut allowed = vec![
+        "accountId",
+        "characterId",
+        "requestId",
+        "action",
+        "confirmedName",
+        "characterRevision",
+    ];
     let (action, accepted_price) = match args.required("action")? {
         "schedule" => (Action::Schedule, None),
         "cancel" => {
@@ -301,8 +308,15 @@ async fn character_service_order(pool: &PgPool, args: &Args<'_>) -> Result<Value
         character_id: id("characterId")?,
         action,
     };
+    let confirmation = services::OwnerConfirmation {
+        name: args.required("confirmedName")?.to_owned(),
+        revision: args
+            .required("characterRevision")?
+            .parse()
+            .map_err(|_| bad("characterRevision must be a decimal integer"))?,
+    };
     let order = Services::new(pool.clone(), services::configured())
-        .request(id("accountId")?, request)
+        .request_with_owner_confirmation(id("accountId")?, request, confirmation)
         .await
         .map_err(|error| match error {
             CharacterError::BadInput => bad("invalid character service order"),
