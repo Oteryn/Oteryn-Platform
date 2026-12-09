@@ -1,0 +1,32 @@
+{
+  "payload": [
+    {"code": "fixture.alpha"},
+    {"code": "fixture.beta"},
+    {"code": "fixture.mineral-agate"},
+    {"code": "fixture.mineral-amber"},
+    {"code": "fixture.mineral-amethyst"},
+    {"code": "fixture.mineral-apatite"},
+    {"code": "fixture.mineral-aquamarine"},
+    {"code": "fixture.mineral-azurite"},
+    {"code": "fixture.mineral-beryl"},
+    {"code": "fixture.mineral-calcite"},
+    {"code": "fixture.mineral-carnelian"},
+    {"code": "fixture.mineral-chalcedony"},
+    {"code": "fixture.mineral-citrine"},
+    {"code": "fixture.mineral-corundum"},
+    {"code": "fixture.mineral-diamond"},
+    {"code": "fixture.mineral-emerald"},
+    {"code": "fixture.mineral-fluorite"},
+    {"code": "fixture.mineral-garnet"},
+    {"code": "fixture.mineral-hematite"},
+    {"code": "fixture.mineral-jade"},
+    {"code": "fixture.mineral-jasper"},
+    {"code": "fixture.mineral-malachite"},
+    {"code": "fixture.mineral-obsidian"},
+    {"code": "fixture.mineral-onyx"},
+    {"code": "fixture.mineral-opal"},
+    {"code": "fixture.mineral-peridot"},
+    {"code": "fixture.mineral-quartz"},
+    {"code": "fixture.mineral-sapphire"}
+  ]
+}
