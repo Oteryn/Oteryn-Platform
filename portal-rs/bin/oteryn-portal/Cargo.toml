@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 oteryn-characters.workspace = true
 oteryn-ui = { path = "../../crates/ui" }
-sha2 = "0.10"
+sha2 = "0.11"
 axum = "0.8.9"
 oteryn-core = { version = "0.1.0", path = "../../crates/core" }
 oteryn-db = { version = "0.1.0", path = "../../crates/db" }
