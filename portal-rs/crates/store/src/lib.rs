@@ -3,6 +3,7 @@ pub mod account;
 pub mod catalog;
 pub mod codes;
 pub mod entitlement_config;
+pub mod entitlement_issuance;
 
 #[cfg(test)]
 mod entitlement_ledger;
