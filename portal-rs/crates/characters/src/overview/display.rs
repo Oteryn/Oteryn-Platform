@@ -176,7 +176,7 @@ fn baseline(current: &staff_account::Details) -> String {
     let mut hash = Sha256::new();
     hash.update(current.value(Field::Locale));
     hash.update(current.value(Field::DisplayName));
-    format!("{:x}", hash.finalize())
+    hex::encode(hash.finalize())
 }
 
 fn failure(lang: &str, error: Error) -> Response {

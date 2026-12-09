@@ -723,7 +723,7 @@ pub(in crate::commerce) async fn record_review(
         Ok(None) => return Error::Invalid.response(&chrome),
         Err(error) => return Error::from(error).response(&chrome),
     };
-    let hash = format!("{:x}", Sha256::digest(REVIEWED.as_bytes()));
+    let hash = hex::encode(Sha256::digest(REVIEWED.as_bytes()));
     let result = staff_actions::run(
         &pool,
         Guard { actor, authority: &authority, csrf: csrf.map(|value| value.0) },

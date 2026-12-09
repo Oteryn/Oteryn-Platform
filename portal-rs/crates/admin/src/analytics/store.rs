@@ -22,7 +22,7 @@ impl From<wire::Invalid> for Error {
     }
 }
 pub fn digest(raw: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(raw))
+    hex::encode(Sha256::digest(raw))
 }
 fn family(f: wire::Family) -> Result<String, Error> {
     serde_json::to_value(f)

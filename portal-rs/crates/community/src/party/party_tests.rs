@@ -1848,6 +1848,6 @@ async fn db_session_cleanup_drains_multiple_batches() {
             .fetch_all(&db.pool)
             .await
             .unwrap();
-    assert_eq!(remaining, [format!("{:x}", Sha256::digest("a".repeat(64)))]);
+    assert_eq!(remaining, [hex::encode(Sha256::digest("a".repeat(64)))]);
     db.close().await;
 }

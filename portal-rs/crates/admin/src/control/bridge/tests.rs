@@ -93,8 +93,8 @@ async fn bridge_postgres_vector_706_with_settlement(
         ))?;
         let mut signed = original["request"].clone();
         signed["actor"]["admin_id"] = json!(actor);
-        signed["actor"]["ip_hash"] = json!(format!("{:x}", Sha256::digest(b"192.0.2.1/32")));
-        signed["actor"]["session_ref"] = json!(format!("{:x}", Sha256::digest([0x24; 32])));
+        signed["actor"]["ip_hash"] = json!(hex::encode(Sha256::digest(b"192.0.2.1/32")));
+        signed["actor"]["session_ref"] = json!(hex::encode(Sha256::digest([0x24; 32])));
         signed["target"]["world_id"] = json!(world);
         signed["request_id"] = json!(id);
         signed["admin_operation_id"] = json!(id);

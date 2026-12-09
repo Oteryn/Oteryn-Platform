@@ -784,7 +784,7 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         }],
         tiles: vec![Tile {
             path: "0/0/0.webp".into(),
-            sha256: format!("{:x}", Sha256::digest(std::fs::read(&tile)?)),
+            sha256: hex::encode(Sha256::digest(std::fs::read(&tile)?)),
         }],
     };
     std::fs::write(

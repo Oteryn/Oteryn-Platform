@@ -20,7 +20,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let commit = "a".repeat(40);
         let bytes = b"example thumbnail bytes";
-        let sha = format!("{:x}", Sha256::digest(bytes));
+        let sha = hex::encode(Sha256::digest(bytes));
         let file = format!("item-7-0-0-0-{sha}.webp");
         let manifest = serde_json::to_vec(&serde_json::json!({
             "format": 1,
@@ -31,7 +31,7 @@ mod tests {
                 "pattern": [0, 0, 0], "file": file, "sha256": sha, "width": 32, "height": 32
             }],
         }))?;
-        let digest = format!("{:x}", Sha256::digest(&manifest));
+        let digest = hex::encode(Sha256::digest(&manifest));
         let mapping: Mapping = serde_json::from_value(serde_json::json!({
             "appearance_id": 7, "manifest_sha256": digest
         }))?;

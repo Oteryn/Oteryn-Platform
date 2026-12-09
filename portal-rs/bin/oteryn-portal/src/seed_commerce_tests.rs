@@ -38,7 +38,7 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
     let input = json!({"file": file.to_string_lossy()});
     let out = db.twice("store-catalog", input).await?;
     // The S-5 revision is SHA-256 of the file's canonical bytes, computed here.
-    let revision = format!("{:x}", Sha256::digest(std::fs::read(&file)?));
+    let revision = hex::encode(Sha256::digest(std::fs::read(&file)?));
     assert_eq!(
         out,
         json!({"entity": "store-catalog", "catalogRevision": revision, "offers": 1, "active": true})

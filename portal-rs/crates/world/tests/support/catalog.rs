@@ -46,19 +46,19 @@ impl Fixture {
         self.value[key].as_str().unwrap().into()
     }
     pub fn sha256(&self) -> String {
-        format!("{:x}", Sha256::digest(&self.bytes))
+        hex::encode(Sha256::digest(&self.bytes))
     }
 }
 pub fn emit(mut source: Value) -> Fixture {
     source["contract_id"] = "oteryn.game-platform-catalog".into();
     source["schema_version"] = "1.0.0".into();
     source["content_authority_id"] = "oteryn-native".into();
-    let digest = format!("sha256:{:x}", Sha256::digest(canonical(&source)));
+    let digest = format!("sha256:{}", hex::encode(Sha256::digest(canonical(&source))));
     source["snapshot_id"] = digest.clone().into();
     source["payload_digest"] = digest.into();
     let mut bytes = canonical(&source);
     bytes.push(b'\n');
-    let sidecar = format!("{:x}\n", Sha256::digest(&bytes)).into_bytes();
+    let sidecar = format!("{}\n", hex::encode(Sha256::digest(&bytes))).into_bytes();
     Fixture {
         bytes,
         sidecar,

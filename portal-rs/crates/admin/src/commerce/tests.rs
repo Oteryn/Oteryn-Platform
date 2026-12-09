@@ -3584,7 +3584,7 @@ async fn postgres_grant_approval_audit_failure_rolls_back_entitlement() {
 }
 #[test]
 fn reason_digest_decodes_only_a_full_hex_sha256() {
-    let hash = format!("{:x}", Sha256::digest(b"Reviewed support request"));
+    let hash = hex::encode(Sha256::digest(b"Reviewed support request"));
     assert_eq!(
         effects::reason_digest(&hash).ok(),
         Some(<[u8; 32]>::from(Sha256::digest(

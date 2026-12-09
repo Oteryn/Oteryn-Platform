@@ -663,7 +663,7 @@ async fn tile(
 
 pub(crate) async fn read_tile(path: &FsPath, sha256: &str) -> Option<Vec<u8>> {
     let bytes = tokio::fs::read(path).await.ok()?;
-    (format!("{:x}", Sha256::digest(&bytes)) == sha256).then_some(bytes)
+    (hex::encode(Sha256::digest(&bytes)) == sha256).then_some(bytes)
 }
 
 fn rank_markers(

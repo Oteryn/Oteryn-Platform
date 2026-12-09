@@ -419,7 +419,7 @@ fn every_golden_fixture_round_trips() -> Result<(), Box<dyn Error>> {
             Some(&Value::Unsigned(fixture.canonical.len() as u64)),
             "{name}"
         );
-        let digest = format!("{:x}", Sha256::digest(&fixture.canonical));
+        let digest = hex::encode(Sha256::digest(&fixture.canonical));
         assert_eq!(
             metadata.get("sha256"),
             Some(&Value::String(digest)),
@@ -474,10 +474,9 @@ fn coin_contract_vectors_have_stable_hashes_and_route_coverage() -> Result<(), B
         );
         assert_eq!(
             meta.get("sha256"),
-            Some(&Value::String(format!(
-                "{:x}",
-                Sha256::digest(&fixture.canonical)
-            )))
+            Some(&Value::String(hex::encode(Sha256::digest(
+                &fixture.canonical
+            ))))
         );
     }
     let Value::Array(routes) = manifest.value.get("routes").ok_or("routes")? else {
@@ -551,10 +550,9 @@ async fn coins_v2_service_unavailable_vectors_match_wire() -> Result<(), Box<dyn
         );
         assert_eq!(
             meta.get("sha256"),
-            Some(&Value::String(format!(
-                "{:x}",
-                Sha256::digest(&fixture.original)
-            ))),
+            Some(&Value::String(hex::encode(Sha256::digest(
+                &fixture.original
+            )))),
             "{file}"
         );
         assert_eq!(response.status(), status, "{file}");

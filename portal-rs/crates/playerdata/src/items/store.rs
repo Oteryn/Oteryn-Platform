@@ -758,7 +758,7 @@ pub fn assemble(records: &[Record]) -> Result<Option<Snapshot>> {
                     && e.item_count == begin.item_count
                     && pages == e.page_count =>
             {
-                if format!("{:x}", hash.finalize()) != e.pages_sha256 {
+                if hex::encode(hash.finalize()) != e.pages_sha256 {
                     return Err(Error::Conflict);
                 }
                 graph(begin, &items)?;

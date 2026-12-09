@@ -112,7 +112,7 @@ fn snapshot(items: Vec<Item>) -> Vec<Record> {
             snapshot_id: ident(5),
             page_count: begin.page_count,
             item_count: count,
-            pages_sha256: format!("{:x}", hash.finalize()),
+            pages_sha256: hex::encode(hash.finalize()),
         }),
     ));
     records

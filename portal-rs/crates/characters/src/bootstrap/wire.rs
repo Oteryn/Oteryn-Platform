@@ -109,7 +109,7 @@ pub(super) fn vocation(value: &str) -> bool {
 /// Verifies a stored intent against its row: digest, the intent itself, then the
 /// binding columns, which must equal the hashed JSON exactly.
 pub(super) fn stored(row: &PgRow, raw: &[u8]) -> Result<Value, Error> {
-    let digest = format!("{:x}", Sha256::digest(raw));
+    let digest = hex::encode(Sha256::digest(raw));
     let stored: String = row.try_get("intent_sha256")?;
     if !bool::from(digest.as_bytes().ct_eq(stored.as_bytes())) {
         return Err(Error::Unavailable);

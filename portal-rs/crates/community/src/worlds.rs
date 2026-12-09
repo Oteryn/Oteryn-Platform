@@ -315,8 +315,10 @@ async fn api(State(state): State<Worlds>, headers: HeaderMap) -> Response {
     // The weak validator omits envelope generation time and covers every world field,
     // including the timestamp and age of the oldest exposed observation.
     let etag = format!(
-        "W/\"{:x}\"",
-        Sha256::digest(json!({"schema":1,"worlds":worlds}).to_string())
+        "W/\"{}\"",
+        hex::encode(Sha256::digest(
+            json!({"schema":1,"worlds":worlds}).to_string()
+        ))
     );
     let unchanged = headers
         .get_all(header::IF_NONE_MATCH)

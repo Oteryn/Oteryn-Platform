@@ -355,7 +355,7 @@ where
                 .ok_or(Error::Invalid)?;
             let bytes = purchase_body(authority, account, form)?;
             use sha2::{Digest, Sha256};
-            Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
+            Ok(Some((total, hex::encode(Sha256::digest(bytes)))))
         })
     }
     fn purchase<'a>(

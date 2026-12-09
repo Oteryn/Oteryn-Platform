@@ -47,7 +47,7 @@ impl Preferences {
             self.choices.operational.map_or(2, u8::from),
         ]);
         hash.update(self.language.as_bytes());
-        format!("{:x}", hash.finalize())
+        hex::encode(hash.finalize())
     }
 }
 

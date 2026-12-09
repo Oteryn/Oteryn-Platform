@@ -172,10 +172,9 @@ impl Game {
     }
 
     pub async fn deliver(&self, db: &Database, sale: &Settlement) -> TestResult {
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(self.wire("escrow_receipt", sale.listing_id)?)
-        );
+        let digest = hex::encode(Sha256::digest(
+            self.wire("escrow_receipt", sale.listing_id)?,
+        ));
         let delivery = self
             .wire("delivery_intent", sale.listing_id)?
             .replace(&fixture_id(0x24).to_string(), &sale.id.to_string())

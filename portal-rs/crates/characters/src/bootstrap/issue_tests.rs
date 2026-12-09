@@ -271,7 +271,7 @@ async fn issues_once_replays_exactly_and_refuses_conflicts() -> TestResult {
     let expires: i64 = first.expires_at_source.parse()?;
     assert_eq!(expires - issued, 60);
     assert_eq!(
-        format!("{:x}", Sha256::digest(first.intent_json.as_bytes())),
+        hex::encode(Sha256::digest(first.intent_json.as_bytes())),
         first.intent_sha256
     );
 
@@ -420,7 +420,7 @@ async fn stored_v3_intent_read_and_retry_fail_closed() -> TestResult {
     assert_ne!(v3, first.intent_json);
     sqlx::query("UPDATE character_bootstrap_intents SET intent_json=$1, intent_sha256=$2, requested_vocation=NULL")
         .bind(&v3)
-        .bind(format!("{:x}", Sha256::digest(v3.as_bytes())))
+        .bind(hex::encode(Sha256::digest(v3.as_bytes())))
         .execute(&db.pool)
         .await?;
     assert_eq!(

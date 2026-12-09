@@ -1238,7 +1238,7 @@ async fn postgres_achievement_catalogue_rolls_back_if_staff_proof_expires_after_
     if std::env::var_os("OTERYN_WORLD_ACHIEVEMENT_EXPIRY_TEST").is_none() {
         let dir = tempfile::tempdir().unwrap();
         let artifact = dir.path().join("achievements.json");
-        let digest = format!("{:x}", Sha256::digest(&data));
+        let digest = hex::encode(Sha256::digest(&data));
         std::fs::write(&artifact, &data).unwrap();
         std::fs::write(
             dir.path().join("achievements.json.sha256"),

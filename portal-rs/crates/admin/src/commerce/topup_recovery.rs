@@ -232,7 +232,7 @@ async fn requeue_in<A: rbac::AccountStateReader, E: Effects>(
             before: json!({"state":"dead","attempts":current.attempts,"max_attempts":current.max_attempts}),
             after: json!({
                 "state":"pending","job":current.job,"checkout":current.checkout,
-                "max_attempts":max_attempts,"note_sha256":format!("{:x}", Sha256::digest(note)),
+                "max_attempts":max_attempts,"note_sha256":hex::encode(Sha256::digest(note)),
             }),
         },
     )

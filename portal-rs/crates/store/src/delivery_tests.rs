@@ -243,7 +243,7 @@ impl Db {
             set(&mut intent, field, value);
         }
         let bytes = canonical::encode(&intent).unwrap();
-        sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,$3,'DELIVER',$4,$5,$6)").bind(sequence).bind(id).bind(ISSUER).bind(entitlement).bind(&bytes).bind(format!("{:x}",Sha256::digest(&bytes))).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,$3,'DELIVER',$4,$5,$6)").bind(sequence).bind(id).bind(ISSUER).bind(entitlement).bind(&bytes).bind(hex::encode(Sha256::digest(&bytes))).execute(&self.pool).await.unwrap();
         let mut receipt = val(&fixture(if item {
             "receipt.deliver-item.committed.json"
         } else {
@@ -255,7 +255,7 @@ impl Db {
         set(
             &mut receipt,
             "binding_digest",
-            text(format!("{:x}", Sha256::digest(&bytes))),
+            text(hex::encode(Sha256::digest(&bytes))),
         );
         (id, bytes, canonical::encode(&receipt).unwrap())
     }
@@ -304,7 +304,7 @@ async fn postgres_delivery_exact_read_receipt_replay_and_reconcile() {
         assert_eq!(get(e, "state").unwrap(), "COMMITTED");
         assert_eq!(
             get(e, "receipt_digest").unwrap(),
-            format!("{:x}", Sha256::digest(&receipt))
+            hex::encode(Sha256::digest(&receipt))
         );
     }
     assert_eq!(db.count("store_operations").await, before);
@@ -413,7 +413,7 @@ async fn postgres_item_delivery_creates_one_stable_claim() {
     set(
         &mut claim,
         "binding_digest",
-        text(format!("{:x}", Sha256::digest(&bytes))),
+        text(hex::encode(Sha256::digest(&bytes))),
     );
     set(&mut claim, "recovery_generation", text("6"));
     db.delivery
@@ -843,7 +843,7 @@ async fn postgres_reclaim_binds_claim_digest_quantity_and_target() {
     set(
         &mut claim,
         "binding_digest",
-        text(format!("{:x}", Sha256::digest(&bytes))),
+        text(hex::encode(Sha256::digest(&bytes))),
     );
     let claim_raw = canonical::encode(&claim).unwrap();
     db.delivery.receipt(&claim_raw).await.unwrap();
@@ -870,7 +870,7 @@ async fn postgres_reclaim_binds_claim_digest_quantity_and_target() {
     set(
         &mut reclaim_intent,
         "claim_receipt_digest",
-        text(format!("{:x}", Sha256::digest(&claim_raw))),
+        text(hex::encode(Sha256::digest(&claim_raw))),
     );
     let sequence: i64 = sqlx::query_scalar(
         "SELECT nextval(pg_get_serial_sequence('store_operations','source_revision'))",
@@ -880,7 +880,7 @@ async fn postgres_reclaim_binds_claim_digest_quantity_and_target() {
     .unwrap();
     set(&mut reclaim_intent, "source_revision", text(sequence));
     let bytes = canonical::encode(&reclaim_intent).unwrap();
-    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,$3,'RECLAIM',$4,$5,$6)").bind(sequence).bind(id).bind(ISSUER).bind(uuid(get(&intent,"entitlement_id").unwrap()).unwrap()).bind(&bytes).bind(format!("{:x}",Sha256::digest(&bytes))).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest) VALUES($1,$2,$3,'RECLAIM',$4,$5,$6)").bind(sequence).bind(id).bind(ISSUER).bind(uuid(get(&intent,"entitlement_id").unwrap()).unwrap()).bind(&bytes).bind(hex::encode(Sha256::digest(&bytes))).execute(&db.pool).await.unwrap();
     let mut receipt = val(&fixture("receipt.reclaim.committed-shortfall.json"));
     for field in [
         "account_id",
@@ -894,7 +894,7 @@ async fn postgres_reclaim_binds_claim_digest_quantity_and_target() {
     set(
         &mut receipt,
         "binding_digest",
-        text(format!("{:x}", Sha256::digest(&bytes))),
+        text(hex::encode(Sha256::digest(&bytes))),
     );
     let raw = canonical::encode(&receipt).unwrap();
     assert_eq!(
@@ -1254,7 +1254,7 @@ async fn populated_upgrade_reconciles_restore_acknowledgements_from_all_particip
     .bind(enforcement_operation)
     .bind(account)
     .bind(command.as_slice())
-    .bind(format!("{:x}", Sha256::digest(command)))
+    .bind(hex::encode(Sha256::digest(command)))
     .execute(&db.pool)
     .await
     .unwrap();
@@ -1296,7 +1296,7 @@ async fn populated_upgrade_reconciles_restore_acknowledgements_from_all_particip
     )
     .bind(enforcement_operation)
     .bind(pending_result.as_slice())
-    .bind(format!("{:x}", Sha256::digest(pending_result)))
+    .bind(hex::encode(Sha256::digest(pending_result)))
     .execute(&db.pool)
     .await
     .unwrap();

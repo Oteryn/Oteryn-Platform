@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+hex = "0.4"
 ammonia = "4"
 html5ever = "0.40"
 pulldown-cmark = "0.13"
@@ -25,20 +26,20 @@ sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "u
 uuid = { version = "1", features = ["v7", "serde"] }
 argon2 = "0.6"
 getrandom = "0.4.3"
-sha2 = "0.10"
+sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "fs"] }
 email_address = "0.2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs", "webpki-roots"] }
 
-sha1 = "0.10"
+sha1 = "0.11"
 axum = { version = "0.8.9", features = ["multipart"] }
 serde_urlencoded = "0.7"
 
 fluent-bundle = "0.16"
 unic-langid = { version = "0.9", features = ["macros"] }
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 subtle = "2.6"
 
 [dev-dependencies]

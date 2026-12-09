@@ -609,10 +609,9 @@ async fn confirmed_actor(
         roles,
         step_up_at: Some(step_up.clone()),
         mfa_at: step_up,
-        ip_hash: format!(
-            "{:x}",
-            <sha2::Sha256 as sha2::Digest>::digest(confirmation.ip.as_bytes())
-        ),
+        ip_hash: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            confirmation.ip.as_bytes(),
+        )),
         session_ref: commands::session_ref(&proof.session_hash),
     })
 }

@@ -296,7 +296,7 @@ async fn postgres_private_achievement_catalogue_import_and_activation()
                 "name": name, "version": "1", "featureable": featureable
             }]
         }))?;
-        let digest = format!("{:x}", Sha256::digest(&raw));
+        let digest = hex::encode(Sha256::digest(&raw));
         let file = directory.path().join(format!("{label}.json"));
         std::fs::write(&file, raw)?;
         std::fs::write(

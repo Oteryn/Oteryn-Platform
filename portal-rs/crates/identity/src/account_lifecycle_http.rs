@@ -430,7 +430,7 @@ async fn rate(
         .map_err(|e| Box::new(e.response(l, false)))?;
     let mut keys = Keys::source(source);
     keys.account = account.map(|a| a.to_string());
-    keys.token = token.map(|t| format!("{:x}", Sha256::digest(t.as_bytes())));
+    keys.token = token.map(|t| hex::encode(Sha256::digest(t.as_bytes())));
     limiter
         .check(policy, &[keys])
         .await

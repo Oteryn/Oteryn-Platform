@@ -283,8 +283,8 @@ fn world_request() -> TestResult<Value> {
     let revision = uuid(0x20);
     request["operation_version"] = json!(1);
     request["actor"]["admin_id"] = json!(uuid(0x24));
-    request["actor"]["ip_hash"] = json!(format!("{:x}", Sha256::digest(b"192.0.2.1/32")));
-    request["actor"]["session_ref"] = json!(format!("{:x}", Sha256::digest([0x24; 32])));
+    request["actor"]["ip_hash"] = json!(hex::encode(Sha256::digest(b"192.0.2.1/32")));
+    request["actor"]["session_ref"] = json!(hex::encode(Sha256::digest([0x24; 32])));
     request["target"]["world_id"] = json!(world);
     request["params"]["expected_revision"] = json!(revision);
     request["params"]["preview_digest"] =

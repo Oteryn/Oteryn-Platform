@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+hex = "0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.149"
 oteryn-core.workspace = true
@@ -21,7 +22,7 @@ time = "0.3.53"
 uuid = { version = "1.29.0", features = ["v7"] }
 
 [dev-dependencies]
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
 oteryn-db = { workspace = true, features = ["test-support"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
 
@@ -29,7 +30,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
 path = "../internal-api"
 
 [dependencies.sha2]
-version = "0.10.9"
+version = "0.11"
 
 [dependencies.ed25519-dalek]
 workspace = true
@@ -54,7 +55,7 @@ version = "0.7"
 [dependencies.oteryn-web]
 workspace = true
 [dev-dependencies.sha2]
-version = "0.10"
+version = "0.11"
 
 [dependencies.prost]
 version = "0.14.4"
