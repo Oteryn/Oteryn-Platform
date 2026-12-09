@@ -680,6 +680,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
       packageLocation: new RegExp(`^${escapeRegex(target)}[a-f0-9]{64}\\.client\\.zip$`) };
   }
   if (fragments.has(route)) return { status, pathname, document: false };
+  // The parity crawl uses a published news article while the route probe uses an absent slug.
+  if (route === '/news/browser-lantern-festival/discussion') return { status: 200, pathname, document: true };
   if (route === '/status/notices') return { status: 204, pathname, mediaType: '', document: false };
   if (route === `/status/incidents/${missingSampleId}`) return { status: 404, pathname, mediaType: 'text/plain', document: false };
   if (route === '/events/missing-e2e/event.ics') return { status: 404, pathname, mediaType: '', document: false };
@@ -694,6 +696,10 @@ function destinations(actor, locale) {
   for (const row of expectations) {
     if (row.actor === 'gm') continue;
     if (row.method !== 'GET' || (row.actor === 'staff') !== (actor === 'staff')) continue;
+    const staffRoute = /^\/(?:\{lang\}\/)?(?:admin|console)(?:\/|$)/u.test(row.route);
+    // Dedicated route probes can exercise staff-only URLs with a nonstaff actor.
+    // Keep those refusals out of the public navigation parity check.
+    if (staffRoute && actor !== 'staff' && row.actor !== 'game_master_senior') continue;
     targets.set(sample(row.route, locale), row.status);
   }
   for (const row of inventory.routes) {

@@ -137,7 +137,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/bazaar.rs:234"
+        "crates/admin/src/bazaar.rs:236"
       ]
     },
     {
@@ -499,20 +499,6 @@
       ],
       "sources": [
         "crates/admin/src/console/access.rs:580"
-      ]
-    },
-    {
-      "route": "/admin/console/{title}",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/access.rs:750"
       ]
     },
     {
@@ -894,32 +880,6 @@
       ],
       "sources": [
         "crates/admin/src/console/live_worlds.rs:31"
-      ]
-    },
-    {
-      "route": "/denied",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/locale.rs:203"
-      ]
-    },
-    {
-      "route": "/invalid",
-      "crate": "admin",
-      "flags": [
-        "OTERYN_ADMIN_CONSOLE"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/admin/src/console/locale.rs:207"
       ]
     },
     {
@@ -2923,7 +2883,7 @@
         "GET"
       ],
       "sources": [
-        "crates/community/src/party.rs:251"
+        "crates/community/src/party.rs:252"
       ]
     },
     {
@@ -2937,7 +2897,7 @@
         "POST"
       ],
       "sources": [
-        "crates/community/src/party.rs:252"
+        "crates/community/src/party.rs:253"
       ]
     },
     {
@@ -2952,7 +2912,7 @@
         "POST"
       ],
       "sources": [
-        "crates/community/src/party.rs:266"
+        "crates/community/src/party.rs:267"
       ]
     },
     {
@@ -2966,7 +2926,7 @@
         "POST"
       ],
       "sources": [
-        "crates/community/src/party.rs:267"
+        "crates/community/src/party.rs:268"
       ]
     },
     {
@@ -2980,7 +2940,7 @@
         "POST"
       ],
       "sources": [
-        "crates/community/src/party.rs:268"
+        "crates/community/src/party.rs:269"
       ]
     },
     {
@@ -3136,21 +3096,6 @@
       ],
       "sources": [
         "crates/community/src/today/http.rs:149"
-      ]
-    },
-    {
-      "route": "/{lang}/today",
-      "crate": "community",
-      "flags": [
-        "PORTAL_PUBLIC_PROJECTIONS_ENABLED",
-        "PORTAL_WORLD_DAILY_INGEST_ENABLED",
-        "PORTAL_WORLD_DAILY_PUBLIC_ENABLED"
-      ],
-      "methods": [
-        "GET"
-      ],
-      "sources": [
-        "crates/community/src/today/http.rs:422"
       ]
     },
     {
@@ -3998,7 +3943,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:161"
+        "crates/content/src/pages.rs:162"
       ]
     },
     {
@@ -4012,7 +3957,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:163"
+        "crates/content/src/pages.rs:164"
       ]
     },
     {
@@ -4026,7 +3971,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:171"
+        "crates/content/src/pages.rs:172"
       ]
     },
     {
@@ -4040,7 +3985,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:184"
+        "crates/content/src/pages.rs:185"
       ]
     },
     {
@@ -4320,7 +4265,10 @@
       "route": "/{lang}/account/notifications",
       "crate": "identity",
       "flags": [
-        "PORTAL_ACCOUNT_CLOSURE_ENABLED"
+        "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_LCFA_ENABLED",
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED",
+        "PORTAL_ACCOUNT_TERMINATION_ENABLED"
       ],
       "methods": [
         "GET",
@@ -4334,7 +4282,10 @@
       "route": "/{lang}/account/privacy/delete",
       "crate": "identity",
       "flags": [
-        "PORTAL_ACCOUNT_CLOSURE_ENABLED"
+        "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_LCFA_ENABLED",
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED",
+        "PORTAL_ACCOUNT_TERMINATION_ENABLED"
       ],
       "methods": [
         "GET",
@@ -4349,7 +4300,10 @@
       "route": "/{lang}/account/privacy/delete/cancel",
       "crate": "identity",
       "flags": [
-        "PORTAL_ACCOUNT_CLOSURE_ENABLED"
+        "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_LCFA_ENABLED",
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED",
+        "PORTAL_ACCOUNT_TERMINATION_ENABLED"
       ],
       "methods": [
         "POST"
@@ -4362,7 +4316,10 @@
       "route": "/{lang}/unsubscribe",
       "crate": "identity",
       "flags": [
-        "PORTAL_ACCOUNT_CLOSURE_ENABLED"
+        "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_LCFA_ENABLED",
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED",
+        "PORTAL_ACCOUNT_TERMINATION_ENABLED"
       ],
       "methods": [
         "GET",
@@ -4377,7 +4334,10 @@
       "route": "/{lang}/unsubscribe/confirm",
       "crate": "identity",
       "flags": [
-        "PORTAL_ACCOUNT_CLOSURE_ENABLED"
+        "OTERYN_ACCOUNT_LOGIN",
+        "OTERYN_LCFA_ENABLED",
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED",
+        "PORTAL_ACCOUNT_TERMINATION_ENABLED"
       ],
       "methods": [
         "POST"
@@ -4390,8 +4350,11 @@
       "route": "/admin/account-closure",
       "crate": "identity",
       "flags": [
+        "OTERYN_ACCOUNT_LOGIN",
         "OTERYN_ADMIN_PANEL",
-        "PORTAL_ACCOUNT_CLOSURE_ENABLED"
+        "OTERYN_LCFA_ENABLED",
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED",
+        "PORTAL_ACCOUNT_TERMINATION_ENABLED"
       ],
       "methods": [
         "GET"
@@ -7039,7 +7002,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:420"
+        "crates/web/src/lib.rs:422"
       ]
     },
     {
@@ -7052,7 +7015,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:421"
+        "crates/web/src/lib.rs:423"
       ]
     },
     {
@@ -7065,7 +7028,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:422"
+        "crates/web/src/lib.rs:424"
       ]
     },
     {
@@ -7079,7 +7042,7 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:427"
+        "crates/web/src/lib.rs:429"
       ]
     },
     {
@@ -7092,7 +7055,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/lib.rs:549"
+        "crates/web/src/lib.rs:551"
       ]
     },
     {
@@ -7106,7 +7069,7 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:573"
+        "crates/web/src/lib.rs:575"
       ]
     },
     {
@@ -7120,8 +7083,8 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:574",
-        "crates/web/src/lib.rs:575"
+        "crates/web/src/lib.rs:576",
+        "crates/web/src/lib.rs:577"
       ]
     },
     {
@@ -7136,7 +7099,7 @@
         "PUT"
       ],
       "sources": [
-        "crates/web/src/lib.rs:576"
+        "crates/web/src/lib.rs:578"
       ]
     },
     {
@@ -7151,8 +7114,8 @@
         "PUT"
       ],
       "sources": [
-        "crates/web/src/lib.rs:577",
-        "crates/web/src/lib.rs:581"
+        "crates/web/src/lib.rs:579",
+        "crates/web/src/lib.rs:583"
       ]
     },
     {
@@ -7166,7 +7129,7 @@
         "POST"
       ],
       "sources": [
-        "crates/web/src/lib.rs:582"
+        "crates/web/src/lib.rs:584"
       ]
     },
     {

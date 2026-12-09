@@ -6759,7 +6759,7 @@
     "action": "/{lang}/today",
     "method": "GET",
     "route_pattern": "/{lang}/today",
-    "crate": "community",
+    "crate": "content",
     "fields": [
       "date",
       "world"

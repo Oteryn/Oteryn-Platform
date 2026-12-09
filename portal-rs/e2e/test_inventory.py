@@ -65,6 +65,49 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual({path: path.read_bytes() for path in paths}, snapshots)
             self.assertEqual({path: path.stat().st_mtime_ns for path in paths}, timestamps)
 
+    def test_excludes_test_only_routers(self):
+        inventory, coverage = self.scan_inventory()
+        routes = {row["route"] for row in inventory["routes"]}
+        for route in ("/denied", "/invalid"):
+            self.assertNotIn(route, routes)
+            self.assertNotIn(f"`{route}`", coverage)
+
+        owners = {(row["crate"], row["route"]) for row in inventory["routes"]}
+        self.assertNotIn(("community", "/{lang}/today"), owners)
+        # The portal binary includes the same adapter in production via #[path].
+        self.assertIn(("identity", "/{lang}/account/privacy/export"), owners)
+        self.assertIn("/admin/console/players", routes)
+
+    def test_skips_nested_and_path_test_modules_without_losing_source_lines(self):
+        with self.fixture() as fixture:
+            crates = fixture / "crates"
+            crates.unlink()
+            source = crates / "fixture/src"
+            source.mkdir(parents=True)
+            (source / "lib.rs").write_text(
+                'mod browser {\n'
+                '    #[cfg(test)]\n'
+                '    #[allow(dead_code)]\n'
+                '    mod checks {\n'
+                '        const TEMPLATE: &str = r#"a nested } brace"#;\n'
+                '        fn test_router() { Router::new().route("/inline-test", get(handler)); }\n'
+                '    }\n'
+                '    fn router() { Router::new().route("/production", get(handler)); }\n'
+                '}\n'
+                '#[path = "unit_router.rs"]\n'
+                '#[cfg(test)]\n'
+                'mod unit_router;\n'
+            )
+            (source / "unit_router.rs").write_text(
+                'fn router() { Router::new().route("/module-test", get(handler)); }\n'
+            )
+            generated = self.run_inventory(fixture)
+            self.assertEqual(generated.returncode, 0, generated.stderr)
+            inventory = json.loads((fixture / "e2e/inventory.json").read_text())
+            fixture_routes = {row["route"]: row["sources"] for row in inventory["routes"]
+                              if row["crate"] == "fixture"}
+            self.assertEqual(fixture_routes, {"/production": ["crates/fixture/src/lib.rs:8"]})
+
     def test_keeps_methods_on_bound_routers(self):
         inventory, _ = self.scan_inventory()
         methods = {(row["crate"], row["route"]): row["methods"] for row in inventory["routes"]}
