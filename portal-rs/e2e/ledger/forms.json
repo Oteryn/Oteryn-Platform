@@ -2299,6 +2299,21 @@
     ]
   },
   {
+    "template": "templates/admin/entitlements/page.html",
+    "line": 32,
+    "action": "/admin/entitlements",
+    "method": "GET",
+    "route_pattern": "/admin/entitlements",
+    "crate": "admin",
+    "fields": [
+      "account",
+      "lang"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/errors/detail.html",
     "line": 34,
     "action": "/admin/errors/{id}/resolve",

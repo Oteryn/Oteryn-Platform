@@ -137,6 +137,7 @@ pub enum Permission {
     EditAccountEmail,
     EditAccountStatus,
     EditAccountFlags,
+    InspectEntitlements,
 }
 
 impl Permission {
@@ -282,6 +283,7 @@ impl Permission {
         Self::EditAccountEmail,
         Self::EditAccountStatus,
         Self::EditAccountFlags,
+        Self::InspectEntitlements,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -417,6 +419,7 @@ impl Permission {
             Self::EditAccountEmail => "account.email.edit",
             Self::EditAccountStatus => "account.status.edit",
             Self::EditAccountFlags => "account.flags.edit",
+            Self::InspectEntitlements => "entitlements.inspect",
             Self::ReleaseCoinPurchaseHold => "payments.coin_hold.release",
             Self::ComposeOperationalMail => "mail.operational.compose",
             Self::ReviewOperationalMail => "mail.operational.review",
@@ -587,6 +590,7 @@ impl BuiltInRole {
                 Permission::EditAccountEmail,
                 Permission::EditAccountStatus,
                 Permission::EditAccountFlags,
+                Permission::InspectEntitlements,
             ],
             Self::SecurityAdmin => &[
                 Permission::Access,

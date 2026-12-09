@@ -14,7 +14,7 @@ impl Drop for Https {
 }
 impl Https {
     async fn new(app: Router) -> Result<Self, Box<dyn std::error::Error>> {
-        let rcgen::CertifiedKey { cert, key_pair } =
+        let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -22,7 +22,7 @@ impl Https {
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key_pair.serialize_der().into()),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
             )?;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone())?;

@@ -537,6 +537,7 @@ async fn run_configured(
             let email_change_enabled = email_change.has_routes();
             let app = app.merge(email_change);
             let app = app.merge(oteryn_admin::commerce::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::entitlements::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::commerce::panels::configured(db.clone())?);
             let app = app.merge(oteryn_admin::controls::http::configured_router(db.clone())?);
             let app = sessions_http::configured(app, db.clone());

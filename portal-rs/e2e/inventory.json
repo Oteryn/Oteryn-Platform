@@ -1210,6 +1210,20 @@
       ]
     },
     {
+      "route": "/admin/entitlements",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL",
+        "PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/entitlements/http.rs:34"
+      ]
+    },
+    {
       "route": "/admin/errors",
       "crate": "admin",
       "flags": [

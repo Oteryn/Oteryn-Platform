@@ -13,7 +13,7 @@ use oteryn_gateway::{
     issuer::{ISSUER_PATH, IssuerClient},
     wire::{self, Request as LoginRequest},
 };
-use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::Value;
 use std::{
@@ -631,18 +631,18 @@ fn issuer_config(
     })
 }
 
-fn ca() -> (Certificate, KeyPair) {
+fn ca() -> CertifiedIssuer<'static, KeyPair> {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(Vec::new()).unwrap();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    (params.self_signed(&key).unwrap(), key)
+    CertifiedIssuer::self_signed(params, key).unwrap()
 }
 
-async fn serve_tls(app: Router, ca_cert: &Certificate, ca_key: &KeyPair) -> Server {
+async fn serve_tls(app: Router, ca: &CertifiedIssuer<'_, KeyPair>) -> Server {
     let key = KeyPair::generate().unwrap();
     let leaf = CertificateParams::new(vec!["localhost".into()])
         .unwrap()
-        .signed_by(&key, ca_cert, ca_key)
+        .signed_by(&key, ca)
         .unwrap();
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -683,9 +683,9 @@ async fn private_issuer_ca_verifies_chain_and_hostname_before_sending_bearer() {
     write_token(&token_file, "synthetic-gateway-service-token\n");
     let ca_file = dir.path().join("issuer-ca.pem");
     let wrong_ca_file = dir.path().join("unrelated-ca.pem");
-    let (ca_cert, ca_key) = ca();
+    let ca_cert = ca();
     std::fs::write(&ca_file, ca_cert.pem()).unwrap();
-    std::fs::write(&wrong_ca_file, ca().0.pem()).unwrap();
+    std::fs::write(&wrong_ca_file, ca().pem()).unwrap();
     let ca_file = ca_file.to_str().unwrap();
     let login = request();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -705,7 +705,7 @@ async fn private_issuer_ca_verifies_chain_and_hostname_before_sending_bearer() {
             calls: calls.clone(),
             expected: wire::encode_request(&login).unwrap(),
         });
-    let server = serve_tls(app, &ca_cert, &ca_key).await;
+    let server = serve_tls(app, &ca_cert).await;
     let client = |url, ca_file| {
         IssuerClient::from_config(&issuer_config(url, &token_file, ca_file).unwrap()).unwrap()
     };

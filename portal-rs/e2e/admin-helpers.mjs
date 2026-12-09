@@ -122,7 +122,7 @@ const forumStaff = `forum.moderate forum.thread.create forum.post.create forum.t
 export const builtInPermissions = {
   platform_admin: `admin.analytics.view admin.analytics.export admin.rate_limits.view admin.flags.view admin.health.view admin.access admin.roles.manage admin.roles.grant audit.view cms.news.manage
     cms.pages.manage media.manage portal.access portal.announcements.manage portal.settings.manage
-    downloads.manage events.manage events.publish support.content.manage support.tickets.manage
+    downloads.manage entitlements.inspect events.manage events.publish support.content.manage support.tickets.manage
     support.reports.manage support.enforcement.manage marketplace.manage products.premium.manage
     payments.reconcile game_catalog.access game_catalog.snapshots.view game_catalog.snapshots.import
     game_catalog.snapshots.activate game_catalog.profiles.manage game_catalog.translations.manage

@@ -89,7 +89,8 @@
       "admin.roles.grant",
       "account.email.edit",
       "account.status.edit",
-      "account.flags.edit"
+      "account.flags.edit",
+      "entitlements.inspect"
     ],
     "security_admin": [
       "admin.access",
@@ -6005,6 +6006,33 @@
               "downloads.manage"
             ]
           }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/entitlements",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/entitlements/http.rs:34",
+          "guard": {
+            "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/entitlements",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/entitlements/http.rs:34",
+          "guard": {
+            "kind": "unresolved"
+          },
+          "implicitFrom": "GET"
         }
       ]
     },

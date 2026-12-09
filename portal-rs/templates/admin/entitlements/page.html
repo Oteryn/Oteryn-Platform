@@ -1,0 +1,101 @@
+{% macro snapshot(snapshot) %}
+  <td>{{ snapshot.entitlement_id }}</td>
+  <td>{{ snapshot.product_id }} ({{ snapshot.product_version }})</td>
+  <td>{{ snapshot.entitlement_type }}</td>
+  <td>{{ snapshot.state }}</td>
+  <td>{{ snapshot.effective_from }}</td>
+  <td>{% if let Some(until) = snapshot.effective_until %}{{ until }}{% else %}—{% endif %}</td>
+  <td>{{ snapshot.decision_at }}</td>
+{% endmacro %}
+{% macro headings() %}
+  <th scope="col">{% if lang == "en" %}Entitlement ID{% else %}Identyfikator uprawnienia{% endif %}</th>
+  <th scope="col">{% if lang == "en" %}Product (version){% else %}Produkt (wersja){% endif %}</th>
+  <th scope="col">{% if lang == "en" %}Type{% else %}Typ{% endif %}</th>
+  <th scope="col">{% if lang == "en" %}State{% else %}Stan{% endif %}</th>
+  <th scope="col">{% if lang == "en" %}Effective from{% else %}Obowiązuje od{% endif %}</th>
+  <th scope="col">{% if lang == "en" %}Effective until{% else %}Obowiązuje do{% endif %}</th>
+  <th scope="col">{% if lang == "en" %}Decision time{% else %}Czas decyzji{% endif %}</th>
+  <th scope="col">{% if lang == "en" %}Revision{% else %}Rewizja{% endif %}</th>
+{% endmacro %}
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if lang == "en" %}Entitlement inspector{% else %}Podgląd uprawnień{% endif %}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <h1>{% if lang == "en" %}Entitlement inspector{% else %}Podgląd uprawnień{% endif %}</h1>
+  <form action="/admin/entitlements" method="get" class="op-stack">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <label class="op-field">
+      {% if lang == "en" %}Account ID (UUID){% else %}Identyfikator konta (UUID){% endif %}
+      <input class="op-input" name="account" required minlength="36" maxlength="36"
+             value="{% if let Some(target) = lookup %}{{ target.account }}{% endif %}">
+    </label>
+    <button class="op-button" type="submit">{% if lang == "en" %}Look up account{% else %}Wyszukaj konto{% endif %}</button>
+  </form>
+  {% if invalid %}
+    <p role="alert">{% if lang == "en" %}Invalid lookup. Enter a lowercase UUID with hyphens.{% else %}Nieprawidłowe wyszukiwanie. Wpisz UUID małymi literami i z myślnikami.{% endif %}</p>
+  {% else if let Some(result) = results %}
+    <section aria-labelledby="current">
+      <h2 id="current">{% if lang == "en" %}Current ledger state{% else %}Bieżący stan w rejestrze{% endif %}</h2>
+      {% if result.current.is_empty() %}
+        <p>{% if lang == "en" %}No rights on this page.{% else %}Brak uprawnień na tej stronie.{% endif %}</p>
+      {% else %}
+        <table aria-labelledby="current">
+          <thead><tr>
+            {% call headings() %}{% endcall %}
+            <th scope="col">{% if lang == "en" %}Revocation decision{% else %}Decyzja o cofnięciu{% endif %}</th>
+          </tr></thead>
+          <tbody>
+          {% for entry in result.current %}
+            <tr>
+              {% call snapshot(entry.snapshot) %}{% endcall %}
+              <td>{{ entry.head }}</td>
+              <td>{% if let Some(at) = entry.revocation_decided_at %}{{ at }}{% else %}—{% endif %}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      {% endif %}
+    </section>
+    <section aria-labelledby="history">
+      <h2 id="history">{% if lang == "en" %}Entitlement history{% else %}Historia uprawnień{% endif %}</h2>
+      {% if result.history.is_empty() %}
+        <p>{% if lang == "en" %}No events on this page.{% else %}Brak zdarzeń na tej stronie.{% endif %}</p>
+      {% else %}
+        <table aria-labelledby="history">
+          <thead><tr>
+            {% call headings() %}{% endcall %}
+            <th scope="col">{% if lang == "en" %}Event{% else %}Zdarzenie{% endif %}</th>
+          </tr></thead>
+          <tbody>
+          {% for entry in result.history %}
+            <tr>
+              {% call snapshot(entry.snapshot) %}{% endcall %}
+              <td>{{ entry.revision }}</td>
+              <td>{{ entry.event_kind }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      {% endif %}
+    </section>
+    {% if let Some(target) = lookup %}
+      {% if let Some(offset) = previous %}
+        <a href="?account={{ target.account }}&amp;offset={{ offset }}&amp;lang={{ lang }}">{% if lang == "en" %}Previous page{% else %}Poprzednia strona{% endif %}</a>
+      {% endif %}
+      {% if let Some(offset) = next %}
+        <a href="?account={{ target.account }}&amp;offset={{ offset }}&amp;lang={{ lang }}">{% if lang == "en" %}Next page{% else %}Następna strona{% endif %}</a>
+      {% endif %}
+    {% endif %}
+  {% else if lookup.is_some() %}
+    <p role="status">{% if lang == "en" %}Account not found.{% else %}Nie znaleziono konta.{% endif %}</p>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -4,7 +4,7 @@ import { test, expect } from '../fixtures.mjs';
 import { login, submit } from '../helpers.mjs';
 import { seedAccount } from '../security/auth-fixtures.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { exportSections } from './export-sections.mjs';
+import { entitlementExportSection, exportSections } from './export-sections.mjs';
 import { createAccountTicket, enableSudo, expectSignedIn } from './helpers.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
@@ -121,7 +121,10 @@ test('the ordinary account export includes the full section inventory and owner 
       ) AS profile
     `, [account.id]);
     expect(data.account).toEqual(expected.data);
-    expect(Object.keys(data).sort()).toEqual(['schema_version', ...exportSections].sort());
+    const records = await readFile(new URL('../../crates/identity/src/export_records.rs', import.meta.url), 'utf8');
+    const entitlementSection = entitlementExportSection(records);
+    expect(Object.keys(data).sort()).toEqual(['schema_version', ...exportSections, entitlementSection].sort());
+    expect(data[entitlementSection]).toEqual({ account_history: [], historical_character_issuance: [] });
     for (const section of exportSections) {
       if (section !== 'account') expect(Array.isArray(data[section]), section).toBe(true);
     }

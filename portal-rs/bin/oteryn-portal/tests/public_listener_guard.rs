@@ -406,15 +406,15 @@ struct NativeTls {
 }
 
 fn native_tls() -> NativeTls {
-    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     let ca_key = KeyPair::generate().expect("CA key");
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let ca = ca_params.self_signed(&ca_key).expect("CA certificate");
+    let ca = CertifiedIssuer::self_signed(ca_params, ca_key).expect("CA certificate");
     let key = KeyPair::generate().expect("server key");
     let leaf = CertificateParams::new(vec!["localhost".to_owned()])
         .expect("server params")
-        .signed_by(&key, &ca, &ca_key)
+        .signed_by(&key, &ca)
         .expect("server certificate");
     let dir = tempfile::tempdir().expect("TLS dir");
     std::fs::write(dir.path().join("cert.pem"), leaf.pem()).expect("write cert");
