@@ -16,6 +16,7 @@ pub mod bazaar;
 mod character_cases;
 mod client_build;
 pub mod commerce;
+pub mod entitlements;
 mod mail_ops;
 mod native_login;
 mod operational_mail;
