@@ -258,6 +258,21 @@ export function isolatedClientSourceHeaders() {
   return { 'x-forwarded-for': `2001:db8:0:${suffix}` };
 }
 
+export async function waitForRateWindow(windowSeconds = 60) {
+  const db = pool();
+  try {
+    await expect.poll(async () => {
+      const { rows: [row] } = await db.query(
+        'SELECT ($1::int - mod(extract(epoch FROM clock_timestamp()), $1::int))::float8 AS remaining',
+        [windowSeconds],
+      );
+      return row.remaining;
+    }, { timeout: 16_000, intervals: [250] }).toBeGreaterThanOrEqual(15);
+  } finally {
+    await db.end();
+  }
+}
+
 export async function waitForLoginBudget(needed=1,databaseURL,email) {
  const db=pool(databaseURL);
  try {

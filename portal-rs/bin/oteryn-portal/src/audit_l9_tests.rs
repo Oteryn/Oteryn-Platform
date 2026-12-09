@@ -373,6 +373,7 @@ async fn production_proxy_budgets() -> Result {
         .await?;
     let app = app(db.pool.clone());
     let browser = browser(&db.pool, None).await?;
+    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
     for i in 0..5 {
         for _ in 0..5 {
             let response = app

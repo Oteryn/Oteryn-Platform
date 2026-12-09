@@ -10,6 +10,28 @@ use tokio::sync::{Mutex, MutexGuard};
 
 static GLOBAL_LOCK_TEST: Mutex<()> = Mutex::const_new(());
 
+/// Wait for headroom before exercising a live PostgreSQL fixed-window budget.
+pub async fn wait_for_rate_window(pool: &PgPool, window_seconds: i64) -> Result<(), sqlx::Error> {
+    // Only the last 15 seconds of a window require waiting. Bound the polling
+    // independently of the database clock so a clock adjustment fails the test.
+    tokio::time::timeout(Duration::from_secs(16), async {
+        loop {
+            let remaining: f64 = sqlx::query_scalar(
+                "SELECT ($1::bigint - mod(extract(epoch FROM pg_catalog.clock_timestamp()), $1::bigint))::double precision",
+            )
+            .bind(window_seconds)
+            .fetch_one(pool)
+            .await?;
+            if remaining >= 15.0 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs_f64(remaining)).await;
+        }
+    })
+    .await
+    .map_err(|_| sqlx::Error::Protocol("timed out waiting for rate-limit window headroom".into()))?
+}
+
 /// Create a dedicated schema for a PostgreSQL test.
 pub async fn create_fixture_schema(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {
     fixture_schema_ddl(

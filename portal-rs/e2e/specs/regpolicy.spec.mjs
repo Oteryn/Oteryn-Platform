@@ -2,7 +2,7 @@ import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
 import {seededMfaAccount, seededLogin, query, sudoFields} from '../staff-rbac-helpers.mjs';
-import {csrfRejected, password, selectSignupCharacter, submit} from '../helpers.mjs';
+import {csrfRejected, password, selectSignupCharacter, submit, waitForRateWindow } from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 
 const action = 'registration.policy.changed';
@@ -133,6 +133,7 @@ test('staff confirm, close and reopen signup with bilingual reasons and change h
       'x-forwarded-for': `192.0.2.${source}`,
     }});
     const signupCsrf = await signup.locator('input[name=_csrf]').inputValue();
+    await waitForRateWindow(120);
     const issued = await challenge();
     expect(issued.status()).toBe(200);
     expect((await issued.json()).bits).toBe(17);

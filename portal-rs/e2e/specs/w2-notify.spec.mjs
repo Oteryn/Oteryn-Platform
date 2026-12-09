@@ -1,7 +1,7 @@
 import { test, expect } from '../fixtures.mjs';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { csrfRejected } from '../helpers.mjs';
+import { csrfRejected, waitForRateWindow } from '../helpers.mjs';
 import {
  query, seededAccount, seededLogin, seededMfaAccount,
 } from '../staff-rbac-helpers.mjs';
@@ -219,6 +219,7 @@ test('staff previews, tests and queues a newsletter for the selected subscribers
   }
 
   await page.goto('/admin/newsletter');
+  await waitForRateWindow();
   let limited = false;
   for (let attempt = 0; attempt < 21 && !limited; attempt += 1) {
    const response = await postForm(page, compose, { ...drafts, subject_en: ' ' });
@@ -227,6 +228,7 @@ test('staff previews, tests and queues a newsletter for the selected subscribers
   }
   expect(limited).toBe(true);
   const csrf = await page.locator(`${compose} [name=_csrf]`).inputValue();
+  await waitForRateWindow();
   let retryAfter = 0;
   for (let attempt = 0; attempt < 21 && !retryAfter; attempt += 1) {
    const response = await page.request.post(`${campaign}/test`, {

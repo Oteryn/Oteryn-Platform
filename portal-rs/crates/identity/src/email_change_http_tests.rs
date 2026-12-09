@@ -332,6 +332,7 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
             &format!("_csrf={csrf}&{}", form(proof)),
         )
     };
+    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
     let response = app.clone().oneshot(submit("incorrect")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_changes)")

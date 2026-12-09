@@ -426,6 +426,7 @@ async fn audit02_consent_dispatch_budget_stops_durable_writes() -> TestResult {
         return Ok(());
     };
     let app = f.app();
+    oteryn_db::test_support::wait_for_rate_window(&f.pool, 60).await?;
     for n in 0..12 {
         let response = app
             .clone()

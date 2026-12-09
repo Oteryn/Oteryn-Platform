@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { pool, submit } from '../helpers.mjs';
+import { pool, submit, waitForRateWindow } from '../helpers.mjs';
 import { query, seededAccount, seededLogin } from '../staff-rbac-helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 
@@ -110,6 +110,7 @@ test('completed sales, saved searches and Bazaar account controls', async ({ pag
       form: { action: 'enable-alerts', _csrf: csrf },
       maxRedirects: 0,
     };
+    await waitForRateWindow();
     let throttled = false;
     for (let attempt = 0; attempt < 61; attempt++) {
       const response = await page.request.post(own, throttle);

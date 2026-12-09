@@ -1,6 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {test, expect} from '../fixtures.mjs';
-import {csrfRejected, mailLink, submit} from '../helpers.mjs';
+import {csrfRejected, mailLink, submit, waitForRateWindow} from '../helpers.mjs';
 import {action, query, seededAccount, seededLogin, seededMfaAccount} from '../staff-rbac-helpers.mjs';
 
 const invitationPath = '/admin/roles/invitations';
@@ -99,6 +99,7 @@ test('operator grants a role and the invited account accepts it from email', asy
     expect((await page.goto(link)).status()).toBe(404);
 
     const source = `192.0.2.${40 + projectOffset}`;
+    await waitForRateWindow();
     let status;
     for (let attempt = 0; attempt < 21; attempt++) {
       const response = await page.request.get(link, {headers: {'x-forwarded-for': source}});
