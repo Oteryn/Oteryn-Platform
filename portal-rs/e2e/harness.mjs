@@ -27,7 +27,7 @@ import { probeStatus } from './support/probe-status.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 if (process.argv.slice(2).includes('--staff-console')) {
-  if (['--outbox', '--game-data', '--browser-crawl'].some(mode => process.argv.slice(2).includes(mode))) throw new Error('Choose one harness mode');
+  if (['--outbox', '--game-data', '--browser-crawl', '--gateway-login'].some(mode => process.argv.slice(2).includes(mode))) throw new Error('Choose one harness mode');
   const { finished } = await import('./staff-console-harness.mjs');
   process.exit(await finished);
 }
@@ -62,11 +62,16 @@ const outbox = argv.includes('--outbox');
 const gameCommerce = argv.includes('--game-commerce');
 const fixtureOwned = argv.includes('--fixture-owned');
 const crawl = argv.includes('--browser-crawl');
+const gatewayLogin = argv.includes('--gateway-login');
 if (crawl && (outbox || gameData || fixtureOwned || argv.includes('--puzzle-browser') || seedPlanFile || process.env.PORTAL_E2E_KEEP_DATABASE === '1')) {
   throw new Error('The crawl requires its own disposable fixture');
 }
 
-const roles = argv.includes('--serve-only') ? ['serve'] : ['serve', 'worker', 'gateway'];
+if (gatewayLogin && (crawl || outbox || gameData || gameCommerce || argv.includes('--serve-only'))) {
+  throw new Error('--gateway-login requires its own harness');
+}
+const roles = gatewayLogin ? ['serve', 'gateway']
+  : argv.includes('--serve-only') ? ['serve'] : ['serve', 'worker', 'gateway'];
 
 const gmEnforcement = argv.includes('--gm-enforce') || process.env.PORTAL_E2E_GM_ENFORCE === '1';
 if (gmEnforcement && !outbox) throw new Error('Use --outbox --gm-enforce for the GM browser and Game exchange');
@@ -76,6 +81,15 @@ const testEnv = {};
 for (const line of fs.readFileSync(path.join(here, 'test.env'), 'utf8').split('\n')) {
   const match = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line.trim());
   if (match) testEnv[match[1]] = process.env[match[1]] ?? match[2];
+}
+if (gatewayLogin) {
+  if (testEnv.OTERYN_ENV !== 'testing') throw new Error('--gateway-login requires OTERYN_ENV=testing');
+  Object.assign(testEnv, {
+    PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED: 'true',
+    GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED: 'true',
+    GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED: 'true',
+    PORTAL_OAUTH_CONFIG: process.env.PORTAL_OAUTH_CONFIG,
+  });
 }
 if (outbox || gameData) {
   Object.assign(testEnv, {
@@ -333,12 +347,12 @@ async function close(code = 0) {
       code = 1;
     }
   }
-  if (crawl) {
+  if (crawl || gatewayLogin) {
     for (const directory of [dirs.secrets, dirs.certs]) {
       try {
         fs.rmSync(directory, { recursive: true, force: true });
       } catch {
-        log('failed to remove crawl credentials');
+        log('failed to remove harness credentials');
         code = 1;
       }
     }
@@ -543,6 +557,19 @@ async function start() {
     await run(binary, ['check-signup-legal']);
   }
 
+  let admissionKey;
+  if (gatewayLogin) {
+    // The seed command provisions and activates a fresh key in the migrated database.
+    const args = { directory: path.join(dirs.secrets, 'admission') };
+    const { stdout } = await run(binary, ['seed', 'signing-custody', JSON.stringify(args)]);
+    const { env: custody, keyId, publicKey } = JSON.parse(stdout);
+    Object.assign(env, custody);
+    admissionKey = { keyId, publicKey };
+    for (const name of ['LLVM_PROFILE_FILE', 'PORTAL_E2E_LLVM_BINARY', 'PORTAL_E2E_LLVM_PROFILES']) {
+      if (process.env[name] !== undefined) env[name] = process.env[name];
+    }
+  }
+
   // ---- services ----------------------------------------------------------------
   if (closing) return;
   for (const role of roles) {
@@ -629,6 +656,7 @@ async function start() {
     },
     outputDirectory: out,
     ...(gameData ? { binary } : {}),
+    ...(gatewayLogin ? { admissionKey, projectionAuthority: env.OTERYN_LCFA_SOURCE_AUTHORITY } : {}),
     certificateDirectory: dirs.clients,
     caFile,
     internalServerName: 'localhost',
