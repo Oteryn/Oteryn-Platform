@@ -1,4 +1,4 @@
-import {test,expect} from '../fixtures.mjs';
+import {testWithIsolatedSource as test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
 import {login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';

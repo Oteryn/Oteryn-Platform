@@ -1,4 +1,5 @@
 import {test as base,expect} from '@playwright/test';
+import {isolatedClientSourceHeaders} from './helpers.mjs';
 import {flushRecorder} from './ledger/record.mjs';
 export {expect};
 
@@ -34,4 +35,8 @@ export const test=base.extend({
    await info.attach('browser-diagnostics',{body:JSON.stringify({errors,expectedHttpDiagnostics:diagnostics}),contentType:'application/json'});
    expect(errors,'unexpected browser console/script/server errors').toEqual([]);
  },{auto:true}],
+});
+
+export const testWithIsolatedSource = test.extend({
+ extraHTTPHeaders: async ({}, use) => use(isolatedClientSourceHeaders()),
 });

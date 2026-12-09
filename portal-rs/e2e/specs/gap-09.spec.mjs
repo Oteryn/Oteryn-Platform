@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { pool } from '../helpers.mjs';
 import { assertShell } from '../shell.mjs';
 import { messages, missingId, probe, seedWorld, visit } from '../public-depth-helpers.mjs';

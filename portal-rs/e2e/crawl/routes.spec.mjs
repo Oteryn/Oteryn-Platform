@@ -2,11 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { test as base, expect } from '@playwright/test';
-import { disposableDatabaseUrl, login, password, seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
+import { disposableDatabaseUrl, isolatedClientSourceHeaders, login, password, seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 import { localeOf, projectionPaths, redirectDestination, routeOf, staffDenied, unavailableView } from './contracts.mjs';
 
 const test = base.extend({
+  extraHTTPHeaders: async ({}, use) => use(isolatedClientSourceHeaders()),
   offlinePage: async ({ browser }, use) => {
     // Parse alternate HTML without applying the currently rendered page's CSP
     // or allowing detached document resources to reach the network.

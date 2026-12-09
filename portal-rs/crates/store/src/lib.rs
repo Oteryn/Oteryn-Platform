@@ -24,3 +24,5 @@ mod begin_guard_tests;
 
 #[cfg(test)]
 mod property_tests;
+
+pub mod entitlement_read;

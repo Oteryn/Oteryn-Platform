@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect, test } from '../fixtures.mjs';
-import { mailLink, seedPasswordRange, submit } from '../helpers.mjs';
+import { isolatedClientSourceHeaders, mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { heading, openPage, quality, refusal, ui } from './checks.mjs';
@@ -102,6 +102,7 @@ test('signup fails with draft terms and records only the restored published edit
   );
   expect(editions.map(({ slug }) => slug)).toEqual(['privacy-policy', 'terms-of-service']);
   const [privacy, terms] = editions;
+  await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
   await openPage(page, lang, registerPath);
   await heading(page, words['register-title']);
   await expect(page.locator('main input[name=terms]')).toHaveValue(terms.version);

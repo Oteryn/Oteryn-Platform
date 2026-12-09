@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
-import {submit} from '../helpers.mjs';
+import {isolatedClientSourceHeaders, submit} from '../helpers.mjs';
 import {query, seededStaff} from '../staff-rbac-helpers.mjs';
 import {assertShell} from '../shell.mjs';
 
@@ -54,6 +54,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
   await assertShell(page);
 
   const reader = await browser.newPage({
+    extraHTTPHeaders: isolatedClientSourceHeaders(),
     baseURL: new URL(page.url()).origin,
     ignoreHTTPSErrors: true,
     viewport: info.project.use.viewport,

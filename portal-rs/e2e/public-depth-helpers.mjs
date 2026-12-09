@@ -59,8 +59,8 @@ export async function redirect(request, path, location, status = 303) {
   expect(response.headers().location, path).toBe(location);
 }
 
-async function seed(entity, input) {
-  const databaseUrl = fixtureDatabaseURL();
+async function seed(entity, input, databaseURL) {
+  const databaseUrl = fixtureDatabaseURL(databaseURL);
   const binary = process.env.PORTAL_E2E_BINARY;
   if (!binary) throw new Error('The E2E launcher must supply PORTAL_E2E_BINARY');
   // SQLx reads PGHOSTADDR and other libpq defaults before applying the URL.
@@ -81,10 +81,10 @@ export async function seedPlayer(locale) {
   return { id: result.accountId, email, password: pass };
 }
 
-export async function seedWorld() {
+export async function seedWorld(databaseURL) {
   const worldId = `019a0000-0000-7000-8000-${crypto.randomUUID().slice(-12)}`;
   const name = `Registry ${worldId.slice(-12)}`;
-  await seed('world', { worldId, name, region: 'local' });
+  await seed('world', { worldId, name, region: 'local' }, databaseURL);
   return { id: worldId, name };
 }
 

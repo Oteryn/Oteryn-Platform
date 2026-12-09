@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
-import { password, seedPasswordRange, waitForLoginBudget } from '../helpers.mjs';
+import { isolatedClientSourceHeaders, password, seedPasswordRange, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { actorDefinitions, csrfPage, openActor, seedBrowserAccount, sessionHash } from './actors.mjs';
 import { assertRefusalState, database } from './database.mjs';
@@ -30,13 +30,14 @@ async function waitForIdentityBudget(name) {
 async function exerciseRegistration(request, locale, anonymous) {
   await query('UPDATE registration_abuse_policy SET enabled=true WHERE singleton AND NOT enabled');
   const token = await csrfPage(request, anonymous ? `/${locale}/login` : `/${locale}/`);
+  const sourceHeaders = isolatedClientSourceHeaders();
   for (const prefix of prefixes) {
     const challenge = `${prefix}/register/abuse/challenge`;
     checkRegistration('POST', challenge, 'anonymous');
     await test.step(`POST ${challenge}`, async () => {
       await waitForIdentityBudget('identity-registration-challenge');
       const response = await request.post(challenge, {
-        headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,
+        headers: { ...sourceHeaders, origin, 'x-csrf-token': token }, maxRedirects: 0,
       });
       try {
         expect(response.status(), 'crates/identity/src/abuse/http.rs:98').toBe(200);

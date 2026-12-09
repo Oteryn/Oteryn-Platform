@@ -335,7 +335,7 @@ test('unprefixed registration enforces proof of work before creating the account
   });
   const response = await page.request.post('/register', {
     form: {...fields, email, password: secret, password_confirmation: secret, work_token: '', work_nonce: ''},
-    headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
+    headers: {...isolatedClientSourceHeaders(), origin: new URL(page.url()).origin}, maxRedirects: 0,
   });
   expect(response.status()).toBe(422);
   expect(await query('SELECT id FROM accounts WHERE email=$1', [email])).toEqual([]);

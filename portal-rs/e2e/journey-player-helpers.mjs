@@ -2,7 +2,7 @@ import { escapeRegex } from './regex.mjs';
 import crypto from 'node:crypto';
 import { expect } from './fixtures.mjs';
 import { revealPortalLink } from './journey-navigation.mjs';
-import { csrfRejected, mailLink, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from './helpers.mjs';
+import { csrfRejected, isolatedClientSourceHeaders, mailLink, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from './helpers.mjs';
 
 export const localized = (lang, pl, en) => lang === 'pl' ? pl : en;
 
@@ -41,6 +41,7 @@ export async function signIn(page, account) {
 
 export async function newPlayer(page, lang, { showErrors = false } = {}) {
   const account = { email: `journey-${crypto.randomUUID()}@local.test`, password: await seedPasswordRange('signup') };
+  await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
   await follow(page, `/${lang}/register`);
   const form = page.locator('main form');
   const values = {

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { submit } from '../helpers.mjs';
 import { role, seededStaff, query } from '../staff-rbac-helpers.mjs';
 

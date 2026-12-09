@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { login } from '../helpers.mjs';
 import { follow, open, seedPlayer, strings } from '../community-helpers.mjs';
 

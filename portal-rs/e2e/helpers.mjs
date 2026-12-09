@@ -144,6 +144,7 @@ export async function selectSignupCharacter(page, selector = 'main form[action$=
 }
 export async function register(page,lang,email=`browser-${crypto.randomUUID()}@local.test`) {
   const pass = await seedPasswordRange('signup');
+  await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
   const registration=await page.goto(`/${lang}/register`);
   expect(registration.status()).toBe(200);
   await page.locator('[name=work_token]').waitFor({state:'attached'});

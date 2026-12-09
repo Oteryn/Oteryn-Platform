@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { messages, missingId, seedPlayer } from '../public-depth-helpers.mjs';
 import { waitForLoginBudget } from '../helpers.mjs';
 

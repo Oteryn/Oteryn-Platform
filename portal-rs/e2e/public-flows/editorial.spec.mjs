@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { expect, test } from '../fixtures.mjs';
+import { expect, testWithIsolatedSource as test } from '../fixtures.mjs';
 import { submit } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { query, seededStaff } from '../staff-rbac-helpers.mjs';

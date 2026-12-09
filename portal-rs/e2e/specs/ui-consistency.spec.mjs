@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { withFallback } from '../bazaar/fallback.mjs';
-import { expect, test } from '../fixtures.mjs';
+import { expect, testWithIsolatedSource as test } from '../fixtures.mjs';
 import { seedPasswordRange } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 

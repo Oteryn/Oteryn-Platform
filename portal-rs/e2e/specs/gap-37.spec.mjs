@@ -1,8 +1,8 @@
 import {spawnSync} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
-import {test, expect} from '../fixtures.mjs';
-import {csrfRejected, submit} from '../helpers.mjs';
+import {testWithIsolatedSource as test, expect} from '../fixtures.mjs';
+import {csrfRejected, isolatedClientSourceHeaders, submit} from '../helpers.mjs';
 import {run as withPortal} from '../api/harness.mjs';
 import {query, seededAccount, seededLogin, seededStaff} from '../staff-rbac-helpers.mjs';
 
@@ -19,6 +19,7 @@ async function crawlShell(page, lang, { signedIn = false } = {}) {
   })));
   const current = new URL(page.url());
   const visited = new Set();
+  const sourceHeaders = isolatedClientSourceHeaders();
   for (const {url, label} of targets) {
     const target = new URL(url);
     if (target.origin !== current.origin || visited.has(url)) continue;
@@ -31,7 +32,7 @@ async function crawlShell(page, lang, { signedIn = false } = {}) {
     const section = target.pathname.replace(`/${lang}/`, '');
     const exportRequiresSudo = signedIn && section === 'account/privacy/export';
     const response = await page.request.get(url, {
-      headers: {accept: 'text/html'}, ...(exportRequiresSudo ? {maxRedirects: 0} : {}),
+      headers: {...sourceHeaders, accept: 'text/html'}, ...(exportRequiresSudo ? {maxRedirects: 0} : {}),
     });
     expect(new URL(response.url()).origin, url).toBe(current.origin);
     // Guests reach a sign-in page before Bestiary reads the Game character feed.

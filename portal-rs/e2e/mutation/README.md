@@ -3,14 +3,28 @@
 From `portal-rs/e2e`, regenerate and verify the source inventory.
 
 ```sh
-python3 mutation/generate.py
-python3 mutation/generate.py --check
+python3 -B mutation/generate.py
+python3 -B mutation/generate.py --check
 python3 ledger/forms.py
 python3 ledger/forms.py --check
 python3 -B -m unittest discover -s mutation -p 'test_*.py'
 ```
 
 `forms.json` records source POST forms, including Rust-rendered markup, and write-method router registrations. A form's source and ordinal identify it when several forms share a line. An empty `action` submits to the current document. `actionVariants` captures finite template expansions inferred from literals or the form's rendering code. Runtime identifiers remain template expressions. Locale-prefixed routes share a row, while unprefixed aliases retain their own rows. The inventory includes source registrations behind feature gates and compatibility routes. Native and internal protocol receivers and provider webhooks are outside the browser inventory. The generator fails when it finds an unresolved write-route binding, so indirect registrations require an explicit source mapping.
+
+[Field gaps](field-gaps.md) lists the ledger fields still awaiting an isolated
+invalid-input case with an exact HTTP status and a field-specific error.
+`generate.py --check` verifies the report and [case data](invalid-fields.json)
+along with the existing mutation inventory. The generated cases currently cover
+admin incident creation and maintenance scheduling. Each
+request keeps the rendered CSRF token and changes only the field under test.
+
+With the disposable harness running, exercise the generated cases in both locales.
+
+```sh
+node run.mjs /absolute/scratch/env.json test mutation/matrix.spec.mjs \
+  --config mutation/playwright.config.mjs --project=en-1440 --project=pl-1440 --grep @invalid-field
+```
 
 There are 114 source forms and 172 write-method and route pairs. The table
 covers route aliases and named submit choices together where they use the same

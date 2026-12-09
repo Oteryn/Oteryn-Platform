@@ -1,4 +1,4 @@
-import { expect, test } from '../fixtures.mjs';
+import { expect, testWithIsolatedSource as test } from '../fixtures.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { heading, openPage, quality, refusal, ui } from './checks.mjs';
 
