@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 600 | 587 |
+| admin | 602 | 589 |
 | content | 148 | 148 |
 | forum | 91 | 91 |
 | bazaar | 82 | 82 |
@@ -112,6 +112,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/commands_typed.html:17` · `POST /console/commands/typed` · `account_ref`, `character_id`, `node_id`, `operation`, `param.{{ field.path }}`, `world_id`
 - `templates/admin/downloads.html:21` · `POST /admin/downloads` · `channel`, `metadata`, `policy`
 - `templates/admin/economy_query_charts.html:26` · `POST /console/analytics/query-charts` · `item_type_id`, `lang`, `npc_type_id`, `query`, `range`, `source`, `target`
+- `templates/admin/entitlements/page.html:32` · `GET /admin/entitlements` · `account`, `lang`
 - `templates/admin/errors/detail.html:34` · `POST /admin/errors/{id}/resolve` · `count`
 - `templates/admin/errors/detail.html:41` · `POST /admin/errors/{id}/ignore` · `count`
 - `templates/admin/errors/list.html:18` · `GET /admin/errors` · `route`, `status`
