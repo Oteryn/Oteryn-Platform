@@ -108,10 +108,10 @@ SHA-256 digest prefixes for readability. The referenced files contain the full p
 | Dockerfile | FROM references |
 | --- | --- |
 | `deploy/oracle/edge.Dockerfile` | :6 `caddy:2.11.7-builder-alpine` `95a5e7e2692b`, :9 `caddy:2-alpine` `d8542f48d34a` |
-| `deploy/oracle/game.Dockerfile` | :2 `rust:1.94.0-bookworm` `365468470075`, :11 and :14 internal `source`, :22 `scratch`, :25 `debian:bookworm-slim` `7c7b2c966bc9` |
+| `deploy/oracle/game.Dockerfile` | :2 `rust:1.100.1-bookworm` `e8e9a2655740`, :11 and :14 internal `source`, :22 `scratch`, :25 `debian:bookworm-slim` `e67eeead736f` |
 | `deploy/oracle/portal.Dockerfile` | :14 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :35 `ubuntu:26.04` `a8417def3fc37` |
-| `deploy/oracle/runner.Dockerfile` | :1 `ghcr.io/actions/actions-runner:2.338.0` `4ffadc0002b2` |
-| `deploy/oracle/staging.Dockerfile` | :1 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :15 and :27 internal `sources`, :46 `ubuntu:26.04` `d66b366dac61`, :59 `mcr.microsoft.com/playwright:v1.58.2-noble` `6446946a1d9f` |
+| `deploy/oracle/runner.Dockerfile` | :1 `ghcr.io/actions/actions-runner:2.338.2` `6d0b2d80d80f` |
+| `deploy/oracle/staging.Dockerfile` | :1 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :15 and :27 internal `sources`, :46 `ubuntu:26.04` `a8417def3fc3`, :59 `mcr.microsoft.com/playwright:v1.58.2-noble` `6446946a1d9f` |
 | `portal-rs/Dockerfile` | :14 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :35 `gcr.io/distroless/cc-debian13:nonroot` `cb87acc574ab` |
 
 | Compose file in `deploy/oracle/` | Image references |
