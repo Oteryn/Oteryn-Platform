@@ -84,7 +84,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/control/step-up` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_ADMIN_CONTROL_ENABLED | staff | pending | NOT_RUN |
 | `/console/commands/step-up` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_ADMIN_CONTROL_ENABLED | staff | pending | NOT_RUN |
 | `/admin/downloads` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/entitlements` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/entitlements` | admin | OTERYN_ADMIN_PANEL, PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED | staff | pending | NOT_RUN |
 | `/admin/errors` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/errors/{id}` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/errors/{id}/resolve` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |

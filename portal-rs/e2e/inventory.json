@@ -1213,7 +1213,8 @@
       "route": "/admin/entitlements",
       "crate": "admin",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED"
       ],
       "methods": [
         "GET"

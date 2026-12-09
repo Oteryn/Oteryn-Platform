@@ -3616,8 +3616,8 @@
     "route": "/admin/entitlements",
     "actor": "staff",
     "method": "GET",
-    "status": 404,
-    "reason": "The entitlement inspector is mounted only when PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED=true; the e2e stack leaves the generic ledger off."
+    "status": 200,
+    "reason": "The CI browser launcher enables PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED, so authorized staff can open the entitlement inspector."
   },
   {
     "crate": "admin",
