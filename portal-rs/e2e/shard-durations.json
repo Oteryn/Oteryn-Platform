@@ -155,6 +155,7 @@
   "specs/panels/marketplace.spec.mjs": 2,
   "specs/panels/operations.spec.mjs": 7,
   "specs/panels/support.spec.mjs": 47,
+  "specs/platform-ledger.spec.mjs": 29,
   "specs/privacy.spec.mjs": 26,
   "specs/public-depth-aliases.spec.mjs": 3,
   "specs/public-depth-editorial.spec.mjs": 75,

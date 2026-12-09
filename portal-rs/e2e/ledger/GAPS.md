@@ -4,11 +4,7 @@ The [coverage delta](DELTA.md) lists the request pattern for each row. The [qual
 
 The [staff control ledger](staff-control/LEDGER.md) records the nine staff control gaps and the player-search POST route across all four browser projects.
 
-## Forms without passing submission evidence
-
-| Rows | Reason |
-| --- | --- |
-| `F-web-15366296186789` | The unprefixed badge POST and localized redirect have evidence from a Rust integration test. The badge selection form remains unsubmitted in both browser captures. |
+The [Platform browser ledger](platform-gaps/LEDGER.md) records the badge selection, Wiki next-page controls and World visibility submissions across all four browser projects.
 
 ## Authority and fixture gaps
 
@@ -23,11 +19,6 @@ The [staff control ledger](staff-control/LEDGER.md) records the nine staff contr
 | `F-payments-249659384691764` | Native coin checkout requires an existing Game-authorized order for the authenticated account. |
 | `F-stats-216992143813701`, `F-stats-222324429744041` | The browser verifies that a current Game skills cut leaves growth statistics unavailable without completed UTC-day experience history. Forward and back controls still require multiple pages of historical ranks. |
 | `F-web-33906076394532`, `R-web-98846564089840` | The character rename and deletion form requires recent lifecycle evidence specific to those operations. The fixture supplies character ownership. |
-| `F-world-86048466149919`, `R-world-71870839689412` | An imported WorldStore version renders the picker and visibility controls. World writes still need passing submission evidence. |
-
-The imported Wiki fixture covers the landing, search and entity filters and
-an empty second page. A catalogue with more than 24 matching published
-entities is still needed to exercise the next-page button.
 
 ## Legacy and duplicate inventory entries
 
