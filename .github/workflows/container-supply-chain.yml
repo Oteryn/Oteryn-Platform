@@ -1,0 +1,169 @@
+name: Container supply chain
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile*'
+      - '*.Dockerfile'
+      - '*.Dockerfile.*'
+      - '**/Dockerfile*'
+      - '**/*.Dockerfile'
+      - '**/*.Dockerfile.*'
+      - 'deploy/**'
+      - 'portal-rs/Dockerfile'
+      - '.github/workflows/container-supply-chain.yml'
+      - '.github/dependabot.yml'
+      - 'docs/security/container-scan-exceptions.yaml'
+      - 'tests/ci/*check_pinned_bases.py'
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: container-supply-chain-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mutable-base:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tests/ci/check_pinned_bases.py
+      - run: python3 -B -m unittest discover -s tests/ci -p test_check_pinned_bases.py
+
+  build-sbom:
+    needs: mutable-base
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and export the local portal image
+        run: |
+          docker buildx build --load --tag oteryn-portal:ci \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --file portal-rs/Dockerfile portal-rs
+          docker image save --output "$RUNNER_TEMP/portal-image.tar" oteryn-portal:ci
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: docker-archive:${{ runner.temp }}/portal-image.tar
+          format: spdx-json
+          output-file: portal.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portal-sbom
+          path: portal.spdx.json
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portal-image
+          path: ${{ runner.temp }}/portal-image.tar
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
+  scan:
+    needs: build-sbom
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portal-image
+          path: ${{ runner.temp }}/portal-image
+      - name: Validate scan exceptions and generate Grype config
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          source = Path("docs/security/container-scan-exceptions.yaml")
+          entries = json.loads(source.read_text(encoding="utf-8"))
+          if not isinstance(entries, list):
+              raise SystemExit(f"{source} must contain a list")
+
+          today = datetime.now(timezone.utc).date()
+          fields = {"vulnerability", "package", "version", "type", "expires", "reason", "issue"}
+          rules = []
+          for index, entry in enumerate(entries, 1):
+              label = f"{source}, entry {index}"
+              if not isinstance(entry, dict) or entry.keys() != fields or not all(
+                  isinstance(value, str) and value and value == value.strip()
+                  for value in entry.values()
+              ):
+                  raise SystemExit(f"{label}: expected exactly {', '.join(sorted(fields))}")
+              if not re.fullmatch(r"(CVE-\d{4}-\d{4,}|GHSA-[a-z0-9]{4}(?:-[a-z0-9]{4}){2})", entry["vulnerability"]):
+                  raise SystemExit(f"{label}: expected an exact CVE or GHSA ID")
+              if not re.fullmatch(r"#[1-9]\d*", entry["issue"]):
+                  raise SystemExit(f"{label}: expected an Oteryn-Platform issue number")
+              try:
+                  expiry = datetime.strptime(entry["expires"], "%Y-%m-%d").date()
+              except ValueError:
+                  raise SystemExit(f"{label}: expected an expiry date in YYYY-MM-DD format")
+              if expiry.isoformat() != entry["expires"] or expiry <= today:
+                  raise SystemExit(f"{label}: expiry must be a future UTC date")
+              if not all(re.fullmatch(r"[A-Za-z0-9_.:/+@~%=-]+", entry[key])
+                         for key in ("package", "version", "type")):
+                  raise SystemExit(f"{label}: package, version and type must be literal values")
+              if (expiry - today).days > 30:
+                  raise SystemExit(f"{label}: expiry may be at most 30 days from today")
+              rules.append({
+                  "vulnerability": entry["vulnerability"],
+                  "package": {
+                      "name": re.escape(entry["package"]),
+                      "version": entry["version"],
+                      "type": entry["type"],
+                  },
+              })
+          config = Path(os.environ["RUNNER_TEMP"]) / "portal-grype.yaml"
+          config.write_text(json.dumps({"ignore": rules}), encoding="utf-8")
+          PY
+      - name: Scan the portal image with Grype
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: docker-archive:${{ runner.temp }}/portal-image/portal-image.tar
+          config: ${{ runner.temp }}/portal-grype.yaml
+          severity-cutoff: critical
+          fail-build: true
+          output-format: table
+
+  provenance:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    needs: [build-sbom, scan]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portal-image
+          path: ${{ runner.temp }}/portal-image
+      - name: Attest the scanned image archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/portal-image/portal-image.tar
+          push-to-registry: false
+          create-storage-record: false
