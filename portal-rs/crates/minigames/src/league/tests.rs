@@ -499,11 +499,13 @@ async fn concurrent_league_requests_wait_for_read_slots() -> TestResult {
     )
     .await?;
     advance_watermarks(&db, &config, "3").await?;
-    let app = web::router(League::new(
+    // Match the public listener: its landing admission queues requests before
+    // they enter League's shorter, standalone admission path.
+    let app = crate::with_browser_deadlines(web::router(League::new(
         db.pool.clone(),
         flags(),
         runtime::GameAuthority::new(config),
-    ));
+    )));
     // Warm the four reader connections and their statement caches on the
     // signed fixture before measuring contention. The publisher uses its own
     // connection so all four slots can reach the projection lock.
@@ -516,8 +518,35 @@ async fn concurrent_league_requests_wait_for_read_slots() -> TestResult {
         assert_eq!(response??.status(), StatusCode::OK);
     }
     let relation = format!("{}.league_subjects", db.schema);
-    let mut publisher = db.admin.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(to_regclass($1)::oid::int, 94000003)")
+    let mut publisher = db.admin.acquire().await?;
+    // Closing the dedicated session also releases the fence if setup or SQL fails.
+    publisher.close_on_drop();
+    sqlx::query(
+        "CREATE FUNCTION pg_temp.finish_league_publication(subjects_table regclass)
+         RETURNS boolean LANGUAGE plpgsql AS $$
+         DECLARE
+             stop_at timestamptz := clock_timestamp() + interval '2 seconds';
+         BEGIN
+             PERFORM pg_advisory_xact_lock(subjects_table::oid::int, 94000003);
+             PERFORM pg_advisory_unlock(subjects_table::oid::int, 94000003);
+             LOOP
+                 IF EXISTS (
+                     SELECT FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'
+                       AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                       AND classid = subjects_table::oid AND objid = 94000003 AND objsubid = 2
+                       AND clock_timestamp() - waitstart > interval '275 milliseconds'
+                 ) THEN
+                     RETURN true;
+                 END IF;
+                 EXIT WHEN clock_timestamp() >= stop_at;
+             END LOOP;
+             RETURN false;
+         END $$",
+    )
+    .execute(&mut *publisher)
+    .await?;
+    sqlx::query("SELECT pg_advisory_lock($1::regclass::oid::int, 94000003)")
         .bind(&relation)
         .execute(&mut *publisher)
         .await?;
@@ -526,28 +555,16 @@ async fn concurrent_league_requests_wait_for_read_slots() -> TestResult {
         let request = Request::get(format!("/{lang}/league")).body(Body::empty())?;
         requests.spawn(app.clone().oneshot(request));
     }
-    // Observe an actual reader waiting past the previous 100 ms lock limit.
-    // Use the admin pool because readers may occupy the entire serving pool.
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_locks
-                 WHERE locktype='advisory' AND NOT granted AND mode='ShareLock'
-                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                 AND classid=to_regclass($1)::oid AND objid=94000003
-                 AND clock_timestamp()-waitstart > interval '100 milliseconds')",
-            )
-            .bind(&relation)
-            .fetch_one(&db.admin)
-            .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
-            }
-        }
-    })
-    .await;
-    publisher.commit().await?;
-    waited??;
+    // Observe a real wait past both 100 ms and the standalone slot budget.
+    // The session lock hands off to a transaction lock on the same backend.
+    // The implicit commit follows the wait observation without a client round
+    // trip, within the 400 ms landing read lock budget.
+    let waited: bool = sqlx::query_scalar("SELECT pg_temp.finish_league_publication($1::regclass)")
+        .bind(&relation)
+        .fetch_one(&mut *publisher)
+        .await?;
+    publisher.close().await?;
+    assert!(waited, "no League reader waited more than 275 ms");
 
     let mut statuses = Vec::new();
     while let Some(response) = requests.join_next().await {
