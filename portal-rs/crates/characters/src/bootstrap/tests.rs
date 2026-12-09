@@ -236,7 +236,7 @@ impl Database {
             .execute(&self.pool)
             .await?;
         sqlx::query("INSERT INTO character_bootstrap_intent_authority VALUES (1,'42','01890f4e-7c00-7000-8000-000000000002')").execute(&self.pool).await?;
-        sqlx::query("INSERT INTO character_bootstrap_intents (operation_id,issuer_decision_id,source_revision,account_id,target_world_id,requested_name,requested_sex,requested_vocation,profile_revision,ruleset_revision,content_revision,starter_template_revision,issued_at_source,expires_at_source,intent_json,intent_sha256) VALUES ($1,'01890f4e-7c00-7000-8000-000000000002','42','01890f4e-7c00-7000-8000-000000000003','01890f4e-7c00-7000-8000-000000000004','Aldric Vale','Male','Knight','profile:1','ruleset:1','content:1','starter:1','1790000000','1790000060',$2,$3)").bind(OP).bind(raw).bind(format!("{:x}", Sha256::digest(raw))).execute(&self.pool).await?;
+        sqlx::query("INSERT INTO character_bootstrap_intents (operation_id,issuer_decision_id,source_revision,account_id,target_world_id,requested_name,requested_sex,requested_vocation,profile_revision,ruleset_revision,content_revision,starter_template_revision,issued_at_source,expires_at_source,intent_json,intent_sha256) VALUES ($1,'01890f4e-7c00-7000-8000-000000000002','42','01890f4e-7c00-7000-8000-000000000003','01890f4e-7c00-7000-8000-000000000004','Aldric Vale','Male','Knight','profile:1','ruleset:1','content:1','starter:1','1790000000','1790000060',$2,$3)").bind(OP).bind(raw).bind(hex::encode(Sha256::digest(raw))).execute(&self.pool).await?;
         Ok(())
     }
     async fn close(self) -> TestResult {
@@ -273,7 +273,7 @@ async fn db_golden_both_sexes_and_http_success() -> TestResult {
         let live = golden
             .replace("1790000000", &now.to_string())
             .replace("1790000060", &(now + 60).to_string());
-        sqlx::query("UPDATE character_bootstrap_intents SET issued_at_source=$1, expires_at_source=$2, intent_json=$3, intent_sha256=$4").bind(now.to_string()).bind((now+60).to_string()).bind(&live).bind(format!("{:x}", Sha256::digest(&live))).execute(&db.pool).await?;
+        sqlx::query("UPDATE character_bootstrap_intents SET issued_at_source=$1, expires_at_source=$2, intent_json=$3, intent_sha256=$4").bind(now.to_string()).bind((now+60).to_string()).bind(&live).bind(hex::encode(Sha256::digest(&live))).execute(&db.pool).await?;
         call(
             app(active)?,
             REQUEST,
@@ -485,7 +485,7 @@ fn v4_fixtures_match_the_serializer_and_validator() -> TestResult {
         let bytes = std::fs::read(root.join(&name))?;
         assert_eq!(Some(bytes.len() as u64), entry["bytes"].as_u64(), "{name}");
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            hex::encode(Sha256::digest(&bytes)),
             text(entry, "sha256")?,
             "{name}"
         );
@@ -570,7 +570,7 @@ async fn r7_read_below_retained_revision() -> TestResult {
         .replace("000000000002", "000000000006")
         .replace("\"42\"", "\"41\"");
     let op = "01890f4e-7c00-7000-8000-000000000005";
-    sqlx::query("INSERT INTO character_bootstrap_intents(operation_id,issuer_decision_id,source_revision,account_id,target_world_id,requested_name,requested_sex,requested_vocation,profile_revision,ruleset_revision,content_revision,starter_template_revision,issued_at_source,expires_at_source,intent_json,intent_sha256) SELECT $1,'01890f4e-7c00-7000-8000-000000000006','41',account_id,target_world_id,requested_name,requested_sex,requested_vocation,profile_revision,ruleset_revision,content_revision,starter_template_revision,issued_at_source,expires_at_source,$2,$3 FROM character_bootstrap_intents").bind(op).bind(&older).bind(format!("{:x}",Sha256::digest(&older))).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO character_bootstrap_intents(operation_id,issuer_decision_id,source_revision,account_id,target_world_id,requested_name,requested_sex,requested_vocation,profile_revision,ruleset_revision,content_revision,starter_template_revision,issued_at_source,expires_at_source,intent_json,intent_sha256) SELECT $1,'01890f4e-7c00-7000-8000-000000000006','41',account_id,target_world_id,requested_name,requested_sex,requested_vocation,profile_revision,ruleset_revision,content_revision,starter_template_revision,issued_at_source,expires_at_source,$2,$3 FROM character_bootstrap_intents").bind(op).bind(&older).bind(hex::encode(Sha256::digest(&older))).execute(&db.pool).await?;
     sqlx::query("UPDATE character_bootstrap_intent_authority SET last_source_revision='41', last_issuer_decision_id='01890f4e-7c00-7000-8000-000000000006'").execute(&db.pool).await?;
     assert!(
         matches!(

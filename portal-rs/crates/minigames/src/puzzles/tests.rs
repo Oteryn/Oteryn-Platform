@@ -74,8 +74,8 @@ fn build_atlas(output: &std::path::Path, commit: &str) -> TestResult {
     let input = tempfile::tempdir()?;
     std::fs::write(
         input.path().join(format!(
-            "minimap-32-100-200-7-{:x}.bmp.lzma",
-            Sha256::digest(chunk)
+            "minimap-32-100-200-7-{}.bmp.lzma",
+            hex::encode(Sha256::digest(chunk))
         )),
         chunk,
     )?;
@@ -370,7 +370,7 @@ fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
             request,
             pattern: [0, 0, 0],
             file: "sprite.webp".into(),
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            sha256: hex::encode(Sha256::digest(&bytes)),
             width: 256,
             height: 256,
         }],
@@ -379,7 +379,7 @@ fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
     let decoded = image::load_from_memory(&media.bytes)?.to_rgba8();
     assert_eq!(decoded.get_pixel(0, 0).0, [240, 240, 240, 255]);
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+    let manifest_hash = hex::encode(Sha256::digest(&manifest_bytes));
     let sprite_output = dir.path().join(COMMIT).join(&manifest_hash);
     std::fs::create_dir_all(&sprite_output)?;
     std::fs::write(sprite_output.join("sprite.webp"), &bytes)?;
@@ -402,7 +402,7 @@ fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
     ));
     let tile = oteryn_atlas::tiles::Tile {
         path: "sprite.webp".into(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: hex::encode(Sha256::digest(&bytes)),
     };
     let mut atlas = oteryn_atlas::tiles::Manifest {
         format_version: 1,
@@ -1735,7 +1735,7 @@ async fn postgres_publication_is_atomic_and_replays_by_id() -> TestResult {
         "format_version": 1, "world_version": COMMIT, "floor": 7, "tile_size": 256,
         "bounds": {"min_x": 0, "min_y": 0, "max_x": 256, "max_y": 256},
         "levels": [{"z": 0, "width": 256, "height": 256, "columns": 1, "rows": 1}],
-        "tiles": [{"path": tile, "sha256": format!("{:x}", Sha256::digest(&bytes))}]
+        "tiles": [{"path": tile, "sha256": hex::encode(Sha256::digest(&bytes))}]
     });
     let manifest_file = dir.path().join(&manifest_path);
     std::fs::write(&manifest_file, serde_json::to_vec(&manifest)?)?;

@@ -183,7 +183,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     let anonymous = visit_review("staff.example.test", "").await?;
     assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
 
-    let bearer = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    let bearer = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
     sqlx::query(
         "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
          VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",

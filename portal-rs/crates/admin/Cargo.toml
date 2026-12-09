@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+hex = "0.4"
 axum = "0.8.9"
 lettre = { version = "0.11", default-features = false, features = ["builder"] }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "json", "time"] }
@@ -58,7 +59,7 @@ workspace = true
 [dependencies.oteryn-db]
 workspace = true
 [dependencies.sha2]
-version = "0.10.9"
+version = "0.11"
 [dependencies.serde_urlencoded]
 version = "0.7"
 [dependencies.oteryn-bazaar]

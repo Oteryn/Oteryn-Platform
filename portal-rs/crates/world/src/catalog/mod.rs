@@ -401,7 +401,7 @@ fn verify_artifact(
     if raw.len() > MAX_FILE_BYTES {
         return Err(Error::CapacityExceeded);
     }
-    let artifact_sha256 = format!("{:x}", Sha256::digest(raw));
+    let artifact_sha256 = hex::encode(Sha256::digest(raw));
     if expected_sha256 != artifact_sha256.as_bytes() {
         return Err(Error::IntegrityMismatch);
     }
@@ -458,7 +458,10 @@ fn verify_artifact(
     object.remove("snapshot_id");
     object.remove("payload_digest");
     if snapshot.payload_digest
-        != format!("sha256:{:x}", Sha256::digest(json::canonical(&semantic)?))
+        != format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(json::canonical(&semantic)?))
+        )
     {
         return Err(Error::IntegrityMismatch);
     }

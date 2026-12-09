@@ -1236,7 +1236,7 @@ async fn enroll_unit(
     .await?;
     let import: &[u8] = row.get("import_bytes");
     let catalog = crate::catalog::Catalog::parse(import).map_err(|_| refused())?;
-    if format!("{:x}", Sha256::digest(import)) != revision
+    if hex::encode(Sha256::digest(import)) != revision
         || catalog.revision() != revision
         || catalog.canonical_bytes() != import
     {

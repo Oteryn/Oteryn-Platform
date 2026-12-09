@@ -57,7 +57,7 @@ impl Catalog {
         let relative = format!("world-sprites/{commit}/{manifest_hash}");
         let directory = static_dir.join(&relative);
         let bytes = read(&directory.join("manifest.json"), MANIFEST_BYTES).await?;
-        if format!("{:x}", Sha256::digest(&bytes)) != manifest_hash {
+        if hex::encode(Sha256::digest(&bytes)) != manifest_hash {
             return None;
         }
         let manifest: Manifest = serde_json::from_slice(&bytes).ok()?;
@@ -101,7 +101,7 @@ impl Catalog {
             return None;
         }
         let bytes = read(&self.directory.join(&file), 1024 * 1024).await?;
-        (format!("{:x}", Sha256::digest(bytes)) == image.sha256)
+        (hex::encode(Sha256::digest(bytes)) == image.sha256)
             .then(|| format!("/static/{}/{file}", self.relative))
     }
 }
@@ -175,7 +175,7 @@ mod tests {
             1,
             ExtendedColorType::Rgba8,
         )?;
-        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let sha = hex::encode(Sha256::digest(&bytes));
         let file = format!("creature-7-0-0-0-{sha}.webp");
         let manifest = serde_json::to_vec(&serde_json::json!({
             "format": 1, "game_commit": commit, "sources": {},
@@ -184,7 +184,7 @@ mod tests {
                 "pattern": [0, 0, 0], "file": file, "sha256": sha, "width": 1, "height": 1
             }]
         }))?;
-        let digest = format!("{:x}", Sha256::digest(&manifest));
+        let digest = hex::encode(Sha256::digest(&manifest));
         let directory = root.join("world-sprites").join(commit).join(&digest);
         std::fs::create_dir_all(&directory)?;
         std::fs::write(directory.join("manifest.json"), manifest)?;

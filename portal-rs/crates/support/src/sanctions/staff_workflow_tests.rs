@@ -160,7 +160,7 @@ async fn postgres_staff_withdraw_pending_sanction(
     let path = format!("/admin/moderation/enforcement/{sanction}");
     let session = |actor| async move {
         let proof = crate::test_staff::proof(pool, actor).await?;
-        let token = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+        let token = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
         let csrf: String = sqlx::query_scalar(
             "UPDATE web_sessions SET id_hash=$1 WHERE id_hash=$2 RETURNING csrf_token",
         )

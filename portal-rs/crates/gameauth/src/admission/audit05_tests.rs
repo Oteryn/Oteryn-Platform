@@ -930,10 +930,7 @@ fn http_app(
     };
     use sha2::{Digest, Sha256};
     let path = f.directory.join("service-digest");
-    std::fs::write(
-        &path,
-        format!("{:x}", Sha256::digest(b"wave2-test-service")),
-    )?;
+    std::fs::write(&path, hex::encode(Sha256::digest(b"wave2-test-service")))?;
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(http::router(
         f.db.pool.clone(),

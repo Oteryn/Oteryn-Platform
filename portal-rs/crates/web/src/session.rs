@@ -662,7 +662,7 @@ impl std::fmt::Debug for NativeLogin {
 }
 
 fn proof_digest(raw: &str) -> String {
-    format!("{:x}", Sha256::digest(raw.as_bytes()))
+    hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
 /// Replace the cookie, CSRF token and data together when beginning MFA.

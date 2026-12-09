@@ -373,7 +373,7 @@ async fn load_notices(
     for id in ids {
         hash.update(id.as_bytes());
     }
-    let edition = format!("{:x}", hash.finalize());
+    let edition = hex::encode(hash.finalize());
     if session.get(DISMISSED).await?.as_deref() == Some(&edition) {
         return Ok(None);
     }

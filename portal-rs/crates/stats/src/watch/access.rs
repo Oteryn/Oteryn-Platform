@@ -99,7 +99,7 @@ pub async fn update(
             super::http::budget(&mut *tx, account).await?;
             let mut entropy = [0_u8; 32];
             getrandom::fill(&mut entropy).map_err(unavailable)?;
-            let token = format!("{:x}", Sha256::digest(entropy));
+            let token = hex::encode(Sha256::digest(entropy));
             sqlx::query(
                 "INSERT INTO stats_watch_access(session_id,session_hash,token_hash,expires_at)
                         VALUES($1,$2,$3,clock_timestamp()+interval '1 hour')

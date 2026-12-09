@@ -117,7 +117,7 @@ fn plain_file(name: &str) -> bool {
         && name != ".."
 }
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 const MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 

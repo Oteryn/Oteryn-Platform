@@ -758,7 +758,7 @@ async fn postgres_event_save_audits_changed_content_and_removed_locale() {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    let hash = |v: &str| format!("{:x}", Sha256::digest(v));
+    let hash = |v: &str| hex::encode(Sha256::digest(v));
     let old = &before["translations"];
     let new = &after["translations"];
     assert_eq!(before["published_by"], serde_json::json!(actor));

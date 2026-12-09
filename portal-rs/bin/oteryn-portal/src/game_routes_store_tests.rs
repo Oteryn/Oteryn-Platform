@@ -516,7 +516,7 @@ async fn db_mounted_purchase_accepts_once_replays_bytes_and_refuses_conflicts() 
     assert_eq!(first, accepted_item_answer(&first));
     assert_eq!(
         decode(&first).get("request_digest"),
-        Some(&text(format!("{:x}", Sha256::digest(&raw))))
+        Some(&text(hex::encode(Sha256::digest(&raw))))
     );
     assert_eq!(db.written().await, [1, 1, 1, 1, 1]);
     assert_eq!(db.available().await, 1225);
@@ -619,7 +619,7 @@ async fn db_refusals_and_failures_roll_back() {
     set(
         &mut expected,
         "request_digest",
-        text(format!("{:x}", Sha256::digest(&raw))),
+        text(hex::encode(Sha256::digest(&raw))),
     );
     assert_eq!(refused, canonical::encode(&expected).unwrap());
     assert_eq!(db.written().await, [0, 0, 0, 1, 0]);
@@ -946,7 +946,7 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
     set(
         &mut receipt,
         "binding_digest",
-        text(format!("{:x}", Sha256::digest(&intent))),
+        text(hex::encode(Sha256::digest(&intent))),
     );
     let delivery = delivery::Delivery::new(
         db.pool.clone(),
@@ -2357,7 +2357,7 @@ async fn assert_store_delivery_version(
     set(
         &mut receipt,
         "binding_digest",
-        text(format!("{:x}", Sha256::digest(&intent_bytes))),
+        text(hex::encode(Sha256::digest(&intent_bytes))),
     );
     assert_eq!(
         call(

@@ -115,7 +115,7 @@ pub fn verify(
     if raw.len() > MAX_BYTES {
         return Err(Error::CapacityExceeded);
     }
-    let digest = format!("{:x}", Sha256::digest(raw));
+    let digest = hex::encode(Sha256::digest(raw));
     if digest != expected_sha256 || sidecar.strip_suffix(b"\n") != Some(digest.as_bytes()) {
         return Err(Error::IntegrityMismatch);
     }

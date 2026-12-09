@@ -1272,23 +1272,20 @@ impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
                 .map_err(|_| StaffError::Unavailable)?;
             let reason = sanction.public_reason.trim();
             let notes = sanction.moderator_notes.trim();
-            let fingerprint = format!(
-                "{:x}",
-                Sha256::digest(
-                    json!([
-                        sanction.target,
-                        sanction.character,
-                        profile.name(),
-                        sanction.reason_code.get(),
-                        sanction.effective_at,
-                        sanction.expires_at,
-                        reason,
-                        notes,
-                    ])
-                    .to_string()
-                    .as_bytes()
-                )
-            );
+            let fingerprint = hex::encode(Sha256::digest(
+                json!([
+                    sanction.target,
+                    sanction.character,
+                    profile.name(),
+                    sanction.reason_code.get(),
+                    sanction.effective_at,
+                    sanction.expires_at,
+                    reason,
+                    notes,
+                ])
+                .to_string()
+                .as_bytes(),
+            ));
             let replay: Option<bool> = sqlx::query_scalar(
                 "SELECT COALESCE(a.actor=$2 AND a.after->>'staff_request_digest'=$3,false)
                  FROM support_enforcement_commands c LEFT JOIN audit_log a

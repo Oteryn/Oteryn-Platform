@@ -64,7 +64,7 @@ impl Preferences {
             .map(u8::from),
         );
         hash.update(self.comment.as_bytes());
-        format!("{:x}", hash.finalize())
+        hex::encode(hash.finalize())
     }
 }
 impl Default for Preferences {

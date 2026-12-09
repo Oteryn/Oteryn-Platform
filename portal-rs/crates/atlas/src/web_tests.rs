@@ -169,7 +169,7 @@ async fn postgres_viewer_routes() -> TestResult {
         }],
         tiles: vec![crate::tiles::Tile {
             path: "0/0/0.webp".into(),
-            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sha256: hex::encode(Sha256::digest(bytes)),
         }],
     };
     let manifest = FloorManifest {

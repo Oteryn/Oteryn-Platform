@@ -177,7 +177,7 @@ impl Database {
         let current = dir.path().join("current");
         std::fs::write(
             &current,
-            format!("{:x}\n", Sha256::digest(SERVICE.as_bytes())),
+            format!("{}\n", hex::encode(Sha256::digest(SERVICE.as_bytes()))),
         )?;
         std::fs::set_permissions(
             &current,
@@ -1704,13 +1704,10 @@ fn secret_fixture(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::R
 fn release_config(grants: &Grants) -> Result<admission::AdmissionConfig, std::io::Error> {
     let current = grants._dir.path().join("release-current");
     let previous = grants._dir.path().join("release-previous");
-    secret_fixture(
-        &current,
-        format!("{:x}", Sha256::digest(SERVICE.as_bytes())),
-    )?;
+    secret_fixture(&current, hex::encode(Sha256::digest(SERVICE.as_bytes())))?;
     secret_fixture(
         &previous,
-        format!("{:x}", Sha256::digest(b"previous-test-credential")),
+        hex::encode(Sha256::digest(b"previous-test-credential")),
     )?;
     Ok(admission::AdmissionConfig {
         enabled: true,

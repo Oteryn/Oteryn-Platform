@@ -17,12 +17,13 @@ testing-seed = []
 test-support = ["testing-seed"]
 
 [dependencies]
+hex = "0.4"
 oteryn-ui.workspace = true
 oteryn-internal-api.workspace = true
 axum = "0.8.8"
 http = "1.4.0"
 serde_json = "1.0.149"
-sha2 = "0.10.9"
+sha2 = "0.11"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "time"] }
 time = { version = "0.3.47", features = ["formatting", "parsing"] }
 uuid = { version = "1.20.0", features = ["v7"] }

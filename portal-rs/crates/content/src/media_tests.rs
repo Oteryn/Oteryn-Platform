@@ -1004,7 +1004,7 @@ async fn browser_lifecycle(pool: &PgPool) {
     crate::test_staff::browser(pool, actor, &cookie)
         .await
         .unwrap();
-    let test_mfa_key = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    let test_mfa_key = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
     let lookup = |key: &str| match key {
         "OTERYN_ADMIN_PANEL" => Some("true".into()),
         "OTERYN_ADMIN_HOST" => Some("staff.test".into()),

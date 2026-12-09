@@ -511,7 +511,7 @@ async fn db_wire_golden_purchase_balance_history_and_intent() {
     }
     assert_eq!(
         string(&actual, "request_digest"),
-        format!("{:x}", Sha256::digest(&raw))
+        hex::encode(Sha256::digest(&raw))
     );
     assert_eq!(bytes, canonical::encode(&expected).unwrap());
     assert_eq!(array(&actual, "units").len(), 1);
@@ -540,7 +540,7 @@ async fn db_wire_golden_purchase_balance_history_and_intent() {
     assert_eq!(intent, canonical::encode(&expected).unwrap());
     assert_eq!(
         row.get::<String, _>("binding_digest"),
-        format!("{:x}", Sha256::digest(&intent))
+        hex::encode(Sha256::digest(&intent))
     );
     assert_eq!(
         string(&v, "operation_id"),
@@ -2469,7 +2469,7 @@ async fn r3_store_refuses_invalid_premium_tuples_at_import_and_checkout() {
         r#"{{"contract_version":1,"offers":[{}]}}"#,
         serde_json::to_string(&bad_offer).unwrap()
     );
-    let bad_revision = format!("{:x}", Sha256::digest(bad_bytes.as_bytes()));
+    let bad_revision = hex::encode(Sha256::digest(bad_bytes.as_bytes()));
     // Simulate an immutable revision imported before tuple validation existed.
     sqlx::query("INSERT INTO store_price_list_imports (catalog_revision,canonical_bytes,imported_by) VALUES ($1,$2,$3)")
         .bind(&bad_revision).bind(bad_bytes.as_bytes()).bind(account).execute(&db.pool).await.unwrap();

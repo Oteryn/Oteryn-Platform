@@ -21,7 +21,7 @@ async fn translation_snapshot(
     Ok(rows
         .into_iter()
         .map(|(locale, slug, title, summary, body)| {
-            let fingerprint = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+            let fingerprint = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
             (
                 locale,
                 json!({

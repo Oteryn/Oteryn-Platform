@@ -56,7 +56,7 @@ impl Sprite {
             .take(1048577)
             .read_to_end(&mut bytes)
             .map_err(|_| Error::Unavailable)?;
-        if bytes.len() > 1048576 || format!("{:x}", Sha256::digest(&bytes)) != item.sha256 {
+        if bytes.len() > 1048576 || hex::encode(Sha256::digest(&bytes)) != item.sha256 {
             return Err(Error::Unavailable);
         }
         // Read dimensions before allocating an image. T42 emits WebP thumbnails.

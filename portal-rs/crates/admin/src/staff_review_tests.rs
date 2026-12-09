@@ -69,7 +69,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
         let proof = crate::test_staff::proof(&self.pool, actor).await?;
-        let bearer = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+        let bearer = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
         let csrf = sqlx::query_scalar(
             "UPDATE web_sessions SET id_hash=$2 WHERE id_hash=$1 RETURNING csrf_token",
         )

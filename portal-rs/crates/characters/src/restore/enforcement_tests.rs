@@ -62,7 +62,7 @@ async fn seed_result(pool: &PgPool, generation: u64) -> TestResult {
     )
     .bind(serde_json::from_slice::<serde_json::Value>(COMMAND)?)
     .bind(COMMAND)
-    .bind(format!("{:x}", Sha256::digest(COMMAND)))
+    .bind(hex::encode(Sha256::digest(COMMAND)))
     .execute(pool)
     .await?;
     let result = std::str::from_utf8(RESULT)?.replace(
@@ -78,7 +78,7 @@ async fn seed_result(pool: &PgPool, generation: u64) -> TestResult {
     )
     .bind(serde_json::from_slice::<serde_json::Value>(result)?)
     .bind(result)
-    .bind(format!("{:x}", Sha256::digest(result)))
+    .bind(hex::encode(Sha256::digest(result)))
     .execute(pool)
     .await?;
     Ok(())
@@ -355,7 +355,7 @@ async fn round2_historical_ack_requires_terminal_enforcement_replacement() -> Te
         SELECT operation_id,receipt_revision,state,true,$1,$2,4 FROM support_enforcement_results",
     )
     .bind(replacement.as_bytes())
-    .bind(format!("{:x}", Sha256::digest(replacement.as_bytes())))
+    .bind(hex::encode(Sha256::digest(replacement.as_bytes())))
     .execute(&pool)
     .await?;
     assert!(
@@ -447,7 +447,7 @@ async fn restore_replay_refuses_premature_acknowledgement_until_enforcement_is_r
          SELECT operation_id,1,'APPLIED',true,$1,$2,4 FROM support_enforcement_commands",
     )
     .bind(body.as_bytes())
-    .bind(format!("{:x}", Sha256::digest(body.as_bytes())))
+    .bind(hex::encode(Sha256::digest(body.as_bytes())))
     .execute(&pool)
     .await?;
     assert_eq!(
@@ -565,7 +565,7 @@ async fn legacy_enforcement_acknowledgement_requires_terminal_evidence() -> Test
          SELECT operation_id,1,'APPLIED',true,$1,$2,4 FROM support_enforcement_commands",
     )
     .bind(result.as_bytes())
-    .bind(format!("{:x}", Sha256::digest(result.as_bytes())))
+    .bind(hex::encode(Sha256::digest(result.as_bytes())))
     .execute(&pool)
     .await?;
     let replay: serde_json::Value =

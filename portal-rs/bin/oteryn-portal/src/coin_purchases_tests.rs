@@ -3233,7 +3233,7 @@ async fn finalized_closure_read_survives_a_chargeback_waiting_on_the_account() -
         .0
         .to_owned();
     proof.push('}');
-    result.proof_sha256 = format!("{:x}", Sha256::digest(proof.as_bytes()));
+    result.proof_sha256 = hex::encode(Sha256::digest(proof.as_bytes()));
     let proof_hash = result.proof_sha256.clone();
     let raw = serde_json::to_vec(&receipt)?;
     boundary
@@ -3253,7 +3253,7 @@ async fn finalized_closure_read_survives_a_chargeback_waiting_on_the_account() -
     record
         .lifecycle_generation
         .clone_from(&intent.lifecycle_generation);
-    record.receipt_digest = format!("{:x}", Sha256::digest(&raw));
+    record.receipt_digest = hex::encode(Sha256::digest(&raw));
     record.proof_sha256 = proof_hash;
     let raw = serde_json::to_vec(&projection)?;
     boundary

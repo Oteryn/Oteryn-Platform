@@ -1257,7 +1257,7 @@ impl Store {
             };
             items.extend(a.clone());
         }
-        let actual = format!("{:x}", digest.finalize());
+        let actual = hex::encode(digest.finalize());
         if playerdata::text(playerdata::get(&r.payload, "pages_sha256")?)? != actual
             || items.len() as u64 != count
         {
