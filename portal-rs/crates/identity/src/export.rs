@@ -7,8 +7,9 @@ pub use crate::navigation;
 use axum::http::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const EXPORT_REAUTH_QUERY: &str = "continue=account-export";
@@ -383,9 +384,13 @@ pub async fn stream_download_until(
     session: &str,
     deadline: tokio::time::Instant,
 ) -> Result<axum::body::Body, StatusCode> {
-    tokio::time::timeout_at(deadline, prepare_download(pool, config, session, deadline))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    let entitlements_enabled = entitlement_export_enabled(|key| std::env::var(key).ok());
+    tokio::time::timeout_at(
+        deadline,
+        prepare_download(pool, config, session, deadline, entitlements_enabled),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
 async fn bound_transaction(
@@ -403,11 +408,19 @@ async fn bound_transaction(
     Ok(())
 }
 
+fn entitlement_export_enabled(lookup: impl FnOnce(&str) -> Option<String>) -> bool {
+    // Match the opt-in in Store's EntitlementLedgerFlags. Store depends on Identity.
+    lookup("PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED").as_deref() == Some("true")
+}
+
+type DownloadSender = mpsc::Sender<Result<Vec<u8>, std::io::Error>>;
+
 async fn prepare_download(
     pool: &PgPool,
     config: &ExportConfig,
     session: &str,
     deadline: tokio::time::Instant,
+    entitlements_enabled: bool,
 ) -> Result<axum::body::Body, StatusCode> {
     validate_request(config, session)?;
     let mut tx = pool
@@ -422,7 +435,7 @@ async fn prepare_download(
     let id = authorized_account(&mut *tx, session).await?;
     let account: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'email',email,'email_verified_at',email_verified_at,'status',status,'display_name',display_name,'locale',locale,'mail_locale',mail_locale,'character_profiles_hidden',character_profiles_hidden,'journal_opted_out',journal_opted_out,'login_mfa_required',login_mfa_required,'public_account_association',public_account_association,'public_status_visible',public_status_visible,'created_at',created_at,'updated_at',updated_at) FROM accounts WHERE id=$1")
         .bind(id).fetch_one(&mut *tx).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let (sender, receiver) = mpsc::channel(1);
     let errors = sender.clone();
     let (status_tx, status_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
@@ -452,46 +465,13 @@ async fn prepare_download(
             .into_iter()
             .chain(records::RECORDS.iter().copied())
             {
-                if sender
-                    .send(Ok(format!(",\"{key}\":[").into_bytes()))
-                    .await
-                    .is_err()
-                {
+                let single_row = key == "ticket_screenshots";
+                if !send_records(&mut tx, &sender, id, &format!(",\"{key}\":["), query, single_row).await? {
                     return Ok(());
                 }
-                // A server cursor bounds both PostgreSQL and application-side batches.
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "DECLARE export_rows NO SCROLL CURSOR FOR {query}"
-                )))
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-                let mut first = true;
-                let (batch_size, fetch) = if key == "ticket_screenshots" {
-                    (1, "FETCH FORWARD 1 FROM export_rows")
-                } else {
-                    (64, "FETCH FORWARD 64 FROM export_rows")
-                };
-                loop {
-                    let rows: Vec<Value> = sqlx::query_scalar(fetch)
-                        .fetch_all(&mut *tx)
-                        .await?;
-                    let done = rows.len() < batch_size;
-                    for row in rows {
-                        let chunk = format!("{}{row}", if first { "" } else { "," });
-                        first = false;
-                        if sender.send(Ok(chunk.into_bytes())).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                }
-                sqlx::query("CLOSE export_rows").execute(&mut *tx).await?;
-                if sender.send(Ok(b"]".to_vec())).await.is_err() {
-                    return Ok(());
-                }
+            }
+            if entitlements_enabled && !send_entitlements(&mut tx, &sender, id).await? {
+                return Ok(());
             }
             tx.commit().await?;
             let _ = sender.send(Ok(b"}".to_vec())).await;
@@ -507,6 +487,63 @@ async fn prepare_download(
     Ok(axum::body::Body::from_stream(download_chunks(
         receiver, status_rx,
     )))
+}
+
+async fn send_entitlements(
+    tx: &mut PgConnection,
+    sender: &DownloadSender,
+    owner: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let schema = records::entitlement_schema(tx).await?;
+    for (prefix, query) in records::ENTITLEMENTS {
+        let query = query.replace("{ledger_schema}", &schema);
+        if !send_records(tx, sender, owner, prefix, &query, false).await? {
+            return Ok(false);
+        }
+    }
+    Ok(sender.send(Ok(b"}".to_vec())).await.is_ok())
+}
+
+async fn send_records(
+    tx: &mut PgConnection,
+    sender: &DownloadSender,
+    owner: Uuid,
+    prefix: &str,
+    query: &str,
+    single_row: bool,
+) -> Result<bool, sqlx::Error> {
+    if sender.send(Ok(prefix.as_bytes().to_vec())).await.is_err() {
+        return Ok(false);
+    }
+    // A server cursor bounds both PostgreSQL and application-side batches.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DECLARE export_rows NO SCROLL CURSOR FOR {query}"
+    )))
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    let (batch_size, fetch) = if single_row {
+        (1, "FETCH FORWARD 1 FROM export_rows")
+    } else {
+        (64, "FETCH FORWARD 64 FROM export_rows")
+    };
+    let mut first = true;
+    loop {
+        let rows: Vec<Value> = sqlx::query_scalar(fetch).fetch_all(&mut *tx).await?;
+        let done = rows.len() < batch_size;
+        for row in rows {
+            let chunk = format!("{}{row}", if first { "" } else { "," });
+            first = false;
+            if sender.send(Ok(chunk.into_bytes())).await.is_err() {
+                return Ok(false);
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    sqlx::query("CLOSE export_rows").execute(&mut *tx).await?;
+    Ok(sender.send(Ok(b"]".to_vec())).await.is_ok())
 }
 
 fn download_chunks(

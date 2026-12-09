@@ -450,7 +450,7 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
     // Exercise the real producer with a bounded test deadline; the owner-export
     // regression above also exercises the production 30-second deadline.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
-    let body = prepare_download(&pool, &ExportConfig { enabled: true }, &raw, deadline)
+    let body = prepare_download(&pool, &ExportConfig { enabled: true }, &raw, deadline, true)
         .await
         .map_err(|s| s.to_string())?;
     tokio::time::sleep_until(deadline + std::time::Duration::from_millis(50)).await;
@@ -1032,6 +1032,175 @@ async fn journal_preparation_failures_return_http_error_and_allow_retry() -> Tes
         Some(2)
     );
     assert_eq!(document["journal"]["g9"]["owner"], owner.to_string());
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
+async fn entitlement_export(pool: &PgPool, token: &str, flag: Option<&str>) -> TestResult<Value> {
+    let enabled = entitlement_export_enabled(|key| {
+        assert_eq!(key, "PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED");
+        flag.map(str::to_owned)
+    });
+    let body = prepare_download(
+        pool,
+        &ExportConfig { enabled: true },
+        token,
+        tokio::time::Instant::now() + PRODUCER_DEADLINE,
+        enabled,
+    )
+    .await
+    .map_err(|status| format!("export preparation failed with {status}"))?;
+    let bytes = axum::body::to_bytes(body, 1024 * 1024).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[tokio::test]
+async fn postgres_export_entitlements_are_ordered_and_historically_attributed() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "entitlement-owner", 'a').await?;
+    let (other, other_token) = journal_owner(&pool, "other-entitlement-owner", 'b').await?;
+    let mut tx = pool.begin().await?;
+    let ledger = records::entitlement_schema(&mut tx).await?;
+    assert_ne!(ledger, "entitlement");
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {ledger}.policy_artifacts
+         VALUES (uuidv7(), 1, sha256('export fixture'), 'export fixture');
+         INSERT INTO {ledger}.product_versions
+            (product_id, product_version, entitlement_type, profile, scope, allow_open_end,
+             allow_hold, release_rejected, post_delivery, artifact_id, artifact_revision, artifact_digest)
+         SELECT product_id, 18446744073709551615, 'service', 'D', scope, true,
+                false, false, 'deny_future_use', artifact_id, artifact_revision, digest
+         FROM {ledger}.policy_artifacts
+         CROSS JOIN (VALUES ('oteryn.export_account', 'account'),
+                            ('oteryn.export_character', 'character')) AS products(product_id, scope);
+         INSERT INTO {ledger}.activation SELECT product_id, product_version FROM {ledger}.product_versions;"
+    )))
+    .execute(&mut *tx)
+    .await?;
+
+    let rights =
+        [1, 2, 3, 4, 5, 6].map(|n| Uuid::from_u128(0x00000000_0000_7000_8000_000000000000 + n));
+    let character = Uuid::now_v7();
+    for (index, &right) in rights.iter().enumerate().rev() {
+        let beneficiary = if matches!(index, 2 | 5) { other } else { owner };
+        let is_character = index >= 3;
+        let scope = if is_character { "character" } else { "account" };
+        let source = Uuid::now_v7();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {ledger}.rights
+                (entitlement_id, product_id, product_version, profile, scope, allow_open_end,
+                 account_id, character_id, issued_for_account_id)
+             SELECT $1, product_id, product_version, profile, scope, allow_open_end, $2, $3, $4
+             FROM {ledger}.product_versions WHERE scope = $5"
+        )))
+        .bind(right)
+        .bind((!is_character).then_some(beneficiary))
+        .bind(is_character.then_some(character))
+        .bind(is_character.then_some(beneficiary))
+        .bind(scope)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {ledger}.events
+                (entitlement_id, revision, operation_id, request_bytes, request_digest,
+                 event_kind, state, effective_from, cause_kind, cause_id, decision_at)
+             VALUES ($1, 1, uuidv7(), 'grant', sha256('grant'), 'grant_active', 'active',
+                     date_trunc('second', now()), 'admin_grant', $2, now())"
+        )))
+        .bind(right)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {ledger}.source_events
+                (source_kind, source_record_id, source_unit, entitlement_id, revision, product_id, product_version)
+             SELECT 'admin_grant', $2, 0, entitlement_id, 1, product_id, product_version
+             FROM {ledger}.rights WHERE entitlement_id = $1"
+        )))
+        .bind(right)
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Give one account right and one character right a later event. The first
+    // appears in account history, while character issuance stays at revision 1.
+    for right in [rights[0], rights[3]] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {ledger}.events
+                (entitlement_id, revision, operation_id, request_bytes, request_digest,
+                 event_kind, state, effective_from, cause_kind, cause_id, decision_at)
+             SELECT entitlement_id, 2, uuidv7(), 'cancel', sha256('cancel'),
+                    'cancel', 'cancelled', effective_from, 'fixture_cancel', uuidv7(), now()
+             FROM {ledger}.events WHERE entitlement_id = $1 AND revision = 1"
+        )))
+        .bind(right)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {ledger}.rights SET head = 2 WHERE entitlement_id = $1"
+        )))
+        .bind(right)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+
+    let document = entitlement_export(&pool, &token, Some("true")).await?;
+    let section = &document["entitlements"];
+    let history = section["account_history"]
+        .as_array()
+        .ok_or("missing account history")?;
+    let order: Vec<_> = history
+        .iter()
+        .map(|row| (&row["entitlement_id"], &row["revision"]))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (&serde_json::json!(rights[0]), &serde_json::json!(1)),
+            (&serde_json::json!(rights[0]), &serde_json::json!(2)),
+            (&serde_json::json!(rights[1]), &serde_json::json!(1)),
+        ]
+    );
+    assert_eq!(history[1]["event_kind"], "cancel");
+    assert_eq!(history[0]["product_version"], "18446744073709551615");
+
+    let issuance = section["historical_character_issuance"]
+        .as_array()
+        .ok_or("missing historical character issuance")?;
+    let ids: Vec<_> = issuance.iter().map(|row| &row["entitlement_id"]).collect();
+    assert_eq!(
+        ids,
+        [&serde_json::json!(rights[3]), &serde_json::json!(rights[4])]
+    );
+    for row in issuance {
+        assert_eq!(row["state"], "active");
+        assert!(row.get("character_id").is_none());
+        assert!(row.get("issued_for_account_id").is_none());
+        assert!(row.get("account_id").is_none());
+    }
+    assert!(!document.to_string().contains(&character.to_string()));
+
+    let other_document = entitlement_export(&pool, &other_token, Some("true")).await?;
+    let other_section = &other_document["entitlements"];
+    for (key, right) in [
+        ("account_history", rights[2]),
+        ("historical_character_issuance", rights[5]),
+    ] {
+        let rows = other_section[key]
+            .as_array()
+            .ok_or("missing other account projection")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["entitlement_id"], serde_json::json!(right));
+    }
+    assert!(!other_document.to_string().contains(&character.to_string()));
+
+    for flag in [None, Some("false"), Some("TRUE")] {
+        let off = entitlement_export(&pool, &token, flag).await?;
+        assert!(off.get("entitlements").is_none());
+    }
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }

@@ -835,3 +835,37 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "invited_by=$1 OR accepted_by=$1"
     ),
 ];
+
+// ENT-2 grants these views to the Portal runtime. Keep the JSON fields explicit
+// so new view columns cannot expand the export.
+pub(super) const ENTITLEMENTS: [(&str, &str); 2] = [
+    (
+        ",\"entitlements\":{\"account_history\":[",
+        "SELECT to_jsonb(r) FROM (
+             SELECT entitlement_id, product_id, product_version::text, entitlement_type,
+                    state, effective_from, effective_until, decision_at, revision, event_kind
+             FROM {ledger_schema}.account_history WHERE account_id = $1
+         ) AS r ORDER BY r.entitlement_id, r.revision",
+    ),
+    (
+        ",\"historical_character_issuance\":[",
+        "SELECT to_jsonb(r) FROM (
+             SELECT entitlement_id, product_id, product_version::text, entitlement_type,
+                    state, effective_from, effective_until, decision_at
+             FROM {ledger_schema}.historical_character_issuance WHERE account_id = $1
+         ) AS r ORDER BY r.entitlement_id",
+    ),
+];
+
+pub(super) async fn entitlement_schema(
+    connection: &mut sqlx::PgConnection,
+) -> Result<String, sqlx::Error> {
+    // Use ENT-2's namespace rule. PostgreSQL quotes the identifier for substitution.
+    sqlx::query_scalar(
+        "SELECT pg_catalog.format('%I', CASE WHEN platform_schema = 'public' THEN 'entitlement'
+             ELSE 'entitlement_' || pg_catalog.md5(platform_schema::text) END)
+         FROM (SELECT pg_catalog.current_schema() AS platform_schema) AS platform",
+    )
+    .fetch_one(connection)
+    .await
+}
