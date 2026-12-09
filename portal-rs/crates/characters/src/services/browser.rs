@@ -300,7 +300,9 @@ impl Services {
             cancel,
             rename: permits(&Action::Rename {
                 requested_name: String::new(),
-            }) && (credit || price_available),
+            }) && (credit || price_available)
+                && Self::rename_issuance_open(tx).await?
+                && self.rename_cooldown_elapsed(tx, character).await?,
         })
     }
 
@@ -388,9 +390,9 @@ pub(super) async fn submit_with(
             store.issue(actor, request, &proof).await?;
             return Ok(None);
         }
-        let request = parse_form(character, fields)?;
+        let (request, confirmation) = parse_form(character, fields)?;
         let command = services
-            .request_in_session(actor, request, Some(&proof))
+            .request_in_session(actor, request, Some(&proof), confirmation.as_ref())
             .await?;
         Ok(Some(Submitted {
             lang,
@@ -485,7 +487,13 @@ async fn history(
             let receipt = wire::receipt(raw.as_bytes())?;
             if wire::string(&receipt, "outcome")? == "COMMITTED" {
                 let detail = match command.as_str() {
-                    wire::RENAME => Some(wire::string(&receipt, "name")?.to_owned()),
+                    wire::RENAME => Some(format!(
+                        "{} · {} {} · {}",
+                        wire::string(&receipt, "name")?,
+                        text(lang, "rename-previous-name"),
+                        wire::string(&receipt, "previous_name")?,
+                        deadline(lang, wire::number(wire::string(&receipt, "decided_at")?, false)?),
+                    )),
                     wire::SCHEDULE => Some(deadline(
                         lang,
                         wire::number(wire::string(&receipt, "deletion_effective_at")?, false)?,
@@ -493,6 +501,10 @@ async fn history(
                     _ => None,
                 };
                 ("committed", detail)
+            } else if command == wire::RENAME
+                && wire::string(&receipt, "result_code")? == "CHAR_CMD_CHARACTER_IN_SESSION"
+            {
+                ("rename-in-session", None)
             } else {
                 ("rejected", None)
             }
@@ -710,7 +722,10 @@ fn parse_placement_form(
     })
 }
 
-fn parse_form(character: &str, fields: Vec<(String, String)>) -> Result<Request, Error> {
+fn parse_form(
+    character: &str,
+    fields: Vec<(String, String)>,
+) -> Result<(Request, Option<RenameConfirmation>), Error> {
     let (action, request_id, mut map) = confirmed_fields(fields)?;
     let accepted_price = if action == "rename" {
         Some(
@@ -719,6 +734,17 @@ fn parse_form(character: &str, fields: Vec<(String, String)>) -> Result<Request,
                 .parse::<i64>()
                 .map_err(|_| Error::BadInput)?,
         )
+    } else {
+        None
+    };
+    let confirmation = if action == "rename" {
+        let name = map.remove("confirmed_name").ok_or(Error::BadInput)?;
+        wire::display_name(&name)?;
+        let revision = wire::number(
+            &map.remove("confirmed_revision").ok_or(Error::BadInput)?,
+            false,
+        )?;
+        Some(RenameConfirmation { name, revision })
     } else {
         None
     };
@@ -738,12 +764,15 @@ fn parse_form(character: &str, fields: Vec<(String, String)>) -> Result<Request,
         return Err(Error::BadInput);
     }
     action_json(&action)?;
-    Ok(Request {
-        accepted_price,
-        request_id,
-        character_id: wire::identifier(character)?,
-        action,
-    })
+    Ok((
+        Request {
+            accepted_price,
+            request_id,
+            character_id: wire::identifier(character)?,
+            action,
+        },
+        confirmation,
+    ))
 }
 pub struct SudoProof {
     id_hash: Vec<u8>,
@@ -933,6 +962,8 @@ mod tests {
                 ("confirm".into(), "yes".into()),
                 ("requested_name".into(), "Aldric Vale".into()),
                 ("accepted_price".into(), "70".into()),
+                ("confirmed_name".into(), "Aldric".into()),
+                ("confirmed_revision".into(), "8".into()),
             ]
         };
         assert!(parse_form(&c, fields()).is_ok());
