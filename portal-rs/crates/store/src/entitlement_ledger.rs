@@ -1,5 +1,6 @@
 //! Transactional fixture issuer. This module has no live entry point.
 use crate::{entitlement_config::EntitlementLedgerFlags, premium};
+use oteryn_identity::termination::pending_closure;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
 use time::OffsetDateTime;
@@ -194,10 +195,11 @@ async fn issue(
         }
         return Ok(result_from(&replay));
     }
-    let pending: bool = sqlx::query_scalar("SELECT EXISTS
-        (SELECT FROM account_terminations WHERE account_id = $1 AND cancelled_at IS NULL AND finalized_at IS NULL)")
-        .bind(caller).fetch_one(&mut *tx).await?;
-    if !flags.enabled() || status != "active" || pending || !(1..=86_400).contains(&grant.seconds) {
+    if !flags.enabled()
+        || status != "active"
+        || !(1..=86_400).contains(&grant.seconds)
+        || pending_closure(&mut *tx, caller).await?
+    {
         return Err(refused());
     }
 
@@ -355,6 +357,10 @@ struct Database {
 
 impl Database {
     async fn create() -> Result<Option<Self>> {
+        Self::create_for(false).await
+    }
+
+    async fn create_for(closure: bool) -> Result<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             return Ok(None);
         };
@@ -367,29 +373,22 @@ impl Database {
             .bind(&platform)
             .fetch_one(&admin)
             .await?;
-        let path = format!("{platform}, {ledger}");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .after_connect(move |connection, _| {
-                let path = path.clone();
-                Box::pin(async move {
-                    sqlx::query("SELECT set_config('search_path', $1, false)")
-                        .bind(path)
-                        .execute(connection)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&url)
-            .await?;
-        for ddl in [
-            include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
-            include_str!("../../../migrations/20261105160200_t28_catalog.sql"),
-            include_str!("../../../migrations/20261105220225_t09b_account_terminations.sql"),
-            include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
-            include_str!("../../../migrations/20261115100002_profile_b_authority_wire.sql"),
-            include_str!("../../../migrations/20261208161000_ent_1_generic_entitlement.sql"),
-        ] {
-            sqlx::raw_sql(ddl).execute(&pool).await?;
+        let pool = Self::connect(&url, format!("{platform}, {ledger}")).await?;
+        if closure {
+            oteryn_db::migrate(&pool)
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        } else {
+            for ddl in [
+                include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
+                include_str!("../../../migrations/20261105160200_t28_catalog.sql"),
+                include_str!("../../../migrations/20261105220225_t09b_account_terminations.sql"),
+                include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
+                include_str!("../../../migrations/20261115100002_profile_b_authority_wire.sql"),
+                include_str!("../../../migrations/20261208161000_ent_1_generic_entitlement.sql"),
+            ] {
+                sqlx::raw_sql(ddl).execute(&pool).await?;
+            }
         }
         sqlx::query(
             "CREATE TABLE fixture_delivery_intents (delivery_operation_id uuid PRIMARY KEY,
@@ -408,6 +407,22 @@ impl Database {
             platform,
             ledger,
         }))
+    }
+
+    async fn connect(url: &str, path: String) -> Result<PgPool> {
+        sqlx::postgres::PgPoolOptions::new()
+            .after_connect(move |connection, _| {
+                let path = path.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                        .bind(path)
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(url)
+            .await
     }
 
     async fn close(self) -> Result<()> {
@@ -836,11 +851,15 @@ async fn reserve(
             .fetch_one(&mut *tx)
             .await?;
     if !existing {
-        let eligible: bool = sqlx::query_scalar("SELECT status = 'active' AND NOT EXISTS (
-            SELECT FROM account_terminations WHERE account_id = $1 AND cancelled_at IS NULL AND finalized_at IS NULL)
-            FROM accounts WHERE id = $1")
-            .bind(operation.context.account).fetch_one(&mut *tx).await?;
-        if !flags.enabled() || !eligible {
+        let active: bool =
+            sqlx::query_scalar("SELECT status = 'active' FROM accounts WHERE id = $1")
+                .bind(operation.context.account)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !flags.enabled()
+            || !active
+            || pending_closure(&mut *tx, operation.context.account).await?
+        {
             return Err(refused());
         }
     }
@@ -1394,4 +1413,348 @@ async fn catalog_policy_binding_and_account_held_delivery_context() -> Result<()
     assert!(altered.bind_intent(&mut tx).await.is_err());
     tx.commit().await?;
     db.close().await
+}
+
+mod closure_tests {
+    use super::*;
+    use oteryn_identity::termination::{
+        ActorProof, Boundary, BoundaryFuture, Config, Error, Termination, Terminations,
+        WorkerResult,
+    };
+    use sqlx::{Postgres, Transaction};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const PRODUCT: &str = "oteryn.fixture_service";
+    const PASSWORD: &str = "fixture closure test password";
+
+    #[derive(Debug, Default)]
+    struct ClosureBoundary {
+        request_gate: Option<(Notify, Notify)>,
+    }
+
+    impl Boundary for ClosureBoundary {
+        fn authorize<'a>(
+            &'a self,
+            _: &'a mut Transaction<'_, Postgres>,
+            account: Uuid,
+            proof: &'a ActorProof,
+        ) -> BoundaryFuture<'a> {
+            Box::pin(async move {
+                if proof.0 != account.to_string() {
+                    return Err(Error::Unauthorized);
+                }
+                Ok(())
+            })
+        }
+
+        fn check_blockers<'a>(
+            &'a self,
+            _: &'a mut Transaction<'_, Postgres>,
+            _: Uuid,
+        ) -> BoundaryFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn requested<'a>(
+            &'a self,
+            _: &'a mut Transaction<'_, Postgres>,
+            _: &'a Termination,
+        ) -> BoundaryFuture<'a> {
+            Box::pin(async {
+                if let Some((entered, release)) = &self.request_gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _: &'a mut Transaction<'_, Postgres>,
+            _: Uuid,
+            _: bool,
+        ) -> BoundaryFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct Scenario {
+        db: Database,
+        ledger_pool: PgPool,
+        service: Terminations,
+        grant: Grant<'static>,
+        original: ResultingRight,
+        delivery: Operation,
+    }
+
+    impl Scenario {
+        async fn new(boundary: Arc<ClosureBoundary>) -> TestResult<Self> {
+            let db = Database::create_for(true)
+                .await?
+                .ok_or("PORTAL_TEST_DATABASE_URL required for entitlement closure tests")?;
+            // The full Platform schema has its own events table. Fixture ledger
+            // writes resolve the ledger first, while Identity uses its normal path.
+            let ledger_pool = Database::connect(
+                &std::env::var("PORTAL_TEST_DATABASE_URL")?,
+                format!("{}, {}", db.ledger, db.platform),
+            )
+            .await?;
+            let account = db.account().await?;
+            sqlx::query("UPDATE accounts SET password_hash = $2 WHERE id = $1")
+                .bind(account)
+                .bind(oteryn_identity::password::hash(PASSWORD)?)
+                .execute(&db.pool)
+                .await?;
+            db.register(PRODUCT, 1, "D", "account").await?;
+            let grant = Grant {
+                product: PRODUCT,
+                version: 1,
+                target: Target::Account(account),
+                source: Uuid::now_v7(),
+                ordinal: 0,
+                starts: None,
+                seconds: 3600,
+            };
+            let original = issue(&ledger_pool, enabled(), account, &grant).await?;
+            let delivery = Operation {
+                right: original.entitlement_id,
+                revision: 2,
+                version: 1,
+                delivery: Uuid::now_v7(),
+                authority: Uuid::now_v7(),
+                context: DeliveryContext {
+                    account,
+                    character: Uuid::now_v7(),
+                    world: Uuid::now_v7(),
+                    channel: Uuid::now_v7(),
+                },
+                service: "fixture.rename",
+                service_version: 1,
+            };
+            let service = Terminations::new(
+                db.pool.clone(),
+                Config {
+                    enabled: true,
+                    ..Config::default()
+                },
+                boundary,
+            )?;
+            Ok(Self {
+                db,
+                ledger_pool,
+                service,
+                grant,
+                original,
+                delivery,
+            })
+        }
+
+        async fn close(self) -> Result<()> {
+            self.ledger_pool.close().await;
+            self.db.close().await
+        }
+
+        fn account(&self) -> Uuid {
+            self.delivery.context.account
+        }
+
+        async fn request(&self) -> TestResult<Termination> {
+            Ok(self
+                .service
+                .request(
+                    self.account(),
+                    &ActorProof(self.account().to_string()),
+                    PASSWORD,
+                    "TERMINATE",
+                )
+                .await?)
+        }
+
+        async fn cancel(&self) -> TestResult {
+            self.service
+                .cancel(
+                    self.account(),
+                    &ActorProof(self.account().to_string()),
+                    PASSWORD,
+                )
+                .await?;
+            Ok(())
+        }
+
+        async fn issue_new(&self) -> Result<ResultingRight> {
+            let grant = Grant {
+                source: Uuid::now_v7(),
+                ..self.grant
+            };
+            issue(&self.ledger_pool, enabled(), self.account(), &grant).await
+        }
+
+        async fn reserve(&self, reservation: Uuid) -> Result<()> {
+            reserve(&self.ledger_pool, enabled(), &self.delivery, reservation).await
+        }
+    }
+
+    #[tokio::test]
+    async fn request_fences_new_issuance_and_reservation() -> TestResult {
+        let scope = Scenario::new(Arc::default()).await?;
+        scope.request().await?;
+        assert!(matches!(
+            scope.issue_new().await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        assert!(matches!(
+            scope.reserve(Uuid::now_v7()).await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        assert_eq!(
+            issue(&scope.ledger_pool, enabled(), scope.account(), &scope.grant).await?,
+            scope.original,
+        );
+        scope.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_reopens_only_after_fresh_eligibility() -> TestResult {
+        let scope = Scenario::new(Arc::default()).await?;
+        scope.request().await?;
+        let reservation = Uuid::now_v7();
+        assert!(matches!(
+            scope.reserve(reservation).await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+
+        sqlx::query("UPDATE accounts SET status = 'suspended' WHERE id = $1")
+            .bind(scope.account())
+            .execute(&scope.db.pool)
+            .await?;
+        scope.cancel().await?;
+        assert!(matches!(
+            scope.issue_new().await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        assert!(matches!(
+            scope.reserve(reservation).await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+
+        sqlx::query("UPDATE accounts SET status = 'active' WHERE id = $1")
+            .bind(scope.account())
+            .execute(&scope.db.pool)
+            .await?;
+        scope.issue_new().await?;
+        scope.reserve(reservation).await?;
+        assert_eq!(
+            issue(&scope.ledger_pool, enabled(), scope.account(), &scope.grant).await?,
+            scope.original,
+        );
+        scope.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finalization_refuses_without_entitlement_disposition_proof() -> TestResult {
+        let scope = Scenario::new(Arc::default()).await?;
+        let closure = scope.request().await?;
+        sqlx::query(
+            "UPDATE account_terminations
+            SET created_at = now() - interval '15 days', scheduled_for = now() - interval '1 day'
+            WHERE id = $1",
+        )
+        .bind(closure.id)
+        .execute(&scope.db.pool)
+        .await?;
+        assert_eq!(
+            scope.service.run_worker(1).await?,
+            WorkerResult {
+                finalized: 0,
+                blocked: 1
+            }
+        );
+        assert!(scope.service.has_pending(scope.account()).await?);
+        let status = scope
+            .service
+            .latest_status(scope.account())
+            .await?
+            .ok_or("missing pending closure status")?;
+        assert_eq!(
+            status.game,
+            oteryn_identity::termination::status::GameState::Unavailable
+        );
+        assert!(!status.close_issued);
+        let status: String = sqlx::query_scalar("SELECT status FROM accounts WHERE id = $1")
+            .bind(scope.account())
+            .fetch_one(&scope.db.pool)
+            .await?;
+        assert_eq!(status, "active");
+        assert!(matches!(
+            scope.issue_new().await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        scope.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeat_request_preserves_one_fence_and_original_deadline() -> TestResult {
+        let scope = Scenario::new(Arc::default()).await?;
+        let first = scope.request().await?;
+        let repeat = scope.request().await?;
+        assert_eq!(first.id, repeat.id);
+        assert_eq!(first.scheduled_for, repeat.scheduled_for);
+        let requests: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM account_termination_events
+            WHERE termination_id = $1 AND kind = 'requested'",
+        )
+        .bind(first.id)
+        .fetch_one(&scope.db.pool)
+        .await?;
+        assert_eq!(requests, 1);
+        assert!(matches!(
+            scope.issue_new().await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        scope.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_flight_closure_holds_the_ledger_admission_lock() -> TestResult {
+        let boundary = Arc::new(ClosureBoundary {
+            request_gate: Some(Default::default()),
+        });
+        let scope = Scenario::new(boundary.clone()).await?;
+        let (entered, release) = boundary.request_gate.as_ref().ok_or("missing lock probe")?;
+        {
+            let request = scope.request();
+            tokio::pin!(request);
+            tokio::select! {
+                result = &mut request => return Err(format!("request finished before lock probe: {result:?}").into()),
+                () = entered.notified() => {}
+            }
+            // This is the lock used by issuance and reservation. Probe with NOWAIT
+            // so the assertion does not depend on a sleep or a raised lock timeout.
+            let blocked = sqlx::query("SELECT FROM accounts WHERE id = $1 FOR SHARE NOWAIT")
+                .bind(scope.account())
+                .execute(&scope.db.pool)
+                .await;
+            release.notify_one();
+            request.await?;
+            assert!(matches!(blocked, Err(sqlx::Error::Database(error))
+                if error.code().as_deref() == Some("55P03")));
+        }
+        assert!(matches!(
+            scope.issue_new().await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        assert!(matches!(
+            scope.reserve(Uuid::now_v7()).await,
+            Err(sqlx::Error::Protocol(_))
+        ));
+        scope.close().await?;
+        Ok(())
+    }
 }

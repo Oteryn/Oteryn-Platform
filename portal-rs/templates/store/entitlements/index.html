@@ -1,0 +1,55 @@
+{% import "store/entitlements/row.html" as rights %}
+<!doctype html>
+<html lang="{{ lang }}" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.text("title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-container op-stack">
+  <h1>{{ self.text("title") }}</h1>
+  {% if let Some(ledger) = ledger %}
+  <section class="op-card op-stack">
+    <h2>{{ self.text("current-rights") }}</h2>
+    {% for right in ledger.rights.rows %}
+    <article class="op-card">
+      {% call rights::snapshot(right.snapshot) %}{% endcall %}
+      <p>{{ self.text("revision") }}: {{ right.head }}</p>
+    </article>
+    {% else %}
+    <p>{{ self.text("no-rights") }}</p>
+    {% endfor %}
+    {% if let Some(previous) = ledger.rights.previous %}
+    <a href="?rights={{ previous }}&amp;history={{ ledger.history.number }}">{{ self.text("previous") }}</a>
+    {% endif %}
+    {% if let Some(next) = ledger.rights.next %}
+    <a href="?rights={{ next }}&amp;history={{ ledger.history.number }}">{{ self.text("next") }}</a>
+    {% endif %}
+  </section>
+  <section class="op-card op-stack">
+    <h2>{{ self.text("history") }}</h2>
+    {% for event in ledger.history.rows %}
+    <article class="op-card">
+      {% call rights::snapshot(event.snapshot) %}{% endcall %}
+      <p>{{ self.text("revision") }}: {{ event.revision }} · {{ self.text(event.event_kind.as_str()) }}</p>
+      <p>{{ self.text("decision") }}: {{ event.snapshot.decision_at }}</p>
+    </article>
+    {% else %}
+    <p>{{ self.text("no-history") }}</p>
+    {% endfor %}
+    {% if let Some(previous) = ledger.history.previous %}
+    <a href="?rights={{ ledger.rights.number }}&amp;history={{ previous }}">{{ self.text("previous") }}</a>
+    {% endif %}
+    {% if let Some(next) = ledger.history.next %}
+    <a href="?rights={{ ledger.rights.number }}&amp;history={{ next }}">{{ self.text("next") }}</a>
+    {% endif %}
+  </section>
+  {% else %}
+  <p role="status">{{ self.text("unavailable") }}</p>
+  {% endif %}
+</main>
+</body>
+</html>

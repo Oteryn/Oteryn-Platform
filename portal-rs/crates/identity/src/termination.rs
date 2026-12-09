@@ -9,7 +9,7 @@ pub mod retention;
 pub mod status;
 
 use crate::{AccountId, accounts::Account, password};
-use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
+use sqlx::{AssertSqlSafe, PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ pub enum Error {
     NoPending,
     Unauthorized,
     UnknownState,
+    EntitlementClosureProofUnavailable,
     Conflict,
     Database(sqlx::Error),
 }
@@ -41,6 +42,9 @@ impl std::fmt::Display for Error {
             Self::NoPending => "no pending termination",
             Self::Unauthorized => "termination authorization refused",
             Self::UnknownState => "termination dependencies unavailable",
+            Self::EntitlementClosureProofUnavailable => {
+                "Game proof for entitlement closure disposition is unavailable"
+            }
             Self::Conflict => "account closure evidence conflict",
             Self::Database(_) => "termination database failure",
         })
@@ -224,7 +228,8 @@ async fn check_role_survivors(
     Ok(())
 }
 
-/// Read the same open lifecycle record that the closure page uses.
+/// The open lifecycle record fences new entitlement effects. A writer must hold
+/// a conflicting lock on the account through this check and its mutation.
 pub async fn pending_closure<'e>(
     executor: impl PgExecutor<'e>,
     account: Uuid,
@@ -258,7 +263,7 @@ impl Terminations {
         }
         Ok(())
     }
-    /// Repeated requests preserve the original deadline, after fresh authorization.
+    /// Repeated requests preserve the original deadline and fence after fresh authorization.
     pub async fn request(
         &self,
         account: AccountId,
@@ -299,6 +304,7 @@ impl Terminations {
         check_role_survivors(&mut tx, account).await?;
         // Sudo may have expired while waiting for one of the blocker locks.
         self.boundary.authorize(&mut tx, account, proof).await?;
+        // Commit the new-effects fence with the account's pending lifecycle record.
         let termination: Termination = sqlx::query_as("INSERT INTO account_terminations (account_id,scheduled_for) VALUES ($1,now()+make_interval(days=>$2)) RETURNING *")
             .bind(account).bind(self.config.grace_days).fetch_one(&mut *tx).await?;
         self.boundary.requested(&mut tx, &termination).await?;
@@ -349,6 +355,8 @@ impl Terminations {
         self.boundary.authorize(&mut tx, account, proof).await?;
         let termination = termination.ok_or(Error::NoPending)?;
         self.boundary.cancelled(&mut tx, &termination).await?;
+        // Remove only the closure fence. The next effect must pass its ledger
+        // eligibility checks under the account lock, with unchanged commercial history.
         sqlx::query(
             "UPDATE account_terminations SET cancelled_at=now(),updated_at=now() WHERE id=$1",
         )
@@ -384,6 +392,7 @@ impl Terminations {
                         return Err(Error::UnknownState);
                     }
                     check_role_survivors(&mut tx, account).await?;
+                    require_entitlement_closure_proof(&mut tx, account).await?;
                     self.boundary.prepare(&mut tx, &termination).await?;
                 }
             }
@@ -412,6 +421,7 @@ impl Terminations {
         }
         self.boundary.check_blockers(&mut tx, account).await?;
         check_role_survivors(&mut tx, account).await?;
+        require_entitlement_closure_proof(&mut tx, account).await?;
         self.boundary.revoke(&mut tx, account, true).await?;
         // Retain only the verified address digests needed to dispose of
         // invitations whose recipient is an address rather than an account ID.
@@ -485,6 +495,42 @@ impl Terminations {
         Ok(result)
     }
 }
+
+/// Run under the account lock, before preparing a Game close and again before
+/// committing local finalization. The existing CloseAccount proof covers the
+/// account and detached portfolio. No accepted proof binds the disposition
+/// of generic ledger rights or deliveries to that decision.
+async fn require_entitlement_closure_proof(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<()> {
+    let ledger: String = sqlx::query_scalar(
+        "SELECT pg_catalog.format('%I', CASE WHEN pg_catalog.current_schema() = 'public'
+            THEN 'entitlement' ELSE 'entitlement_' || pg_catalog.md5(pg_catalog.current_schema()::text) END)",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    // History can carry delivered value after a right expires or is revoked.
+    // Historical beneficiary and projected ownership are candidate evidence
+    // only. Neither establishes the authoritative character disposition.
+    let affected: bool = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT FROM {ledger}.current_rights WHERE account_id = $1)
+             OR EXISTS (SELECT FROM {ledger}.historical_character_issuance WHERE account_id = $1)
+             OR EXISTS (SELECT FROM {ledger}.account_reservation_history WHERE account_id = $1)
+             OR EXISTS (
+                 SELECT FROM account_characters c
+                 JOIN {ledger}.current_rights r ON r.character_id = c.character_id
+                 WHERE c.account_id = $1)"
+    )))
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await?;
+    if affected {
+        return Err(Error::EntitlementClosureProofUnavailable);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct WorkerResult {
     pub finalized: usize,
