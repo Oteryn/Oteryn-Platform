@@ -3244,7 +3244,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:28",
+      "source": "templates/services/manage.html:29",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -3252,6 +3252,9 @@
         "_csrf",
         "request_id",
         "action",
+        "confirmed_name",
+        "character_revision",
+        "deletion_confirmation",
         "confirm"
       ],
       "submits": [
@@ -3263,7 +3266,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:40",
+      "source": "templates/services/manage.html:44",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -3271,6 +3274,9 @@
         "_csrf",
         "request_id",
         "action",
+        "confirmed_name",
+        "character_revision",
+        "deletion_confirmation",
         "deletion_operation_id",
         "confirm"
       ],
@@ -3283,7 +3289,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:55",
+      "source": "templates/services/manage.html:62",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -3291,6 +3297,8 @@
         "_csrf",
         "request_id",
         "action",
+        "confirmed_name",
+        "confirmed_revision",
         "accepted_price",
         "requested_name",
         "confirm"
@@ -3304,7 +3312,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:76",
+      "source": "templates/services/manage.html:85",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
@@ -3326,7 +3334,7 @@
       ]
     },
     {
-      "source": "templates/services/manage.html:96",
+      "source": "templates/services/manage.html:105",
       "ordinal": 1,
       "action": "/{{ lang }}/account/characters/{{ character }}/services",
       "actionVariants": [],
