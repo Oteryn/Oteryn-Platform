@@ -28,3 +28,4 @@ mod begin_guard_tests;
 mod property_tests;
 
 pub mod entitlement_read;
+pub mod entitlement_profile_b;
