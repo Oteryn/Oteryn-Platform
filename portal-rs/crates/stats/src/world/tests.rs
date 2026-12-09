@@ -131,9 +131,7 @@ async fn world_postgres_observations_privacy_and_gaps() -> Result {
         }));
         assert!(!body.contains(&id.to_string()));
     }
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     Ok(())
 }
 #[tokio::test]
@@ -315,9 +313,7 @@ async fn registered_world_picker_works_without_privacy_metrics() -> Result {
             .await?;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     Ok(())
 }
 
@@ -458,9 +454,7 @@ async fn qualified_daily_kills_render_with_utc_coverage_and_freshness() -> Resul
     let body = String::from_utf8(to_bytes(response.into_body(), 60_000).await?.to_vec())?;
     assert!(body.contains("Unavailable"));
     assert!(!body.contains("<dd>"));
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     Ok(())
 }
 
@@ -655,8 +649,6 @@ async fn configured_world_cohort_requires_current_privacy_and_projection_evidenc
         .await?;
     assert_eq!(report().await?.0, StatusCode::SERVICE_UNAVAILABLE);
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     Ok(())
 }

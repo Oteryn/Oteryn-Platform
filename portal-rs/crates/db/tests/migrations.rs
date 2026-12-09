@@ -252,9 +252,7 @@ async fn reward_due_index_migration_leaves_reads_available()
     .await?;
     assert!(valid);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -824,4 +822,36 @@ async fn delivery_dispatch_migration_rerun() -> TestResult {
     .await;
     drop_migration_database(root, pool, database).await?;
     result
+}
+
+#[tokio::test]
+async fn fixture_cleanup_drops_platform_and_entitlement_schemas()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_db::test_support::{create_fixture_schema, drop_fixture_schema};
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("fixture_cleanup_{}", sqlx::types::Uuid::now_v7().simple());
+    create_fixture_schema(&root, &schema).await?;
+    let options = url
+        .parse::<PgConnectOptions>()?
+        .options([("search_path", &schema)]);
+    let fixture = PgPool::connect_with(options).await?;
+    let migration = migrate(&fixture).await;
+    fixture.close().await;
+
+    let count_schemas = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_catalog.pg_namespace
+             WHERE nspname IN ($1, 'entitlement_' || md5($1))",
+        )
+        .bind(&schema)
+        .fetch_one(&root)
+    };
+    let before = count_schemas().await;
+    drop_fixture_schema(&root, &schema).await?;
+    migration?;
+    assert_eq!(before?, 2);
+    assert_eq!(count_schemas().await?, 0);
+    Ok(())
 }

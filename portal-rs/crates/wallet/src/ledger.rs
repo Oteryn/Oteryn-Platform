@@ -2314,8 +2314,7 @@ mod bazaar_disposition_tests {
 
     async fn cleanup(pool: PgPool, admin: PgPool, schema: String) {
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema)
             .await
             .unwrap();
     }
@@ -2655,12 +2654,7 @@ mod coin_wire_tests {
 
         async fn close(self) -> TestResult {
             self.pool.close().await;
-            sqlx::query(AssertSqlSafe(format!(
-                "DROP SCHEMA {} CASCADE",
-                self.schema
-            )))
-            .execute(&self.admin)
-            .await?;
+            oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
             self.admin.close().await;
             Ok(())
         }

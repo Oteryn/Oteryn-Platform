@@ -183,13 +183,9 @@ impl Db {
     }
     async fn close(self) {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema)
+            .await
+            .unwrap();
     }
 }
 

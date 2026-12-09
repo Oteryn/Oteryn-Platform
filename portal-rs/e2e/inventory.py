@@ -1,4 +1,5 @@
 """Source inventory; locale/prefix aliases share one matrix row."""
+import argparse
 from pathlib import Path
 import json
 import re
@@ -9,6 +10,11 @@ from mutation.generate import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument('--check', action='store_true', help='fail if the inventory artifacts need regeneration')
+mode.add_argument('--player-matrix', action='store_true', help='print the player matrix source inventory')
+args = parser.parse_args()
 
 def canonical(path):
     path = path.replace('{{', '{').replace('}}', '}')
@@ -228,7 +234,7 @@ for row in rows.values():
     if row['crate']=='bazaar' and row['route']=='/{lang}/bazaar/items/{id}/{action}':
         row['notApplicable']='Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404.'
 result=dict(routes=list(rows.values()),sections=sections)
-if sys.argv[1:] == ['--player-matrix']:
+if args.player_matrix:
     # These module registrations feed the shared player and related staff views.
     sources = {
         'crates/atlas/src/bestiary/web.rs', 'crates/atlas/src/spawns.rs', 'crates/atlas/src/web.rs',
@@ -245,7 +251,6 @@ if sys.argv[1:] == ['--player-matrix']:
     )))
     sys.exit()
 
-(ROOT/'e2e/inventory.json').write_text(json.dumps(result,indent=2)+'\n')
 lines=['# Portal coverage inventory','','Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all four projects. Unprefixed aliases are retained separately. Source locations identify the owning router; route methods are retained in inventory.json. This inventory is provisional until the executed matrix is reconciled.','','| Route | Module crate | Enabling flags | Actor | Spec + case | Result |','| --- | --- | --- | --- | --- | --- |']
 for row in result['routes']:
     actor='staff' if re.search(r'/(admin|console)(/|$)',row['route']) else 'owner' if re.search(r'/(account|panel|support/(?:appeals|tickets|reports))(/|$)',row['route']) else 'anonymous/player'
@@ -253,5 +258,19 @@ for row in result['routes']:
 lines+=['','## Registry sections','','| Section | Route | Group | Module | Footer | Result |','| --- | --- | --- | --- | --- | --- |']
 for row in sections:
     lines.append(f"| {row['section']} | `{row['path']}` | {row['group']} | {row['crate']} | {row['footer']} | NOT_RUN |")
-(ROOT/'e2e/COVERAGE.md').write_text('\n'.join(lines)+'\n')
+outputs = {
+    'inventory.json': json.dumps(result, indent=2) + '\n',
+    'COVERAGE.md': '\n'.join(lines) + '\n',
+}
+stale = []
+for name, content in outputs.items():
+    path = ROOT / 'e2e' / name
+    data = content.encode('utf-8')
+    if args.check:
+        if not path.is_file() or path.read_bytes() != data:
+            stale.append(name)
+    else:
+        path.write_bytes(data)
+if stale:
+    parser.exit(1, f"Regenerate {', '.join(stale)} with python3 -B inventory.py in portal-rs/e2e.\n")
 print(f"{len(rows)} route rows; {len(sections)} registry sections")

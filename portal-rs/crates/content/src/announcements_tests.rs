@@ -324,8 +324,7 @@ async fn postgres_announcements_and_today() {
     assert_eq!(cards[1].state, crate::today::SourceState::Empty);
     assert_eq!(cards[3].state, crate::today::SourceState::Unavailable);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     eprintln!(
@@ -714,8 +713,7 @@ async fn postgres_staff_announcement_dispatch() {
         StatusCode::FORBIDDEN
     );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     eprintln!(

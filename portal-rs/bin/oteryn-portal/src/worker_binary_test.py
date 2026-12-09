@@ -80,7 +80,11 @@ def test_locked_topup_sigterm_completes_within_shutdown_budget(binary):
             lock.stdin.write("ROLLBACK;\n\\q\n")
             lock.stdin.flush()
             lock.wait(timeout=5)
-        sql(f"DROP SCHEMA {schema} CASCADE; SELECT 1;")
+        sql(
+            "SELECT pg_catalog.format('DROP SCHEMA IF EXISTS %I CASCADE; DROP SCHEMA %I CASCADE', "
+            f"'entitlement_' || pg_catalog.md5('{schema}'), '{schema}')\n"
+            "\\gexec\nSELECT 1;"
+        )
 
 
 if __name__ == "__main__":

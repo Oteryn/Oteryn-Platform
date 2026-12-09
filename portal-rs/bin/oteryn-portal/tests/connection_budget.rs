@@ -250,9 +250,7 @@ async fn composed_modules_share_one_postgres_connection_budget()
     );
     drop(server);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     eprintln!(
         "PG composed_modules_share_one_postgres_connection_budget duration={:.3}s",

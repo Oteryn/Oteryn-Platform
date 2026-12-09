@@ -61,9 +61,7 @@ async fn postgres_invalid_character_bearers_allocate_no_budgets()
         .fetch_one(&pool)
         .await?;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     assert_eq!(
         count, 0,

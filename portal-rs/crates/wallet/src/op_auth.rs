@@ -831,9 +831,7 @@ mod tests {
             Err(Error::Refused(Refusal::IdempotencyConflict))
         ));
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&mut admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&mut admin, &schema).await?;
         Ok(())
     }
 }

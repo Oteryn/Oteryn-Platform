@@ -238,9 +238,7 @@ async fn open_schema() -> Result<Option<(PgPool, PgPool, String)>> {
 }
 async fn close_schema(admin: PgPool, pool: PgPool, schema: String) -> Result {
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     Ok(())
 }

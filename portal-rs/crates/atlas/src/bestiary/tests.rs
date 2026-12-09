@@ -482,8 +482,7 @@ async fn postgres_journal_baseline_and_owner_refusal() {
         .await,
         Err(Error::Denied)
     ));
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema)
         .await
         .expect("cleanup");
     pool.close().await;
@@ -885,9 +884,7 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         }
     }
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     let html = qualified.ok_or("missing owner response")?;
     assert!(html.contains("/static/atlas/viewer.js"));

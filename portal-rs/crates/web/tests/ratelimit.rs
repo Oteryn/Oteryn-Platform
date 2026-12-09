@@ -62,12 +62,7 @@ impl Database {
     }
     async fn close(self) -> TestResult {
         self.pool.close().await;
-        sqlx::QueryBuilder::new("DROP SCHEMA ")
-            .push(&self.schema)
-            .push(" CASCADE")
-            .build()
-            .execute(&self.admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;
         Ok(())
     }

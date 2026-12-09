@@ -35,11 +35,7 @@ async fn in_database<F: Future<Output = Result<()>>>(
     }
     .await;
     pool.close().await;
-    outbox::query(outbox::AssertSqlSafe(format!(
-        "DROP SCHEMA {schema} CASCADE"
-    )))
-    .execute(&admin)
-    .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result
 }
 

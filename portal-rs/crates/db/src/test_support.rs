@@ -20,14 +20,28 @@ pub async fn create_fixture_schema(pool: &PgPool, name: &str) -> Result<(), sqlx
     .await
 }
 
-/// Remove a dedicated schema after its test pool has closed.
-pub async fn drop_fixture_schema(pool: &PgPool, name: &str) -> Result<(), sqlx::Error> {
-    fixture_schema_ddl(
-        pool,
-        name,
-        "SELECT pg_catalog.format('DROP SCHEMA %I CASCADE', $1::text)",
+/// Remove an isolated test schema and its ENT-1 ledger after the test pool has closed.
+pub async fn drop_fixture_schema<'a>(
+    executor: impl sqlx::Acquire<'a, Database = sqlx::Postgres>,
+    name: &str,
+) -> Result<(), sqlx::Error> {
+    let mut connection = executor.acquire().await?;
+    // Match ENT-1's namespace for isolated Platform schemas. A fixture that
+    // applies only older migrations may have no ledger schema.
+    let sql: String = sqlx::query_scalar(
+        "SELECT pg_catalog.format(
+            'DROP SCHEMA IF EXISTS %I CASCADE; DROP SCHEMA %I CASCADE',
+            'entitlement_' || pg_catalog.md5(schema_name), schema_name
+         )
+         FROM (SELECT $1::text::pg_catalog.name::text AS schema_name) AS fixture",
     )
-    .await
+    .bind(name)
+    .fetch_one(&mut *connection)
+    .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
 }
 
 async fn fixture_schema_ddl(

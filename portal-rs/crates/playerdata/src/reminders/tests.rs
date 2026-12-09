@@ -250,9 +250,7 @@ async fn postgres_idempotency_delivery_refusal_and_cancellation() -> Result<()> 
     let schema: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(&pool)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     Ok(())
 }
@@ -443,9 +441,7 @@ async fn postgres_reminder_identity_includes_character_and_cut() -> Result<()> {
     let schema: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(&pool)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     eprintln!(
         "PG postgres_reminder_identity_includes_character_and_cut {:?}",
@@ -476,9 +472,7 @@ async fn postgres_local_reminder_jobs_revalidate_at_dispatch() -> Result<()> {
         .fetch_one(&pool)
         .await?;
     let result = local_reminder_jobs(&pool).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     result
 }
 

@@ -49,9 +49,7 @@ async fn dispose(db: PgPool) -> Result {
     let schema: String = sqlx::query_scalar("SELECT current_schema()")
         .fetch_one(&db)
         .await?;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     db.close().await;
     Ok(())
 }
@@ -378,9 +376,7 @@ async fn postgres_configured_growth_rankings() -> Result {
     oteryn_db::migrate(&db).await?;
     let result = configured_growth_scenarios(&db).await;
     db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 

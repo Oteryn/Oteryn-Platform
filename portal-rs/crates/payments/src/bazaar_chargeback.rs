@@ -1933,9 +1933,7 @@ mod tests {
         );
 
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         admin.close().await;
         Ok(())
     }
@@ -2044,9 +2042,7 @@ mod tests {
         .await?;
         assert_eq!(journal, "applied");
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         admin.close().await;
         Ok(())
     }
@@ -2120,9 +2116,7 @@ mod tests {
             assert_eq!(host.ledger().balance(sale.seller).await?.available, 450);
         }
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         Ok(())
     }
 
@@ -2253,9 +2247,7 @@ mod tests {
         assert_eq!(host.ledger().balance(sale.seller).await?.available, 0);
         assert_eq!(host.ledger().balance(sale.payer).await?.available, 0);
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
         Ok(())
     }
 }

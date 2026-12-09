@@ -321,12 +321,7 @@ impl Fixture {
 
     async fn finish(self) -> Result {
         self.db.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         Ok(())
     }
 }

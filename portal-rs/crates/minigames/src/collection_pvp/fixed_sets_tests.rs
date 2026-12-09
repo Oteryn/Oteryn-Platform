@@ -44,9 +44,7 @@ async fn postgres_fixed_set_purchase_persists_exact_grants_or_rolls_back() -> Te
         .await?;
     let result = exercise(&pool).await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result
 }
 

@@ -77,9 +77,7 @@ async fn activity_reads_only_session_owned_rows_and_rejects_invalid_requests() -
         .await?;
     let result = check_activity(&pool).await;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     result
 }

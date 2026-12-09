@@ -363,9 +363,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             1
         );
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     if scenario == Some("game_sanction") {
@@ -437,9 +435,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         }
         .await;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return result;
     }
     let app = configured_staff_router_from(
@@ -488,9 +484,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             _ => localized_suspended_ticket(&pool, (&host, &cookie, &csrf), owner, ticket).await?,
         }
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     if matches!(scenario, Some("issue" | "character")) {
@@ -508,9 +502,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             fixture.detail().await?;
         }
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch")) = scenario {
@@ -524,9 +516,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         };
         fixture.verify(scenario, &lookup).await?;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
 
@@ -557,9 +547,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         )
         .await?;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     if scenario == Some("report_link") {
@@ -580,33 +568,25 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         )
         .await?;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     if scenario == Some("character_issuance") {
         let result = character_issuance(&pool, staff, owner, &cookie, &csrf).await;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return result;
     }
     if scenario == Some("typed appeals") {
         let result = browser_typed_appeals(&pool, owner, &cookie, &csrf).await;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return result;
     }
     if scenario == Some("report_close") {
         let result = close_reports(&pool, app, owner, (&host, &cookie, &csrf)).await;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return result;
     }
     if matches!(scenario, None | Some("review")) {
@@ -648,9 +628,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             appeal_decision_race(&pool, app, owner, staff, sanction, &cookie, &csrf).await?;
         }
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     if scenario == Some("locks") {
@@ -838,9 +816,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     if scenario == Some("duration") {
         check_timed_sanction(&pool, &app, &host, &cookie, &csrf, owner).await?;
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         root.close().await;
         return Ok(());
     }
@@ -1329,9 +1305,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     assert_eq!(notes, None);
     if scenario == Some("review") {
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
     let pending = Uuid::now_v7();
@@ -1459,9 +1433,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .await?;
     assert_eq!(row, ("active".into(), 1));
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
@@ -2427,9 +2399,7 @@ async fn postgres_ticket_preparation_and_player_note_share_account_order() -> Te
         1
     );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     eprintln!(
         "postgres_ticket_preparation_and_player_note_share_account_order duration={:?}",

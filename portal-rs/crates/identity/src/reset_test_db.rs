@@ -41,12 +41,7 @@ impl Database {
     }
     pub async fn close(self) -> Result<(), Box<dyn std::error::Error>> {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await?;
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;
         Ok(())
     }

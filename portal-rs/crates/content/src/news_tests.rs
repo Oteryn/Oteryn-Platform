@@ -1063,8 +1063,7 @@ async fn postgres_news_lifecycle() {
         StatusCode::PAYLOAD_TOO_LARGE,
     );
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     eprintln!("postgres_news_lifecycle duration: {:?}", started.elapsed());
@@ -1290,8 +1289,7 @@ async fn postgres_pagination_language_and_caps() {
         assert!(!String::from_utf8_lossy(&html).contains("?page="));
     }
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema)
         .await
         .unwrap();
     eprintln!(

@@ -74,8 +74,15 @@ export function redirectDestination(url, actor, locale) {
   if (url.pathname === '/') return `/${locale}/`;
   if (selectedLocale) return `/${selectedLocale}/`;
   if (actor === 'anonymous') {
-    if (url.pathname === '/admin') return '/login?next=%2Fadmin';
-    if ((staffRoute(route) && !staffAnalytics(route)) || route === 'password/change') return '/login';
+    if (staffRoute(route) && !staffAnalytics(route)) {
+      const path = url.pathname;
+      // The staff guard preserves admin destinations. GM console routes
+      // fall back to the admin landing page after authentication.
+      const next = /^\/admin(?:\/|$)|^\/(?:pl|en)\/admin\/roles\/confirm$/.test(path)
+        ? path + url.search : '/admin';
+      return `/login?${new URLSearchParams({ next })}`;
+    }
+    if (route === 'password/change') return '/login';
     if (isPrivate(route) || /^(?:shop|puzzles|collection)(?:\/|$)/.test(route)) return `/${lang}/login`;
   } else {
     if (route === 'account/security') return `/${lang}/password/change`;

@@ -58,9 +58,7 @@ async fn audit05_08_recovery_seed_rejects_fresh_public_key_under_another_kid() -
             .await?;
     assert_eq!(count, 1);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;
     std::fs::remove_dir_all(directory)?;
     Ok(())

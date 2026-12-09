@@ -94,9 +94,7 @@ async fn drops_panel_reads_only_qualified_owner_history() -> TestResult {
     .await?;
     oteryn_db::migrate(&pool).await?;
     let result = exercise_panel(&pool).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     result
 }

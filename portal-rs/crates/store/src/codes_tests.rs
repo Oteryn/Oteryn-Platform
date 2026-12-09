@@ -165,13 +165,9 @@ impl Database {
     }
     async fn close(self) {
         self.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema)
+            .await
+            .unwrap();
         self.admin.close().await;
     }
 }
@@ -716,8 +712,7 @@ async fn postgres_a3_browser_premium_redemption_one_connection_and_value_restric
                 .unwrap();
         }
         pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema)
             .await
             .unwrap();
         root.close().await;

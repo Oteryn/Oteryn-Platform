@@ -303,8 +303,6 @@ async fn postgres_character_actions_repeated_views_append_distinct_audit_events(
         Ok(())
     }.await;
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }

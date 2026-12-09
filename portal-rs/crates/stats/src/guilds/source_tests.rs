@@ -35,9 +35,7 @@ async fn postgres_g4_guild_disclosure_without_g8() -> TestResult {
         .execute(&db)
         .await?;
     let result = exercise(&db).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&db)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&db, &schema).await?;
     result
 }
 

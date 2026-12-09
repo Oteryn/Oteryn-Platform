@@ -126,9 +126,7 @@ async fn cleanup(pool: PgPool) -> std::result::Result<(), sqlx::Error> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     );
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&pool)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&pool, &schema).await?;
     pool.close().await;
     Ok(())
 }

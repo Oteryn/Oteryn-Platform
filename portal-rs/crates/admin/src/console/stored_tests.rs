@@ -1540,9 +1540,7 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         1
     );
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
     Ok(())
 }
@@ -1662,9 +1660,7 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     .await?;
     assert_eq!(admissions, 2);
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -1828,9 +1824,7 @@ async fn negotiated_player_search_selects_a_world() -> Result<(), Box<dyn std::e
         );
     }
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -2175,9 +2169,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
         assert!(!superseded.contains(effect));
     }
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -2373,9 +2365,7 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
         }
     }
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 
@@ -2562,9 +2552,7 @@ async fn postgres_adm3_node_post_rechecks_grant_after_route_authorization()
     }
     .await;
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     outcome
 }
 
@@ -2773,9 +2761,7 @@ async fn negotiated_console_query(
         }
     }
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     assert!(
         missing.is_empty(),
         "completed query missing from {missing:?}"
@@ -2920,8 +2906,6 @@ async fn catalog_read_forms_dispatch_and_render_signed_results()
         }
     }
     pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }

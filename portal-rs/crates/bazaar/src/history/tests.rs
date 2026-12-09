@@ -275,9 +275,7 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
 
     drop(conn);
     pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
-        .await?;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }
 

@@ -1841,9 +1841,7 @@ mod pinned_import_tests {
         check_import_post_guard(&pool, actor.account).await?;
 
         pool.close().await;
-        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await?;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         Ok(())
     }
 }

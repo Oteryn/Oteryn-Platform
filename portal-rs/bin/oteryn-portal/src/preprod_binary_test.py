@@ -143,7 +143,11 @@ def test_preprod_binary_reaches_enabled_surfaces(binary):
         database_url = urlunsplit(url._replace(query=urlencode(options)))
         _preprod_binary_reaches_enabled_surfaces(binary, database_url)
     finally:
-        sql(f"DROP SCHEMA {schema} CASCADE;")
+        sql(
+            "SELECT pg_catalog.format('DROP SCHEMA IF EXISTS %I CASCADE; DROP SCHEMA %I CASCADE', "
+            f"'entitlement_' || pg_catalog.md5('{schema}'), '{schema}')\n"
+            "\\gexec\n"
+        )
 
 
 if __name__ == "__main__":

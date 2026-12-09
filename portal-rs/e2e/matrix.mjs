@@ -15,7 +15,7 @@ export const projects = ['pl-1440', 'pl-390', 'en-1440', 'en-390'];
 export function loadInventory() {
   const inventory = read('./inventory.json');
   const current = JSON.parse(execFileSync('python3', [
-    fileURLToPath(new URL('./inventory.py', import.meta.url)), '--player-matrix',
+    '-B', fileURLToPath(new URL('./inventory.py', import.meta.url)), '--player-matrix',
   ], { encoding: 'utf8' }));
   const merge = (previous, source, key) => [
     ...new Map([...previous, ...source].map(row => [key(row), row])).values(),
