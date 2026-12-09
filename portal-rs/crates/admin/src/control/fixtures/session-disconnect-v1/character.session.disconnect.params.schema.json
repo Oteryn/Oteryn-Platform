@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CharacterDisconnectParams",
+  "type": "object",
+  "properties": {
+    "active_session_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "channel_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "expected_session_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 43,
+      "minLength": 43,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "session_generation": {
+      "$ref": "#/$defs/SessionGeneration"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "channel_id",
+    "active_session_id",
+    "session_generation",
+    "expected_session_revision"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    }
+  }
+}
