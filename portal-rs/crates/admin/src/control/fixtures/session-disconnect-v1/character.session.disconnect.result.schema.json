@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CharacterDisconnectResult",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "end_state": {
+          "type": "string",
+          "const": "already_offline"
+        },
+        "session": {
+          "$ref": "#/$defs/DisconnectedSession"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end_state",
+        "session"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "end_event_ref": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "end_state": {
+          "type": "string",
+          "const": "ended"
+        },
+        "ended_at": {
+          "type": "string"
+        },
+        "session": {
+          "$ref": "#/$defs/DisconnectedSession"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "end_state",
+        "session",
+        "ended_at",
+        "end_event_ref"
+      ]
+    }
+  ],
+  "$defs": {
+    "DisconnectedSession": {
+      "type": "object",
+      "properties": {
+        "active_session_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "channel_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "character_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "session_generation": {
+          "$ref": "#/$defs/SessionGeneration"
+        },
+        "world_id": {
+          "$ref": "#/$defs/EnforcementId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "world_id",
+        "channel_id",
+        "character_id",
+        "active_session_id",
+        "session_generation"
+      ]
+    },
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    }
+  }
+}

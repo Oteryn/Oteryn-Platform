@@ -25,6 +25,36 @@ const ANONYMOUS: &str = include_str!(
 );
 const OWNER: &str =
     include_str!("../../../../docs/contracts/fixtures/client-directory-v1/directory-owner.json");
+/// Verbatim Game vectors pinned in `fixtures/game-client-directory-v1/SOURCE.md`.
+const GAME_ANONYMOUS: &str =
+    include_str!("fixtures/game-client-directory-v1/directory-anonymous.json");
+const GAME_OWNER: &str = include_str!("fixtures/game-client-directory-v1/directory-owner.json");
+
+#[test]
+fn client_directory_fixture_pinned_to_game() -> TestResult {
+    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let platform = tests.join("../../../../docs/contracts/fixtures/client-directory-v1");
+    let game = tests.join("fixtures/game-client-directory-v1");
+    let manifest = json(&std::fs::read(platform.join("manifest.json"))?)?;
+    for file in [
+        "directory-anonymous.json",
+        "directory-owner.json",
+        "directory-rejected-route-key.json",
+        "directory-unknown-pvp-type.json",
+    ] {
+        let pinned = std::fs::read(game.join(file))?;
+        // The vectors the route test compares the response with are the Game bytes.
+        assert_eq!(std::fs::read(platform.join(file))?, pinned, "{file}");
+        let entry = manifest["files"]
+            .as_array()
+            .and_then(|files| files.iter().find(|entry| entry["file"] == file))
+            .ok_or("missing manifest file entry")?;
+        assert_eq!(entry["bytes"], pinned.len(), "{file}");
+    }
+    assert_eq!(ANONYMOUS, GAME_ANONYMOUS);
+    assert_eq!(OWNER, GAME_OWNER);
+    Ok(())
+}
 
 #[test]
 fn directory_uses_native_factory() -> TestResult {
@@ -324,7 +354,9 @@ async fn fixtures(app: &Router, pool: &PgPool, client: Uuid) -> TestResult {
              source_authority='oteryn:character-authority:primary',
              complete_through=extract(epoch FROM now())::bigint, observed_at=extract(epoch FROM now())::bigint"
     ).execute(pool).await?;
-    let public_epoch = fixture(&call(app, None, StatusCode::OK).await?, ANONYMOUS)?;
+    let public = call(app, None, StatusCode::OK).await?;
+    let public_epoch = fixture(&public, ANONYMOUS)?;
+    assert_eq!(fixture(&public, GAME_ANONYMOUS)?, public_epoch);
 
     let owner: Uuid = sqlx::query_scalar(
         "INSERT INTO accounts(email,password_hash,email_verified_at,status,locale)
@@ -367,7 +399,9 @@ async fn fixtures(app: &Router, pool: &PgPool, client: Uuid) -> TestResult {
           (uuidv7(),'019a5f4a-5000-7000-8000-000000000003',$2::text::uuid,'Other account','AVAILABLE')",
     ).bind(owner).bind(WORLD).execute(&mut *tx).await?;
     tx.commit().await?;
-    let owner_epoch = fixture(&call(app, Some(ACCESS), StatusCode::OK).await?, OWNER)?;
+    let owned = call(app, Some(ACCESS), StatusCode::OK).await?;
+    let owner_epoch = fixture(&owned, OWNER)?;
+    assert_eq!(fixture(&owned, GAME_OWNER)?, owner_epoch);
     assert!(owner_epoch > public_epoch);
     sqlx::raw_sql(
         "UPDATE account_character_snapshots SET projection_revision='2',content_digest=sha256('changed-roster');

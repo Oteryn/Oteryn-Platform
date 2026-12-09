@@ -2580,3 +2580,144 @@ async fn adm3_alert_ack_duplicate_preview_reuses_the_intent(
     assert_ne!(id, distinct);
     Ok(())
 }
+
+/// Game's `character.session.disconnect` schemas, pinned in
+/// `fixtures/session-disconnect-v1/SOURCE.md`. Platform does not advertise or
+/// dispatch the operation, so only the schema and the fixture shape are
+/// checked: there is no Platform path for the generation fence or a replay.
+#[test]
+fn character_session_disconnect_schema_and_generation_fence()
+-> Result<(), Box<dyn std::error::Error>> {
+    const OPERATION: &str = "character.session.disconnect";
+    const PARAMS: &str = include_str!(
+        "fixtures/session-disconnect-v1/character.session.disconnect.params.schema.json"
+    );
+    const RESULT: &str = include_str!(
+        "fixtures/session-disconnect-v1/character.session.disconnect.result.schema.json"
+    );
+    for (bytes, digest) in [
+        (
+            PARAMS,
+            "ecff991be9f63859268173ef1d5e534f9778ed2114acb998e6857f54d9588e40",
+        ),
+        (
+            RESULT,
+            "cfec284b6fc7c097bd2fd480638eb7ffd2996088a2782553ccacb0771a27470e",
+        ),
+    ] {
+        let actual: String = Sha256::digest(bytes.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(actual, digest);
+    }
+    assert!(definitions().all(|op| op.name != OPERATION));
+    assert_eq!(catalog::advertised_kind(OPERATION, 1), None);
+
+    let channel = "019a5f4a-4000-7000-8000-000000000001";
+    let session = "019a5f4a-6000-7000-8000-000000000001";
+    let params = jsonschema::validator_for(&serde_json::from_str::<Value>(PARAMS)?)
+        .map_err(|e| e.to_string())?;
+    let valid = json!({
+        "channel_id": channel,
+        "active_session_id": session,
+        "session_generation": "18446744073709551615",
+        "expected_session_revision": "7",
+    });
+    params.validate(&valid).map_err(|e| e.to_string())?;
+    let mut previewed = valid.clone();
+    previewed["preview_digest"] = json!(null);
+    params.validate(&previewed).map_err(|e| e.to_string())?;
+    previewed["preview_digest"] = json!("A".repeat(43));
+    params.validate(&previewed).map_err(|e| e.to_string())?;
+    for required in [
+        "channel_id",
+        "active_session_id",
+        "session_generation",
+        "expected_session_revision",
+    ] {
+        let mut bad = valid.clone();
+        bad.as_object_mut().ok_or("params object")?.remove(required);
+        assert!(!params.is_valid(&bad), "missing {required}");
+    }
+    for (key, value) in [
+        ("session_generation", json!("0")),
+        ("session_generation", json!("07")),
+        ("session_generation", json!(7)),
+        ("session_generation", json!("1".repeat(21))),
+        ("expected_session_revision", json!("0")),
+        ("expected_session_revision", json!(7)),
+        (
+            "active_session_id",
+            json!("019a5f4a-6000-4000-8000-000000000001"),
+        ),
+        ("channel_id", json!("019A5F4A-4000-7000-8000-000000000001")),
+        ("preview_digest", json!("A".repeat(42))),
+        ("preview_digest", json!("+".repeat(43))),
+        // The Game field is `expected_session_revision`; this name is unknown.
+        ("expected_session_generation", json!("7")),
+        ("character_id", json!(session)),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        assert!(!params.is_valid(&bad), "{key}");
+    }
+
+    let result = jsonschema::validator_for(&serde_json::from_str::<Value>(RESULT)?)
+        .map_err(|e| e.to_string())?;
+    let disconnected = json!({
+        "world_id": "019a5f4a-3000-7000-8000-000000000004",
+        "channel_id": channel,
+        "character_id": "019a5f4a-5000-7000-8000-000000000001",
+        "active_session_id": session,
+        "session_generation": "7",
+    });
+    let ended = json!({
+        "end_state": "ended",
+        "session": disconnected,
+        "ended_at": "2026-12-09T00:00:00Z",
+        "end_event_ref": "019a5f4a-7000-7000-8000-000000000001",
+    });
+    let offline = json!({"end_state": "already_offline", "session": disconnected});
+    result.validate(&ended).map_err(|e| e.to_string())?;
+    result.validate(&offline).map_err(|e| e.to_string())?;
+    for required in ["end_state", "session", "ended_at", "end_event_ref"] {
+        let mut bad = ended.clone();
+        bad.as_object_mut().ok_or("result object")?.remove(required);
+        assert!(!result.is_valid(&bad), "ended without {required}");
+    }
+    for (key, value) in [
+        ("end_state", json!("disconnected")),
+        ("ended_at", json!("2026-12-09T00:00:00Z")),
+        (
+            "end_event_ref",
+            json!("019a5f4a-7000-7000-8000-000000000001"),
+        ),
+        ("unexpected", json!(true)),
+    ] {
+        let mut bad = offline.clone();
+        bad[key] = value;
+        assert!(!result.is_valid(&bad), "already_offline with {key}");
+    }
+    for required in [
+        "world_id",
+        "channel_id",
+        "character_id",
+        "active_session_id",
+        "session_generation",
+    ] {
+        let mut bad = ended.clone();
+        bad["session"]
+            .as_object_mut()
+            .ok_or("session object")?
+            .remove(required);
+        assert!(!result.is_valid(&bad), "session without {required}");
+    }
+    let mut bad = ended.clone();
+    bad["session"]["session_generation"] = json!("0");
+    assert!(!result.is_valid(&bad));
+    bad["session"]["session_generation"] = json!("7");
+    bad["session"]["expected_session_revision"] = json!("7");
+    assert!(!result.is_valid(&bad));
+    Ok(())
+}

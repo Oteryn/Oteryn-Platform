@@ -3583,3 +3583,253 @@ async fn payer_reconciles_verified_payment_once_when_eligible() -> TestResult {
     );
     db.close().await
 }
+
+/// The pinned Game contract (`fixtures/game-coin-purchase-v1/SOURCE.md`).
+const GAME_COIN_PURCHASE_V1: &str =
+    include_str!("fixtures/game-coin-purchase-v1/OTERYN_COIN_PURCHASE_V1.md");
+
+/// The backticked names in the first sentence of the contract paragraph that
+/// starts with `prefix` (a *Types* bullet or the `States:` line).
+fn contract_names(prefix: &str) -> std::collections::BTreeSet<String> {
+    let mut lines = GAME_COIN_PURCHASE_V1.lines();
+    let first = lines
+        .find(|line| line.starts_with(prefix))
+        .unwrap_or_else(|| panic!("contract has no {prefix}"));
+    let mut text = first[prefix.len()..].to_owned();
+    for line in lines.take_while(|line| !line.trim().is_empty() && !line.starts_with("- ")) {
+        text.push(' ');
+        text.push_str(line.trim());
+    }
+    let sentence = text.split(". ").next().unwrap_or_default();
+    sentence
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+fn member_names(value: &Value) -> std::collections::BTreeSet<String> {
+    value.as_object().unwrap().keys().cloned().collect()
+}
+
+#[tokio::test]
+async fn coin_purchase_delivery_matches_game_contract() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let price = contract_names("- Price:");
+    let package = contract_names("- CoinPackage:");
+    let catalogue_members = contract_names("- CoinCatalogue:");
+    let balance_members = contract_names("- CoinBalance:");
+    let order_members = contract_names("- CoinOrder:");
+    let states = contract_names("States:");
+    assert_eq!(states.len(), 6);
+    let checkout = GAME_COIN_PURCHASE_V1
+        .split('`')
+        .find(|token| token.contains("coin-checkout"))
+        .ok_or("contract has no checkout path")?;
+    // The serialized wire types, without PostgreSQL.
+    for state in &states {
+        assert_eq!(
+            OrderState::parse(state).map(OrderState::as_str),
+            Some(state.as_str())
+        );
+    }
+    let wire_price = oteryn_payments::coin::Price {
+        minor_units: 499,
+        currency: "EUR".into(),
+        exponent: 2,
+    };
+    let wire_order = oteryn_payments::coin::CoinOrder {
+        version: 1,
+        order_id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        revision: 1,
+        package_id: Uuid::now_v7(),
+        quote_id: Uuid::now_v7(),
+        character_id: None,
+        coins: 500,
+        price: wire_price.clone(),
+        sandbox: true,
+        state: OrderState::AwaitingPayment,
+        checkout_url: None,
+        receipt_id: None,
+        review_required: false,
+        code: OrderState::AwaitingPayment.code().into(),
+    };
+    let wire_catalogue = oteryn_payments::coin::CoinCatalogue {
+        version: 1,
+        sandbox: true,
+        character_id: None,
+        packages: vec![oteryn_payments::coin::CoinPackage {
+            id: Uuid::now_v7(),
+            quote_id: Uuid::now_v7(),
+            title: "500 coins".into(),
+            coins: 500,
+            price: wire_price.clone(),
+            valid_for_seconds: 120,
+        }],
+        recent_orders: vec![wire_order.clone()],
+    };
+    let wire_balance = CoinBalance {
+        version: 1,
+        revision: 1,
+        total_coins: 0,
+        available_coins: 0,
+        transferable_coins: 0,
+        review_required: false,
+    };
+    let catalogue = serde_json::to_value(&wire_catalogue)?;
+    assert_eq!(member_names(&catalogue), catalogue_members);
+    assert_eq!(member_names(&catalogue["packages"][0]), package);
+    assert_eq!(member_names(&catalogue["recent_orders"][0]), order_members);
+    assert_eq!(member_names(&serde_json::to_value(&wire_price)?), price);
+    assert_eq!(
+        member_names(&serde_json::to_value(wire_balance)?),
+        balance_members
+    );
+
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let payer = db.account().await?;
+    let token = db.token(payer).await?;
+    let service = db.service(vec![]);
+
+    let (status, body) = get(db.app(&service), &format!("{API}/balance"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(member_names(&json(&body)), balance_members);
+    let (status, body) = get(db.app(&service), &format!("{API}/catalogue"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let catalogue = json(&body);
+    assert_eq!(member_names(&catalogue), catalogue_members);
+    assert_eq!(member_names(&catalogue["packages"][0]), package);
+    assert_eq!(member_names(&catalogue["packages"][0]["price"]), price);
+    let quoted = catalogue["packages"][0]["quote_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The order Game's client receives, and its identical replay.
+    let request_id = Uuid::now_v7();
+    let (status, created) = post(
+        db.app(&service),
+        &token,
+        order_body(request_id, &quoted, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let order = json(&created);
+    assert_eq!(member_names(&order), order_members);
+    assert_eq!(member_names(&order["price"]), price);
+    let order_id = order["order_id"].as_str().unwrap().to_owned();
+    assert!(states.contains(order["state"].as_str().unwrap()));
+    assert_eq!(
+        order["checkout_url"],
+        format!("{ORIGIN}{}", checkout.replace("{order_id}", &order_id))
+    );
+    let code = order["code"].as_str().unwrap();
+    assert!((1..=96).contains(&code.len()));
+    let (status, replayed) = post(
+        db.app(&service),
+        &token,
+        order_body(request_id, &quoted, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed, created);
+    let changed = quote(db.app(&service), &token).await;
+    let (status, _) = post(
+        db.app(&service),
+        &token,
+        order_body(request_id, &changed, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        1
+    );
+
+    // Payment credits once; redelivery and request replays credit nothing.
+    let order_id = Uuid::parse_str(&order_id)?;
+    assert_eq!(
+        service.sandbox_complete(payer, order_id, true).await?.state,
+        OrderState::Paid
+    );
+    assert_eq!(top_ups(&db, payer).await, 1);
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order_id)
+            .fetch_one(&db.pool)
+            .await?;
+    let paid = coin_event(
+        intent,
+        &format!("coin-checkout:{intent}:paid"),
+        EventState::Succeeded,
+    );
+    assert_eq!(deliver(&service, &paid).await?, WebhookOutcome::Replay);
+    let (status, body) = post(
+        db.app(&service),
+        &token,
+        order_body(request_id, &quoted, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let replay = json(&body);
+    assert_eq!(member_names(&replay), order_members);
+    assert_eq!(replay["order_id"], order_id.to_string());
+    assert_eq!(replay["state"], "paid");
+    assert!(states.contains("paid"));
+    assert_eq!(top_ups(&db, payer).await, 1);
+    assert_eq!(wallet_of(&service, payer).await.total_coins, 500);
+
+    // Reversal refusals change nothing (Platform's codes; the contract names none).
+    let refund = coin_event(
+        intent,
+        &format!("provider:{intent}:refund"),
+        EventState::Refunded,
+    );
+    let mut amount = refund.clone();
+    amount.amount.minor_units = 498;
+    assert!(matches!(
+        deliver(&service, &amount).await,
+        Err(PaymentError::InvalidInput)
+    ));
+    let raw = serde_json::to_vec(&refund)?;
+    assert!(matches!(
+        service.webhook(&raw, &[0; 32]).await,
+        Err(PaymentError::BadSignature)
+    ));
+    let unknown = coin_event(Uuid::now_v7(), "provider:unknown", EventState::Refunded);
+    assert!(matches!(
+        deliver(&service, &unknown).await,
+        Err(PaymentError::NotFound)
+    ));
+    let pending = coin_event(intent, "provider:pending", EventState::Pending);
+    assert!(matches!(
+        deliver(&service, &pending).await,
+        Err(PaymentError::IllegalTransition)
+    ));
+    assert_eq!(reversal_debits(&db, payer).await, 0);
+    assert_eq!(wallet_of(&service, payer).await.total_coins, 500);
+
+    // A full refund reverses once; its redelivery is a replay.
+    assert_eq!(deliver(&service, &refund).await?, WebhookOutcome::Applied);
+    assert_eq!(deliver(&service, &refund).await?, WebhookOutcome::Replay);
+    let (status, body) = get(
+        db.app(&service),
+        &format!("{API}/requests/{request_id}"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let refunded = json(&body);
+    assert_eq!(member_names(&refunded), order_members);
+    assert_eq!(refunded["state"], "refunded");
+    assert!(states.contains("refunded"));
+    assert_eq!(refunded["code"], "COIN_ORDER_REFUNDED");
+    assert_eq!(reversal_debits(&db, payer).await, 1);
+    assert_eq!(top_ups(&db, payer).await, 1);
+    assert_eq!(wallet_of(&service, payer).await.total_coins, 0);
+    db.close().await
+}
