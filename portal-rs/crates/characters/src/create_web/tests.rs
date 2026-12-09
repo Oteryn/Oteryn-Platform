@@ -5,7 +5,10 @@ use axum::{
     http::{Request, StatusCode},
     response::Response,
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    Connection, PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
@@ -258,9 +261,13 @@ impl Database {
             eprintln!("SKIPPED PostgreSQL creation test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
         };
+        Ok(Some(Self::connect(url.parse()?).await?))
+    }
+
+    async fn connect(options: PgConnectOptions) -> Result<Self, sqlx::Error> {
         let admin = PgPoolOptions::new()
             .max_connections(2)
-            .connect(&url)
+            .connect_with(options.clone())
             .await?;
         let schema = format!("t22c_{}", Uuid::now_v7().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
@@ -279,7 +286,7 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
+            .connect_with(options)
             .await?;
         for migration in [
             include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
@@ -299,11 +306,11 @@ impl Database {
         sqlx::query("ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint")
             .execute(&pool)
             .await?;
-        Ok(Some(Self {
+        Ok(Self {
             pool,
             admin,
             schema,
-        }))
+        })
     }
     async fn account(&self, status: &str) -> Result<Uuid, sqlx::Error> {
         let mut conn = self.pool.acquire().await?;
@@ -913,11 +920,44 @@ async fn db_create_sheds_held_issuer_lock_and_retains_admission_charge() -> Test
 
 #[tokio::test]
 async fn db_all_pool_connections_can_submit_concurrently() -> TestResult {
-    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let started = std::time::Instant::now();
-    let Some(db) = Database::new().await? else {
+    let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+        eprintln!("SKIPPED PostgreSQL creation test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
     };
+    let options: PgConnectOptions = url.parse()?;
+    let mut root = PgConnection::connect_with(&options).await?;
+    let name = format!("charpool_{}", Uuid::now_v7().simple());
+    // The issuer lock is database-wide. Other fixtures can acquire it even
+    // when their command tables live in different schemas.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE DATABASE {name} TEMPLATE template0"
+    )))
+    .execute(&mut root)
+    .await?;
+    let result = async {
+        let db = Database::connect(options.database(&name)).await?;
+        let submissions = submit_with_full_pool(&db).await;
+        let cleanup = db.close().await;
+        let count = submissions?;
+        cleanup?;
+        Ok::<_, Box<dyn std::error::Error>>(count)
+    }
+    .await;
+    let cleanup = sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&mut root)
+        .await;
+    let count = result?;
+    cleanup?;
+    assert_eq!(count, 8);
+    eprintln!(
+        "db_all_pool_connections_can_submit_concurrently duration={:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+async fn submit_with_full_pool(db: &Database) -> Result<i64, Box<dyn std::error::Error>> {
     let world = db.world().await?;
     let mut accounts = Vec::new();
     for _ in 0..8 {
@@ -927,32 +967,27 @@ async fn db_all_pool_connections_can_submit_concurrently() -> TestResult {
     // before any submission enters the budgeted part of the mutation.
     let service = Creation::new(db.pool.clone(), settings())
         .with_submission_barrier(Arc::new(tokio::sync::Barrier::new(accounts.len())));
-    let mut submissions = Vec::new();
+    let mut submissions = tokio::task::JoinSet::new();
     for account in accounts {
         let service = service.clone();
-        submissions.push(tokio::spawn(async move {
+        submissions.spawn(async move {
             service
                 .submit(account, &session_hash(account), input(world))
                 .await
-        }));
+        });
     }
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        for submission in submissions {
-            submission.await??;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+        while let Some(submission) = submissions.join_next().await {
+            submission??;
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     })
     .await??;
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM character_commands")
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(count, 8);
-    db.close().await?;
-    eprintln!(
-        "db_all_pool_connections_can_submit_concurrently duration={:?}",
-        started.elapsed()
-    );
-    Ok(())
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await?,
+    )
 }
 
 #[tokio::test]
