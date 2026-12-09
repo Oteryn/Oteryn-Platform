@@ -1,9 +1,24 @@
 # Authorization matrix
 
-Regenerate the route inventory with `python3 authz/generate.py` from
-`portal-rs/e2e`. Use `--check` to verify both the committed output and the fixture/limitation ledger.
+Regenerate the route inventory and actor probe data with `python3 authz/generate.py`
+from `portal-rs/e2e`. Use `--check` to verify both committed outputs and the
+coverage gate.
 The inventory includes composition in `bin/oteryn-portal`, implicit Axum HEAD
 dispatch, and distinct configured and unavailable native checkout guards. The actor definitions use permission defaults from the Rust RBAC catalog.
+
+`python3 authz/check_coverage.py` reports every unprobed actor, method and route
+by listener, including routes added since the last generation. The actor
+matrix includes every built-in role, the anonymous and ordinary player
+sessions, and a signed-in player requesting someone else's resource. Existing
+local limitations still satisfy the registration ledger where applicable.
+The actor matrix requires executable probes and fails while cells remain open.
+
+The generated read cases use the exact HTTP status in
+`route-expectations.json` with the RBAC guard and existing raw boundary
+assertions where applicable. The **Needs decision** section identifies cells
+that still require an exact response contract or a runnable fixture. Use
+`--summary` for counts. Run the generated probes with
+`node run.mjs /absolute/path/to/browser/env.json test --config authz/actor-cases.config.mjs`.
 
 ## Database assertions
 
