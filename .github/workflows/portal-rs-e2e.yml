@@ -3,7 +3,7 @@ name: Portal RS E2E
 # Browser qualification on hosted runners. Ready PRs opt in with heavy-tests.
 # PRs and main pushes run the full corpus in desktop English and smoke tests in
 # mobile English and desktop Polish. Scheduled and manual runs use the full corpus
-# for every selected project.
+# for every selected project. PRs without heavy-tests use the existing English mobile smoke set.
 # Review/retirement: review when portal-rs-ci.yml gains an equivalent full-corpus browser job
 # or the e2e corpus moves; retire with portal-rs/e2e.
 
@@ -47,6 +47,7 @@ jobs:
     permissions: {}
     outputs:
       run: ${{ steps.scope.outputs.run }}
+      smoke: ${{ steps.scope.outputs.smoke }}
     steps:
       - id: scope
         env:
@@ -55,7 +56,12 @@ jobs:
                 (!github.event.pull_request.draft &&
                  contains(github.event.pull_request.labels.*.name, 'heavy-tests') &&
                  (github.event.action != 'labeled' || github.event.label.name == 'heavy-tests')) }}
-        run: printf 'run=%s\n' "$RUN_HEAVY" >> "$GITHUB_OUTPUT"
+          RUN_SMOKE: >-
+            ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
+                !contains(github.event.pull_request.labels.*.name, 'heavy-tests') }}
+        run: |
+          printf 'run=%s\n' "$RUN_HEAVY" >> "$GITHUB_OUTPUT"
+          printf 'smoke=%s\n' "$RUN_SMOKE" >> "$GITHUB_OUTPUT"
 
   rust_heavy:
     if: ${{ needs.scope.outputs.run == 'true' && (github.event_name == 'pull_request' || github.event_name == 'push') }}
@@ -65,7 +71,7 @@ jobs:
       contents: read
 
   build:
-    if: ${{ needs.scope.outputs.run == 'true' }}
+    if: ${{ needs.scope.outputs.run == 'true' || needs.scope.outputs.smoke == 'true' }}
     needs: scope
     # Pinned image: the pinned Playwright release has no Chromium build for ubuntu-latest
     # (26.04), and the binary built here must run on the same glibc as the e2e jobs.
@@ -94,7 +100,7 @@ jobs:
         id: plan
         working-directory: portal-rs/e2e
         env:
-          PROJECTS: ${{ github.event_name == 'workflow_dispatch' && inputs.projects || 'all' }}
+          PROJECTS: ${{ needs.scope.outputs.smoke == 'true' && 'en-390' || (github.event_name == 'workflow_dispatch' && inputs.projects) || 'all' }}
           SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '6' }}
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts --no-audit --no-fund
@@ -303,6 +309,7 @@ jobs:
           OTHER_LABEL: ${{ github.event.action == 'labeled' && github.event.label.name != 'heavy-tests' }}
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_HEAVY: ${{ needs.scope.outputs.run }}
+          RUN_SMOKE: ${{ needs.scope.outputs.smoke }}
           RUST_RESULT: ${{ needs.rust_heavy.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
@@ -326,6 +333,12 @@ jobs:
               exit 1
             fi
             test "$live_heavy" = false
+            if [[ "$RUN_SMOKE" == true ]]; then
+              echo "Smoke results: build=$BUILD_RESULT e2e=$E2E_RESULT"
+              test "$BUILD_RESULT" = success
+              test "$E2E_RESULT" = success
+              exit 0
+            fi
             echo 'Not a heavy-tests PR; platform-gate governs qualification.'
             exit 0
           fi
