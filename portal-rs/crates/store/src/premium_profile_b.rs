@@ -111,8 +111,7 @@ impl Record {
 
 pub type Read<'a> = Pin<Box<dyn Future<Output = Result<Option<Record>, Error>> + Send + 'a>>;
 
-/// Entitlement source, read in the B1 transaction. A product contract that
-/// declares Profile B supplies its own ledger here (#1467 decides the generic one).
+/// Entitlement source, read in the B1 transaction under the account fence.
 pub trait Entitlements: Send + Sync + std::fmt::Debug {
     fn read<'a>(
         &'a self,
@@ -122,9 +121,7 @@ pub trait Entitlements: Send + Sync + std::fmt::Debug {
     ) -> Read<'a>;
 }
 
-/// No generic entitlement ledger exists yet (#1467) and no product contract has
-/// declared Profile B, so a configured product has no source of truth. Answering
-/// `NONE` would be invented negative evidence; this fails closed (`503`) instead.
+/// Flag-off source. For a configured product this returns unavailable (`503`).
 /// With the default empty product list it is never called.
 #[derive(Debug)]
 pub struct NoGenericLedger;
@@ -275,7 +272,9 @@ pub struct ChangeItem {
     pub lifecycle_revision: i64,
 }
 
-/// B2 reader over the append-only journal.
+/// B2 reader over the append-only publication journal shared by Premium and
+/// generic Profile-B writers. Account history is ordered within an account,
+/// while B2 cursors follow publication order across accounts and products.
 #[derive(Debug, Clone)]
 pub struct Changes {
     pool: PgPool,

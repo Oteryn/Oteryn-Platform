@@ -1758,3 +1758,199 @@ mod closure_tests {
         Ok(())
     }
 }
+
+#[tokio::test]
+async fn entitlement_issuance_through_scoped_postgres_function()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::entitlement_issuance::{
+        AdminAccountGrant, IssuanceError, issue_admin_account_grant,
+    };
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")
+        .map_err(|_| "PORTAL_TEST_DATABASE_URL is required for ENT-6 issuance tests")?;
+    let db = Database::create().await?.ok_or("missing ENT-6 database")?;
+    let mut issuer = None;
+    let result = async {
+        let account = db.account().await?;
+        let other = db.account().await?;
+        let product = "oteryn.ent6_badge";
+        db.register(product, u64::MAX, "A", "account").await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/20261209120000_ent_6_entitlement_issuance_functions.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "GRANT USAGE ON SCHEMA {} TO oteryn_entitlement_issuer",
+            db.platform
+        )))
+        .execute(&db.pool)
+        .await?;
+        let search_path = db.platform.clone();
+        let scoped = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(move |connection, _| {
+                let search_path = search_path.clone();
+                Box::pin(async move {
+                    sqlx::query("SET ROLE oteryn_entitlement_issuer")
+                        .execute(&mut *connection)
+                        .await?;
+                    sqlx::query("SELECT set_config('search_path', $1, false)")
+                        .bind(search_path)
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        let scoped = issuer.insert(scoped);
+        let grant = AdminAccountGrant {
+            operation_id: Uuid::now_v7(),
+            source_record_id: Uuid::now_v7(),
+            source_unit: u32::MAX,
+            account_id: account,
+            product_id: product,
+            product_version: u64::MAX,
+            duration_seconds: 60,
+            starts_at_epoch_second: None,
+        };
+        assert!(matches!(
+            issue_admin_account_grant(scoped, EntitlementLedgerFlags::default(), grant).await,
+            Err(IssuanceError::Disabled)
+        ));
+        let before: i64 = sqlx::query_scalar("SELECT count(*) FROM rights")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(before, 0);
+
+        let (first, retry) = tokio::join!(
+            issue_admin_account_grant(scoped, enabled(), grant),
+            issue_admin_account_grant(scoped, enabled(), grant),
+        );
+        let first = first?;
+        assert_eq!(retry?, first);
+        assert_eq!(first.revision, 1);
+        assert_eq!(
+            (first.effective_until - first.effective_from).whole_seconds(),
+            60
+        );
+        let (artifact, digest): (Uuid, Vec<u8>) =
+            sqlx::query_as("SELECT artifact_id, artifact_digest FROM product_versions")
+                .fetch_one(&db.pool)
+                .await?;
+        let expected = Grant {
+            product,
+            version: grant.product_version,
+            target: Target::Account(account),
+            source: grant.source_record_id,
+            ordinal: grant.source_unit,
+            starts: None,
+            seconds: 60,
+        }
+        .canonical((artifact, 1, &digest))?;
+        let (id, bytes): (Uuid, Vec<u8>) = sqlx::query_as(
+            "SELECT entitlement_id, request_bytes FROM events WHERE operation_id = $1",
+        )
+        .bind(grant.operation_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!((id, bytes), (first.entitlement_id, expected));
+
+        for (bad, code) in [
+            (
+                AdminAccountGrant {
+                    duration_seconds: 0,
+                    ..grant
+                },
+                "22023",
+            ),
+            (
+                AdminAccountGrant {
+                    product_version: 0,
+                    ..grant
+                },
+                "22023",
+            ),
+            (
+                AdminAccountGrant {
+                    operation_id: Uuid::now_v7(),
+                    source_record_id: Uuid::now_v7(),
+                    starts_at_epoch_second: Some(i64::MAX),
+                    ..grant
+                },
+                "22023",
+            ),
+            (
+                AdminAccountGrant {
+                    duration_seconds: 61,
+                    ..grant
+                },
+                "23505",
+            ),
+            (
+                AdminAccountGrant {
+                    account_id: other,
+                    ..grant
+                },
+                "23505",
+            ),
+            (
+                AdminAccountGrant {
+                    operation_id: Uuid::now_v7(),
+                    ..grant
+                },
+                "23505",
+            ),
+        ] {
+            let error = issue_admin_account_grant(scoped, enabled(), bad)
+                .await
+                .err()
+                .ok_or("invalid or conflicting issuance succeeded")?;
+            assert!(matches!(error, IssuanceError::Database(error)
+                if error.as_database_error().and_then(|e| e.code()).as_deref() == Some(code)));
+        }
+
+        let fresh = AdminAccountGrant {
+            operation_id: Uuid::now_v7(),
+            source_record_id: Uuid::now_v7(),
+            ..grant
+        };
+        sqlx::query(
+            "INSERT INTO account_terminations (account_id, scheduled_for)
+             VALUES ($1, now() + interval '2 days')",
+        )
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+        let denied = issue_admin_account_grant(scoped, enabled(), fresh).await;
+        assert!(matches!(denied, Err(IssuanceError::Database(error))
+            if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23514")));
+        sqlx::query("UPDATE account_terminations SET cancelled_at = now() WHERE account_id = $1")
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+
+        sqlx::query("DELETE FROM activation")
+            .execute(&db.pool)
+            .await?;
+        let replay = issue_admin_account_grant(scoped, enabled(), grant).await?;
+        assert_eq!(replay, first);
+        let denied = issue_admin_account_grant(scoped, enabled(), fresh).await;
+        assert!(matches!(denied, Err(IssuanceError::Database(error))
+            if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("23514")));
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM rights), (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM source_events)",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 1));
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    if let Some(pool) = issuer {
+        pool.close().await;
+    }
+    db.close().await?;
+    result
+}
