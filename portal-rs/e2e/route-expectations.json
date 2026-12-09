@@ -3273,5 +3273,1617 @@
     "method": "POST",
     "status": 403,
     "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/character-cases",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with ManageSupportTickets to the character-case queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/character-cases/review",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a case review without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/charts",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with AdminAnalyticsView to the charts page."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/charts/charts.css",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The analytics view permission also gates the charts stylesheet."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/charts/{file}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The chart export handler has no export for the sampled filename."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/reconciliation",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The reconciliation handler renders the staff payment review queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/reconciliation/{id}/resolve",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The commerce session layer rejects resolution without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/reconciliation/{id}/retry-top-up",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The enabled wallet and payments route rejects retry without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/wallet",
+    "actor": "staff",
+    "method": "GET",
+    "status": 422,
+    "reason": "The wallet lookup handler requires an account UUID."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/operation-status",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The authorized operation-status page renders the lookup form without a selected operation."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/admin/console/approvals",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console approval routes require the staff MFA and admin access guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/capabilities",
+    "actor": "staff",
+    "method": "GET",
+    "status": 403,
+    "crawlStatus": 200,
+    "reason": "The seeded platform_admin (e2e/specs/routes.spec.mjs:38-39) lacks GameOpsRead, so the capability check returns 403 (crates/admin/src/console/capabilities.rs:54-58). The parity crawl also grants game_master_senior (e2e/specs/i18n-parity.spec.mjs:1251), whose GameOpsRead grant allows the capability view."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console guard checks staff MFA and admin access before resolving character operations."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/typed",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The typed command catalog is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/history",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The command history is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The command index is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/commands",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The integrity command catalog is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console guard refuses a player before command lookup."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/{id}/sudo",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects command confirmation without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/enforcement",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The binary mounts the enforcement dossier only with a configured Mute or Jail profile."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/enforcement/step-up",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 404,
+    "reason": "The binary mounts enforcement step-up with the profile-gated dossier."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The integrity case list is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/cases/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console guard refuses a player before case lookup."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/watchlist",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The integrity watchlist is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/watchlist/{id}",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a watchlist change without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/accounts/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console guard refuses a player before sensitive account lookup."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/rules",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The integrity rule list is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/rules/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console guard refuses a player before rule history lookup."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/rules/{id}/{action}",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a rule lifecycle change without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/alerts",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The integrity alerts list is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/alerts/{id}",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects acknowledgement without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/admin/console/worlds",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The live-worlds panel is under the staff console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/admin/console/worlds/drain",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a drain submission without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/reports/{report}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The report handler rejects a name outside its report enum."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/{request_id}/authorize-recovery",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 404,
+    "reason": "The recovery router requires a configured delivery-disposition key registry or evidence peers."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/{request_id}/authorize-replay",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 404,
+    "reason": "The replay router is mounted only with delivery-disposition recovery."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/sanctions",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console access router wraps sanctions in the staff MFA and Access guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/sanctions/{id}",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects sanction advancement without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/admin/console/worlds/{id}/ops",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The console guard checks staff access before listing world operations."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/console/world-ops.js",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The world operations script shares the console guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/commands/step-up",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The control session layer rejects console step-up without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/downloads",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The downloads handler renders the release operator page for authorized staff."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/errors",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "ViewPortalErrors admits the staff error list."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/errors/{id}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The error detail handler returns Missing for an absent event."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/errors/{id}/resolve",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects error resolution without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/errors/{id}/ignore",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects ignoring an error without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/newsletter",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "NewsletterView admits the campaign list."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/newsletter/{id}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The campaign preview returns Missing for the sampled campaign."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/newsletter/{id}/test",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a test send without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/newsletter/{id}/send",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a campaign send without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operational-mail",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The panel guard denies player access to the operational mail queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operational-mail/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The panel guard denies player access before loading a mail request."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/staff-invites",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The staff invite management router uses the staff guard."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/staff-invites/{id}/revoke",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects invite revocation without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/staff-invites/{id}/retry",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects invite delivery retry without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/staff-invite",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 403,
+    "reason": "The invite handler refuses an empty invitation token."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/status/notices",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 204,
+    "reason": "The public notices handler returns No Content when there are no active notices."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/status",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The public status handler renders the incident and uptime summary."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/status/incidents/{id}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The public detail handler returns Missing for an unpublished or absent incident."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/status/incidents.atom",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The public feed handler returns Atom even with no incident entries."
+  },
+  {
+    "crate": "admin",
+    "route": "/static/status/{asset}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The status asset handler returns CSS for status.css."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/status",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "StatusView admits the incident management page."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/status/incidents",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects incident creation without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/status/incidents/{id}/update",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects incident updates without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/status/incidents/{id}/resolve",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects incident resolution without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/status/maintenance",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects maintenance scheduling without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/moderation/enforcement/appeals",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The moderation guard refuses a player before loading the appeal queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/support/tickets",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The support panel guard refuses a player before loading its ticket queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/support/tickets/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The support panel guard refuses a player before ticket lookup."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/system",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "ViewSystem admits the system observation page."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/system/data",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "ViewSystem admits the JSON system observation endpoint."
+  },
+  {
+    "crate": "admin",
+    "route": "/{lang}/admin/character-services",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The localized character service status page requires staff access."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/mail-outbox",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with MailView to the mail queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/native-login",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with ViewAudit to native login status."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/mail-outbox/retry",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects retry without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/mail-outbox/retry-kind",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects batch retry without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/mail-outbox/cancel",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects cancellation without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/roles/invitations/{id}/revoke",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects invitation revocation without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/public-projections",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with GameCatalogAccess to projection status."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/audit-evidence",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with ViewAudit to the evidence page."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/incidents",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The panel admits staff with ViewAudit to the incident queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/incidents/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The panel guard refuses a player before incident lookup."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/incidents/assign",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects assignment without CSRF."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/world-operations",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The panel guard denies player access to the world operation queue."
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/world-operations/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The panel guard denies player access before world operation lookup."
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/bazaar/discovery",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The qualified runtime renders the current public listings for an empty search."
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/bazaar/history",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The public history handler renders the market view."
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/account/bazaar/history",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "An authenticated owner can open their transaction history."
+  },
+  {
+    "crate": "characters",
+    "route": "/{lang}/account/display",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The display editor renders for the signed-in account."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/characters/{name}/skills",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 503,
+    "reason": "Public skills require a fresh privacy cut and family snapshot."
+  },
+  {
+    "crate": "community",
+    "route": "/characters/{name}/skills",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 503,
+    "reason": "The unprefixed skills route has the same fresh evidence requirement."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/characters/{name}/achievements",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The sampled character has no proof of ownership for the signed-in account."
+  },
+  {
+    "crate": "community",
+    "route": "/account/characters/{name}/achievements",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The unprefixed achievements route also requires current ownership."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/characters/{name}/equipment",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The sampled character has no proof of ownership for the signed-in account."
+  },
+  {
+    "crate": "community",
+    "route": "/account/characters/{name}/equipment",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The unprefixed equipment route also requires current ownership."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/characters/{name}/outfit",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The sampled character has no proof of ownership for the signed-in account."
+  },
+  {
+    "crate": "community",
+    "route": "/account/characters/{name}/outfit",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The unprefixed outfit route also requires current ownership."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/rankings/loyalty/{world}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "localeStatus": 400,
+    "reason": "The route probe's valid UUIDv7 has no current world selection (crates/community/src/loyalty_ranking.rs:94-124). The locale probe uses invalid (e2e/specs/i18n-runtime.spec.mjs:174-175), which fails UUID parsing (crates/community/src/loyalty_ranking.rs:79-81)."
+  },
+  {
+    "crate": "community",
+    "route": "/admin/referrals",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The Access guard admits staff to the referral operations summary."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/account/referrals",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The campaign handler renders referral history for the current account."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/referrals/{code}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 403,
+    "reason": "The sample does not identify an active referral invitation."
+  },
+  {
+    "crate": "community",
+    "route": "/admin/today",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The daily projection operator page requires staff MFA and GameWorldRead."
+  },
+  {
+    "crate": "community",
+    "route": "/admin/today/reconcile",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The guarded reconciliation route rejects a submission without CSRF."
+  },
+  {
+    "crate": "community",
+    "route": "/admin/{lang}/world-directories",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The directory status page uses the staff authorization guard."
+  },
+  {
+    "crate": "community",
+    "route": "/admin/world-status/{lang}/{world}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The staff guard refuses a player before world uptime lookup."
+  },
+  {
+    "crate": "community",
+    "route": "/admin/world-status/{lang}/{world}/{incident}/resolve",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects resolving an uptime notice without CSRF."
+  },
+  {
+    "crate": "community",
+    "route": "/{lang}/worlds/{world}/uptime",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "localeStatus": 400,
+    "reason": "The route probe's valid UUIDv7 has no world_status row (crates/community/src/worlds/uptime.rs:122-127). The locale probe uses invalid (e2e/specs/i18n-runtime.spec.mjs:174-175), which fails world_id validation before lookup (crates/community/src/worlds/uptime.rs:41-49,173)."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The editorial guard admits staff to the announcement list."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/create",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The announcement creation handler renders its editor form."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/{id}/edit",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The edit handler returns Not Found for the sampled announcement."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/{id}/revisions",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The editorial guard refuses player access to announcement history."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/{id}/revisions/{source}/restore",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The editorial session layer rejects a restore without CSRF."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/announcements/{id}/preview/{lang}/{revision}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The editorial guard refuses player access before preview extraction."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/announcements/{id}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The public handler finds no published announcement with the sampled ID."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/discovery/pages/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The discovery settings editor requires staff access."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/discovery/news/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The news discovery editor requires staff access."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/discovery/events/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The events discovery editor requires staff access."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/discovery/announcements/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The announcement discovery editor requires staff access."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/events/calendar/month",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The calendar handler renders the default month without a zone selection."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/events/upcoming.ics",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The handler returns the public upcoming calendar."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/events/{slug}/event.ics",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The single-event calendar requires a published event with the sampled slug."
+  },
+  {
+    "crate": "content",
+    "route": "/events/calendar.css",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The calendar stylesheet handler returns embedded CSS."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/events/{id}/preview/{lang}/{revision}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The event editor guard refuses player access before preview extraction."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/news/{slug}/discussion",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The discussion handler requires a published news article with the sampled slug."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/news/{slug}/discussion/{id}/edit",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The discussion session layer rejects editing without CSRF."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/news/discussions",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The moderation guard admits staff to the pending discussion queue."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/news/discussions/{id}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "No discussion reply matches the sampled ID."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/news/rss.xml",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The RSS handler renders the public news feed."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/changelog",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The changelog handler renders the public archive."
+  },
+  {
+    "crate": "content",
+    "route": "/news/media/{id}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The media handler has no published asset for the sampled ID."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/news/{id}/revisions",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The editorial guard refuses player access to news history."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/news/{id}/revisions/{source}/restore",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The editorial session layer rejects a news restore without CSRF."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/news/{id}/preview/{lang}/{revision}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The editorial guard refuses player access before preview extraction."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/pages/{slug}/{lang}/revisions",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "The revisions handler renders history for the seeded rules page."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/pages/{slug}/{lang}/revisions/{source}/restore",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The editorial session layer rejects a page restore without CSRF."
+  },
+  {
+    "crate": "content",
+    "route": "/admin/pages/{slug}/preview/{lang}/{revision}",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "The editorial guard refuses player access before preview extraction."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/faq",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The FAQ handler renders the public index."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/faq/{slug}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The sampled slug does not identify a published FAQ page."
+  },
+  {
+    "crate": "content",
+    "route": "/{lang}/start",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The localized start URL renders the getting-started page."
+  },
+  {
+    "crate": "downloads",
+    "route": "/{lang}/download",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "With downloads enabled, the landing page renders even without a release."
+  },
+  {
+    "crate": "downloads",
+    "route": "/{lang}/start",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The download module renders the localized start page."
+  },
+  {
+    "crate": "downloads",
+    "route": "/{lang}/download/{channel}/{build}/{platform}/{architecture}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 400,
+    "localeStatus": 404,
+    "reason": "The package handler rejects the route probe's missing-e2e channel (crates/downloads/src/browser.rs:86-107). The locale probe uses stable, windows and x86_64 (e2e/specs/i18n-runtime.spec.mjs:177-178), so it reaches the release lookup and has no package for the sampled build (crates/downloads/src/browser.rs:109-119)."
+  },
+  {
+    "crate": "downloads",
+    "route": "/{lang}/download/{platform}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The platform download handler finds no active release in the local fixture."
+  },
+  {
+    "crate": "forum",
+    "route": "/{lang}/forum/profiles/{handle}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "No public forum profile matches the sampled handle."
+  },
+  {
+    "crate": "forum",
+    "route": "/{lang}/forum/actions/{action}",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The forum session layer rejects an action without CSRF."
+  },
+  {
+    "crate": "forum",
+    "route": "/forum-assets/forum.css",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The forum asset router serves its embedded stylesheet."
+  },
+  {
+    "crate": "forum",
+    "route": "/forum-assets/forum.js",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The forum asset router serves its embedded script."
+  },
+  {
+    "crate": "forum",
+    "route": "/admin/forum/actions/{action}",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff session layer rejects a forum action without CSRF."
+  },
+  {
+    "crate": "gameauth",
+    "route": "/oauth/challenge",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The path is unmounted without PORTAL_NATIVE_LOGIN_CHALLENGE, as tested by flag_off_challenge_page_is_not_routed_and_touches_no_database."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/register/abuse/challenge",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 403,
+    "reason": "The composed browser router refuses a challenge request without CSRF, as asserted by challenge_requires_csrf_and_disabled_registration_denies."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/unsubscribe/confirm",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 403,
+    "reason": "The browser session layer rejects confirmation without CSRF."
+  },
+  {
+    "crate": "identity",
+    "route": "/admin/account-closure",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "ViewAudit admits the staff account-closure status view."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/account/security/native-devices",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The credentials handler lists the current owner's devices."
+  },
+  {
+    "crate": "identity",
+    "route": "/account/security/native-devices",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The unprefixed credentials handler lists the current owner's devices."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/email-change/recover",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The recovery handler renders the anonymous email recovery form."
+  },
+  {
+    "crate": "identity",
+    "route": "/email-change/recover",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The unprefixed recovery route also serves the email recovery form."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/mfa/disable",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The anonymous browser can open the recovery-key MFA disable form."
+  },
+  {
+    "crate": "identity",
+    "route": "/mfa/disable",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The unprefixed disable route renders the recovery-key form."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/mfa/oauth",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 400,
+    "reason": "The legacy OAuth MFA handler requires an oauth_return query value."
+  },
+  {
+    "crate": "identity",
+    "route": "/mfa/oauth",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 400,
+    "reason": "The unprefixed legacy handler also requires oauth_return."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/reset-password/reissue/start",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The session layer refuses reissue initiation without CSRF."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/reset-password/reissue/confirm",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The session layer refuses reissue confirmation without CSRF."
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/admin/moderation/enforcement/confirm",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The binary requires an available enforcement profile and exchange to mount confirmation."
+  },
+  {
+    "crate": "minigames",
+    "route": "/admin/collection/fixed-sets",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The store activation guard rejects fixed-set publication without CSRF."
+  },
+  {
+    "crate": "minigames",
+    "route": "/{lang}/league/prediction",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The session layer rejects a league prediction without CSRF."
+  },
+  {
+    "crate": "minigames",
+    "route": "/{lang}/pass/operator",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The pass operator session layer rejects publication without CSRF."
+  },
+  {
+    "crate": "minigames",
+    "route": "/{lang}/pass/{season}/progress",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The pass session layer rejects progress sync without CSRF."
+  },
+  {
+    "crate": "minigames",
+    "route": "/admin/puzzles/publish",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "The puzzle publication guard rejects a submission without CSRF."
+  },
+  {
+    "crate": "payments",
+    "route": "/api/v1/payments/provider-webhook",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 401,
+    "reason": "The local fixture configures the sandbox receiver (e2e/local.mjs:77-80,245 and e2e/gameapi-stack.mjs:30-36). The probe omits the webhook timestamp and signature, so authentication fails with 401 (crates/payments/src/provider_webhook.rs:256-259,482,515-523)."
+  },
+  {
+    "crate": "player-api",
+    "route": "/v1/client/directory",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The ticket-enabled client directory exposes its public projection without a bearer token."
+  },
+  {
+    "crate": "stats",
+    "route": "/{lang}/account/stats-watches",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The watches handler renders settings for the signed-in account."
+  },
+  {
+    "crate": "stats",
+    "route": "/{lang}/stats",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The stats overview renders feature readiness for public readers."
+  },
+  {
+    "crate": "store",
+    "route": "/{lang}/shop/authorize-auction/{listing}",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The shop session layer rejects auction authorization without CSRF."
+  },
+  {
+    "crate": "store",
+    "route": "/{lang}/shop/test-checkout/{intent}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The sandbox checkout handler cannot find the sampled payment intent."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The signed-in account can read its own sanction history."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The sanction detail lookup requires a sanction belonging to the account."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}/acknowledge",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The session layer rejects sanction acknowledgement without CSRF."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/account/sanctions/{id}/appeal",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The session layer rejects appeal submission without CSRF."
+  },
+  {
+    "crate": "support",
+    "route": "/static/css/support-tickets.css",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The mounted tickets router serves its embedded stylesheet."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/tickets/{id}/attachments",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 403,
+    "reason": "The attachment form guard requires a signed-in session before parsing uploads."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/tickets/{id}/attachments/{attachment}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "The owner attachment lookup finds no attachment for the sampled ticket."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/tickets/{id}/read",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "The ticket session layer rejects marking a ticket read without CSRF."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/admin/support/tickets/{id}/attachments",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 403,
+    "reason": "The staff attachment form guard requires a signed-in session before parsing uploads."
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/admin/support/tickets/{id}/attachments/{attachment}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The staff attachment lookup finds no attachment for the sampled ticket."
+  },
+  {
+    "crate": "web",
+    "route": "/{code}/start",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The localized start entry point renders a getting-started page."
+  },
+  {
+    "crate": "web",
+    "route": "/{code}/download",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The localized download entry point serves its landing page with downloads enabled."
+  },
+  {
+    "crate": "web",
+    "route": "/{code}/download/{channel}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The download entry point rejects a channel outside stable and beta."
+  },
+  {
+    "crate": "web",
+    "route": "/{lang}/account/consents",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The owner consent handler renders the current account's settings."
+  },
+  {
+    "crate": "web",
+    "route": "/{lang}/account/badges",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "The badge handler renders the current account's badge settings."
+  },
+  {
+    "crate": "web",
+    "route": "/metrics",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The metrics handler conceals the scrape endpoint without its bearer token."
+  },
+  {
+    "crate": "web",
+    "route": "/email-change/confirm/{token}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The unprefixed bridge redirects to the localized email confirmation form."
+  },
+  {
+    "crate": "web",
+    "route": "/email-change/revert/{token}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The unprefixed bridge redirects to the localized email rollback form."
+  },
+  {
+    "crate": "web",
+    "route": "/verify-email/correct",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The enabled pending-signup correction handler renders the anonymous form."
+  },
+  {
+    "crate": "web",
+    "route": "/{lang}/verify-email/correct",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The enabled correction handler renders the localized anonymous form."
+  },
+  {
+    "crate": "web",
+    "route": "/sitemap-wiki.xml",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The wiki child requires an explicit page with entries, as exercised by t43_sitemap_index_links_to_bounded_children."
+  },
+  {
+    "crate": "web",
+    "route": "/static/thais/shop-pl.html",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The legacy shop handler serves the localized document exercised by shop_fallback_serves_a_complete_localized_document."
+  },
+  {
+    "crate": "web",
+    "route": "/static/thais/shop-en.html",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "The legacy shop handler serves the localized document exercised by shop_fallback_serves_a_complete_localized_document."
+  },
+  {
+    "crate": "wiki",
+    "route": "/wiki/{slug}",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The legacy lookup requires a published translation, as exercised by postgres_legacy_article_alias_resolves_published_slug."
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world/import",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 404,
+    "reason": "The import router is unmounted without OTERYN_WORLD_PINNED_DIRECTORY.",
+    "additionalChecks": [
+      {
+        "actor": "anonymous",
+        "method": "POST",
+        "status": 404,
+        "reason": "The import submission is unmounted without OTERYN_WORLD_PINNED_DIRECTORY."
+      }
+    ]
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world/achievement-catalogue",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 404,
+    "reason": "The catalogue mutation is unmounted without OTERYN_G4_ACHIEVEMENT_CATALOG_ADMIN."
   }
 ]
