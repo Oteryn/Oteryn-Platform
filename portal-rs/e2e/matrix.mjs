@@ -46,7 +46,10 @@ export function routeCoverage(inventory, expected, passed) {
         result: covered ? (row.notApplicable ? 'NOT_APPLICABLE' : 'PASS') : 'UNCOVERED',
       };
     });
-  });
+  }).sort((a, b) => (a.route < b.route ? -1 : a.route > b.route ? 1 : 0)
+    || a.crate.localeCompare(b.crate, 'en')
+    || (a.method ?? '').localeCompare(b.method ?? '', 'en')
+    || (a.actor ?? '').localeCompare(b.actor ?? '', 'en'));
 }
 
 export function navigationCoverage(inventory, passed) {

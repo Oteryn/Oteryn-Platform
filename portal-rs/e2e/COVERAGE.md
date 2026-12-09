@@ -36,7 +36,6 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/console/audit` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/console/access` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/console/approvals` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/console/{title}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/monitoring/alerts` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/monitoring/alerts/ack` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/admin/console/approvals` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -63,8 +62,6 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/console/integrity/alerts/{id}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/admin/console/worlds` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/admin/console/worlds/drain` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/denied` | admin | OTERYN_ADMIN_CONSOLE | anonymous/player | pending | NOT_RUN |
-| `/invalid` | admin | OTERYN_ADMIN_CONSOLE | anonymous/player | pending | NOT_RUN |
 | `/console/monitoring/logs` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/monitoring/logs.js` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -220,7 +217,6 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/today/data` | community | PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_DAILY_INGEST_ENABLED, PORTAL_WORLD_DAILY_PUBLIC_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/today/widget` | community | PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_DAILY_INGEST_ENABLED, PORTAL_WORLD_DAILY_PUBLIC_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/today/widget` | community | PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_DAILY_INGEST_ENABLED, PORTAL_WORLD_DAILY_PUBLIC_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/today` | community | PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_DAILY_INGEST_ENABLED, PORTAL_WORLD_DAILY_PUBLIC_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/admin/today` | community | OTERYN_ADMIN_PANEL, PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_DAILY_INGEST_ENABLED, PORTAL_WORLD_DAILY_PUBLIC_ENABLED | staff | pending | NOT_RUN |
 | `/admin/today/reconcile` | community | OTERYN_ADMIN_PANEL, PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_DAILY_INGEST_ENABLED, PORTAL_WORLD_DAILY_PUBLIC_ENABLED | staff | pending | NOT_RUN |
 | `/admin/{lang}/world-directories` | community | OTERYN_ADMIN_PANEL, PORTAL_GUILDS_ENABLED, PORTAL_HOUSES_SERVING_ENABLED, PORTAL_PUBLIC_PROJECTIONS_ENABLED | staff | pending | NOT_RUN |
@@ -312,12 +308,12 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/register/abuse/challenge` | identity | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/register/abuse/challenge` | identity | always mounted | anonymous/player | pending | NOT_RUN |
 | `/register/abuse.js` | identity | always mounted | anonymous/player | pending | NOT_RUN |
-| `/{lang}/account/notifications` | identity | PORTAL_ACCOUNT_CLOSURE_ENABLED | owner | pending | NOT_RUN |
-| `/{lang}/account/privacy/delete` | identity | PORTAL_ACCOUNT_CLOSURE_ENABLED | owner | pending | NOT_RUN |
-| `/{lang}/account/privacy/delete/cancel` | identity | PORTAL_ACCOUNT_CLOSURE_ENABLED | owner | pending | NOT_RUN |
-| `/{lang}/unsubscribe` | identity | PORTAL_ACCOUNT_CLOSURE_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/unsubscribe/confirm` | identity | PORTAL_ACCOUNT_CLOSURE_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/admin/account-closure` | identity | OTERYN_ADMIN_PANEL, PORTAL_ACCOUNT_CLOSURE_ENABLED | staff | pending | NOT_RUN |
+| `/{lang}/account/notifications` | identity | OTERYN_ACCOUNT_LOGIN, OTERYN_LCFA_ENABLED, PORTAL_ACCOUNT_CLOSURE_ENABLED, PORTAL_ACCOUNT_TERMINATION_ENABLED | owner | pending | NOT_RUN |
+| `/{lang}/account/privacy/delete` | identity | OTERYN_ACCOUNT_LOGIN, OTERYN_LCFA_ENABLED, PORTAL_ACCOUNT_CLOSURE_ENABLED, PORTAL_ACCOUNT_TERMINATION_ENABLED | owner | pending | NOT_RUN |
+| `/{lang}/account/privacy/delete/cancel` | identity | OTERYN_ACCOUNT_LOGIN, OTERYN_LCFA_ENABLED, PORTAL_ACCOUNT_CLOSURE_ENABLED, PORTAL_ACCOUNT_TERMINATION_ENABLED | owner | pending | NOT_RUN |
+| `/{lang}/unsubscribe` | identity | OTERYN_ACCOUNT_LOGIN, OTERYN_LCFA_ENABLED, PORTAL_ACCOUNT_CLOSURE_ENABLED, PORTAL_ACCOUNT_TERMINATION_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/unsubscribe/confirm` | identity | OTERYN_ACCOUNT_LOGIN, OTERYN_LCFA_ENABLED, PORTAL_ACCOUNT_CLOSURE_ENABLED, PORTAL_ACCOUNT_TERMINATION_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/admin/account-closure` | identity | OTERYN_ACCOUNT_LOGIN, OTERYN_ADMIN_PANEL, OTERYN_LCFA_ENABLED, PORTAL_ACCOUNT_CLOSURE_ENABLED, PORTAL_ACCOUNT_TERMINATION_ENABLED | staff | pending | NOT_RUN |
 | `/{lang}/account/sudo` | identity | OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED | owner | pending | NOT_RUN |
 | `/account/sudo` | identity | OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED | owner | pending | NOT_RUN |
 | `/{lang}/password/change` | identity | OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED | anonymous/player | pending | NOT_RUN |

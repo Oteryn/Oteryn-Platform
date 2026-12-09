@@ -25,6 +25,59 @@ METHODS = r'get|post|put|delete|patch'
 RUST_DELIMITERS = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/|[(){}\[\];]', re.S)
 
 
+# Ignore delimiters inside Rust literals and comments when locating module bodies.
+RUST_TRIVIA = re.compile(
+    r'r(?P<hashes>\#*)"(?s:.*?)"(?P=hashes)|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'|"
+    r'//[^\n]*|/\*(?s:.*?)\*/'
+)
+TEST_MODULE = re.compile(
+    r'(?:#\[[^\]]*\]\s*)*#\[\s*cfg\s*\(\s*test\s*\)\s*\]'
+    r'(?:\s*#\[[^\]]*\])*\s*'
+    r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?P<name>\w+)\s*(?P<end>[{;])'
+)
+
+
+def blank_source(match):
+    return re.sub(r'[^\n]', ' ', match[0])
+
+
+def without_test_modules(file, source):
+    """Return line-preserving production source and test module file candidates."""
+    code = RUST_TRIVIA.sub(blank_source, source)
+    if re.search(r'\A\s*\#!\[\s*cfg\s*\(\s*test\s*\)\s*\]', code):
+        return re.sub(r'[^\n]', ' ', source), set()
+
+    parts = []
+    test_files = set()
+    cursor = 0
+    for module in TEST_MODULE.finditer(code):
+        if module.start() < cursor:
+            continue
+        end = module.end()
+        if module['end'] == '{':
+            depth = 1
+            for brace in re.compile(r'[{}]').finditer(code, end):
+                depth += 1 if brace[0] == '{' else -1
+                if depth == 0:
+                    end = brace.end()
+                    break
+        else:
+            explicit = re.search(
+                r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', source[module.start():end],
+            )
+            if explicit:
+                test_files.add((file.parent / explicit[1]).resolve())
+            else:
+                directory = file.parent if file.name in {'lib.rs', 'main.rs', 'mod.rs'} else file.with_suffix('')
+                test_files.update((directory / name).resolve()
+                                  for name in (module['name'] + '.rs', module['name'] + '/mod.rs'))
+        parts.extend((source[cursor:module.start()], re.sub(r'[^\n]', ' ', source[module.start():end])))
+        cursor = end
+    parts.append(source[cursor:])
+    return ''.join(parts), test_files
+
+
 def binding_expression(source, name, before):
     declarations = list(re.finditer(rf'\blet\s+(?:mut\s+)?{name}\s*=\s*', source[:before]))
     for declaration in reversed(declarations):
@@ -73,13 +126,30 @@ def router_methods(source, expression, before):
     return sorted(methods or {'GET'})
 
 
-rows = {}
+sources = {}
+test_files = set()
 for file in sorted((ROOT / 'crates').rglob('*.rs')):
     if 'tests' in file.parts or file.name == 'tests.rs' or re.search(r'(?:_tests?|_test_db)\.rs$', file.name):
         continue
-    source = re.sub(r'#\[cfg\(test\)\]\s*(?:#\[[^\]\n]*\]\s*)*mod \w+;', '', file.read_text())
-    source = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{.*?^\}',
-                    lambda match: '\n' * match[0].count('\n'), source)
+    source, test_modules = without_test_modules(file, file.read_text())
+    sources[file] = source
+    test_files.update(test_modules)
+
+# A source file can also be included by a production #[path] declaration
+# (for example, the binary's browser adapters).
+production_paths = set()
+for file in [*sources, *(ROOT / 'bin').rglob('*.rs')]:
+    source = sources[file] if file in sources else without_test_modules(file, file.read_text())[0]
+    if file.resolve() in test_files:
+        continue
+    for path in re.findall(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;', source):
+        production_paths.add((file.parent / path).resolve())
+test_files.difference_update(production_paths)
+
+rows = {}
+for file, source in sources.items():
+    if file.resolve() in test_files:
+        continue
     source_path = file.relative_to(ROOT).as_posix()
     crate = file.relative_to(ROOT).parts[1]
     if crate in {'gateway', 'internal-api'} or str(file.relative_to(ROOT)) in {'crates/admin/src/control/http.rs', 'crates/gameauth/src/health.rs', 'crates/store/src/purchase_http.rs', 'crates/store/src/delivery_http.rs', 'crates/gameauth/src/runtime.rs', 'crates/support/src/sanctions/enforcement.rs'}:
@@ -90,7 +160,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         # The export adapter receives the flag through ExportConfig in its companion.
         related_files.append(file.with_name('export.rs'))
     for related in related_files:
-        if related.is_file() and related != file:
+        if related.is_file() and related != file and related.resolve() not in test_files:
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
     localized_paths = dict(CONSTANT.findall(source))
@@ -120,7 +190,8 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
     if re.search(r'\.route\(\s*(?:path|&format!\("\{path\}/data")', source):
         explicit_literals = {m.start(1) for m in matches}
         for m in re.finditer(r'"(/(?:admin|console)[^"\s]*)"', source):
-            if m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
+            # The array contains literal paths, not Rust format templates.
+            if '{' not in m[1] and m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
                 matches.append(m)
     route_arguments = {offset: (expression, handler) for offset, expression, handler in registrations(source)}
     for m in matches:

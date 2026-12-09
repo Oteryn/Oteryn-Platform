@@ -5,7 +5,18 @@ import {assertShell} from '../shell.mjs';
 import {requestSource} from '../gameapi-helpers.mjs';
 import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
-export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
+export const sample = (route, lang) => route
+ .replace(/^\/\{code\}(?=\/)/, `/${lang}`)
+ .replaceAll('{lang}', lang)
+ .replace('/static/status/{asset}', '/static/status/status.css')
+ .replace('/download/{platform}', '/download/linux')
+ .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
+ .replaceAll('{tab}', 'experience')
+ .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
+ .replaceAll('{action}', 'approve')
+ .replace(/\{(?:floor|zoom|x|y)\}/g, '0')
+ .replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g, 'missing-e2e')
+ .replace(/\{[^}]+\}/g, '019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
 const seen = new Set();
