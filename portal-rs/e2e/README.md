@@ -8,10 +8,9 @@ Node 22+, Python 3 (pinned negative fixture generation), OpenSSL, the repository
 | --- | --- | --- |
 | PR smoke | PR to `main` without `heavy-tests`, on open, reopen, synchronize, or ready for review | `en-390`, one shard, existing `@layout` cases |
 | Heavy PR and main push | Ready PR with `heavy-tests` or any push to `main` | `en-1440` full corpus across six shards, plus one `en-390` layout shard and one `pl-1440` i18n shard |
-| Nightly full | `Portal RS E2E Nightly` at 03:23 UTC or manually on `main` | Full corpus in `en-1440`, `en-390`, `pl-1440`, and `pl-390`, six shards each |
+| Nightly full | Existing `Portal RS E2E` schedule at 02:23 UTC on `main` | Full corpus in `en-1440`, `en-390`, `pl-1440`, and `pl-390`, six shards each |
 
-The original `Portal RS E2E` schedule still runs the full matrix at 02:23 UTC.
-Its manual dispatch still accepts project and shard overrides. A failing
+Manual dispatch also accepts project and shard overrides. A failing
 browser shard fails its workflow and uploads any Playwright evidence in
 `e2e-<project>-<job-index>` for seven days.
 

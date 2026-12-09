@@ -3,7 +3,7 @@ name: Portal RS E2E
 # Browser qualification on hosted runners. Ready PRs opt in with heavy-tests.
 # PRs and main pushes run the full corpus in desktop English and smoke tests in
 # mobile English and desktop Polish. Scheduled and manual runs use the full corpus
-# for every selected project. Unlabeled PRs use the existing English mobile smoke set.
+# for every selected project. PRs without heavy-tests use the existing English mobile smoke set.
 # Review/retirement: review when portal-rs-ci.yml gains an equivalent full-corpus browser job
 # or the e2e corpus moves; retire with portal-rs/e2e.
 
@@ -27,12 +27,6 @@ on:
         description: Shards per project (1-8)
         required: false
         default: '6'
-  workflow_call:
-    inputs:
-      nightly:
-        description: Run the full browser matrix from the nightly workflow
-        type: boolean
-        required: true
 
 permissions:
   contents: read
@@ -43,7 +37,7 @@ env:
 
 concurrency:
   # An unrelated label notification must never cancel a real PR run.
-  group: platform-heavy-${{ inputs.nightly && 'nightly-' || '' }}${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-tests') && format('-label-{0}', github.run_id) || '' }}
+  group: platform-heavy-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'heavy-tests') && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
 
 jobs:
@@ -106,8 +100,8 @@ jobs:
         id: plan
         working-directory: portal-rs/e2e
         env:
-          PROJECTS: ${{ needs.scope.outputs.smoke == 'true' && 'en-390' || (!inputs.nightly && github.event_name == 'workflow_dispatch' && inputs.projects) || 'all' }}
-          SHARDS: ${{ (!inputs.nightly && github.event_name == 'workflow_dispatch' && inputs.shards) || '6' }}
+          PROJECTS: ${{ needs.scope.outputs.smoke == 'true' && 'en-390' || (github.event_name == 'workflow_dispatch' && inputs.projects) || 'all' }}
+          SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '6' }}
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts --no-audit --no-fund
           node --test shard-plan.test.mjs translation-placeholders.test.mjs
