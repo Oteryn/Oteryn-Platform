@@ -718,3 +718,85 @@ async fn verified_legacy_erasure_targets_only_pre_closure_invitations_and_attemp
     ).bind(staff).fetch_one(&pool).await.unwrap());
     drop_database(root, pool, database).await;
 }
+
+#[tokio::test]
+async fn failed_verification_mail_erases_bearer_only_at_terminal_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_db::outbox::{claim, finish};
+
+    let _guard = oteryn_db::test_support::global_lock_guard()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (root, pool, database) = test_database().await;
+    let password_hash = oteryn_identity::password::hash("verification test password")?;
+
+    for (scenario, max_attempts) in [("permanent", 3), ("exhausted", 1), ("expired-lease", 1)] {
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status)
+             VALUES($1,$2,'en','pending_verification') RETURNING id",
+        )
+        .bind(format!("{scenario}@example.test"))
+        .bind(&password_hash)
+        .fetch_one(&pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        oteryn_identity::verify::issue(&mut tx, account, "en").await?;
+        sqlx::query(
+            "UPDATE outbox SET max_attempts=$2
+             WHERE kind='email.verify' AND payload->>'account_id'=$1",
+        )
+        .bind(account.to_string())
+        .bind(max_attempts)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let jobs = claim(&pool, 1, 60).await?;
+        let [job] = jobs.as_slice() else {
+            return Err("expected one verification delivery".into());
+        };
+        assert_eq!(job.kind, "email.verify");
+        let payload = async || {
+            sqlx::query_as::<_, (String, bool, bool)>(
+                "SELECT o.state, o.payload ? 'token', EXISTS (
+                    SELECT 1 FROM account_email_tokens t
+                    WHERE t.account_id=$2 AND encode(t.token_hash, 'hex')=o.payload->>'token_sha256'
+                 ) FROM outbox o WHERE o.id=$1",
+            )
+            .bind(job.id)
+            .bind(account)
+            .fetch_one(&pool)
+            .await
+        };
+        assert_eq!(payload().await?, ("running".into(), true, false));
+
+        if scenario == "expired-lease" {
+            sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+                .bind(job.id)
+                .execute(&pool)
+                .await?;
+            assert!(!finish(&pool, job, None, false).await?);
+            assert!(claim(&pool, 1, 60).await?.is_empty());
+        } else if scenario == "permanent" {
+            assert!(finish(&pool, job, Some("temporary delivery failure"), false).await?);
+            assert_eq!(payload().await?, ("pending".into(), true, false));
+            sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+                .bind(job.id)
+                .execute(&pool)
+                .await?;
+            let retries = claim(&pool, 1, 60).await?;
+            let [retry] = retries.as_slice() else {
+                return Err("expected one verification retry".into());
+            };
+            assert_eq!(retry.id, job.id);
+            assert!(finish(&pool, retry, Some("permanent delivery failure"), true).await?);
+        } else {
+            assert!(finish(&pool, job, Some("final delivery failure"), false).await?);
+        }
+
+        assert_eq!(payload().await?, ("dead".into(), false, true), "{scenario}");
+    }
+
+    drop_database(root, pool, database).await;
+    Ok(())
+}
