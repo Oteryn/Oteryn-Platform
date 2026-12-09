@@ -7,12 +7,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+from check_coverage import collect_coverage
+from matrix_cases import OUTPUT as CASE_OUTPUT, existing_cells, generate_cases
+
 PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("routes.json")
 METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "trace", "connect")
 STRING = r'"(?:[^"\\]|\\.)*"'
 CHARACTER = r"'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n]))'"
-TOKEN_START = re.compile(CHARACTER + r'|r(?P<hashes>#{0,255})"|"|//|/\*|[()\[\]{},]')
+TOKEN_START = re.compile(CHARACTER + r'|r(?P<hashes>#{0,255})"|"|//|/\*|[()\[\]{},;]')
 QUOTED_STRING = re.compile(STRING, re.S)
 
 
@@ -82,14 +85,18 @@ def sources():
         if "tests" in file.parts or re.search(r'(?:^|_)(?:test|tests|test_db)\.rs$', file.name):
             continue
         source = code_only(file.read_text())
-        for test_module in reversed(list(re.finditer(r"#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*mod \w+\s*\{", source))):
-            opening = test_module.end() - 1
+        test_items = (
+            r"#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*"
+            r"(?:mod \w+\s*|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn \w+[^;{]*?)\{"
+        )
+        for item in reversed(list(re.finditer(test_items, source))):
+            opening = item.end() - 1
             depth = 1
             for token, _, end in tokens(source, opening + 1):
                 depth += (token == "{") - (token == "}")
                 if depth == 0:
-                    source = source[:test_module.start()] + re.sub(
-                        r"[^\n]", " ", source[test_module.start():end]
+                    source = source[:item.start()] + re.sub(
+                        r"[^\n]", " ", source[item.start():end]
                     ) + source[end:]
                     break
         yield str(file.relative_to(PORTAL)), source
@@ -195,9 +202,12 @@ def handlers(expression):
         if len(blocks) != 2:
             raise ValueError(f"unresolved conditional method router {expression}")
         (first, middle), (alternate, end) = blocks
-        if expression[middle:alternate].strip() != "else" or end != len(expression):
+        if expression[middle:alternate].strip() != "else":
             raise ValueError(f"unresolved conditional method router {expression}")
-        return handlers(expression[first + 1:middle - 1]) | handlers(expression[alternate + 1:end - 1])
+        tail = expression[end:].strip()
+        return handlers(expression[first + 1:middle - 1].strip() + tail) | handlers(
+            expression[alternate + 1:end - 1].strip() + tail
+        )
     pattern = re.compile(r'(?:^|\.)\s*(?:(?:axum::routing|oteryn_web::html|crate::html)::)?('
                          + "|".join((*METHODS, "any")) + r')(?:_service)?(?:\(|::)')
     openings = list(re.finditer(pattern, expression))
@@ -231,9 +241,21 @@ def path_variants(files, file, source, position, path, handler):
     before = source[:position]
     group = file.removeprefix("crates/")
     resolve = lambda name: named_values(files, file, name)
-    if handler.removesuffix(".clone()") in {"badge_routes", "profile_routes"}:
-        name = handler.removesuffix(".clone()")
-        handler = section(source, rf"let {name}\s*=\s*(get\(.*?);")
+    name = handler.removesuffix(".clone()")
+    if group == "web/src/routes/register.rs" and name == "signup":
+        base = section(source, r"pub fn routes\(\).*?signup_routes\(([^\n]+)\)")
+        extension = section(before, r"let signup = signup([^;]+);")
+        handler = base + extension
+    elif re.fullmatch(r"\w+", name):
+        definitions = list(re.finditer(rf"\blet {name}\s*=\s*", before))
+        if definitions:
+            start = definitions[-1].end()
+            depth = 0
+            for token, first, _ in tokens(before, start):
+                if token == ";" and depth == 0:
+                    handler = before[start:first]
+                    break
+                depth += (token in ("(", "[", "{")) - (token in (")", "]", "}"))
     if handler == "loyalty_ranking::route(&state.db)":
         module = str(Path(file).with_name("loyalty_ranking.rs"))
         handler = section(files[module], r'pub\(super\) fn route\([^\n]*\{\s*(get\(\w+\))')
@@ -271,12 +293,21 @@ def path_variants(files, file, source, position, path, handler):
         return [(old, handler, None) for old in strings(pairs)[::2]]
     if group == "admin/src/console/access.rs":
         branch = section(before, r'("(?:\w+)"|_)\s*=>\s*Router::new\(\)\s*$')
-        rows = re.findall(r'\(\s*"(/[^"]+)",\s*Permission::(\w+),\s*"(\w+)"', before)
+        rows = re.findall(r'\(\s*"(/[^"]+)",\s*((?:Permission::|super::\w+::)\w+),\s*"(\w+)"', before)
         explicit = set(re.findall(r'"(\w+)"\s*=> Router::new\(\)', source))
         areas = set(name for _, _, name in rows) - explicit if branch == "_" else {literal(branch)}
         if not areas:
             raise ValueError("console route has no areas")
-        return [(url, handler, permission) for url, permission, name in rows if name in areas]
+        registrations = []
+        for url, permission, name in rows:
+            if name not in areas:
+                continue
+            prefix, variant = permission.rsplit("::", 1)
+            if prefix.startswith("super::"):
+                module = str(Path(file).with_name(prefix.split("::")[1] + ".rs"))
+                variant = section(files[module], rf"const {variant}: Permission = Permission::(\w+)")
+            registrations.append((url, handler, variant))
+        return registrations
     if group == "admin/src/support_web.rs":
         if path == "base(area)":
             suffix = ""
@@ -454,8 +485,12 @@ def guard_for(files, file, url, method, permission, permissions):
     """Resolve listener credentials and explicit staff router boundaries."""
     group = file.removeprefix("crates/")
     public = ("public", {"kind": "anonymous"})
+    if file == "bin/oteryn-portal/src/game_login.rs" and url == "/health":
+        return "admission", public[1]
+    if file == "bin/oteryn-portal/src/gateway.rs":
+        return "gateway-release", public[1]
     if file == "bin/oteryn-portal/src/readiness.rs" and url != "/release/worker":
-        return "admission", {"kind": "anonymous"}
+        return "admission", {"kind": "service-token"}
     if group == "web/src/observability.rs" and url == "/metrics":
         return "public", {"kind": "bearer"}
     if group == "gameauth/src/admission/http.rs":
@@ -604,7 +639,7 @@ def guard_for(files, file, url, method, permission, permissions):
                 required = ["Access", section(files[file], r'const NOTICE_PERMISSION: Permission = Permission::(\w+)')]
             if group == "content/src/news/discussion/web.rs":
                 news = files["crates/content/src/news.rs"]
-                required = ["Access", section(news, r'configured_guard\(\s*admin_router\(.*?Permission::(\w+)')]
+                required = ["Access", section(news, r'configured_guard_from\(\s*admin_router_at\(.*?Permission::(\w+)')]
             if group == "playerdata/src/hunts_web.rs":
                 assembly = files["bin/oteryn-portal/src/main.rs"]
                 required = ["Access", section(assembly, r'hunts::web::status_router\(\),.*?Permission::(\w+)')]
@@ -719,8 +754,19 @@ def guard_for(files, file, url, method, permission, permissions):
                 }
         if group == "admin/src/console/mod.rs" and path != "/console":
             feature = path.rsplit("/", 1)[1]
-            module = str(Path(file).with_name(f"{feature}.rs"))
-            result["all"].append(section(files[module], r'const PERMISSION: &str = "([^"]+)"'))
+            pages = section(files[file], r"fn page\(self\).*?match self \{([^}]+)\}")
+            operation = section(pages, rf'Self::(\w+)(?: \| Self::\w+)* => "{feature}",')
+            expression = section(files[file], rf'Self::{operation}(?: \| Self::\w+)* => ([^,]+\.as_str\(\)|\w+::PERMISSION),')
+            if expression.endswith("::PERMISSION"):
+                module = str(Path(file).with_name(expression.split("::")[0] + ".rs"))
+                expression = section(files[module], r'const PERMISSION: &str = ([^;]+);')
+            permission = literal(expression)
+            if permission is None:
+                if expression == "crate::audit::BINDING_ALARM_PERMISSION.as_str()":
+                    expression = section(files["crates/admin/src/audit.rs"],
+                        r'const BINDING_ALARM_PERMISSION: .*?=\s*([^;]+);')
+                permission = permissions[re.search(r"Permission::(\w+)", expression)[1]]
+            result["all"].append(permission)
         return "public", result
 
     if method == "get" and group == "identity/src/passkeys_http.rs" and not path.endswith("/manage"):
@@ -790,7 +836,7 @@ def refusal_for(files, listener, file, url):
             refusal["wrongIdentity"] = dict(status=401, source=f"{peer_source}:{line}")
         return refusal
     if listener == "admission" and file == "crates/gameauth/src/admission/http.rs" and url != "/health":
-        marker = "credential.is_none() || !tokens.authenticates"
+        marker = "if !tokens.authenticates(headers)"
         status = 401
     elif url == "/__test/payments/webhook":
         marker = "let Some(signature) = signature else"
@@ -850,21 +896,33 @@ def inventory(files, permissions):
     return [rows[key] for key in sorted(rows)]
 
 
+def current_inventory():
+    files = dict(sources())
+    roles, permissions = role_catalog()
+    return {"roles": roles, "routes": inventory(files, permissions)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    files = dict(sources())
-    roles, permissions = role_catalog()
-    result = {"roles": roles, "routes": inventory(files, permissions)}
-    generated = json.dumps(result, indent=2) + "\n"
+    result = current_inventory()
+    groups, _ = collect_coverage(result)
+    cases = generate_cases(result, existing_cells(result, groups))
+    outputs = [(OUTPUT, result), (CASE_OUTPUT, cases)]
+    for path, data in outputs:
+        generated = json.dumps(data, indent=2) + "\n"
+        if args.check:
+            if not path.is_file() or path.read_text() != generated:
+                parser.exit(1, f"{path.name} is stale; rerun {Path(__file__).name}\n")
+        else:
+            path.write_text(generated)
     if args.check:
-        if not OUTPUT.is_file() or OUTPUT.read_text() != generated:
-            parser.exit(1, f"{OUTPUT.name} is stale; rerun {Path(__file__).name}\n")
-        subprocess.run([sys.executable, str(OUTPUT.with_name("check_coverage.py"))], check=True)
-    else:
-        OUTPUT.write_text(generated)
+        return subprocess.run(
+            [sys.executable, str(OUTPUT.with_name("check_coverage.py")), "--summary"]
+        ).returncode
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
