@@ -700,7 +700,7 @@ function destinations(actor, locale) {
     // Dedicated route probes can exercise staff-only URLs with a nonstaff actor.
     // Keep those refusals out of the public navigation parity check.
     if (staffRoute && actor !== 'staff' && row.actor !== 'game_master_senior') continue;
-    targets.set(sample(row.route, locale), row.status);
+    targets.set(sample(row.route, locale), row.crawlStatus ?? row.status);
   }
   for (const row of inventory.routes) {
     const staff = /^\/(?:\{lang\}\/)?(?:admin|console)(?:\/|$)/u.test(row.route);

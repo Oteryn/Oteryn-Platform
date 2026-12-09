@@ -3368,7 +3368,8 @@
     "actor": "staff",
     "method": "GET",
     "status": 403,
-    "reason": "The seeded platform_admin (e2e/specs/routes.spec.mjs:38-39) lacks GameOpsRead, so the capability check returns 403 (crates/admin/src/console/capabilities.rs:54-58)."
+    "crawlStatus": 200,
+    "reason": "The seeded platform_admin (e2e/specs/routes.spec.mjs:38-39) lacks GameOpsRead, so the capability check returns 403 (crates/admin/src/console/capabilities.rs:54-58). The parity crawl also grants game_master_senior (e2e/specs/i18n-parity.spec.mjs:1251), whose GameOpsRead grant allows the capability view."
   },
   {
     "crate": "admin",
