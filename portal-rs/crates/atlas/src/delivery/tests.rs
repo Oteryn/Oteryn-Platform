@@ -871,7 +871,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
             }],
             tiles: vec![crate::tiles::Tile {
                 path: "0/0/0.webp".into(),
-                sha256: format!("{:x}", Sha256::digest(std::fs::read(tile).unwrap())),
+                sha256: hex::encode(Sha256::digest(std::fs::read(tile).unwrap())),
             }],
         };
         std::fs::write(

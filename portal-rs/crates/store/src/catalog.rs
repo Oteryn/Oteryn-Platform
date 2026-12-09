@@ -184,7 +184,7 @@ impl Catalog {
             }
         }
         Ok(Self {
-            revision: format!("{:x}", Sha256::digest(&bytes)),
+            revision: hex::encode(Sha256::digest(&bytes)),
             canonical_bytes: bytes,
             offers,
         })

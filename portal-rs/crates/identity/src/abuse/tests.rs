@@ -1,4 +1,5 @@
 use super::*;
+use sha1::Digest as _;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Database {

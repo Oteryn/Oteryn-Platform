@@ -91,7 +91,7 @@ fn binding(s: &str) -> bool {
     bounded_text(s, 256, |b| (0x20..=0x7e).contains(&b))
 }
 fn hash(s: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(s.as_ref()))
+    hex::encode(Sha256::digest(s.as_ref()))
 }
 
 #[derive(Debug, Clone)]

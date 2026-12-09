@@ -651,9 +651,9 @@ mod flag_boundary {
             use x509_parser::prelude::{FromDer, X509Certificate};
             let der = fs::read(tls.join(format!("{name}.der")))?;
             let (_, cert) = X509Certificate::from_der(&der)?;
-            Ok(format!("{:x}", Sha256::digest(cert.public_key().raw)))
+            Ok(hex::encode(Sha256::digest(cert.public_key().raw)))
         };
-        let client_pin = format!("{:x}", Sha256::digest(fs::read(tls.join("client.der"))?));
+        let client_pin = hex::encode(Sha256::digest(fs::read(tls.join("client.der"))?));
         command
             .env("OTERYN_ATLAS_DIRECTORY", tls)
             .env("OTERYN_RESET_DELIVERY_KEY", "02".repeat(32))

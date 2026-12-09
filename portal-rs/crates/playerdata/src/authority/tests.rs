@@ -2533,7 +2533,7 @@ async fn postgres_g9_gap_replay_intent_is_immutable_and_bounded() {
         (StatusCode::OK, raw.clone())
     );
 
-    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let digest = hex::encode(Sha256::digest(raw.as_bytes()));
     let receipt = format!(
         r#"{{"contract_version":1,"operation":"PublishGameJournalCommandReceiptV1","source_authority":"game.test","issuer_authority":"OTERYN_PLATFORM_GAME_JOURNAL","operation_id":"{op}","binding_digest":"{digest}","outcome":"COMMITTED","result_code":"JOURNAL_REPLAY_QUEUED","decided_at":"{issued}"}}"#
     );

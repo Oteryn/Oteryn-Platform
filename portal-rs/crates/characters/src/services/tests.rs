@@ -275,7 +275,7 @@ async fn bazaar_intent(tx: &mut PgConnection, account: Uuid, listing: Uuid, inte
         .bind(intent)
         .bind(listing)
         .bind(account)
-        .bind(format!("{:x}", Sha256::digest(intent.as_bytes())))
+        .bind(hex::encode(Sha256::digest(intent.as_bytes())))
         .execute(tx)
         .await
         .unwrap();
@@ -376,8 +376,8 @@ async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
                  VALUES($1,1,$2,$3,$4,$5,'REJECTED')")
         .bind(operation)
         .bind(COMMAND_AUTHORITY)
-        .bind(format!("{intent_hash:x}"))
-        .bind(format!("{receipt_hash:x}"))
+        .bind(hex::encode(intent_hash))
+        .bind(hex::encode(receipt_hash))
         .bind(&receipt)
         .execute(&mut *bazaar)
         .await
@@ -453,7 +453,7 @@ async fn postgres_expired_unpublished_bazaar_bind_blocks_rename() {
         r#"{{"contract_version":1,"command":"TransferCharacterOwnership","variant":"PLATFORM_BAZAAR_TRANSFER","issuer_authority":"OTERYN_PLATFORM_CHARACTER_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"{revision}","operation_id":"{operation}",{},"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_CHARACTER_AUTHORITY"}}"#,
         &binding[1..binding.len() - 1]
     );
-    let digest = format!("{:x}", Sha256::digest(intent.as_bytes()));
+    let digest = hex::encode(Sha256::digest(intent.as_bytes()));
     sqlx::query("INSERT INTO bazaar_authority_transfers(operation_id,listing_id,purpose,decision_id,source_revision,intent,intent_digest,binding,projection_epoch,recovery_generation)
                  VALUES($1,$2,'BAZAAR_LISTING_ESCROW',$3,$4,$5,$6,$7,1,1)")
         .bind(operation)

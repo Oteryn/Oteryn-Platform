@@ -211,10 +211,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self.enabled()?;
         self.limit(
             "peer",
-            &format!(
-                "{:x}",
-                Sha256::digest(self.settings.peer_identity.as_bytes())
-            ),
+            &hex::encode(Sha256::digest(self.settings.peer_identity.as_bytes())),
             self.settings.requests_per_minute,
         )
         .await
@@ -619,7 +616,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     .filter(|_| op_auth::enabled())
                     .ok_or(Error::Unavailable)?;
                 let session = session.identity_hash().await.ok_or(Error::Unavailable)?;
-                Some((session, format!("{:x}", Sha256::digest(raw))))
+                Some((session, hex::encode(Sha256::digest(raw))))
             } else {
                 None
             };
@@ -901,7 +898,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 4096,
             )?;
             sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$3,$4,$5,$6)")
-                .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(format!("{:x}",Sha256::digest(&intent))).bind(i16::from(request.contract_version)).execute(&mut *tx).await?;
+                .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(hex::encode(Sha256::digest(&intent))).bind(i16::from(request.contract_version)).execute(&mut *tx).await?;
         }
         for (unit, entitlement, _) in &answer_units {
             if unit.unit_kind == "PREMIUM_TIME" {
@@ -1201,7 +1198,7 @@ fn answer(
             number(u64::from(request.contract_version)),
         ),
         ("purchase_request_id", text(&request.purchase_request_id)),
-        ("request_digest", text(format!("{:x}", Sha256::digest(raw)))),
+        ("request_digest", text(hex::encode(Sha256::digest(raw)))),
         ("result", text(result)),
     ];
     members.extend(extra);
@@ -1216,7 +1213,7 @@ async fn save_answer(
     bytes: &[u8],
 ) -> Result<(), oteryn_db::retry::TransactionError<Error>> {
     sqlx::query("INSERT INTO store_purchase_requests(purchase_request_id,account_id,request_bytes,request_digest,result,answer_bytes) VALUES($1,$2,$3,$4,$5,$6)")
-        .bind(uuid(&request.purchase_request_id)?).bind(uuid(&request.account_id)?).bind(raw).bind(format!("{:x}",Sha256::digest(raw))).bind(result).bind(bytes).execute(&mut **tx).await?;
+        .bind(uuid(&request.purchase_request_id)?).bind(uuid(&request.account_id)?).bind(raw).bind(hex::encode(Sha256::digest(raw))).bind(result).bind(bytes).execute(&mut **tx).await?;
     Ok(())
 }
 async fn finish(

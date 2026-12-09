@@ -485,7 +485,7 @@ async fn bootstrap_intent_is_issued_once_and_readable() -> TestResult {
     );
     let raw = reader.current(operation, issued).await?;
     assert_eq!(
-        format!("{:x}", Sha256::digest(&raw)),
+        hex::encode(Sha256::digest(&raw)),
         out["intentSha256"].as_str().unwrap()
     );
     let stored = canonical::decode(&raw, 4096, 3)?;

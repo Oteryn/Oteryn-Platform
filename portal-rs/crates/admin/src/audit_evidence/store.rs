@@ -193,7 +193,7 @@ fn chain<'a>(
     let mut digest: [u8; 32] = Sha256::digest(format!("{VERSION}\n{day}")).into();
     let mut entries = Vec::new();
     for record in records {
-        let previous_hash = format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
+        let previous_hash = hex::encode(digest);
         let mut hash = Sha256::new();
         hash.update(previous_hash.as_bytes());
         hash.update(b"\n");
@@ -203,7 +203,7 @@ fn chain<'a>(
         entries.push(Link {
             sequence: entries.len() + 1,
             previous_hash,
-            hash: format!("{next:x}"),
+            hash: hex::encode(next),
             record,
         });
     }
@@ -211,7 +211,7 @@ fn chain<'a>(
         Evidence {
             version: VERSION,
             day,
-            head: format!("{:x}", sha2::digest::Output::<Sha256>::from(digest)),
+            head: hex::encode(digest),
             entries,
         },
         digest,

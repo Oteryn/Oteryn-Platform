@@ -231,7 +231,7 @@ async fn limit(
     let mut keys =
         source_keys(limiter, peer, headers).map_err(|error| Box::new(error.response(l, false)))?;
     keys.account = account.map(|id| id.to_string());
-    keys.token = token.map(|v| format!("{:x}", sha2::Sha256::digest(v.as_bytes())));
+    keys.token = token.map(|v| hex::encode(sha2::Sha256::digest(v.as_bytes())));
     limiter
         .check(
             if token.is_some() {

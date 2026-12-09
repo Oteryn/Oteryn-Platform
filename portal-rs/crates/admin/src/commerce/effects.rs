@@ -254,10 +254,9 @@ pub async fn queue_topup_capacity_refund_in(
     .fetch_optional(&mut **tx)
     .await?;
     let (account, amount, currency) = evidence.ok_or(Error::Conflict)?;
-    let reason = format!(
-        "{:x}",
-        Sha256::digest(b"paid browser top-up exceeds wallet capacity")
-    );
+    let reason = hex::encode(Sha256::digest(
+        b"paid browser top-up exceeds wallet capacity",
+    ));
     sqlx::query(
         "INSERT INTO commerce_operations(id,target_id,command,reason_sha256,requires_approval,result)
          VALUES($1,$2,'{\"kind\":\"topup_capacity_refund\"}',$3,false,

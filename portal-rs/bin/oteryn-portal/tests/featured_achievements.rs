@@ -250,7 +250,7 @@ fn catalogue(revision: char, second_featureable: bool) -> Result<Candidate> {
             {"achievement_id":AWARDS[1],"name":NAMES[1],"version":"1","featureable":second_featureable}
         ]
     }))?;
-    let digest = format!("{:x}", Sha256::digest(&data));
+    let digest = hex::encode(Sha256::digest(&data));
     Ok(verify(
         &data,
         format!("{digest}\n").as_bytes(),

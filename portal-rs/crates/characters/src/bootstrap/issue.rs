@@ -270,7 +270,7 @@ pub async fn issue(pool: &PgPool, input: IssueInput, actor: Actor) -> Result<Iss
     if raw.len() > MAX_INTENT_BYTES {
         return Err(bad("intent exceeds 4096 bytes"));
     }
-    let digest = format!("{:x}", Sha256::digest(&raw));
+    let digest = hex::encode(Sha256::digest(&raw));
     let raw = String::from_utf8(raw).map_err(|_| IssueError::Unavailable("encoding"))?;
     let row = sqlx::query("INSERT INTO character_bootstrap_intents (operation_id, issuer_decision_id, source_revision, account_id, target_world_id, requested_name, requested_sex, requested_vocation, profile_revision, ruleset_revision, content_revision, starter_template_revision, issued_at_source, expires_at_source, intent_json, intent_sha256) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *")
         .bind(&input.operation_id).bind(&decision).bind(&next).bind(&account)

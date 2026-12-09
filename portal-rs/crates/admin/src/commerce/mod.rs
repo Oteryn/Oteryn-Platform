@@ -227,7 +227,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         if !(10..=500).contains(&request.reason.chars().count()) {
             return Err(Error::Invalid);
         }
-        let hash = format!("{:x}", Sha256::digest(request.reason.as_bytes()));
+        let hash = hex::encode(Sha256::digest(request.reason.as_bytes()));
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         // Serialize with T10/T10b role writers. Check both staff permissions under

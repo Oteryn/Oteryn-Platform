@@ -25,13 +25,16 @@ fn artifact(mut v: Value) -> (Vec<u8>, Vec<u8>, Fence) {
     let object = v.as_object_mut().unwrap();
     object.remove("snapshot_id");
     object.remove("payload_digest");
-    let digest = format!("sha256:{:x}", Sha256::digest(json::canonical(&v).unwrap()));
+    let digest = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(json::canonical(&v).unwrap()))
+    );
     v["snapshot_id"] = digest.clone().into();
     v["payload_digest"] = digest.into();
     let f = fence(&v);
     let mut raw = json::canonical(&v).unwrap();
     raw.push(b'\n');
-    let sidecar = format!("{:x}\n", Sha256::digest(&raw)).into_bytes();
+    let sidecar = format!("{}\n", hex::encode(Sha256::digest(&raw))).into_bytes();
     (raw, sidecar, f)
 }
 fn supported() -> Value {
@@ -137,7 +140,7 @@ fn provenance_and_integrity_have_separate_failure_categories() {
     v["generated_at"] = "2026-08-22T17:55:01Z".into();
     let mut raw = json::canonical(&v).unwrap();
     raw.push(b'\n');
-    let sidecar = format!("{:x}\n", Sha256::digest(&raw));
+    let sidecar = format!("{}\n", hex::encode(Sha256::digest(&raw)));
     assert_eq!(
         verify(&raw, sidecar.as_bytes(), &fence(&v)).unwrap_err(),
         Error::IntegrityMismatch
@@ -152,12 +155,12 @@ fn duplicate_members_noncanonical_bytes_and_invalid_utf8_refuse() {
         b"{}",
         b"{}\n\n",
     ] {
-        let sidecar = format!("{:x}\n", Sha256::digest(raw));
+        let sidecar = format!("{}\n", hex::encode(Sha256::digest(raw)));
         assert!(verify(raw, sidecar.as_bytes(), &fence(&base())).is_err());
     }
     let mut raw = raw().to_vec();
     raw.insert(1, b' ');
-    let sidecar = format!("{:x}\n", Sha256::digest(&raw));
+    let sidecar = format!("{}\n", hex::encode(Sha256::digest(&raw)));
     assert!(verify(&raw, sidecar.as_bytes(), &fence(&base())).is_err());
 }
 #[test]
@@ -449,7 +452,7 @@ fn test_local_achievement_artifact() -> Value {
 }
 
 fn verify_test_local_achievement(raw: &[u8]) -> Result<achievements::Candidate> {
-    let digest = format!("{:x}", Sha256::digest(raw));
+    let digest = hex::encode(Sha256::digest(raw));
     achievements::verify(
         raw,
         format!("{digest}\n").as_bytes(),
@@ -559,7 +562,7 @@ fn achievement_test_local_vectors_enforce_exact_artifact() {
 #[test]
 fn achievement_test_local_vectors_require_exact_sidecar_and_digest_pin() {
     let mut raw = serde_json::to_vec(&test_local_achievement_artifact()).unwrap();
-    let digest = format!("{:x}", Sha256::digest(&raw));
+    let digest = hex::encode(Sha256::digest(&raw));
     for sidecar in [
         digest.clone(),
         format!("{digest}\r\n"),

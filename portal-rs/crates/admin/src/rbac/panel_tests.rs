@@ -748,9 +748,9 @@ async fn postgres_a3_real_player_request_refuses_revoked_session_after_authentic
     insert_account(&db, db.actor.account, "active").await?;
     let target = Uuid::now_v7();
     insert_account(&db, target, "active").await?;
-    let session_id = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let grant = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let csrf = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    let session_id = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
+    let grant = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
+    let csrf = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
     sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
         .bind(db.actor.account)
         .bind(Sha256::digest(Uuid::now_v7().as_bytes()).to_vec())

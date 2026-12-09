@@ -125,7 +125,7 @@ impl Media {
         }
         let relative = format!("{commit}/{manifest_sha256}/manifest.json");
         let bytes = read_bounded(root, &relative, 64 * 1024 * 1024)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
+        if hex::encode(Sha256::digest(&bytes)) != manifest_sha256 {
             return Err(Error::Unavailable);
         }
         let manifest: sprites::Manifest =
@@ -139,7 +139,7 @@ impl Media {
 }
 fn read(root: &Path, file: &str, hash: &str) -> Result<Vec<u8>, Error> {
     let bytes = read_bounded(root, file, 1_048_576)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != hash {
+    if hex::encode(Sha256::digest(&bytes)) != hash {
         return Err(Error::Unavailable);
     }
     Ok(bytes)

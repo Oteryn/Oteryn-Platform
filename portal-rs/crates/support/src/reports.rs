@@ -417,9 +417,8 @@ struct ModerationRecord {
 
 impl ModerationRecord {
     fn audit(&self) -> serde_json::Value {
-        let digest = |value: Option<&str>| {
-            value.map(|text| format!("{:x}", Sha256::digest(text.as_bytes())))
-        };
+        let digest =
+            |value: Option<&str>| value.map(|text| hex::encode(Sha256::digest(text.as_bytes())));
         serde_json::json!({
             "status": self.status,
             "lock_version": self.lock_version,

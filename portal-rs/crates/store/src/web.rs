@@ -1469,7 +1469,7 @@ mod maturity_browser_tests {
                 reserved: 20,
             });
             assert_eq!(
-                format!("{:x}", Sha256::digest(page.render()?.as_bytes())),
+                hex::encode(Sha256::digest(page.render()?.as_bytes())),
                 legacy_sha256
             );
         }

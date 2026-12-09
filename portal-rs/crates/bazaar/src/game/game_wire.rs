@@ -151,7 +151,7 @@ pub(super) fn hash(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub(super) fn digest(raw: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(raw))
+    hex::encode(Sha256::digest(raw))
 }
 pub(super) fn ordered(v: &Value, fields: &[&str]) -> Result<(), Error> {
     match v {

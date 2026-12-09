@@ -436,7 +436,7 @@ impl Tickets {
             if let Some(reason) = reason {
                 use sha2::{Digest, Sha256};
                 after["reason_sha256"] =
-                    serde_json::json!(format!("{:x}", Sha256::digest(reason.trim().as_bytes())));
+                    serde_json::json!(hex::encode(Sha256::digest(reason.trim().as_bytes())));
             }
             audit::append(
                 tx,

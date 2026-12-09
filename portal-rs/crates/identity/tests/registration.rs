@@ -12,6 +12,7 @@ use oteryn_identity::{
     verify,
 };
 use sha1::{Digest, Sha1};
+use sha2::Digest as _;
 use sqlx::{PgPool, Postgres, Transaction};
 use tower::ServiceExt;
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

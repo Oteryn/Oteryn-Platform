@@ -1306,7 +1306,7 @@ impl Intent {
             review,
         ))
         .map_err(|_| Error::InvalidInput)?;
-        Ok(format!("{:x}", Sha256::digest(payload)))
+        Ok(hex::encode(Sha256::digest(payload)))
     }
 
     pub(crate) fn decision_token(
@@ -1324,10 +1324,9 @@ impl Intent {
             review.then_some(&self.reason),
             schedule.map(|s| (s.due_at, if review { s.preview_id } else { None })),
         );
-        Ok(format!(
-            "{:x}",
-            Sha256::digest(canonical::encode_wire(&data).map_err(|_| Error::InvalidInput)?)
-        ))
+        Ok(hex::encode(Sha256::digest(
+            canonical::encode_wire(&data).map_err(|_| Error::InvalidInput)?,
+        )))
     }
 
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
@@ -1623,7 +1622,7 @@ fn validate_reason(
 }
 
 pub(crate) fn session_ref(session_hash: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(session_hash))
+    hex::encode(Sha256::digest(session_hash))
 }
 
 pub(crate) async fn recent_totp(
@@ -1712,7 +1711,7 @@ pub(super) async fn actor_evidence(
         permission: op.permission.into(),
         mfa_at: stamp(mfa_at)?,
         step_up_at: Some(stamp(step_up_at)?),
-        ip_hash: format!("{:x}", Sha256::digest(ip.as_bytes())),
+        ip_hash: hex::encode(Sha256::digest(ip.as_bytes())),
         session_ref: session_ref(&proof.session_hash),
     })
 }

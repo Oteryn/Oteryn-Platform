@@ -675,7 +675,7 @@ async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'sta
                 Box::pin(async move {
                     let mut tx = conn.begin().await?;
                     rbac::mutation_budget(&mut tx).await?;
-                    let hash = format!("{:x}", Sha256::digest(REFUND_REQUESTED.as_bytes()));
+                    let hash = hex::encode(Sha256::digest(REFUND_REQUESTED.as_bytes()));
                     let submission = service
                         .submit_locked(&mut tx, actor, &request, &hash)
                         .await

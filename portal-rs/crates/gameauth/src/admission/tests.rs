@@ -32,11 +32,11 @@ fn tokens() -> Result<ServiceTokens, Box<dyn std::error::Error>> {
     for (path, hash) in [
         (
             &current,
-            format!("{:x}\n", Sha256::digest(CURRENT.as_bytes())),
+            format!("{}\n", hex::encode(Sha256::digest(CURRENT.as_bytes()))),
         ),
         (
             &previous,
-            format!("{:X}", Sha256::digest(PREVIOUS.as_bytes())),
+            hex::encode_upper(Sha256::digest(PREVIOUS.as_bytes())),
         ),
     ] {
         std::fs::OpenOptions::new()

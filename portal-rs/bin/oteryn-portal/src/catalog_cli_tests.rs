@@ -369,8 +369,8 @@ async fn staff_session_proof(
         .bind(actor)
         .fetch_one(pool)
         .await?;
-    let grant = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let session = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    let grant = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
+    let session = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
     let generation: Uuid = sqlx::query_scalar("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true) ON CONFLICT(account_id) DO UPDATE SET confirmed=true RETURNING generation")
         .bind(actor).bind(Sha256::digest(Uuid::now_v7().as_bytes()).to_vec()).fetch_one(pool).await?;
     let grant_hash: [u8; 32] = Sha256::digest(grant.as_bytes()).into();
@@ -378,7 +378,7 @@ async fn staff_session_proof(
     sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',clock_timestamp()+interval '1 hour')")
         .bind(grant_hash.as_slice()).bind(actor).bind(generation).bind(Sha256::digest(password.as_bytes()).to_vec()).execute(pool).await?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,data,authorization_generation) SELECT $1,id,now()+interval '1 hour',now()+interval '1 day','staff-fixture',$2,jsonb_build_object('mfa_grant',$3::text),native_security_generation FROM accounts WHERE id=$4")
-        .bind(session_hash.as_slice()).bind(format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()))).bind(grant).bind(actor).execute(pool).await?;
+        .bind(session_hash.as_slice()).bind(hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()))).bind(grant).bind(actor).execute(pool).await?;
     Ok(oteryn_admin::rbac::SessionProof {
         session_hash,
         grant_hash,

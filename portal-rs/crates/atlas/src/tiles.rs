@@ -544,7 +544,7 @@ fn decode(path: &Path) -> Result<RgbaImage> {
 }
 
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn write_changed(path: &Path, bytes: &[u8], report: &mut BuildReport) -> Result<()> {

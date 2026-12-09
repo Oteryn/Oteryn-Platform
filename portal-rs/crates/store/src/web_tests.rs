@@ -2246,7 +2246,7 @@ async fn postgres_store_checkout_proof_is_bound_to_browser_channel() -> TestResu
         quantity: 1,
     })?;
     use sha2::{Digest, Sha256};
-    let context = format!("{:x}", Sha256::digest(&raw));
+    let context = hex::encode(Sha256::digest(&raw));
     let session_hash: Vec<u8> =
         sqlx::query_scalar("SELECT id_hash FROM web_sessions WHERE account_id=$1")
             .bind(buyer)

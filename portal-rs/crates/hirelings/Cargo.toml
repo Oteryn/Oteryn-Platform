@@ -10,6 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+hex = "0.4"
 oteryn-ui.workspace = true
 oteryn-db.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -39,4 +40,4 @@ version = "0.5.3"
 features = ["util"]
 
 [dependencies.sha2]
-version = "0.10"
+version = "0.11"

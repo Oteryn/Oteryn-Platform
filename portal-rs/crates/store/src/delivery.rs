@@ -86,7 +86,7 @@ impl Delivery {
     pub(super) async fn peer_limit(&self) -> Result<(), Error> {
         self.check()?;
         let row = sqlx::query("INSERT INTO store_wire_limits(scope,subject,attempts) VALUES('peer',$1,1) ON CONFLICT(scope,subject) DO UPDATE SET window_start=CASE WHEN store_wire_limits.window_start<=clock_timestamp()-interval '60 seconds' THEN clock_timestamp() ELSE store_wire_limits.window_start END, attempts=CASE WHEN store_wire_limits.window_start<=clock_timestamp()-interval '60 seconds' THEN 1 ELSE LEAST(store_wire_limits.attempts+1,$2::integer+1) END, updated_at=clock_timestamp() RETURNING attempts,GREATEST(1,CEIL(EXTRACT(EPOCH FROM window_start+interval '60 seconds'-clock_timestamp())))::integer AS retry")
-            .bind(format!("{:x}",Sha256::digest(self.settings.peer_identity.as_bytes()))).bind(self.settings.requests_per_minute as i32).fetch_one(&self.pool).await?;
+            .bind(hex::encode(Sha256::digest(self.settings.peer_identity.as_bytes()))).bind(self.settings.requests_per_minute as i32).fetch_one(&self.pool).await?;
         if row.try_get::<i32, _>("attempts")? > self.settings.requests_per_minute as i32 {
             return Err(Error::Limited(row.try_get::<i32, _>("retry")?.max(1) as u32));
         }
@@ -257,7 +257,7 @@ impl Delivery {
             return Err(Error::Conflict);
         }
         let intent_bytes: Vec<u8> = op.try_get("intent_bytes")?;
-        if get(&v, "binding_digest")? != format!("{:x}", Sha256::digest(&intent_bytes)) {
+        if get(&v, "binding_digest")? != hex::encode(Sha256::digest(&intent_bytes)) {
             tracing::warn!("products_entitlements.store_receipt_conflict");
             return Err(Error::Conflict);
         }
@@ -275,7 +275,7 @@ impl Delivery {
         }
         let receipt_id = Uuid::now_v7();
         sqlx::query("INSERT INTO store_receipts(receipt_id,issuer_authority,operation_id,operation_kind,receipt_bytes,receipt_digest,binding_digest,outcome,result_code,recovery_generation,decided_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text::numeric,$11::text::numeric)")
-            .bind(receipt_id).bind(ISSUER).bind(id).bind(kind).bind(raw).bind(format!("{:x}",Sha256::digest(raw))).bind(get(&v,"binding_digest")?).bind(get(&v,"outcome")?).bind(get(&v,"result_code")?).bind(get(&v,"recovery_generation")?).bind(get(&v,"decided_at")?).execute(&mut *tx).await?;
+            .bind(receipt_id).bind(ISSUER).bind(id).bind(kind).bind(raw).bind(hex::encode(Sha256::digest(raw))).bind(get(&v,"binding_digest")?).bind(get(&v,"outcome")?).bind(get(&v,"result_code")?).bind(get(&v,"recovery_generation")?).bind(get(&v,"decided_at")?).execute(&mut *tx).await?;
         sqlx::query("UPDATE store_operations SET state=$2,updated_at=clock_timestamp() WHERE operation_id=$1").bind(id).bind(get(&v,"outcome")?).execute(&mut *tx).await?;
         // Only the paid ITEM delivery creates a CLAIM. Re-deciding it after
         // restore reuses that CLAIM; reconcile never creates an operation.
@@ -577,7 +577,7 @@ async fn claim(
         ("audience", text("OTERYN_GAME_STORE")),
     ]);
     let bytes = encode(&object(fields), 4096)?;
-    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,$3,'CLAIM',$4,$5,$6,$7)").bind(revision).bind(id).bind(ISSUER).bind(unit).bind(&bytes).bind(format!("{:x}",Sha256::digest(&bytes))).bind(version as i16).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,$3,'CLAIM',$4,$5,$6,$7)").bind(revision).bind(id).bind(ISSUER).bind(unit).bind(&bytes).bind(hex::encode(Sha256::digest(&bytes))).bind(version as i16).execute(&mut **tx).await?;
     Ok(())
 }
 fn accepted(profile: Profile<'_>) -> Result<Vec<u8>, Error> {

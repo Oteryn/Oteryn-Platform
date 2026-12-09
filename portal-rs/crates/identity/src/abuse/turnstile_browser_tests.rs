@@ -295,7 +295,7 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
                     nonce.map_or_else(|| csp.clone(), |nonce| csp.replace(nonce, "{nonce}"));
                 let (digest, expected_csp) = disabled_page_baseline(page_path, &mode)?;
                 assert_eq!(
-                    format!("{:x}", Sha256::digest(normalized_body)),
+                    hex::encode(Sha256::digest(normalized_body)),
                     digest,
                     "{page_path}"
                 );

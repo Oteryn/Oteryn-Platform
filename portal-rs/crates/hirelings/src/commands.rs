@@ -411,7 +411,7 @@ fn encode<B: Serialize>(
     })?)
 }
 fn digest(bytes: &str) -> String {
-    format!("{:x}", Sha256::digest(bytes.as_bytes()))
+    hex::encode(Sha256::digest(bytes.as_bytes()))
 }
 /// Issuance means pending, never gameplay success. Without an authenticated Game
 /// receipt this original result remains pending, including after TTL/timeout.
