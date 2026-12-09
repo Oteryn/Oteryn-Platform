@@ -162,7 +162,7 @@ the Platform publishes is host `game.oteryn.com`, port 443, TLS name
 Build the edge image on the host before switching:
 `docker build -f deploy/oracle/edge.Dockerfile -t oteryn-edge:2.11.7-l4-0.1.3 deploy/oracle`,
 then `docker compose -f edge.compose.yml up -d`. Rollback: set the edge image back
-to the stock `caddy:2-alpine@sha256:d8542f48d34a9cf4e4c11a478865229840e87e4c96ea3f439101f31a5d35f75f`,
+to the stock `caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0`,
 remove the `listener_wrappers` block from `Caddyfile` and recreate the edge. The
 stock image rejects that block, so change both together.
 
