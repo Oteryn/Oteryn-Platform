@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { test as base, expect } from './fixtures.mjs';
 export { expect };
-import { csrfRejected, fixtureDatabaseEnv, login, password } from './helpers.mjs';
+import { csrfRejected, fixtureDatabaseEnv, isolatedClientSourceHeaders, login, password } from './helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from './staff-rbac-helpers.mjs';
 
 export const locales = ['pl', 'en'];
@@ -33,6 +33,7 @@ export async function contentActor(browser, project, role) {
  const lang = project.metadata.locale;
  const context = await browser.newContext({
   baseURL: origin, locale: lang, viewport: project.use.viewport,
+  extraHTTPHeaders: isolatedClientSourceHeaders(),
  });
  try {
   const page = await context.newPage();

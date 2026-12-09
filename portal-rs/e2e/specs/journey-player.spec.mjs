@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { TOTP, Secret } from 'otpauth';
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { csrfRejected, mailLink, pool, seedPasswordRange, submit } from '../helpers.mjs';
 import { post, uuid7 } from '../game-sim-helpers.mjs';
 import { follow, localized, newPlayer, signIn, topUp, verifyPlayer, visibleLink } from '../journey-player-helpers.mjs';

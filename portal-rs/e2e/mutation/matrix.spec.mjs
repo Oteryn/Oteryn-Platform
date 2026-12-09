@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
-import { login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
+import { isolatedClientSourceHeaders, login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
 import { action, enrollMfa, freshTotpCode, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
 import { removeItemRestrictionFixture, uuid7 } from '../game-sim-helpers.mjs';
@@ -3654,6 +3654,7 @@ for (const prefix of ['locale', 'unprefixed']) {
     const lang = info.project.metadata.locale;
     const alias = prefix === 'locale' ? `/${lang}` : '';
     const origin = new URL(info.project.use.baseURL).origin;
+    await page.context().setExtraHTTPHeaders(isolatedClientSourceHeaders());
     const contexts = [];
     try {
       const wrong = [];
@@ -3661,6 +3662,7 @@ for (const prefix of ['locale', 'unprefixed']) {
         const context = await browser.newContext({
           baseURL: origin, locale: lang,
           viewport: info.project.use.viewport,
+          extraHTTPHeaders: isolatedClientSourceHeaders(),
         });
         contexts.push(context);
         const actor = await context.newPage();

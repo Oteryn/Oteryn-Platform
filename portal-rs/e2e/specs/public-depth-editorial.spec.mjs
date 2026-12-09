@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { submit } from '../helpers.mjs';
 import { messages, redirect, seedEditor, visit } from '../public-depth-helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';

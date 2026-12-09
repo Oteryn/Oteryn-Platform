@@ -1,6 +1,6 @@
-import {test,expect} from '../fixtures.mjs';
+import {testWithIsolatedSource as test,expect} from '../fixtures.mjs';
 import {loadInventory, navigationCase} from '../matrix.mjs';
-import {register,login} from '../helpers.mjs';
+import {isolatedClientSourceHeaders,register,login} from '../helpers.mjs';
 import {sudo} from '../account-helpers.mjs';
 import {assertShell} from '../shell.mjs';
 const inventory=loadInventory();
@@ -88,7 +88,7 @@ test('module navigation opens every enabled group by keyboard and touch', { tag:
    expect(bounds.x).toBeGreaterThanOrEqual(0);
    expect(bounds.x + bounds.width).toBeLessThanOrEqual(info.project.use.viewport.width);
  }
- const context = await browser.newContext({ignoreHTTPSErrors:true, hasTouch:true, viewport:info.project.use.viewport, locale:lang, baseURL:process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443'});
+ const context = await browser.newContext({extraHTTPHeaders:isolatedClientSourceHeaders(),ignoreHTTPSErrors:true, hasTouch:true, viewport:info.project.use.viewport, locale:lang, baseURL:process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443'});
  try {
    await context.addCookies(cookies);
    const screen = await context.newPage();

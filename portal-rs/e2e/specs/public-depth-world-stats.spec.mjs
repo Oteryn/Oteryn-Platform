@@ -1,5 +1,35 @@
-import { test, expect } from '../fixtures.mjs';
+import { run as withPortal } from '../api/harness.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { messages, missingId, probe, redirect, seedWorld, visit } from '../public-depth-helpers.mjs';
+
+// A fresh character-profile watermark makes an unknown ID definitively absent.
+// Give this cold fixture a separate database from the browser publishers.
+const coldStatsTest = test.extend({
+  coldPortal: async ({}, use, info) => {
+    const port = 19320 + info.parallelIndex * 10;
+    await withPortal({
+      browser: true,
+      harnessEnv: {
+        PORTAL_E2E_HTTP_PORT: String(port),
+        PORTAL_E2E_INTERNAL_PORT: String(port + 1),
+        PORTAL_E2E_ADMISSION_PORT: String(port + 2),
+        PORTAL_E2E_GATEWAY_PORT: String(port + 3),
+        PORTAL_API_NATIVE_PORT: String(port + 4),
+        PORTAL_API_SMTP_PORT: String(port + 5),
+        PORTAL_E2E_KEEP_DATABASE: '0',
+      },
+      portalOptions: {
+        PORTAL_WORLD_STATS_ENABLED: 'true',
+        PORTAL_GUILD_STATS_ENABLED: 'true',
+        PORTAL_CHARACTER_STATS_ENABLED: 'true',
+        PORTAL_PUBLIC_PROJECTIONS_ENABLED: 'true',
+        PORTAL_PUBLIC_PROJECTIONS_AUTHORITY: 'e2e-local',
+        OTERYN_CHARACTER_PROFILES_ENABLED: 'true',
+      },
+    }, use);
+  },
+  baseURL: async ({ coldPortal }, use) => use(coldPortal.origin),
+});
 
 test('world registry refreshes browser rows and conditionally validates API snapshots', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
@@ -69,9 +99,9 @@ test('rankings validate categories, filters and pagination before reading Game s
   }
 });
 
-test('statistics exercise the world picker and bounded guild, character and comparison filters', async ({ page }, info) => {
+coldStatsTest('statistics exercise the world picker and bounded guild, character and comparison filters', async ({ page, coldPortal }, info) => {
   const lang = info.project.metadata.locale;
-  const world = await seedWorld();
+  const world = await seedWorld(coldPortal.databaseURL);
   const dir = 'templates/stats';
   const prefix = `/${lang}/stats`;
   const worldText = messages(`${dir}/world`, lang);

@@ -1,7 +1,7 @@
 import { escapeRegex } from '../regex.mjs';
 import { createHash } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, logout, mailLink, seedPasswordRange, selectSignupCharacter, submit } from '../helpers.mjs';
+import { csrfRejected, isolatedClientSourceHeaders, logout, mailLink, seedPasswordRange, selectSignupCharacter, submit } from '../helpers.mjs';
 import {
   identityEmail, identityQuery, localized, localizedPage,
   seedBreachedPassword, signIn, waitForIdentityBudget,
@@ -20,6 +20,7 @@ test('registration validates every field, current consent versions and breached 
   const email = identityEmail();
   const breached = await seedBreachedPassword();
   await waitForIdentityBudget(registrationPolicies, 2);
+  await page.context().setExtraHTTPHeaders(isolatedClientSourceHeaders());
   await page.goto(path);
   await localizedPage(page, locale, t('Create an account', 'Utwórz konto'));
   const main = page.locator('main');
@@ -123,6 +124,7 @@ test('verification expires, resends and activates while repeated registration re
   const locale = info.project.metadata.locale;
   const t = (en, pl) => localized(locale, en, pl);
   const account = { email: identityEmail(), password: await seedPasswordRange('signup') };
+  await page.context().setExtraHTTPHeaders(isolatedClientSourceHeaders());
   await waitForIdentityBudget(registrationPolicies, 4);
   await page.goto(`/${locale}/register`);
   const documents = await page.locator('main input[type=checkbox]').evaluateAll(

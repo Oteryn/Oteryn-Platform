@@ -1,4 +1,4 @@
-import { exportOptions, login, logout, submit, mailLink, seedPasswordRange, selectSignupCharacter, waitForLoginBudget } from '../helpers.mjs';
+import { exportOptions, isolatedClientSourceHeaders, login, logout, submit, mailLink, seedPasswordRange, selectSignupCharacter, waitForLoginBudget } from '../helpers.mjs';
 import { enrollMfa, unique } from '../staff-rbac-helpers.mjs';
 import { after, before, digest, expect, formPost, one, redirected, sweep, test, text } from './fixtures.mjs';
 
@@ -190,6 +190,7 @@ for (const expired of [false, true]) {
   test(`verification link ${expired ? 'refuses a stale confirmation after expiry' : 'accepts a live confirmation before expiry'}`, async ({ page, lang, db }) => {
     const email = `expiry-${crypto.randomUUID()}@local.test`;
     const pass = await seedPasswordRange('signup');
+    await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
     expect((await page.goto(`/${lang}/register`)).status()).toBe(200);
     await page.locator('[name=work_token]').waitFor({ state: 'attached' });
     await selectSignupCharacter(page);

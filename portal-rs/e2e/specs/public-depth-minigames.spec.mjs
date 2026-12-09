@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { csrfRejected, login } from '../helpers.mjs';
 import { publishFixturePortfolio } from '../game-sim-helpers.mjs';
 import { messages, missingId, probe, redirect, seedPlayer, visit } from '../public-depth-helpers.mjs';

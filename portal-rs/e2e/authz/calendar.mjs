@@ -1,5 +1,6 @@
 import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
+import { isolatedClientSourceHeaders } from '../helpers.mjs';
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
@@ -125,6 +126,7 @@ export async function exercisePublishedContent(request, locale, routes) {
     INSERT INTO event_translations(event_id,locale,title,slug,summary,body)
     SELECT id,l.locale,$2,$1,$2,$2 FROM event CROSS JOIN (VALUES('en'),('pl')) AS l(locale)
   `, [slug, title]);
+  const headers = isolatedClientSourceHeaders();
   for (const pattern of calendarRoutes.filter(([method, path]) => method === 'GET' && !path.startsWith('/admin'))) {
     const [method, path] = pattern;
     const route = routes.find(r => r.listener === 'public' && r.method === method && r.path === path);
@@ -132,10 +134,10 @@ export async function exercisePublishedContent(request, locale, routes) {
     expect(guard.kind, source).toBe('anonymous');
     const target = path.replace(/\{(?:locale|lang)\}/, locale).replace('{slug}', slug);
     await test.step(`${method} ${path}`, async () => {
-      const response = await request.get(target, { maxRedirects: 0 });
+      const response = await request.get(target, { headers, maxRedirects: 0 });
       try {
         expect(response.status(), source).toBe(200);
-        await mirrorHead(request, path, target, response);
+        await mirrorHead(request, path, target, response, 200, headers);
         expect((await response.text()).includes(title), 'published fixture rendered').toBe(true);
       } finally {
         await response.dispose();

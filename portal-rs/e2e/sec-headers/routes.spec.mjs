@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test, expect } from '@playwright/test';
-import { seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
+import { isolatedClientSourceHeaders, seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
 import { cookie, expectSession, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { additionalRoutes } from './additional-routes.mjs';
@@ -264,6 +264,7 @@ for (const actor of ['player', 'staff', 'gm']) {
     await expectSession(await cookie(page.context()), account.id);
 
     const origin = new URL(baseURL).origin;
+    await page.context().setExtraHTTPHeaders(isolatedClientSourceHeaders());
     const { report, routes: allRoutes } = matrix(locale);
     const routes = allRoutes.filter(entry => entry.actor === actor);
     const draft = actor === 'staff' ? await checkExistingAnnouncement(page) : null;

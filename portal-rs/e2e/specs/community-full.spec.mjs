@@ -1,4 +1,4 @@
-import { test, expect } from '../fixtures.mjs';
+import { testWithIsolatedSource as test, expect } from '../fixtures.mjs';
 import { follow, open, strings, waitForPublicGameDataBudget, withEvents, withEditorial } from '../community-helpers.mjs';
 
 test('editorial events order, detail links, pagination and empty page', async ({page}, info) => {

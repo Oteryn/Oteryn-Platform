@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect } from './fixtures.mjs';
-import { csrfRejected, fixtureDatabaseEnv, password, waitForLoginBudget } from './helpers.mjs';
+import { csrfRejected, fixtureDatabaseEnv, isolatedClientSourceHeaders, password, waitForLoginBudget } from './helpers.mjs';
 import { query, sudoFields } from './staff-rbac-helpers.mjs';
 import { revealPortalLink } from './journey-navigation.mjs';
 
@@ -13,7 +13,7 @@ export async function newActor(browser, info, storageState) {
     viewport: info.project.use.viewport,
     locale: info.project.metadata.locale,
     baseURL: process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443',
-
+    extraHTTPHeaders: isolatedClientSourceHeaders(),
     storageState,
   });
   context.setDefaultTimeout(info.project.use.actionTimeout);

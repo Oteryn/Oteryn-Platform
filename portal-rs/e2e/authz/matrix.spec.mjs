@@ -7,7 +7,7 @@ import { expect, test } from '@playwright/test';
 import { actorDefinitions, csrfPage, openActor, sessionHash as hashSession } from './actors.mjs';
 import { assertRefusalState, database, privateDatabase } from './database.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { waitForWikiBudget } from '../helpers.mjs';
+import { isolatedClientSourceHeaders, waitForWikiBudget } from '../helpers.mjs';
 
 const { routes, roles } = JSON.parse(readFileSync(new URL('./routes.json', import.meta.url), 'utf8'));
 
@@ -62,11 +62,12 @@ for (const { method, path } of publicReads) {
 }
 
 async function assertPublicReads(request, locale, anonymous) {
+  const headers = isolatedClientSourceHeaders();
   for (const row of publicReads) {
     const url = row.target.replaceAll('{lang}', locale).replaceAll('{locale}', locale);
     await test.step(`${row.method} ${row.path}`, async () => {
       await waitForWikiBudget(url);
-      const response = await request.fetch(url, { method: row.method, maxRedirects: 0 });
+      const response = await request.fetch(url, { method: row.method, headers, maxRedirects: 0 });
       try {
         const status = anonymous ? row.status : row.signedInStatus ?? row.status;
         if (row.method === 'HEAD') expect((await response.body()).length).toBe(0);

@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, login } from '../helpers.mjs';
+import { csrfRejected, isolatedClientSourceHeaders, login } from '../helpers.mjs';
 import { cookie, expectSession, otherBrowser, postForm, seedAccount } from './auth-fixtures.mjs';
 
 test.use({ trace: 'off', screenshot: 'off' });
@@ -22,6 +22,7 @@ test('auth form POST aliases reject missing CSRF and login rejects another brows
     '/account/recovery-key/revoke', '/account/security/email',
   ];
 
+  await page.context().setExtraHTTPHeaders(isolatedClientSourceHeaders());
   expect((await page.goto(loginPath)).status()).toBe(200);
   for (const prefix of ['', `/${lang}`]) {
     for (const route of guestRoutes) await csrfRejected(page, prefix + route);
