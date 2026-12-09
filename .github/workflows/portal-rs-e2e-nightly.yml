@@ -1,0 +1,17 @@
+name: Portal RS E2E Nightly
+
+on:
+  schedule:
+    # Stagger the dedicated run from the existing 02:23 UTC schedule.
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/portal-rs-e2e.yml
+    with:
+      nightly: true
