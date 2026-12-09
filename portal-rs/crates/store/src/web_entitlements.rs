@@ -160,9 +160,12 @@ async fn read_page(
     headers: &HeaderMap,
     paging: Result<Query<Paging>, QueryRejection>,
 ) -> Result<Result<Ledger, StatusCode>, ReadError> {
-    let mut tx = app.pool.begin().await.map_err(ReadError::Database)?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let mut tx = app
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(ReadError::Database)?;
+    oteryn_db::mutation_budget(&mut tx)
         .await
         .map_err(ReadError::Database)?;
 
