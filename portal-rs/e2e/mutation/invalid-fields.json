@@ -1,0 +1,85 @@
+[
+  {
+    "fixture": "status-incident",
+    "action": "/admin/status/incidents",
+    "cases": [
+      {
+        "field": "publication_key",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `publication_key`"
+      },
+      {
+        "field": "severity",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `severity`"
+      },
+      {
+        "field": "title_en",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `title_en`"
+      },
+      {
+        "field": "title_pl",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `title_pl`"
+      },
+      {
+        "field": "scope",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `scope`"
+      },
+      {
+        "field": "message_en",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `message_en`"
+      },
+      {
+        "field": "message_pl",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `message_pl`"
+      },
+      {
+        "field": "severity",
+        "value": "invalid-severity",
+        "status": 422,
+        "error": "Failed to deserialize form body: unknown variant `invalid-severity`, expected `minor` or `major`"
+      }
+    ]
+  },
+  {
+    "fixture": "status-maintenance",
+    "action": "/admin/status/maintenance",
+    "cases": [
+      {
+        "field": "ends_at",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `ends_at`"
+      },
+      {
+        "field": "publication_key",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `publication_key`"
+      },
+      {
+        "field": "starts_at",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `starts_at`"
+      },
+      {
+        "field": "scope",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `scope`"
+      },
+      {
+        "field": "message_en",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `message_en`"
+      },
+      {
+        "field": "message_pl",
+        "status": 422,
+        "error": "Failed to deserialize form body: missing field `message_pl`"
+      }
+    ]
+  }
+]

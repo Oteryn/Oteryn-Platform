@@ -4,6 +4,11 @@ import json
 from pathlib import Path
 import re
 
+if __package__:
+    from .field_coverage import artifacts
+else:
+    from field_coverage import artifacts
+
 PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("forms.json")
 WRITE = re.compile(r"(?:(?<![\w:])|(?<=routing::))(post|put|patch|delete)\s*\(\s*([\w:]+|\|)")
@@ -553,14 +558,17 @@ def inventory():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail if forms.json differs from source")
+    parser.add_argument("--check", action="store_true", help="fail if any generated artifact is stale")
     args = parser.parse_args()
-    generated = json.dumps(inventory(), indent=2, ensure_ascii=False) + "\n"
+    generated = {OUTPUT: json.dumps(inventory(), indent=2, ensure_ascii=False) + "\n", **artifacts()}
     if args.check:
-        if not OUTPUT.is_file() or OUTPUT.read_text() != generated:
-            parser.exit(1, "forms.json is stale; rerun mutation/generate.py\n")
+        stale = [path.name for path, expected in generated.items()
+                 if not path.is_file() or path.read_text() != expected]
+        if stale:
+            parser.exit(1, f"{', '.join(stale)} is stale; rerun mutation/generate.py\n")
     else:
-        OUTPUT.write_text(generated)
+        for path, content in generated.items():
+            path.write_text(content)
 
 
 if __name__ == "__main__":
