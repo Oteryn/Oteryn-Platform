@@ -6582,7 +6582,9 @@
     {
       "route": "/{lang}/shop/entitlements",
       "crate": "store",
-      "flags": [],
+      "flags": [
+        "PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED"
+      ],
       "methods": [
         "GET"
       ],

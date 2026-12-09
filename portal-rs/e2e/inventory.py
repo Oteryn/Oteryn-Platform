@@ -294,6 +294,8 @@ for row in rows.values():
         row['flags']=sorted(set(row['flags']+['OTERYN_ADMIN_PANEL']))
     if '/admin/analytics' in row['route']:
         row['flags']=sorted(set(row['flags']+['OTERYN_ADMIN_ANALYTICS_PRESENT']))
+    if row['route']=='/{lang}/shop/entitlements':
+        row['flags']=sorted(set(row['flags']+['PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED']))
     if row['crate']=='identity':
         if row['route']=='/{lang}/account/profile':
             row['flags']=sorted(set(row['flags']+['OTERYN_ACCOUNT_LOGIN']))

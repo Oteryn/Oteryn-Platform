@@ -2063,14 +2063,23 @@
     "route": "/{lang}/shop/entitlements",
     "actor": "player",
     "method": "GET",
-    "status": 404,
-    "reason": "generic entitlement ledger feature is disabled in the E2E stack",
+    "status": 200,
+    "exactPath": true,
+    "reason": "Browser CI enables the generic ledger, so the signed-in owner can read their entitlements.",
     "additionalChecks": [
       {
         "actor": "player",
         "method": "HEAD",
-        "status": 404,
-        "reason": "the disabled route is absent for implicit HEAD"
+        "status": 200,
+        "reason": "Implicit HEAD uses the same owner check as GET."
+      },
+      {
+        "actor": "anonymous",
+        "method": "GET",
+        "status": 200,
+        "exactPath": true,
+        "redirect": "/{lang}/login",
+        "reason": "Anonymous requests receive a 303 redirect to the localized login page, which the browser follows."
       }
     ]
   },
