@@ -84,11 +84,13 @@ impl Inspector {
         context: audit::AuditContext,
         lookup: &Lookup,
     ) -> Result<Option<Results>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut tx = self.pool.begin().await?;
-        // Use one MVCC snapshot for the account and both projections.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
+        // Use one MVCC snapshot for the account and both projections, and bound
+        // lock waits before the reads and the audit append.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1)")
             .bind(lookup.account)
             .fetch_one(&mut *tx)
