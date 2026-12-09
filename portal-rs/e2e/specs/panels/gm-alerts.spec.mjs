@@ -1,12 +1,17 @@
-// Run with local.mjs, its generated env.json, and the phase-2 allowlist
-// PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS='["ops.alerts.list","ops.alerts.ack"]'.
-import { createHash, randomUUID, sign, verify } from 'node:crypto';
+import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import https from 'node:https';
-import { expect, test } from '../../fixtures.mjs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, test as base } from '../../fixtures.mjs';
 import { submit } from '../../helpers.mjs';
 import { audit, freshTotpCode, query, seededLogin, seededMfaAccount, seededStaff } from '../../staff-rbac-helpers.mjs';
-import { agentId, worldId } from '../../support/admin-control-fixture.mjs';
+import { agentId, worldId, readStaffFixture } from '../../admin-agent.mjs';
+import { registerFixtureOrigin } from '../../ledger/record.mjs';
+import { fixtureDatabasePool } from '../../local-database.mjs';
+import { trustHarnessCa } from '../../trust.mjs';
+import { startPhase2Harness } from './phase2-harness.mjs';
 
 const alerts = '/console/monitoring/alerts';
 const ackPath = `${alerts}/ack`;
@@ -23,6 +28,58 @@ const copy = {
   },
 };
 
+const test = base.extend({
+  alertsHarness: [async ({}, use) => {
+    const directory = await mkdtemp(join(tmpdir(), 'gm-alerts-'));
+    try {
+      const harness = await startPhase2Harness(directory, [listOp, ackOp]);
+      try {
+        const { settings, env, seedBinary } = readStaffFixture(harness.out);
+        const releaseCa = trustHarnessCa(settings.caFile);
+        try {
+          const ledgerPool = fixtureDatabasePool(env.OTERYN_DATABASE_URL);
+          const unregister = registerFixtureOrigin(settings.origin, ledgerPool);
+          // The existing staff seed and audit helpers use the worker environment.
+          const database = new URL(env.OTERYN_DATABASE_URL);
+          database.searchParams.delete('hostaddr');
+          const overrides = {
+            ...env,
+            PORTAL_E2E_DATABASE_URL: database.href,
+            PORTAL_E2E_BINARY: seedBinary,
+          };
+          const previous = Object.keys(overrides).map(key => [key, process.env[key]]);
+          Object.assign(process.env, overrides);
+          try {
+            await use(settings);
+          } finally {
+            for (const [key, value] of previous) {
+              if (value === undefined) delete process.env[key];
+              else process.env[key] = value;
+            }
+            unregister();
+            await ledgerPool.end();
+          }
+        } finally {
+          releaseCa();
+        }
+      } finally {
+        await harness.close();
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, { scope: 'worker', timeout: 600_000 }],
+  browser: [async ({ playwright, browserName, launchOptions, alertsHarness: _harness }, use) => {
+    const browser = await playwright[browserName].launch(launchOptions);
+    try {
+      await use(browser);
+    } finally {
+      await browser.close();
+    }
+  }, { scope: 'worker' }],
+  baseURL: async ({ alertsHarness }, use) => use(alertsHarness.origin),
+});
+
 // JSON canonicalization for the ADM-X1 signatures exchanged with the local portal.
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -32,18 +89,14 @@ function canonical(value) {
   return JSON.stringify(value);
 }
 
-function alertAgent() {
-  const fixture = JSON.parse(process.env.PORTAL_E2E_ADMIN_CONTROL_AGENT);
-  const origin = new URL(fixture.origin);
-  if (origin.protocol !== 'https:' || origin.hostname !== '127.0.0.1') {
-    throw new Error('Alert fixture requires the disposable loopback TLS listener');
-  }
+function alertAgent(fixture) {
+  const origin = `https://127.0.0.1:${fixture.internalPort}`;
   const tls = new https.Agent({
-    ca: readFileSync(fixture.ca), key: readFileSync(fixture.key), cert: readFileSync(fixture.cert),
+    ca: readFileSync(fixture.caFile), key: readFileSync(fixture.client.key), cert: readFileSync(fixture.client.cert),
     servername: 'localhost', minVersion: 'TLSv1.3', ALPNProtocols: ['http/1.1'],
   });
-  const verifier = readFileSync(fixture.publicKey);
-  const signer = readFileSync(fixture.resultKey);
+  const verifier = createPublicKey({ key: fixture.signerKey, format: 'jwk' });
+  const signer = createPrivateKey({ key: fixture.resultKey, format: 'jwk' });
   const build = 'gm-alerts-fixture';
   const ownerEpoch = Date.now();
   const operations = [listOp, ackOp].map(operation => ({ operation, version: 1 }));
@@ -132,17 +185,17 @@ function postAck(page, lang, form) {
   });
 }
 
-test('GM acknowledges an alert through a signed Game receipt and a read-only GM is refused @i18n @layout', async ({ page, browser }, info) => {
+test('GM acknowledges an alert through a signed Game receipt and a read-only GM is refused @i18n @layout', async ({ page, browser, alertsHarness }, info) => {
   const lang = info.project.metadata.locale;
   const text = copy[lang];
-  const baseURL = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
+  const baseURL = alertsHarness.origin;
   const readerContext = await browser.newContext({ baseURL, locale: lang, viewport: info.project.use.viewport });
   try {
     const reader = await readerContext.newPage();
     const gm = await gmActor(page, lang, true);
     const readonly = await gmActor(reader, lang, false);
     const alert = { alert_id: randomUUID(), kind: 'lag', world_id: worldId, opened_at: new Date().toISOString() };
-    const game = alertAgent();
+    const game = alertAgent(alertsHarness);
 
     const row = screen => screen.getByRole('row').filter({
       has: screen.getByRole('cell', { name: alert.alert_id, exact: true }),

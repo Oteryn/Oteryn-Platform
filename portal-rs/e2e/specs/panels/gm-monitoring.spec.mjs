@@ -1,9 +1,9 @@
 import {createHash, createPublicKey, sign, verify} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import https from 'node:https';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {resolve, join} from 'node:path';
+import {join} from 'node:path';
 import {expect, test as base} from '../../fixtures.mjs';
 import {password, submit} from '../../helpers.mjs';
 import {queryWith, unique} from '../../staff-rbac-helpers.mjs';
@@ -11,8 +11,9 @@ import {fixtureDatabasePool} from '../../local-database.mjs';
 import {registerFixtureOrigin} from '../../ledger/record.mjs';
 import {trustHarnessCa} from '../../trust.mjs';
 import {
-  agentId, nodeId, worldId, readStaffFixture, runStaffSeed, startStaffConsoleHarness,
+  agentId, nodeId, worldId, readStaffFixture, runStaffSeed,
 } from '../../admin-agent.mjs';
+import {startPhase2Harness} from './phase2-harness.mjs';
 
 const charts = '/console/analytics/query-charts';
 const nodes = '/console/monitoring/nodes';
@@ -49,36 +50,12 @@ function vector(name) {
   ), 'utf8'));
 }
 
-// Keep the monitoring allowlist local to this disposable staff harness. The
-// disabled case removes the console flag from the launched process entirely.
-async function startHarness(directory, enabled) {
-  const binary = process.env.PORTAL_E2E_BINARY;
-  if (!binary) throw new Error('The browser launcher must set PORTAL_E2E_BINARY');
-  const wrapper = join(directory, 'portal.mjs');
-  await writeFile(wrapper, `#!${process.execPath}
-import {spawn} from 'node:child_process';
-const env = {...process.env};
-${enabled
-    ? `env.PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS = ${JSON.stringify(JSON.stringify(operations))};`
-    : 'delete env.OTERYN_ADMIN_CONSOLE; delete env.PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS;'}
-const child = spawn(${JSON.stringify(resolve(binary))}, process.argv.slice(2), {env, stdio: 'inherit'});
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));
-child.on('exit', code => process.exit(code ?? 1));
-`, {mode: 0o700});
-  process.env.PORTAL_E2E_BINARY = wrapper;
-  try {
-    return await startStaffConsoleHarness(process.env.PORTAL_E2E_DATABASE_URL || process.env.OTERYN_DATABASE_URL);
-  } finally {
-    process.env.PORTAL_E2E_BINARY = binary;
-  }
-}
-
 const test = base.extend({
   monitoringEnabled: [true, {option: true, scope: 'worker'}],
   monitoringHarness: [async ({monitoringEnabled}, use) => {
     const directory = await mkdtemp(join(tmpdir(), 'gm-monitoring-'));
     try {
-      const harness = await startHarness(directory, monitoringEnabled);
+      const harness = await startPhase2Harness(directory, operations, monitoringEnabled);
       try {
         const {settings, env, seedBinary} = readStaffFixture(harness.out);
         const releaseCa = trustHarnessCa(settings.caFile);

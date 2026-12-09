@@ -101,7 +101,7 @@ impl EntitlementRead {
             "SELECT entitlement_id, product_id, product_version::text, entitlement_type, state,
                     effective_from::timestamptz, effective_until::timestamptz, decision_at,
                     revision, event_kind
-             FROM entitlement.account_history WHERE account_id = $1
+             FROM {ledger_schema}.account_history WHERE account_id = $1
              ORDER BY entitlement_id, revision LIMIT $2 OFFSET $3",
         )
         .await
@@ -122,7 +122,7 @@ impl EntitlementRead {
             limit,
             "SELECT entitlement_id, product_id, product_version::text, entitlement_type, state,
                     effective_from::timestamptz, effective_until::timestamptz, decision_at
-             FROM entitlement.historical_character_issuance WHERE account_id = $1
+             FROM {ledger_schema}.historical_character_issuance WHERE account_id = $1
              ORDER BY entitlement_id LIMIT $2 OFFSET $3",
         )
         .await
@@ -143,7 +143,7 @@ impl EntitlementRead {
             offset,
             limit,
             "SELECT reservation_id, entitlement_id, reserve_revision, settlement_revision, settlement_kind
-             FROM entitlement.account_reservation_history WHERE account_id = $1
+             FROM {ledger_schema}.account_reservation_history WHERE account_id = $1
              ORDER BY reservation_id, settlement_revision NULLS LAST LIMIT $2 OFFSET $3",
         )
         .await
@@ -166,7 +166,7 @@ impl EntitlementRead {
             "SELECT entitlement_id, product_id, product_version::text, entitlement_type, state,
                     effective_from::timestamptz, effective_until::timestamptz, decision_at,
                     head, revocation_decided_at
-             FROM entitlement.current_rights WHERE account_id = $1
+             FROM {ledger_schema}.current_rights WHERE account_id = $1
              ORDER BY entitlement_id LIMIT $2 OFFSET $3",
         )
         .await
@@ -187,6 +187,16 @@ impl EntitlementRead {
             return Err(ReadError::Unavailable);
         }
 
+        let ledger_schema: String = sqlx::query_scalar(
+            "SELECT pg_catalog.format('%I', CASE WHEN platform_schema = 'public' THEN 'entitlement'
+                 ELSE 'entitlement_' || pg_catalog.md5(platform_schema::text) END)
+             FROM (SELECT pg_catalog.current_schema() AS platform_schema) AS platform",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(ReadError::Database)?;
+        // PostgreSQL quoted the namespace as an identifier. The query template is static.
+        let sql = sql.replace("{ledger_schema}", &ledger_schema);
         sqlx::query_as(AssertSqlSafe(sql))
             .bind(account_id)
             .bind(i64::from(limit.min(MAX_PAGE_SIZE)))

@@ -45,21 +45,48 @@ async fn entitlement_reads_are_unavailable_when_disabled() -> TestResult {
 
 #[tokio::test]
 async fn entitlement_runtime_reads_are_scoped_ordered_and_bounded() -> TestResult {
+    check_disposable_database(false).await
+}
+
+#[tokio::test]
+async fn entitlement_runtime_reads_use_the_non_public_platform_schema() -> TestResult {
+    check_disposable_database(true).await
+}
+
+async fn check_disposable_database(isolated_schema: bool) -> TestResult {
     let options = test_options()?.database(&format!("ent2_{}", Uuid::now_v7().simple()));
     let url = sqlx::ConnectOptions::to_url_lossy(&options);
     sqlx::Postgres::create_database(url.as_str()).await?;
     let pool = PgPool::connect_with(options).await?;
-    let result = check_runtime_reads(&pool).await;
+    let result = check_runtime_reads(&pool, isolated_schema).await;
     pool.close().await;
     sqlx::Postgres::drop_database(url.as_str()).await?;
     result
 }
 
-async fn check_runtime_reads(pool: &PgPool) -> TestResult {
+async fn check_runtime_reads(pool: &PgPool, isolated_schema: bool) -> TestResult {
     let mut tx = pool.begin().await?;
-    for ddl in [
+    sqlx::raw_sql(
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'oteryn_portal')
               THEN CREATE ROLE oteryn_portal NOLOGIN; END IF; END $$",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let ledger_schema: String = if isolated_schema {
+        sqlx::raw_sql(
+            "CREATE SCHEMA ent2_platform;
+             GRANT USAGE ON SCHEMA ent2_platform TO oteryn_portal;
+             SET LOCAL search_path TO ent2_platform",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query_scalar("SELECT 'entitlement_' || md5('ent2_platform')")
+            .fetch_one(&mut *tx)
+            .await?
+    } else {
+        "entitlement".into()
+    };
+    for ddl in [
         include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
         include_str!("../../../migrations/20261105160200_t28_catalog.sql"),
         include_str!("../../../migrations/20261208161000_ent_1_generic_entitlement.sql"),
@@ -67,7 +94,8 @@ async fn check_runtime_reads(pool: &PgPool) -> TestResult {
     ] {
         sqlx::raw_sql(ddl).execute(&mut *tx).await?;
     }
-    sqlx::raw_sql(SEED).execute(&mut *tx).await?;
+    let seed = SEED.replace("entitlement.", &format!("{ledger_schema}."));
+    sqlx::raw_sql(AssertSqlSafe(seed)).execute(&mut *tx).await?;
     let accounts: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM accounts ORDER BY email")
         .fetch_all(&mut *tx)
         .await?;
@@ -182,10 +210,11 @@ async fn check_runtime_reads(pool: &PgPool) -> TestResult {
     // Check the actual grantee after ENT-2, including column-level write privileges.
     let writable: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_class c
-         WHERE c.relnamespace = 'entitlement'::regnamespace AND c.relkind = 'r'
+         WHERE c.relnamespace = $1::regnamespace AND c.relkind = 'r'
            AND (has_table_privilege(c.oid, 'INSERT, UPDATE')
                 OR has_any_column_privilege(c.oid, 'INSERT, UPDATE'))",
     )
+    .bind(&ledger_schema)
     .fetch_all(&mut *tx)
     .await?;
     assert!(writable.is_empty(), "runtime can write {writable:?}");
