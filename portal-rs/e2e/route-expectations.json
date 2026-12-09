@@ -2060,6 +2060,22 @@
   },
   {
     "crate": "store",
+    "route": "/{lang}/shop/entitlements",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "generic entitlement ledger feature is disabled in the E2E stack",
+    "additionalChecks": [
+      {
+        "actor": "player",
+        "method": "HEAD",
+        "status": 404,
+        "reason": "the disabled route is absent for implicit HEAD"
+      }
+    ]
+  },
+  {
+    "crate": "store",
     "route": "/{lang}/account/store-orders",
     "actor": "player",
     "method": "GET",
