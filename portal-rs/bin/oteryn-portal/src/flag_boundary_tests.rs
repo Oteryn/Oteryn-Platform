@@ -968,6 +968,7 @@ mod flag_boundary {
             "/admin/media",
             "/admin/wiki",
             "/admin/commerce",
+            "/admin/entitlements",
             "/admin/en/bazaar",
         ];
         let player_detail = format!("/admin/players/{target}");
@@ -2246,6 +2247,7 @@ mod flag_boundary {
                 "/admin/moderation/reports",
                 "/admin/analytics",
                 "/admin/commerce",
+                "/admin/entitlements",
                 "/admin/operations",
                 "/admin/payment-review",
                 "/admin/store-catalog",
@@ -2278,6 +2280,12 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_COMMERCE"],
             paths: &["/admin/commerce"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED"],
+            paths: &["/admin/entitlements"],
             registration_removed: true,
             disabled_status: None,
         },
