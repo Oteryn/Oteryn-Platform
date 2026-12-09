@@ -1,0 +1,557 @@
+{
+  "evidence_rules": 3,
+  "capture": {
+    "revision": "255872bfd61db900d41a4a997d3be0e37a448aac",
+    "runId": "29a7b0f5-1535-493b-ba48-33c3767d38e7",
+    "clean": true,
+    "inventory": "1f58ecb2a21420f68ebc469b1b38c00ce225f4c213258190508ff6161664d286"
+  },
+  "totals": {
+    "rows": 10,
+    "hit": 10,
+    "unhit": 0,
+    "unhit_by_crate": {
+      "web": 0,
+      "wiki": 0,
+      "world": 0
+    },
+    "forms_never_submitted": 0
+  },
+  "rows": [
+    {
+      "id": "F-web-15366296186789",
+      "crate": "web",
+      "method": "POST",
+      "route": "/account/badges",
+      "action": "/account/badges",
+      "button": null,
+      "templates": [
+        "templates/badges/selection.html:6"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "player"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "a player saves an account-age badge on the unprefixed form @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "a player saves an account-age badge on the unprefixed form @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "a player saves an account-age badge on the unprefixed form @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "a player saves an account-age badge on the unprefixed form @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-wiki-5428367139875",
+      "crate": "wiki",
+      "method": "GET",
+      "route": "/{lang}/wiki/{kind}",
+      "action": "/{lang}/wiki/{kind}",
+      "button": null,
+      "templates": [
+        "templates/wiki/entities_list.html:10",
+        "templates/wiki/entities_list.html:27"
+      ],
+      "evidence": [
+        {
+          "actor": "anonymous",
+          "credential": "none",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/items @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/items @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/items @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/items @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-wiki-22119884537424",
+      "crate": "wiki",
+      "method": "GET",
+      "route": "/{lang}/wiki/search",
+      "action": "/{lang}/wiki/search",
+      "button": null,
+      "templates": [
+        "templates/wiki/index.html:4",
+        "templates/wiki/index.html:7"
+      ],
+      "evidence": [
+        {
+          "actor": "anonymous",
+          "credential": "none",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/search @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/search @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/search @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki/search @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-wiki-58594829099106",
+      "crate": "wiki",
+      "method": "GET",
+      "route": "/{lang}/wiki",
+      "action": "/{lang}/wiki",
+      "button": null,
+      "templates": [
+        "templates/wiki/index.html:7"
+      ],
+      "evidence": [
+        {
+          "actor": "anonymous",
+          "credential": "none",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on localized /wiki @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-wiki-154492065254748",
+      "crate": "wiki",
+      "method": "GET",
+      "route": "/wiki/search",
+      "action": "/wiki/search",
+      "button": null,
+      "templates": [
+        "templates/wiki/index.html:7"
+      ],
+      "evidence": [
+        {
+          "actor": "anonymous",
+          "credential": "none",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/search @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/search @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/search @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/search @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-wiki-172496912900389",
+      "crate": "wiki",
+      "method": "GET",
+      "route": "/wiki/{kind}",
+      "action": "/wiki/{kind}",
+      "button": null,
+      "templates": [
+        "templates/wiki/entities_list.html:10",
+        "templates/wiki/entities_list.html:27"
+      ],
+      "evidence": [
+        {
+          "actor": "anonymous",
+          "credential": "none",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/items @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/items @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/items @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki/items @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-wiki-250551961713734",
+      "crate": "wiki",
+      "method": "GET",
+      "route": "/wiki",
+      "action": "/wiki",
+      "button": null,
+      "templates": [
+        "templates/wiki/index.html:7"
+      ],
+      "evidence": [
+        {
+          "actor": "anonymous",
+          "credential": "none",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "Wiki next page preserves a search on /wiki @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-world-86048466149919",
+      "crate": "world",
+      "method": "POST",
+      "route": "/admin/world",
+      "action": "/admin/world",
+      "button": null,
+      "templates": [
+        "templates/admin/world/index.html:32",
+        "templates/admin/world/index.html:33",
+        "templates/admin/world/index.html:36",
+        "templates/admin/world/index.html:39"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "platform_admin"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "F-world-89263600590152",
+      "crate": "world",
+      "method": "GET",
+      "route": "/admin/world",
+      "action": "/admin/world",
+      "button": null,
+      "templates": [
+        "templates/admin/world/index.html:27"
+      ],
+      "evidence": [
+        {
+          "actor": [
+            "platform_admin"
+          ],
+          "credential": "session",
+          "status": 200,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": false
+    },
+    {
+      "id": "R-world-71870839689412",
+      "crate": "world",
+      "method": "POST",
+      "route": "/admin/world",
+      "evidence": [
+        {
+          "actor": [
+            "game_viewer",
+            "ledger_world_reader"
+          ],
+          "credential": "session",
+          "status": 403,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        },
+        {
+          "actor": [
+            "platform_admin"
+          ],
+          "credential": "session",
+          "status": 303,
+          "projects": [
+            "en-1440",
+            "en-390",
+            "pl-1440",
+            "pl-390"
+          ],
+          "cases": [
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "en-1440"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-390"
+            },
+            {
+              "spec": "specs/platform-ledger.spec.mjs",
+              "test": "staff changes imported World visibility and read-only staff is refused @i18n @layout",
+              "project": "pl-1440"
+            }
+          ]
+        }
+      ],
+      "hit": true,
+      "http_2xx_or_3xx": true,
+      "http_selected_4xx": true
+    }
+  ]
+}
