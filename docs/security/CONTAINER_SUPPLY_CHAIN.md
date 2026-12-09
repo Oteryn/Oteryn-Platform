@@ -107,7 +107,7 @@ SHA-256 digest prefixes for readability. The referenced files contain the full p
 
 | Dockerfile | FROM references |
 | --- | --- |
-| `deploy/oracle/edge.Dockerfile` | :6 `caddy:2.11.7-builder-alpine` `95a5e7e2692b`, :9 `caddy:2-alpine` `d8542f48d34a` |
+| `deploy/oracle/edge.Dockerfile` | :6 `caddy:2.11.8-builder-alpine` `e42a64b3bc70`, :9 `caddy:2-alpine` `003a97808e78` |
 | `deploy/oracle/game.Dockerfile` | :2 `rust:1.94.0-bookworm` `365468470075`, :11 and :14 internal `source`, :22 `scratch`, :25 `debian:bookworm-slim` `7c7b2c966bc9` |
 | `deploy/oracle/portal.Dockerfile` | :14 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :35 `ubuntu:26.04` `a8417def3fc37` |
 | `deploy/oracle/runner.Dockerfile` | :1 `ghcr.io/actions/actions-runner:2.338.0` `4ffadc0002b2` |
