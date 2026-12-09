@@ -589,13 +589,13 @@ impl Routes {
         let mut profile_b_settings = profile_b::http::Settings::from_lookup(get);
         profile_b_settings.authority_enabled &= valid;
         profile_b_settings.changes_enabled &= valid;
-        // No product contract declares Profile B yet (#1467): a configured
-        // product answers 503 rather than invented NONE evidence.
         let profile_b = profile_b::http::router(
             profile_b::Authority::new(
                 pool.clone(),
                 accounts.clone(),
-                Arc::new(profile_b::NoGenericLedger),
+                oteryn_store::entitlement_profile_b::authority_source(
+                    oteryn_store::entitlement_config::EntitlementLedgerFlags::from_lookup(get),
+                ),
                 profile_b_settings.authority_valid(),
             ),
             profile_b::Changes::new(pool.clone(), profile_b_settings.changes_valid()),
