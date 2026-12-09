@@ -198,7 +198,10 @@ async fn resolve_in<A: rbac::AccountStateReader, E: Effects>(
     audit::append(
         &mut tx,
         audit::Entry {
-            context: audit::AuditContext { actor: Some(context.account), request_id: Uuid::now_v7() },
+            context: audit::AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
             action: "commerce.payment_reconciliation.resolved",
             target: &id.to_string(),
             before: json!({"status": "open"}),
