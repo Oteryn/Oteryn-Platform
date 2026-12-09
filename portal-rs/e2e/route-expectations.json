@@ -3367,8 +3367,8 @@
     "route": "/admin/console/capabilities",
     "actor": "staff",
     "method": "GET",
-    "status": 200,
-    "reason": "With console and control enabled, GameOpsRead admits the capability view."
+    "status": 403,
+    "reason": "The seeded platform_admin (e2e/specs/routes.spec.mjs:38-39) lacks GameOpsRead, so the capability check returns 403 (crates/admin/src/console/capabilities.rs:54-58)."
   },
   {
     "crate": "admin",
@@ -4056,7 +4056,8 @@
     "actor": "anonymous",
     "method": "GET",
     "status": 404,
-    "reason": "No current world selection matches the sampled UUID."
+    "localeStatus": 400,
+    "reason": "The route probe's valid UUIDv7 has no current world selection (crates/community/src/loyalty_ranking.rs:94-124). The locale probe uses invalid (e2e/specs/i18n-runtime.spec.mjs:174-175), which fails UUID parsing (crates/community/src/loyalty_ranking.rs:79-81)."
   },
   {
     "crate": "community",
@@ -4128,7 +4129,8 @@
     "actor": "anonymous",
     "method": "GET",
     "status": 404,
-    "reason": "The world uptime query cannot resolve the sampled world."
+    "localeStatus": 400,
+    "reason": "The route probe's valid UUIDv7 has no world_status row (crates/community/src/worlds/uptime.rs:122-127). The locale probe uses invalid (e2e/specs/i18n-runtime.spec.mjs:174-175), which fails world_id validation before lookup (crates/community/src/worlds/uptime.rs:41-49,173)."
   },
   {
     "crate": "content",
@@ -4408,7 +4410,8 @@
     "actor": "anonymous",
     "method": "GET",
     "status": 400,
-    "reason": "The package handler rejects the sample outside its supported channel and platform set."
+    "localeStatus": 404,
+    "reason": "The package handler rejects the route probe's missing-e2e channel (crates/downloads/src/browser.rs:86-107). The locale probe uses stable, windows and x86_64 (e2e/specs/i18n-runtime.spec.mjs:177-178), so it reaches the release lookup and has no package for the sampled build (crates/downloads/src/browser.rs:109-119)."
   },
   {
     "crate": "downloads",
@@ -4623,8 +4626,8 @@
     "route": "/api/v1/payments/provider-webhook",
     "actor": "anonymous",
     "method": "POST",
-    "status": 503,
-    "reason": "The webhook route has no configured provider receiver in the local profile."
+    "status": 401,
+    "reason": "The local fixture configures the sandbox receiver (e2e/local.mjs:77-80,245 and e2e/gameapi-stack.mjs:30-36). The probe omits the webhook timestamp and signature, so authentication fails with 401 (crates/payments/src/provider_webhook.rs:256-259,482,515-523)."
   },
   {
     "crate": "player-api",

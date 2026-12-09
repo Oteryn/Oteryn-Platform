@@ -48,7 +48,7 @@ const routes = [...new Set([
   ...adm2GetRoutes.map(([route]) => route),
 ])];
 const expectations = new Map(read('route-expectations').filter(row => row.method === 'GET')
-  .map(row => [routeKey(row.route), row]));
+  .map(row => [routeKey(row.route), { ...row, status: row.localeStatus ?? row.status }]));
 const missingId = '019a541b-a000-7000-8000-000000000001';
 for (const [route, status, target] of adm2GetRoutes) {
   expectations.set(route, { actor: 'staff', status, target });
@@ -168,7 +168,8 @@ const keys = new Set();
 const labels = { pl: new Set(), en: new Set() };
 for (const directory of ['crates', 'templates', 'bin']) catalogues(path.join(root, directory), keys, labels);
 
-// Use the same negative route witnesses as routes.spec for unavailable resources.
+// Most unavailable resources use the route probe's sample. Rows with a
+// localeStatus use the dedicated samples below.
 // A missing-resource response qualifies only if it actually renders a document.
 function targetFor(route, locale) {
   if (route === '/{lang}/rankings/loyalty/{world}' || route === '/{lang}/worlds/{world}/uptime') {
