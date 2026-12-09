@@ -41,6 +41,25 @@ Run `node ledger/report.mjs --rows=<comma-separated-row-ids> --gate` from
 report destination. The row gate checks that every requested row has evidence
 from a passing attempt.
 
+## Rust test evidence
+
+[nonbrowser.json](nonbrowser.json) lists the Rust tests for workers and outbox,
+mail, the `/internal/v1` mTLS listener, and concurrency. Each reference records
+the Cargo package, the source path relative to `portal-rs/`, the function's
+reference line, and its exact name. Report generation checks that the named
+function has a Rust test attribute in that file and displays its current line.
+
+The report appends these rows to `ledger.json` with `kind: "rust"` and
+`covered: true` and shows them in the Rust test evidence table in `LEDGER.md`.
+The Rust evidence identifies test declarations by source. The browser table,
+totals and delta still use Playwright
+evidence, and `--gate` still fails for unhit browser rows in scope. You can
+select Rust row IDs with `--rows` when reporting from a valid Playwright
+capture. To include Rust evidence when replaying a saved capture, keep the
+manifest and referenced Rust files alongside the reporter in their checkout
+layout. A standalone report bundle without the manifest produces the browser
+report alone.
+
 ## Recorded full matrix
 
 The aggregate reports are historical lane evidence. The route and form inventories reflect the package sources. The package requires its own full CI qualification for comparable coverage.

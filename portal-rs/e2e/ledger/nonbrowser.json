@@ -1,0 +1,146 @@
+[
+  {
+    "id": "rust-workers",
+    "area": "Outbox enqueue, claims, retries and lease fencing",
+    "tests": [
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 322,
+        "test": "enqueue_rolls_back_with_caller"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 342,
+        "test": "idempotency_deduplicates_per_kind"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 373,
+        "test": "two_workers_execute_each_job_once"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 401,
+        "test": "retry_then_dead_and_unknown_kind"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 467,
+        "test": "lease_expiry_fences_old_owner_and_exhausts_final_attempt"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 565,
+        "test": "shutdown_drains_in_flight_job"
+      },
+      {
+        "crate": "oteryn-db",
+        "file": "crates/db/tests/outbox_backlog.rs",
+        "line": 72,
+        "test": "claim_bounds_pending_backlog_reads"
+      }
+    ]
+  },
+  {
+    "id": "rust-mail",
+    "area": "SMTP delivery, weekly consent and ambiguous handoff",
+    "tests": [
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/audit_l9_tests.rs",
+        "line": 1134,
+        "test": "production_smtp_senders_both_tls_modes"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 2712,
+        "test": "postgres_weekly_email_worker_deduplicates_and_rechecks_consent"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 3029,
+        "test": "postgres_weekly_worker_never_resubmits_ambiguous_smtp_handoff"
+      },
+      {
+        "crate": "oteryn-identity",
+        "file": "crates/identity/src/reset_delivery_tests.rs",
+        "line": 61,
+        "test": "forgot_password_preserves_a_delivered_link_when_smtp_loses_the_acknowledgement"
+      }
+    ]
+  },
+  {
+    "id": "rust-mtls",
+    "area": "/internal/v1 client identity and listener isolation",
+    "tests": [
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/internal_tls_tests.rs",
+        "line": 263,
+        "test": "bound_client_certificate_reaches_guarded_route"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/internal_tls_tests.rs",
+        "line": 285,
+        "test": "unbound_or_unverified_clients_are_refused"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/internal_tls_tests.rs",
+        "line": 313,
+        "test": "only_internal_paths_are_served"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/internal_tls_tests.rs",
+        "line": 329,
+        "test": "public_listener_never_verifies_a_client"
+      },
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/account_closure_tls_tests.rs",
+        "line": 80,
+        "test": "shared_closure_listener_refuses_untrusted_unpinned_and_cross_purpose_clients"
+      }
+    ]
+  },
+  {
+    "id": "rust-concurrency",
+    "area": "Concurrent job claims, recovery, approvals and auction bids",
+    "tests": [
+      {
+        "crate": "oteryn-portal",
+        "file": "bin/oteryn-portal/src/worker_tests.rs",
+        "line": 373,
+        "test": "two_workers_execute_each_job_once"
+      },
+      {
+        "crate": "oteryn-identity",
+        "file": "crates/identity/src/recovery_key_tests.rs",
+        "line": 407,
+        "test": "postgres_concurrent_consumption_only_one_succeeds"
+      },
+      {
+        "crate": "oteryn-admin",
+        "file": "crates/admin/src/players/tests.rs",
+        "line": 442,
+        "test": "postgres_concurrent_approvals_execute_once"
+      },
+      {
+        "crate": "oteryn-bazaar",
+        "file": "crates/bazaar/tests/postgres.rs",
+        "line": 97,
+        "test": "concurrent_bids_and_retries_keep_one_winner"
+      }
+    ]
+  }
+]
