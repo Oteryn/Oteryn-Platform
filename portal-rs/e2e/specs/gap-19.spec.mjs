@@ -124,7 +124,9 @@ test('the owner queues deletion and can follow its pending status from the accou
   });
   expect((await repeat(fields.request_id)).status()).toBe(202);
   const [{ request_id: newRequestId }] = await sql('SELECT uuidv7() AS request_id');
-  expect((await repeat(newRequestId)).status()).toBe(409);
+  // The deletion confirmation proof is bound to its request id, so a replayed
+  // form under another request id is refused before issuance.
+  expect((await repeat(newRequestId)).status()).toBe(400);
 
   const orders = await sql(`
     SELECT c.id,c.state,c.receipt_json,o.financial_state FROM character_commands c
