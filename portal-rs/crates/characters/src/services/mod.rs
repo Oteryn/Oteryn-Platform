@@ -80,6 +80,18 @@ pub struct Request {
     pub character_id: Uuid,
     pub action: Action,
 }
+#[derive(serde::Serialize)]
+struct DeletionConfirmation {
+    name: String,
+    revision: u64,
+}
+
+impl Request {
+    fn is_deletion(&self) -> bool {
+        matches!(self.action, Action::Schedule | Action::Cancel { .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Authority;
 impl AccountStateReader for Authority {
@@ -176,13 +188,23 @@ impl Services {
         request: Request,
         proof: Option<&SudoProof>,
     ) -> Result<commands::CommandStatus, Error> {
+        self.request_confirmed(actor, request, proof, None).await
+    }
+
+    async fn request_confirmed(
+        &self,
+        actor: Uuid,
+        request: Request,
+        proof: Option<&SudoProof>,
+        confirmation: Option<DeletionConfirmation>,
+    ) -> Result<commands::CommandStatus, Error> {
         if !self.settings.permits(&request.action) {
             return Err(Error::Unavailable);
         }
         wire::identifier(&actor.to_string())?;
         wire::identifier(&request.request_id.to_string())?;
         wire::identifier(&request.character_id.to_string())?;
-        let binding = format!(
+        let mut binding = format!(
             "{}:{}",
             action_json(&request.action)?,
             request
@@ -190,6 +212,11 @@ impl Services {
                 .map(|n| n.to_string())
                 .unwrap_or_default()
         );
+        if let Some(confirmed) = &confirmation {
+            let bytes = serde_json::to_vec(confirmed).map_err(|_| Error::BadInput)?;
+            binding.push(':');
+            binding.push_str(&hex::encode(Sha256::digest(bytes)));
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         restore_lock(&mut tx).await?;
@@ -211,6 +238,9 @@ impl Services {
             if let Some(proof) = proof { proof.revalidate(&mut tx).await?; }
             return Ok(commands::CommandStatus{operation_id:row.try_get("id")?,command:row.try_get("command")?,intent_json:row.try_get("intent_json")?,receipt_json:row.try_get("receipt_json")?});
         }
+        if request.is_deletion() && deletion_restore_hold(&mut tx).await? {
+            return Err(Error::Unavailable);
+        }
         // Bazaar custody writers take the issuer row before Character publication.
         // Read custody in a separate statement after waiting for those writers.
         let bazaar_generation: String = sqlx::query_scalar(
@@ -226,6 +256,15 @@ impl Services {
         let state = self
             .owner_state(&mut tx, actor, request.character_id)
             .await?;
+        let expected_character_revision = if request.is_deletion() {
+            let confirmed = confirmation.ok_or(Error::BadInput)?;
+            if state.name != confirmed.name || state.character_revision != confirmed.revision {
+                return Err(Error::Conflict);
+            }
+            confirmed.revision
+        } else {
+            state.character_revision
+        };
         let released_placement = self
             .reconcile_placement_in(&mut tx, actor, request.character_id, &state)
             .await?;
@@ -273,7 +312,7 @@ impl Services {
         let intent = Intent {
             character_id: request.character_id,
             account_id: actor,
-            expected_character_revision: state.character_revision,
+            expected_character_revision,
             action: request.action,
         };
         let command = wire::enqueue_in(
@@ -684,6 +723,16 @@ fn wallet_error(e: oteryn_wallet::Error) -> Error {
         _ => Error::Unavailable,
     }
 }
+// The restore writer takes this scope's lock exclusively. Acknowledgement
+// drains the notice, but v2 still cannot prove a fresh attempt in generation 2+.
+async fn deletion_restore_hold(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM character_restore_notices)")
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
 async fn restore_lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
     if sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
         .fetch_optional(&mut **tx)

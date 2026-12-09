@@ -1034,7 +1034,7 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
     let c = Uuid::now_v7();
     seed(&s, a, c, 100).await;
     let command = s
-        .request(
+        .request_confirmed(
             a,
             super::Request {
                 accepted_price: Some(70),
@@ -1042,6 +1042,11 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
                 character_id: c,
                 action: Action::Schedule,
             },
+            None,
+            Some(DeletionConfirmation {
+                name: "Aldric".into(),
+                revision: 8,
+            }),
         )
         .await
         .unwrap();
@@ -1067,7 +1072,7 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
     let mut draining = s.clone();
     draining.settings.schedule_deletion = false;
     let cancel = draining
-        .request(
+        .request_confirmed(
             a,
             super::Request {
                 accepted_price: Some(70),
@@ -1077,6 +1082,11 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
                     deletion_operation_id: command.operation_id,
                 },
             },
+            None,
+            Some(DeletionConfirmation {
+                name: "Aldric".into(),
+                revision: 9,
+            }),
         )
         .await
         .unwrap();
@@ -1108,7 +1118,7 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
     .await
     .unwrap();
     assert!(matches!(
-        s.request(
+        s.request_confirmed(
             a,
             super::Request {
                 accepted_price: Some(70),
@@ -1116,8 +1126,13 @@ async fn postgres_schedule_game_deadline_cancel_boundary_and_no_charge() {
                 character_id: c,
                 action: Action::Cancel {
                     deletion_operation_id: command.operation_id
-                }
-            }
+                },
+            },
+            None,
+            Some(DeletionConfirmation {
+                name: "Aldric".into(),
+                revision: 10
+            })
         )
         .await,
         Err(Error::Denied)
@@ -2851,7 +2866,7 @@ async fn postgres_v2_receipt_refusals_record_restore_alarms_once() {
     let other_character = Uuid::now_v7();
     seed(&services, other, other_character, 100).await;
     let exact = services
-        .request(
+        .request_confirmed(
             other,
             Request {
                 accepted_price: None,
@@ -2859,6 +2874,11 @@ async fn postgres_v2_receipt_refusals_record_restore_alarms_once() {
                 character_id: other_character,
                 action: Action::Schedule,
             },
+            None,
+            Some(DeletionConfirmation {
+                name: "Aldric".into(),
+                revision: 8,
+            }),
         )
         .await
         .unwrap();
@@ -3055,7 +3075,7 @@ async fn postgres_large_deletion_deadline_keeps_current_and_history_views_availa
         let character = Uuid::now_v7();
         seed(&services, payer, character, 100).await;
         let schedule = services
-            .request(
+            .request_confirmed(
                 payer,
                 Request {
                     accepted_price: None,
@@ -3063,6 +3083,11 @@ async fn postgres_large_deletion_deadline_keeps_current_and_history_views_availa
                     character_id: character,
                     action: Action::Schedule,
                 },
+                None,
+                Some(DeletionConfirmation {
+                    name: "Aldric".into(),
+                    revision: 8,
+                }),
             )
             .await
             .unwrap();
@@ -3117,7 +3142,7 @@ async fn postgres_large_deletion_deadline_keeps_current_and_history_views_availa
                 .is_empty()
         );
         let cancel = services
-            .request(
+            .request_confirmed(
                 payer,
                 Request {
                     accepted_price: None,
@@ -3127,6 +3152,11 @@ async fn postgres_large_deletion_deadline_keeps_current_and_history_views_availa
                         deletion_operation_id: schedule.operation_id,
                     },
                 },
+                None,
+                Some(DeletionConfirmation {
+                    name: "Aldric".into(),
+                    revision: 9,
+                }),
             )
             .await
             .unwrap();
@@ -3172,7 +3202,7 @@ async fn postgres_overview_finalization_survives_roster_removal() {
     let character = Uuid::now_v7();
     seed(&services, account, character, 100).await;
     let schedule = services
-        .request(
+        .request_confirmed(
             account,
             Request {
                 accepted_price: None,
@@ -3180,6 +3210,11 @@ async fn postgres_overview_finalization_survives_roster_removal() {
                 character_id: character,
                 action: Action::Schedule,
             },
+            None,
+            Some(DeletionConfirmation {
+                name: "Aldric".into(),
+                revision: 8,
+            }),
         )
         .await
         .unwrap();
@@ -4887,5 +4922,497 @@ async fn postgres_placement_clearance_after_compensated_transfer_chain() {
             assert_eq!(fenced, !allowed, "{case}: {operation}");
         }
     }
+    db.close().await;
+}
+
+const DELETION_RECEIPT_PATH: &str = "/internal/v2/game-auth/character-commands/receipt";
+const DELETION_STATE_PATH: &str = "/internal/v2/game-auth/character-services/state";
+
+struct DeletionBrowser {
+    account: Uuid,
+    character: String,
+    csrf: String,
+    headers: axum::http::HeaderMap,
+}
+
+impl DeletionBrowser {
+    async fn new(services: &Services, account: Uuid, character: Uuid) -> Self {
+        let token = format!("{account}{character}").replace('-', "");
+        let csrf = "b".repeat(64);
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+            VALUES ($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)")
+            .bind(Sha256::digest(token.as_bytes()).to_vec())
+            .bind(account).bind(&csrf).execute(&services.pool).await.unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("__Host-oteryn_session={token}").parse().unwrap(),
+        );
+        Self {
+            account,
+            character: character.to_string(),
+            csrf,
+            headers,
+        }
+    }
+
+    async fn page(&self, services: &Services) -> (StatusCode, String) {
+        let response = browser::show_with(
+            services,
+            Some(self.account),
+            &self.character,
+            "en",
+            self.csrf.clone(),
+            true,
+        )
+        .await;
+        let status = response.status();
+        let html = to_bytes(response.into_body(), 65536).await.unwrap();
+        (status, String::from_utf8(html.to_vec()).unwrap())
+    }
+
+    async fn form(&self, services: &Services, action: &str) -> Vec<(String, String)> {
+        let (status, page) = self.page(services).await;
+        assert_eq!(status, StatusCode::OK);
+        let marker = format!("name=\"action\" value=\"{action}\"");
+        let form = page
+            .split("</form>")
+            .find(|form| form.contains(&marker))
+            .unwrap();
+        let form = form.rsplit("<form ").next().unwrap();
+        form.split("name=\"")
+            .skip(1)
+            .filter_map(|field| {
+                let (name, rest) = field.split_once('"')?;
+                let value = rest.strip_prefix(" value=\"")?.split_once('"')?.0;
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect()
+    }
+
+    async fn submit(&self, services: &Services, fields: Vec<(String, String)>) -> StatusCode {
+        let proof = recent(&services.pool, Some(self.account), &self.headers)
+            .await
+            .unwrap();
+        browser::submit_with(
+            services,
+            Some(self.account),
+            &self.character,
+            "en",
+            Some(proof),
+            fields,
+        )
+        .await
+        .status()
+    }
+}
+
+async fn deletion_command(services: &Services, account: Uuid) -> commands::CommandStatus {
+    let (operation_id, command, intent_json, receipt_json) = sqlx::query_as(
+        "SELECT id,command,intent_json,receipt_json FROM character_commands WHERE account_id=$1 ORDER BY source_revision DESC LIMIT 1",
+    ).bind(account).fetch_one(&services.pool).await.unwrap();
+    commands::CommandStatus {
+        operation_id,
+        command,
+        intent_json,
+        receipt_json,
+    }
+}
+
+#[tokio::test]
+async fn postgres_deletion_confirmation_refuses_changed_name_or_revision() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let services = Services::new(db.pool.clone(), settings());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, account, character, 0).await;
+    let browser = DeletionBrowser::new(&services, account, character).await;
+    let form = browser.form(&services, "schedule").await;
+    let at = current(&db.pool).await;
+    let changed = snapshot(account, character, 2, 9, "ACTIVE", None, at);
+    assert_eq!(
+        http(
+            router(services.clone(), identities()),
+            DELETION_STATE_PATH,
+            &changed,
+            2
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(browser.submit(&services, form).await, StatusCode::CONFLICT);
+
+    let form = browser.form(&services, "schedule").await;
+    let changed =
+        snapshot(account, character, 3, 9, "ACTIVE", None, at).replace("Aldric", "Aldric Vale");
+    assert_eq!(
+        http(
+            router(services.clone(), identities()),
+            DELETION_STATE_PATH,
+            &changed,
+            2
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(browser.submit(&services, form).await, StatusCode::CONFLICT);
+    let mut forged = browser.form(&services, "schedule").await;
+    forged
+        .iter_mut()
+        .find(|(key, _)| key == "request_id")
+        .unwrap()
+        .1 = Uuid::now_v7().to_string();
+    assert_eq!(
+        browser.submit(&services, forged).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let fresh = browser.form(&services, "schedule").await;
+    assert_eq!(
+        browser.submit(&services, fresh.clone()).await,
+        StatusCode::ACCEPTED
+    );
+    let command = deletion_command(&services, account).await;
+    assert!(
+        command
+            .intent_json
+            .contains("\"expected_character_revision\":\"9\"")
+    );
+    assert_eq!(browser.submit(&services, fresh).await, StatusCode::ACCEPTED);
+    assert_eq!(
+        deletion_command(&services, account).await.operation_id,
+        command.operation_id
+    );
+    let now = current(&db.pool).await;
+    let app = router(services.clone(), identities());
+    let scheduled = receipt(&command, true, 1);
+    assert_eq!(
+        http(app.clone(), DELETION_RECEIPT_PATH, &scheduled, 1)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let pending = |projection, root| {
+        snapshot(
+            account,
+            character,
+            projection,
+            root,
+            "DELETION_PENDING",
+            Some((command.operation_id, now - 1, now + 120)),
+            now,
+        )
+        .replace("Aldric", "Aldric Vale")
+    };
+    assert_eq!(
+        http(app.clone(), DELETION_STATE_PATH, &pending(4, 10), 2)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let stale_cancel = browser.form(&services, "cancel").await;
+    assert_eq!(
+        http(app, DELETION_STATE_PATH, &pending(5, 11), 2).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        browser.submit(&services, stale_cancel).await,
+        StatusCode::CONFLICT
+    );
+    let cancel = browser.form(&services, "cancel").await;
+    assert_eq!(
+        browser.submit(&services, cancel).await,
+        StatusCode::ACCEPTED
+    );
+    let cancel = deletion_command(&services, account).await;
+    assert!(
+        cancel
+            .intent_json
+            .contains("\"expected_character_revision\":\"11\"")
+    );
+    assert!(cancel.intent_json.contains(&format!(
+        "\"deletion_operation_id\":\"{}\"",
+        command.operation_id
+    )));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_deletion_in_session_refusal_comes_from_game_receipt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let services = Services::new(db.pool.clone(), settings());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, account, character, 0).await;
+    let browser = DeletionBrowser::new(&services, account, character).await;
+    let form = browser.form(&services, "schedule").await;
+    // LCFA availability is not an offline fence for deletion.
+    sqlx::query("UPDATE account_characters SET availability='UNAVAILABLE' WHERE character_id=$1")
+        .bind(character)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(browser.submit(&services, form).await, StatusCode::ACCEPTED);
+    let command = deletion_command(&services, account).await;
+    let raw = include_str!("fixtures/deletion/schedule-in-session-receipt.json").replace(
+        "0192a000-0000-7000-8000-000000000001",
+        &command.operation_id.to_string(),
+    );
+    let app = router(services.clone(), identities());
+    assert_eq!(
+        http(app.clone(), DELETION_RECEIPT_PATH, &raw, 1).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(app, DELETION_RECEIPT_PATH, &raw, 1).await.0,
+        StatusCode::OK
+    );
+    let (_, page) = browser.page(&services).await;
+    assert!(page.contains("The game reported that this character was in session."));
+    assert!(page.contains("value=\"schedule\""));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_deletion_terminal_state_requires_the_game_tombstone() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let services = Services::new(db.pool.clone(), settings());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, account, character, 0).await;
+    let browser = DeletionBrowser::new(&services, account, character).await;
+    let form = browser.form(&services, "schedule").await;
+    assert_eq!(browser.submit(&services, form).await, StatusCode::ACCEPTED);
+    let command = deletion_command(&services, account).await;
+    let app = router(services.clone(), identities());
+    let now = current(&db.pool).await;
+    let raw = receipt(&command, true, 1);
+    assert_eq!(
+        http(app.clone(), DELETION_RECEIPT_PATH, &raw, 1).await.0,
+        StatusCode::OK
+    );
+    let pending = snapshot(
+        account,
+        character,
+        2,
+        9,
+        "DELETION_PENDING",
+        Some((command.operation_id, now - 60, now - 1)),
+        now,
+    );
+    assert_eq!(
+        http(app.clone(), DELETION_STATE_PATH, &pending, 2).await.0,
+        StatusCode::OK
+    );
+    let (status, page) = browser.page(&services).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Deletion is still pending in the game."));
+    assert_eq!(
+        services.deletion_outcomes(account, "en").await.unwrap()[0].outcome,
+        "Confirmed by the game"
+    );
+    let tombstone = include_str!("fixtures/deletion/finalized-state.json")
+        .replace(
+            "0192a000-0000-7000-8000-000000000001",
+            &command.operation_id.to_string(),
+        )
+        .replace(
+            "01934f10-7c04-7001-805b-3b1122334401",
+            &character.to_string(),
+        )
+        .replace("0190f2a1-3b4c-7d5e-8f60-718293a4b5c6", &account.to_string());
+    assert_eq!(
+        http(app, DELETION_STATE_PATH, &tombstone, 2).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        services.deletion_outcomes(account, "en").await.unwrap()[0].outcome,
+        "Deletion finalized"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_deletion_restore_fences_fresh_issuance_and_retains_original_binding() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let services = Services::new(db.pool.clone(), settings());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, account, character, 0).await;
+    let browser = DeletionBrowser::new(&services, account, character).await;
+    let form = browser.form(&services, "schedule").await;
+    assert_eq!(
+        browser.submit(&services, form.clone()).await,
+        StatusCode::ACCEPTED
+    );
+    let command = deletion_command(&services, account).await;
+    let app = router(services.clone(), identities());
+    let raw = receipt(&command, true, 3);
+    assert_eq!(
+        http(app.clone(), DELETION_RECEIPT_PATH, &raw, 1).await.0,
+        StatusCode::OK
+    );
+
+    let (other, other_character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, other, other_character, 0).await;
+    let other_browser = DeletionBrowser::new(&services, other, other_character).await;
+    let fresh = other_browser.form(&services, "schedule").await;
+    let (pending_account, pending_character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, pending_account, pending_character, 0).await;
+    let pending_browser = DeletionBrowser::new(&services, pending_account, pending_character).await;
+    let now = current(&db.pool).await;
+    let pending = snapshot(
+        pending_account,
+        pending_character,
+        2,
+        9,
+        "DELETION_PENDING",
+        Some((Uuid::now_v7(), now - 1, now + 120)),
+        now,
+    );
+    assert_eq!(
+        http(app.clone(), DELETION_STATE_PATH, &pending, 2).await.0,
+        StatusCode::OK
+    );
+    let cancel = pending_browser.form(&services, "cancel").await;
+    let notice = service_restore_notice();
+    let restore = restore_services(&services);
+    restore.notice(notice.as_bytes()).await.unwrap();
+    assert_eq!(
+        other_browser.submit(&services, fresh.clone()).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(browser.submit(&services, form).await, StatusCode::ACCEPTED);
+    assert_eq!(
+        http(app.clone(), DELETION_RECEIPT_PATH, &raw, 1).await.0,
+        StatusCode::CONFLICT
+    );
+    let list = format!(
+        r#"{{"contract_version":2,"operation":"ListPendingCharacterCommandsV2","source_authority":"{COMMAND_AUTHORITY}","after_source_revision":"0","after_operation_id":"00000000-0000-0000-0000-000000000000","max_entries":32}}"#,
+    );
+    let read = format!(
+        r#"{{"contract_version":2,"operation":"ReadCharacterCommandIntentV2","source_authority":"{COMMAND_AUTHORITY}","issuer_authority":"{}","command":"{}","operation_id":"{}"}}"#,
+        commands::ISSUER,
+        wire::SCHEDULE,
+        command.operation_id,
+    );
+    let (status, pending) = http(
+        app.clone(),
+        "/internal/v2/game-auth/character-commands/pending",
+        &list,
+        1,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(pending.contains(&command.operation_id.to_string()));
+    assert_eq!(
+        http(
+            app.clone(),
+            "/internal/v2/game-auth/character-commands/read",
+            &read,
+            1
+        )
+        .await,
+        (StatusCode::OK, command.intent_json.clone())
+    );
+    assert!(restore.queue().await.unwrap().iter().any(|row| {
+        row.operation_id == Some(command.operation_id)
+            && row.reason == "character_authority.command_receipt_lost_to_restore"
+    }));
+    let reopened = deletion_command(&services, account).await;
+    assert_eq!(reopened.operation_id, command.operation_id);
+    assert_eq!(reopened.intent_json, command.intent_json);
+    assert!(reopened.receipt_json.is_none());
+    // Model a qualified resolution of the original operation, then acknowledge
+    // the notice. This still supplies no protocol proof for a fresh deletion.
+    let replacement = receipt(&command, false, 4);
+    assert_eq!(
+        http(app, DELETION_RECEIPT_PATH, &replacement, 1).await.0,
+        StatusCode::OK
+    );
+    restore.notice(notice.as_bytes()).await.unwrap();
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    );
+    // Replayed feed coverage alone cannot qualify fresh v2 command execution.
+    sqlx::query("UPDATE account_character_feed SET updated_at=clock_timestamp()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE character_service_feed SET updated_at=clock_timestamp()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        other_browser.submit(&services, fresh).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    assert_eq!(
+        pending_browser.submit(&services, cancel).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        !pending_browser
+            .page(&services)
+            .await
+            .1
+            .contains("value=\"cancel\"")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_deletion_browser_and_exchange_are_default_off() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let enabled = Services::new(db.pool.clone(), settings());
+    let disabled = Services::new(db.pool.clone(), Settings::default());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&enabled, account, character, 0).await;
+    let browser = DeletionBrowser::new(&enabled, account, character).await;
+    let form = browser.form(&enabled, "schedule").await;
+    assert_eq!(browser.page(&disabled).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(browser.submit(&disabled, form).await, StatusCode::NOT_FOUND);
+    let raw = include_str!("fixtures/deletion/schedule-in-session-receipt.json");
+    assert_eq!(
+        http(
+            router(disabled, identities()),
+            DELETION_RECEIPT_PATH,
+            raw,
+            1
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
     db.close().await;
 }

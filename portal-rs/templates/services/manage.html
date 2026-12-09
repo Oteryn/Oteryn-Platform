@@ -15,6 +15,7 @@
 <h2>{{ name }}</h2>
 <p role="status">{{ self.t(lifecycle) }}</p>
 <p>{{ self.t("authority") }}</p>
+{% if schedule || cancel %}<p>{{ self.t("deletion-offline-hint") }}</p>{% endif %}
 {% if sudo && (schedule || cancel || rename || sex_change || !worlds.is_empty()) %}
 <p><a href="/{{ lang }}/account/sudo">{{ self.t("recent-auth") }}</a></p>
 {% endif %}
@@ -29,6 +30,9 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="request_id" value="{{ schedule_id }}">
 <input type="hidden" name="action" value="schedule">
+<input type="hidden" name="confirmed_name" value="{{ name }}">
+<input type="hidden" name="character_revision" value="{{ character_revision }}">
+<input type="hidden" name="deletion_confirmation" value="{{ schedule_confirmation }}">
 <label><input type="checkbox" name="confirm" value="yes" required> {{ self.t("confirm-delete") }}</label>
 <button class="op-button" type="submit">{{ self.t("schedule") }}</button>
 </form>
@@ -41,6 +45,9 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="request_id" value="{{ cancel_id }}">
 <input type="hidden" name="action" value="cancel">
+<input type="hidden" name="confirmed_name" value="{{ name }}">
+<input type="hidden" name="character_revision" value="{{ character_revision }}">
+<input type="hidden" name="deletion_confirmation" value="{{ cancel_confirmation }}">
 <input type="hidden" name="deletion_operation_id" value="{{ deletion_id }}">
 <label><input type="checkbox" name="confirm" value="yes" required> {{ self.t("confirm-cancel") }}</label>
 <button class="op-button" type="submit">{{ self.t("cancel") }}</button>
