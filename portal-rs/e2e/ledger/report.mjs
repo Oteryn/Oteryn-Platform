@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inventoryDigest, ledgerInventory, sameCapture, validateCapture } from './capture.mjs';
 
@@ -111,12 +111,53 @@ for (const file of hitFiles) {
   }
 }
 
+function loadRustRows() {
+  const manifest = new URL('./nonbrowser.json', import.meta.url);
+  if (!existsSync(manifest)) return [];
+  const portal = fileURLToPath(new URL('../../', import.meta.url));
+  const sourceFiles = new Map();
+  const rustIds = new Set();
+  return JSON.parse(readFileSync(manifest, 'utf8')).map(({ id, area, tests }) => {
+    if (!/^rust-[a-z0-9-]+$/.test(id) || rustIds.has(id) || !area || !tests?.length) {
+      throw new Error(`Invalid Rust ledger row: ${id}`);
+    }
+    rustIds.add(id);
+    const evidence = tests.map(({ crate, file, test }) => {
+      const location = `${id}: ${crate} ${file} ${test}`;
+      if (!crate || !file?.endsWith('.rs') || isAbsolute(file) || file.split('/').includes('..') ||
+          !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(test)) {
+        throw new Error(`Invalid Rust test reference for ${location}`);
+      }
+      if (!sourceFiles.has(file)) {
+        const path = resolve(portal, file);
+        if (!existsSync(path)) throw new Error(`Missing Rust source for ${location}`);
+        const source = readFileSync(path, 'utf8').split(/\r?\n/);
+        const declarations = new Map();
+        let isTest = false;
+        for (const [index, line] of source.entries()) {
+          if (/^\s*#\[(?:tokio::)?test(?:\(.*\))?\]\s*$/.test(line)) isTest = true;
+          if (/^\s*#\[/.test(line)) continue;
+          const declaration = line.match(/^\s*(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/);
+          if (isTest && declaration) declarations.set(declaration[1], index + 1);
+          isTest = false;
+        }
+        sourceFiles.set(file, declarations);
+      }
+      const line = sourceFiles.get(file).get(test);
+      if (!line) throw new Error(`Rust test not found for ${location}`);
+      return { crate, file, line, test };
+    });
+    return { id, area, kind: 'rust', covered: true, evidence };
+  });
+}
+
+const rustRows = loadRustRows();
 const scope = process.argv.find(arg => arg.startsWith('--rows='));
 const selectedIds = scope && new Set(scope.slice('--rows='.length).split(','));
 if (selectedIds) {
   if (process.argv.includes('--delta')) throw new Error('A ledger delta requires the full inventory.');
   for (const id of selectedIds) {
-    if (!ids.has(id)) throw new Error(`Unknown ledger row: ${id}`);
+    if (!ids.has(id) && !rustRows.some(row => row.id === id)) throw new Error(`Unknown ledger row: ${id}`);
   }
 }
 
@@ -136,6 +177,7 @@ const result = [...rows.values()].filter(row => !selectedIds || selectedIds.has(
   http_selected_4xx: [...evidence.values()].some(hit => selectedClientErrors.has(hit.status)),
 }));
 const unhit = result.filter(entry => !entry.hit);
+const selectedRustRows = rustRows.filter(row => !selectedIds || selectedIds.has(row.id));
 const totals = {
   rows: result.length,
   hit: result.length - unhit.length,
@@ -173,6 +215,22 @@ const markdown = [
   '',
 ];
 
+if (selectedRustRows.length) {
+  markdown.push(
+    '',
+    '## Rust test evidence',
+    '',
+    '| ID | Area | Covered by | Crate, source and test function |',
+    '| --- | --- | --- | --- |',
+    ...selectedRustRows.map(({ id, area, evidence }) => {
+      const tests = evidence.map(({ crate, file, line, test }) =>
+        `${code(crate)} ${code(`${file}:${line}`)} ${code(test)}`).join('<br>');
+      return `| ${id} | ${area} | rust | ${tests} |`;
+    }),
+    '',
+  );
+}
+
 if (process.argv.includes('--delta')) {
   const baseline = JSON.parse(readFileSync(join(reportDirectory, 'ledger.json')));
   if (baseline.evidence_rules !== evidenceRules) throw new Error('Regenerate the baseline with the current ledger rules before generating a delta.');
@@ -180,13 +238,14 @@ if (process.argv.includes('--delta')) {
   if (baselineCapture.revision !== capture.revision || baselineCapture.runId === capture.runId) {
     throw new Error('The baseline must be a separate Playwright run of the same captured revision.');
   }
-  const baselineRowIds = new Set(baseline.rows.map(row => row.id));
+  const baselineBrowserRows = baseline.rows.filter(row => row.kind !== 'rust');
+  const baselineRowIds = new Set(baselineBrowserRows.map(row => row.id));
   if (baselineCapture.inventory !== capture.inventory ||
-      baseline.rows.length !== result.length || baselineRowIds.size !== ids.size ||
+      baselineBrowserRows.length !== result.length || baselineRowIds.size !== ids.size ||
       [...baselineRowIds].some(id => !ids.has(id))) {
     throw new Error('The baseline row inventory does not match the current ledger rules and inventory.');
   }
-  const baselineIds = new Set(baseline.rows.filter(row => !row.hit).map(row => row.id));
+  const baselineIds = new Set(baselineBrowserRows.filter(row => !row.hit).map(row => row.id));
   const gained = result.filter(row => row.hit && baselineIds.has(row.id));
   const stillUnhit = result.filter(row => !row.hit && baselineIds.has(row.id));
   const lines = [
@@ -210,7 +269,8 @@ if (process.argv.includes('--delta')) {
   for (const row of stillUnhit) lines.push(`- ${row.id} ${methodAndPath(row)}`);
   writeFileSync(join(reportDirectory, 'DELTA.md'), lines.join('\n') + '\n');
 } else {
-  writeFileSync(join(reportDirectory, 'ledger.json'), JSON.stringify({ evidence_rules: evidenceRules, capture, totals, rows: result }, null, 2) + '\n');
+  const rows = [...result, ...selectedRustRows];
+  writeFileSync(join(reportDirectory, 'ledger.json'), JSON.stringify({ evidence_rules: evidenceRules, capture, totals, rows }, null, 2) + '\n');
   writeFileSync(join(reportDirectory, 'LEDGER.md'), markdown.join('\n'));
 }
 
