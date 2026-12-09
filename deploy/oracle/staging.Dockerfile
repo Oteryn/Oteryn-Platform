@@ -43,7 +43,7 @@ ENV HOME=/tmp CARGO_TARGET_DIR=/target CARGO_NET_OFFLINE=true RUST_TEST_THREADS=
 USER 10001:10001
 ENTRYPOINT ["cargo"]
 
-FROM docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS runtime
+FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
