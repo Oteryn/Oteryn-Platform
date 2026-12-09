@@ -64,3 +64,6 @@ male = Male
 confirm-sex-change = I confirm the sex change.
 
 deletion-finalized = Deletion finalized
+
+rename-in-session = The game reported an active character session.
+rename-previous-name = previously

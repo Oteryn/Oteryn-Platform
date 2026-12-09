@@ -86,6 +86,12 @@ struct DeletionConfirmation {
     revision: u64,
 }
 
+#[derive(Clone)]
+struct RenameConfirmation {
+    name: String,
+    revision: u64,
+}
+
 impl Request {
     fn is_deletion(&self) -> bool {
         matches!(self.action, Action::Schedule | Action::Cancel { .. })
@@ -145,6 +151,48 @@ impl Services {
             .ok_or(Error::Unavailable)
     }
 
+    async fn rename_issuance_open(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
+        // The v2 producer cannot prove freshness in a restored scope. A
+        // reconciled notice still permits drain, but never opens fresh issuance.
+        Ok(
+            sqlx::query_scalar("SELECT NOT EXISTS (SELECT FROM character_restore_notices)")
+                .fetch_one(&mut **tx)
+                .await?,
+        )
+    }
+
+    async fn rename_cooldown_elapsed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        character: Uuid,
+    ) -> Result<bool, Error> {
+        let uncertainty = u64::from(
+            self.settings
+                .clock_uncertainty_seconds
+                .ok_or(Error::Unavailable)?,
+        );
+        let earliest_game_time = now(tx)
+            .await?
+            .checked_sub(uncertainty)
+            .ok_or(Error::Unavailable)?;
+        // Use the authoritative decision time and the policy bound to each
+        // order. Retries and delayed settlement cannot move the deadline.
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT FROM character_service_orders o
+                 JOIN character_commands c ON c.id=o.operation_id
+                 WHERE o.character_id=$1 AND c.command='RenameCharacter'
+                   AND c.receipt_json::jsonb->>'outcome'='COMMITTED'
+                   AND (c.receipt_json::jsonb->>'decided_at')::numeric
+                       + COALESCE(o.rename_cooldown_seconds,86400) > $2::text::numeric
+             )",
+        )
+        .bind(character)
+        .bind(earliest_game_time.to_string())
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     fn wallet(&self) -> Wallet {
         Ledger::new(
             self.pool.clone(),
@@ -179,7 +227,7 @@ impl Services {
         actor: Uuid,
         request: Request,
     ) -> Result<commands::CommandStatus, Error> {
-        self.request_in_session(actor, request, None).await
+        self.request_in_session(actor, request, None, None).await
     }
 
     async fn request_in_session(
@@ -187,8 +235,9 @@ impl Services {
         actor: Uuid,
         request: Request,
         proof: Option<&SudoProof>,
+        confirmation: Option<&RenameConfirmation>,
     ) -> Result<commands::CommandStatus, Error> {
-        self.request_confirmed(actor, request, proof, None).await
+        self.issue(actor, request, proof, confirmation, None).await
     }
 
     async fn request_confirmed(
@@ -197,6 +246,18 @@ impl Services {
         request: Request,
         proof: Option<&SudoProof>,
         confirmation: Option<DeletionConfirmation>,
+    ) -> Result<commands::CommandStatus, Error> {
+        self.issue(actor, request, proof, None, confirmation.as_ref())
+            .await
+    }
+
+    async fn issue(
+        &self,
+        actor: Uuid,
+        request: Request,
+        proof: Option<&SudoProof>,
+        confirmation: Option<&RenameConfirmation>,
+        deletion_confirmation: Option<&DeletionConfirmation>,
     ) -> Result<commands::CommandStatus, Error> {
         if !self.settings.permits(&request.action) {
             return Err(Error::Unavailable);
@@ -212,11 +273,22 @@ impl Services {
                 .map(|n| n.to_string())
                 .unwrap_or_default()
         );
-        if let Some(confirmed) = &confirmation {
+        if let Some(confirmed) = deletion_confirmation {
             let bytes = serde_json::to_vec(confirmed).map_err(|_| Error::BadInput)?;
             binding.push(':');
             binding.push_str(&hex::encode(Sha256::digest(bytes)));
         }
+        let confirmation = if matches!(request.action, Action::Rename { .. }) {
+            let confirmation = confirmation.ok_or(Error::BadInput)?;
+            wire::display_name(&confirmation.name)?;
+            if confirmation.revision == 0 {
+                return Err(Error::BadInput);
+            }
+            binding.push_str(&format!(":{}:{}", confirmation.revision, confirmation.name));
+            Some(confirmation)
+        } else {
+            None
+        };
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         restore_lock(&mut tx).await?;
@@ -253,18 +325,22 @@ impl Services {
         sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
             .execute(&mut *tx)
             .await?;
+        if confirmation.is_some() && !Self::rename_issuance_open(&mut tx).await? {
+            return Err(Error::Unavailable);
+        }
         let state = self
             .owner_state(&mut tx, actor, request.character_id)
             .await?;
-        let expected_character_revision = if request.is_deletion() {
-            let confirmed = confirmation.ok_or(Error::BadInput)?;
-            if state.name != confirmed.name || state.character_revision != confirmed.revision {
-                return Err(Error::Conflict);
-            }
-            confirmed.revision
+        let (confirmed_name, expected_character_revision) = if request.is_deletion() {
+            let confirmed = deletion_confirmation.ok_or(Error::BadInput)?;
+            (confirmed.name.as_str(), confirmed.revision)
         } else {
-            state.character_revision
+            let confirmed = confirmation.ok_or(Error::BadInput)?;
+            (confirmed.name.as_str(), confirmed.revision)
         };
+        if state.name != confirmed_name || state.character_revision != expected_character_revision {
+            return Err(Error::Conflict);
+        }
         let released_placement = self
             .reconcile_placement_in(&mut tx, actor, request.character_id, &state)
             .await?;
@@ -278,6 +354,24 @@ impl Services {
         {
             return Err(Error::Conflict);
         }
+        let rename_policy = if matches!(request.action, Action::Rename { .. }) {
+            if !self
+                .rename_cooldown_elapsed(&mut tx, request.character_id)
+                .await?
+            {
+                return Err(Error::Conflict);
+            }
+            Some(
+                sqlx::query_as::<_, (i64, i32)>(
+                    "SELECT revision,duration_seconds FROM character_rename_cooldown_policies
+                 ORDER BY revision DESC LIMIT 1",
+                )
+                .fetch_one(&mut *tx)
+                .await?,
+            )
+        } else {
+            None
+        };
         let mut credit = None;
         let mut reservation = None;
         let mut price = None;
@@ -324,6 +418,19 @@ impl Services {
         .await?;
         sqlx::query("INSERT INTO character_service_orders(operation_id,account_id,character_id,request_id,action_json,product_id,product_version,amount,reservation_id,settlement_id,financial_state,credit_from,intent_digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
             .bind(command.operation_id).bind(actor).bind(request.character_id).bind(request.request_id).bind(binding).bind(price.as_ref().map(|p|&p.product_id)).bind(price.as_ref().map(|p|p.version)).bind(price.as_ref().map(|p|p.coins)).bind(reservation).bind(Uuid::now_v7()).bind(if reservation.is_some(){"RESERVED"}else{"FREE"}).bind(credit).bind(Sha256::digest(command.intent_json.as_bytes()).to_vec()).execute(&mut *tx).await?;
+        if let (Some((revision, duration)), Some(confirmed)) = (rename_policy, confirmation) {
+            sqlx::query(
+                "UPDATE character_service_orders
+                 SET rename_cooldown_policy_revision=$2,rename_cooldown_seconds=$3,rename_confirmed_name=$4
+                 WHERE operation_id=$1",
+            )
+            .bind(command.operation_id)
+            .bind(revision)
+            .bind(duration)
+            .bind(&confirmed.name)
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(credit) = credit {
             sqlx::query("UPDATE character_service_orders SET credit_used_by=$2,updated_at=now() WHERE operation_id=$1").bind(credit).bind(command.operation_id).execute(&mut *tx).await?;
         }
@@ -393,7 +500,7 @@ impl Services {
         sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
             .execute(&mut *tx)
             .await?;
-        let row=sqlx::query("SELECT c.intent_json,c.receipt_json,o.account_id,o.character_id,o.reservation_id,o.settlement_id,o.financial_state,o.credit_from,o.credit_used_by,
+        let row=sqlx::query("SELECT c.intent_json,c.receipt_json,o.account_id,o.character_id,o.reservation_id,o.settlement_id,o.financial_state,o.credit_from,o.credit_used_by,o.rename_confirmed_name,
             EXISTS(SELECT 1 FROM character_restore_queue q WHERE q.operation_id=c.id AND q.reason='character_authority.operation_conflict' AND q.resolved_at IS NULL) AS held,
             EXISTS(SELECT 1 FROM character_restore_reopens r WHERE r.operation_id=c.id AND r.new_receipt_id IS NULL) AS reopened
             FROM character_commands c JOIN character_service_orders o ON o.operation_id=c.id WHERE c.id=$1 FOR UPDATE OF c,o").bind(id).fetch_optional(&mut *tx).await?.ok_or(Error::NotFound)?;
@@ -418,6 +525,13 @@ impl Services {
                 error
             }
         })?;
+        if wire::string(&v, "command")? == wire::RENAME
+            && wire::string(&v, "outcome")? == "COMMITTED"
+            && let Some(confirmed) = row.try_get::<Option<String>, _>("rename_confirmed_name")?
+            && wire::string(&v, "previous_name")? != confirmed
+        {
+            return Err(Error::Conflict);
+        }
         let generation = format!(
             "{:020}",
             wire::number(wire::string(&v, "recovery_generation")?, false)?
@@ -428,6 +542,25 @@ impl Services {
         .fetch_one(&mut *tx)
         .await?;
         if latest.is_some_and(|g| generation < g) {
+            if wire::string(&v, "command")? == wire::RENAME
+                && wire::string(&v, "result_code")? != "CHAR_CMD_OPERATION_CONFLICT"
+            {
+                let evidence = std::str::from_utf8(raw).map_err(|_| Error::BadInput)?;
+                sqlx::query(
+                    "INSERT INTO character_restore_receipts
+                     (operation_id,receipt_json,recovery_generation,superseded_at)
+                     SELECT $1,$2,$3,clock_timestamp()
+                     WHERE NOT EXISTS (
+                        SELECT FROM character_restore_receipts
+                        WHERE operation_id=$1 AND receipt_json=$2 AND recovery_generation=$3
+                     )",
+                )
+                .bind(id)
+                .bind(evidence)
+                .bind(&generation)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 "INSERT INTO character_restore_queue(operation_id,account_id,reason)
                  VALUES ($1,$2,'character_authority.command_receipt_lost_to_restore')

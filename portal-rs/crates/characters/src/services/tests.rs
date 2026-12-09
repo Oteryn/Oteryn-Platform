@@ -192,6 +192,38 @@ fn rename(character: Uuid) -> super::Request {
         },
     }
 }
+impl Services {
+    // Quote the seeded snapshot before the request and use the original quote
+    // for exact retries, including tests that advance the snapshot after issue.
+    async fn request_rename_fixture(
+        &self,
+        actor: Uuid,
+        request: Request,
+    ) -> Result<commands::CommandStatus, Error> {
+        let quoted = sqlx::query_as::<_, (String, String)>(
+            "SELECT o.rename_confirmed_name, c.intent_json::jsonb->>'expected_character_revision'
+             FROM character_service_orders o JOIN character_commands c ON c.id=o.operation_id
+             WHERE o.request_id=$1
+             UNION ALL
+             SELECT snapshot_json::jsonb->>'name', snapshot_json::jsonb->>'character_revision'
+             FROM character_service_states WHERE character_id=$2
+             LIMIT 1",
+        )
+        .bind(request.request_id)
+        .bind(request.character_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        // Tests removing a projection still submit the quote from the seeded state.
+        let (name, revision) = quoted.unwrap_or_else(|| ("Aldric".into(), "8".into()));
+        let quote = RenameConfirmation {
+            name,
+            revision: wire::number(&revision, false)?,
+        };
+        self.request_in_session(actor, request, None, Some(&quote))
+            .await
+    }
+}
+
 fn receipt(c: &commands::CommandStatus, committed: bool, generation: u64) -> String {
     let v = wire::decode_value(c.intent_json.as_bytes(), 4096).unwrap();
     let cmd = wire::string(&v, "command").unwrap();
@@ -328,7 +360,8 @@ async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
     let writer = service.clone();
     let request = rename(character);
     let retry = request.clone();
-    let mut issuance = tokio::spawn(async move { writer.request(account, request).await });
+    let mut issuance =
+        tokio::spawn(async move { writer.request_rename_fixture(account, request).await });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             tokio::select! {
@@ -384,7 +417,7 @@ async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
         .unwrap();
     bazaar.commit().await.unwrap();
     assert!(matches!(
-        service.request(account, retry.clone()).await,
+        service.request_rename_fixture(account, retry.clone()).await,
         Err(Error::Conflict)
     ));
     assert_no_service_issuance(&service, account).await;
@@ -407,9 +440,15 @@ async fn postgres_bazaar_lock_committed_while_service_waits_blocks_rename() {
         .await
         .unwrap();
 
-    let result = service.request(account, retry.clone()).await.unwrap();
+    let result = service
+        .request_rename_fixture(account, retry.clone())
+        .await
+        .unwrap();
     assert_eq!(balance(&service, account).await, (30, 70));
-    let replay = service.request(account, retry).await.unwrap();
+    let replay = service
+        .request_rename_fixture(account, retry)
+        .await
+        .unwrap();
     assert_eq!(replay.operation_id, result.operation_id);
     assert_eq!(balance(&service, account).await, (30, 70));
     db.close().await;
@@ -476,7 +515,9 @@ async fn postgres_expired_unpublished_bazaar_bind_blocks_rename() {
     bazaar.commit().await.unwrap();
 
     assert!(matches!(
-        service.request(account, rename(character)).await,
+        service
+            .request_rename_fixture(account, rename(character))
+            .await,
         Err(Error::Conflict)
     ));
     assert_no_service_issuance(&service, account).await;
@@ -493,7 +534,10 @@ async fn postgres_reservation_insufficient_funds_and_transaction_rollback() {
     let a = Uuid::now_v7();
     let c = Uuid::now_v7();
     seed(&s, a, c, 60).await;
-    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    assert!(matches!(
+        s.request_rename_fixture(a, rename(c)).await,
+        Err(Error::Denied)
+    ));
     assert_eq!(balance(&s, a).await, (60, 0));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
@@ -616,8 +660,8 @@ async fn postgres_rename_receipt_capture_refusal_release_and_exact_replay() {
     let c = Uuid::now_v7();
     seed(&s, a, c, 200).await;
     let r = rename(c);
-    let cmd = s.request(a, r.clone()).await.unwrap();
-    assert_eq!(s.request(a, r).await.unwrap(), cmd);
+    let cmd = s.request_rename_fixture(a, r.clone()).await.unwrap();
+    assert_eq!(s.request_rename_fixture(a, r).await.unwrap(), cmd);
     assert_eq!(balance(&s, a).await, (130, 70));
     let raw = receipt(&cmd, true, 3);
     s.receive(raw.as_bytes()).await.unwrap();
@@ -629,7 +673,7 @@ async fn postgres_rename_receipt_capture_refusal_release_and_exact_replay() {
     ));
     let other = Uuid::now_v7();
     seed(&s, a, other, 0).await;
-    let cmd = s.request(a, rename(other)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(other)).await.unwrap();
     s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
     s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
     assert_eq!(balance(&s, a).await, (130, 0));
@@ -698,7 +742,7 @@ async fn postgres_own_use_release_after_flag_off_restores_original_lots() {
     let older = service_purchase_lot(&s, a, 50, 2, 180).await;
     let newer = service_purchase_lot(&s, a, 40, 1, 30).await;
     let original = service_lots(&s, a).await;
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     let held = service_lots(&s, a).await;
     assert_eq!(
         held,
@@ -735,7 +779,10 @@ async fn postgres_own_use_keeps_debt_and_owner_checks() {
     );
     seed(&s, a, c, 100).await;
     seed(&s, b, other, 100).await;
-    assert!(matches!(s.request(b, rename(c)).await, Err(Error::Denied)));
+    assert!(matches!(
+        s.request_rename_fixture(b, rename(c)).await,
+        Err(Error::Denied)
+    ));
     oteryn_db::test_support::coin_chargeback_hold(&db.pool, a)
         .await
         .unwrap();
@@ -750,7 +797,10 @@ async fn postgres_own_use_keeps_debt_and_owner_checks() {
         10
     );
     drop(conn);
-    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    assert!(matches!(
+        s.request_rename_fixture(a, rename(c)).await,
+        Err(Error::Denied)
+    ));
     assert_eq!(balance(&s, a).await, (100, 0));
     assert_eq!(balance(&s, b).await, (100, 0));
     assert_eq!(
@@ -773,7 +823,7 @@ async fn postgres_own_use_flag_off_keeps_legacy_reserve_and_release() {
     s.coin_maturity = false;
     let (a, c) = (Uuid::now_v7(), Uuid::now_v7());
     seed(&s, a, c, 100).await;
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     assert_eq!(balance(&s, a).await, (30, 70));
 
     s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
@@ -785,7 +835,7 @@ async fn postgres_own_use_flag_off_keeps_legacy_reserve_and_release() {
             .unwrap();
     assert_eq!(reserve_reason, None);
 
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     s.coin_maturity = true;
     s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
     assert_eq!(balance(&s, a).await, (100, 0));
@@ -831,14 +881,14 @@ async fn postgres_own_use_captures_once_and_refunds_original_payer_under_outgoin
     s.coin_maturity = false;
     let request = rename(c);
     assert!(matches!(
-        s.request(a, request.clone()).await,
+        s.request_rename_fixture(a, request.clone()).await,
         Err(Error::Unavailable)
     ));
     assert_eq!(balance(&s, a).await, (150, 0));
 
     s.coin_maturity = true;
-    let cmd = s.request(a, request.clone()).await.unwrap();
-    assert_eq!(s.request(a, request).await.unwrap(), cmd);
+    let cmd = s.request_rename_fixture(a, request.clone()).await.unwrap();
+    assert_eq!(s.request_rename_fixture(a, request).await.unwrap(), cmd);
     let (reservation, capture): (Uuid, Uuid) = sqlx::query_as(
         "SELECT reservation_id, settlement_id FROM character_service_orders WHERE operation_id=$1",
     )
@@ -959,7 +1009,10 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
         .execute(&db.pool)
         .await
         .unwrap();
-    assert!(matches!(s.request(b, rename(c)).await, Err(Error::Denied)));
+    assert!(matches!(
+        s.request_rename_fixture(b, rename(c)).await,
+        Err(Error::Denied)
+    ));
     for action in [
         Action::Schedule,
         Action::Cancel {
@@ -976,16 +1029,22 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
     }
     let mut quote = rename(c);
     quote.accepted_price = Some(69);
-    assert!(matches!(s.request(a, quote).await, Err(Error::Conflict)));
+    assert!(matches!(
+        s.request_rename_fixture(a, quote).await,
+        Err(Error::Conflict)
+    ));
     let mut req = rename(c);
     req.action = Action::Rename {
         requested_name: "Bad  Name".into(),
     };
-    assert!(matches!(s.request(a, req).await, Err(Error::BadInput)));
+    assert!(matches!(
+        s.request_rename_fixture(a, req).await,
+        Err(Error::BadInput)
+    ));
     let mut off = s.clone();
     off.settings.rename = false;
     assert!(matches!(
-        off.request(a, rename(c)).await,
+        off.request_rename_fixture(a, rename(c)).await,
         Err(Error::Unavailable)
     ));
     sqlx::query("UPDATE character_service_feed SET complete_through=complete_through-31")
@@ -993,7 +1052,7 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
         .await
         .unwrap();
     assert!(matches!(
-        s.request(a, rename(c)).await,
+        s.request_rename_fixture(a, rename(c)).await,
         Err(Error::Unavailable)
     ));
     sqlx::query("UPDATE character_service_feed SET complete_through=observed_at")
@@ -1005,7 +1064,10 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
         .execute(&db.pool)
         .await
         .unwrap();
-    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    assert!(matches!(
+        s.request_rename_fixture(a, rename(c)).await,
+        Err(Error::Denied)
+    ));
     // The real identity schema also refuses the old fixture's unknown status.
     assert!(
         sqlx::query("UPDATE accounts SET status='locked' WHERE id=$1")
@@ -1237,7 +1299,7 @@ async fn postgres_v1_v2_isolation_identity_and_receipt_binding() {
     let a = Uuid::now_v7();
     let c = Uuid::now_v7();
     seed(&s, a, c, 100).await;
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     let v1 = commands::Commands::new(
         db.pool.clone(),
         commands::Settings {
@@ -1371,7 +1433,7 @@ async fn postgres_projection_conflict_epoch_invalidation_and_removal_deny() {
             .await,
         Err(Error::Conflict)
     ));
-    assert!(s.request(a, rename(c)).await.is_err());
+    assert!(s.request_rename_fixture(a, rename(c)).await.is_err());
     let at = current(&db.pool).await;
     s.ingest(
         snapshot(a, c, 2, 9, "REMOVED_FROM_ACCOUNT", None, at).as_bytes(),
@@ -1379,11 +1441,14 @@ async fn postgres_projection_conflict_epoch_invalidation_and_removal_deny() {
     )
     .await
     .unwrap();
-    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    assert!(matches!(
+        s.request_rename_fixture(a, rename(c)).await,
+        Err(Error::Denied)
+    ));
     let newer = snapshot(a, c, 3, 10, "ACTIVE", None, at)
         .replace("\"projection_epoch\":\"1\"", "\"projection_epoch\":\"2\"");
     s.ingest(newer.as_bytes(), false).await.unwrap();
-    assert!(s.request(a, rename(c)).await.is_err());
+    assert!(s.request_rename_fixture(a, rename(c)).await.is_err());
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT highest_epoch FROM account_character_feed")
             .fetch_one(&db.pool)
@@ -1402,6 +1467,61 @@ async fn postgres_projection_conflict_epoch_invalidation_and_removal_deny() {
     );
     db.close().await;
 }
+// Model an already-issued replacement from the issuer that preceded the
+// restore fence. Receipts for these orders still enter through the real router.
+async fn historical_rename_replacement(
+    db: &Database,
+    account: Uuid,
+    request: Request,
+    credit: Uuid,
+) -> commands::CommandStatus {
+    let binding = format!("{}:0", action_json(&request.action).unwrap());
+    let mut tx = db.pool.begin().await.unwrap();
+    let command = wire::enqueue_in(
+        &mut tx,
+        Uuid::now_v7(),
+        &format!("character-service:{}", request.request_id),
+        &Intent {
+            character_id: request.character_id,
+            account_id: account,
+            expected_character_revision: 8,
+            action: request.action,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO character_service_orders
+         (operation_id,account_id,character_id,request_id,action_json,settlement_id,
+          financial_state,credit_from,intent_digest)
+         VALUES($1,$2,$3,$4,$5,$6,'FREE',$7,$8)",
+    )
+    .bind(command.operation_id)
+    .bind(account)
+    .bind(request.character_id)
+    .bind(request.request_id)
+    .bind(binding)
+    .bind(Uuid::now_v7())
+    .bind(credit)
+    .bind(Sha256::digest(command.intent_json.as_bytes()).to_vec())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let claimed = sqlx::query(
+        "UPDATE character_service_orders SET credit_used_by=$2
+         WHERE operation_id=$1 AND financial_state='RECOVERY_REQUIRED' AND credit_used_by IS NULL",
+    )
+    .bind(credit)
+    .bind(command.operation_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(claimed, 1);
+    tx.commit().await.unwrap();
+    command
+}
+
 #[tokio::test]
 async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -1413,7 +1533,7 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
     let a = Uuid::now_v7();
     let c = Uuid::now_v7();
     seed(&s, a, c, 100).await;
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     s.receive(receipt(&cmd, true, 3).as_bytes()).await.unwrap();
     assert_eq!(balance(&s, a).await, (30, 0));
     let restore = crate::restore::Restore::new(
@@ -1448,7 +1568,7 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
     .await
     .unwrap();
     assert_eq!(state, "RECOVERY_REQUIRED");
-    assert!(s.request(a, rename(c)).await.is_err());
+    assert!(s.request_rename_fixture(a, rename(c)).await.is_err());
     restore.notice(notice.as_bytes()).await.unwrap();
     // Simulate the independently acknowledged post-restore LCFA/service resync.
     sqlx::query("UPDATE character_service_feed SET updated_at=clock_timestamp()")
@@ -1461,15 +1581,34 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
         .unwrap();
     let mut request = rename(c);
     request.accepted_price = Some(0);
-    let free = s.request(a, request).await.unwrap();
+    // GAME-CHAR-RENAME-V1 lines 47 and 70 keep fresh issuance fenced
+    // until both peers qualify freshness, even with acknowledged feeds and credit.
+    assert!(matches!(
+        s.request_rename_fixture(a, request.clone()).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        sqlx::query_as::<_, (String, Option<Uuid>, i64)>(
+            "SELECT financial_state,credit_used_by,(SELECT count(*) FROM character_service_orders)
+             FROM character_service_orders WHERE operation_id=$1",
+        )
+        .bind(cmd.operation_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        ("RECOVERY_REQUIRED".into(), None, 1)
+    );
     assert_eq!(balance(&s, a).await, (30, 0));
+
+    let free = historical_rename_replacement(&db, a, request, cmd.operation_id).await;
     // Rejection returns A's credit, but a later restore can reopen B.
     s.receive(receipt(&free, false, new_generation).as_bytes())
         .await
         .unwrap();
     let mut competing_request = rename(c);
     competing_request.accepted_price = Some(0);
-    let competing = s.request(a, competing_request).await.unwrap();
+    let competing =
+        historical_rename_replacement(&db, a, competing_request, cmd.operation_id).await;
     let second_notice = notice
         .replace(&event.to_string(), &Uuid::now_v7().to_string())
         .replace(
@@ -1535,7 +1674,7 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
     .await
     .unwrap();
     assert_eq!(used, Some(free.operation_id));
-    // Acknowledge and resync so the next request reaches credit selection.
+    // Acknowledge and resync to isolate the rename freshness fence.
     sqlx::query("UPDATE character_service_feed SET updated_at=clock_timestamp()")
         .execute(&db.pool)
         .await
@@ -1552,9 +1691,19 @@ async fn postgres_restore_reopens_and_grants_lost_rename_for_free() {
     .unwrap();
     let mut another = rename(c);
     another.accepted_price = Some(0);
-    assert!(matches!(s.request(a, another).await, Err(Error::Conflict)));
-    // With only 30 coins left, even accepting the paid price cannot rename again.
-    assert!(matches!(s.request(a, rename(c)).await, Err(Error::Denied)));
+    for request in [another, rename(c)] {
+        assert!(matches!(
+            s.request_rename_fixture(a, request).await,
+            Err(Error::Unavailable)
+        ));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_service_orders")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        3
+    );
     assert_eq!(balance(&s, a).await, (30, 0));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wallet_reservations")
@@ -1694,7 +1843,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert!(html.contains("Transfer world"));
     let fields = |csrf: &str| {
         format!(
-            "_csrf={csrf}&request_id={}&action=rename&requested_name=Aldric+Vale&confirm=yes&accepted_price=70",
+            "_csrf={csrf}&request_id={}&action=rename&requested_name=Aldric+Vale&confirmed_name=Aldric&confirmed_revision=8&confirm=yes&accepted_price=70",
             Uuid::now_v7()
         )
     };
@@ -2119,7 +2268,7 @@ async fn postgres_service_and_ownership_transfer_cannot_queue_together() {
             ..commands::Settings::default()
         },
     );
-    let service = s.request(a, rename(c));
+    let service = s.request_rename_fixture(a, rename(c));
     let transfer = v1.enqueue(
         &Accounts,
         Uuid::now_v7(),
@@ -2224,11 +2373,11 @@ async fn postgres_replay_after_terminal_deleted_projection() {
     let c = Uuid::now_v7();
     seed(&s, a, c, 200).await;
     let request = rename(c);
-    let command = s.request(a, request.clone()).await.unwrap();
+    let command = s.request_rename_fixture(a, request.clone()).await.unwrap();
     s.receive(receipt(&command, true, 3).as_bytes())
         .await
         .unwrap();
-    let expected = s.request(a, request.clone()).await.unwrap();
+    let expected = s.request_rename_fixture(a, request.clone()).await.unwrap();
     s.ingest(
         snapshot(
             a,
@@ -2244,7 +2393,10 @@ async fn postgres_replay_after_terminal_deleted_projection() {
     )
     .await
     .unwrap();
-    assert_eq!(s.request(a, request).await.unwrap(), expected);
+    assert_eq!(
+        s.request_rename_fixture(a, request).await.unwrap(),
+        expected
+    );
     db.close().await;
     eprintln!(
         "postgres_replay_after_terminal_deleted_projection duration={:?}",
@@ -2286,7 +2438,10 @@ async fn audit_a210_postgres_suspended_rename_receipts_settle_once() {
         let account = Uuid::now_v7();
         let character = Uuid::now_v7();
         seed(&s, account, character, 200).await;
-        let cmd = s.request(account, rename(character)).await.unwrap();
+        let cmd = s
+            .request_rename_fixture(account, rename(character))
+            .await
+            .unwrap();
         sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
             .bind(account)
             .execute(&db.pool)
@@ -2338,7 +2493,10 @@ async fn l6_04_rejected_paid_rename_releases_suspended_holder_once() {
     let account = Uuid::now_v7();
     let character = Uuid::now_v7();
     seed(&service, account, character, 200).await;
-    let command = service.request(account, rename(character)).await.unwrap();
+    let command = service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
     assert_eq!(balance(&service, account).await, (130, 70));
     sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
         .bind(account)
@@ -2377,7 +2535,10 @@ async fn lock_order_service_receipt_prepares_account_and_publication_before_comm
         let account = Uuid::now_v7();
         let character = Uuid::now_v7();
         seed(&service, account, character, 100).await;
-        let command = service.request(account, rename(character)).await.unwrap();
+        let command = service
+            .request_rename_fixture(account, rename(character))
+            .await
+            .unwrap();
         let raw = receipt(&command, true, 3);
         let mut writer = db.pool.begin().await.unwrap();
         let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -2440,7 +2601,10 @@ async fn lock_order_service_issuance_waits_for_publication_before_recovery_credi
     let account = Uuid::now_v7();
     let character = Uuid::now_v7();
     seed(&service, account, character, 100).await;
-    let original = service.request(account, rename(character)).await.unwrap();
+    let original = service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
     service
         .receive(receipt(&original, true, 3).as_bytes())
         .await
@@ -2493,7 +2657,8 @@ async fn lock_order_service_issuance_waits_for_publication_before_recovery_credi
         .unwrap();
     let mut request = rename(character);
     request.accepted_price = Some(0);
-    let issuance = tokio::spawn(async move { service.request(account, request).await });
+    let issuance =
+        tokio::spawn(async move { service.request_rename_fixture(account, request).await });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock')")
@@ -2517,12 +2682,25 @@ async fn lock_order_service_issuance_waits_for_publication_before_recovery_credi
         .await
         .expect("issuance did not finish after publication blocker released")
         .unwrap();
-    db.close().await;
     assert!(
         credit_lock.is_ok(),
         "issuance retained recovery credit while waiting for publication: {credit_lock:?}"
     );
-    outcome.unwrap();
+    // GAME-CHAR-RENAME-V1 lines 47 and 70 keep issuance fenced after
+    // publication resumes. The original recovery credit remains unclaimed.
+    assert!(matches!(outcome, Err(Error::Unavailable)));
+    assert_eq!(
+        sqlx::query_as::<_, (String, Option<Uuid>, i64)>(
+            "SELECT financial_state,credit_used_by,(SELECT count(*) FROM character_service_orders)
+             FROM character_service_orders WHERE operation_id=$1",
+        )
+        .bind(original.operation_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        ("RECOVERY_REQUIRED".into(), None, 1)
+    );
+    db.close().await;
 }
 
 #[tokio::test]
@@ -2544,7 +2722,7 @@ async fn r7_committed_transfer_denies_seller() {
     assert!(!s.has_owner_view(a, c).await);
     assert!(
         matches!(
-            s.request(a, rename(c)).await,
+            s.request_rename_fixture(a, rename(c)).await,
             Err(Error::Unavailable | Error::Denied)
         ),
         "seller service accepted after transfer"
@@ -2609,6 +2787,8 @@ async fn revoked_sudo_session_denies_paid_rename() {
         ("request_id".into(), Uuid::now_v7().to_string()),
         ("action".into(), "rename".into()),
         ("requested_name".into(), "Aldric Vale".into()),
+        ("confirmed_name".into(), "Aldric".into()),
+        ("confirmed_revision".into(), "8".into()),
         ("confirm".into(), "yes".into()),
         ("accepted_price".into(), "70".into()),
     ];
@@ -2669,7 +2849,15 @@ async fn stale_session_generation_during_service_wait_rolls_back_rename() {
         let request = request.clone();
         async move {
             services
-                .request_in_session(account, request, Some(&proof))
+                .request_in_session(
+                    account,
+                    request,
+                    Some(&proof),
+                    Some(&RenameConfirmation {
+                        name: "Aldric".into(),
+                        revision: 8,
+                    }),
+                )
                 .await
         }
     });
@@ -2709,7 +2897,15 @@ async fn stale_session_generation_during_service_wait_rolls_back_rename() {
         .unwrap();
     let proof = recent(&db.pool, Some(account), &headers).await.unwrap();
     services
-        .request_in_session(account, request, Some(&proof))
+        .request_in_session(
+            account,
+            request,
+            Some(&proof),
+            Some(&RenameConfirmation {
+                name: "Aldric".into(),
+                revision: 8,
+            }),
+        )
         .await
         .unwrap();
     assert_eq!(counts().await.unwrap(), (1, 1, 1));
@@ -2727,7 +2923,7 @@ async fn fx_restored_commit_after_release() {
     let a = Uuid::now_v7();
     let c = Uuid::now_v7();
     seed(&s, a, c, 100).await;
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     s.receive(receipt(&cmd, false, 3).as_bytes()).await.unwrap();
     assert_eq!(balance(&s, a).await, (100, 0));
     let restore = crate::restore::Restore::new(
@@ -2816,14 +3012,14 @@ async fn fx_identity_conflict_holds_reservation() {
     let a = Uuid::now_v7();
     let c = Uuid::now_v7();
     seed(&s, a, c, 100).await;
-    let cmd = s.request(a, rename(c)).await.unwrap();
+    let cmd = s.request_rename_fixture(a, rename(c)).await.unwrap();
     let raw =
         receipt(&cmd, false, 3).replace("CHAR_CMD_INTENT_EXPIRED", "CHAR_CMD_OPERATION_CONFLICT");
     s.receive(raw.as_bytes()).await.unwrap();
     assert_eq!(balance(&s, a).await, (30, 70));
     s.receive(raw.as_bytes()).await.unwrap();
     assert!(matches!(
-        s.request(a, rename(c)).await,
+        s.request_rename_fixture(a, rename(c)).await,
         Err(Error::Conflict)
     ));
     assert_eq!(balance(&s, a).await, (30, 70));
@@ -2840,7 +3036,10 @@ async fn postgres_v2_receipt_refusals_record_restore_alarms_once() {
     let payer = Uuid::now_v7();
     let character = Uuid::now_v7();
     seed(&services, payer, character, 100).await;
-    let command = services.request(payer, rename(character)).await.unwrap();
+    let command = services
+        .request_rename_fixture(payer, rename(character))
+        .await
+        .unwrap();
     let stale = receipt(&command, false, 3);
     let missing_id = Uuid::now_v7();
     let missing = stale.replace(&command.operation_id.to_string(), &missing_id.to_string());
@@ -2984,7 +3183,10 @@ async fn postgres_staff_resolves_paid_conflicts_from_current_replacement_receipt
         let payer = Uuid::now_v7();
         let character = Uuid::now_v7();
         seed(&services, payer, character, 100).await;
-        let command = services.request(payer, rename(character)).await.unwrap();
+        let command = services
+            .request_rename_fixture(payer, rename(character))
+            .await
+            .unwrap();
         let conflict = receipt(&command, false, 3)
             .replace("CHAR_CMD_INTENT_EXPIRED", "CHAR_CMD_OPERATION_CONFLICT");
         services.receive(conflict.as_bytes()).await.unwrap();
@@ -3349,13 +3551,18 @@ async fn round2_retired_create_backlog_leaves_capacity_for_services() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let requested = service.request(account, rename(character)).await.unwrap();
+    let requested = service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
     assert_eq!(requested.command, "RenameCharacter");
     assert_eq!(sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM character_commands WHERE state='PENDING' AND command='CreateCharacter'"
     ).fetch_one(&db.pool).await.unwrap(), 40);
     assert!(matches!(
-        service.request(Uuid::now_v7(), rename(character)).await,
+        service
+            .request_rename_fixture(Uuid::now_v7(), rename(character))
+            .await,
         Err(Error::Denied)
     ));
     db.close().await;
@@ -3397,7 +3604,10 @@ async fn round3_v2_receipt_refusals_alarm_once() {
     let account = Uuid::now_v7();
     let character = Uuid::now_v7();
     seed(&services, account, character, 100).await;
-    let command = services.request(account, rename(character)).await.unwrap();
+    let command = services
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
     let old = receipt(&command, false, 3);
     let missing = Uuid::now_v7();
     let unknown = old.replace(&command.operation_id.to_string(), &missing.to_string());
@@ -3474,7 +3684,10 @@ async fn exercise_conflict_receipt(legacy: bool) {
     let account = Uuid::now_v7();
     let character = Uuid::now_v7();
     seed(&services, account, character, 100).await;
-    let cmd = services.request(account, rename(character)).await.unwrap();
+    let cmd = services
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
     services
         .receive(receipt(&cmd, true, 3).as_bytes())
         .await
@@ -3605,7 +3818,10 @@ async fn round3_historical_ack_does_not_authorize_paid_rename() {
     let account = Uuid::now_v7();
     let character = Uuid::now_v7();
     seed(&services, account, character, 100).await;
-    let command = services.request(account, rename(character)).await.unwrap();
+    let command = services
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
     services
         .receive(receipt(&command, false, 3).as_bytes())
         .await
@@ -3658,7 +3874,9 @@ async fn round3_historical_ack_does_not_authorize_paid_rename() {
     ));
     let request = rename(character);
     assert!(matches!(
-        services.request(account, request.clone()).await,
+        services
+            .request_rename_fixture(account, request.clone())
+            .await,
         Err(Error::Unavailable)
     ));
     assert_eq!(balance(&services, account).await, (100, 0));
@@ -3680,7 +3898,9 @@ async fn round3_historical_ack_does_not_authorize_paid_rename() {
     .await
     .unwrap();
     assert!(matches!(
-        services.request(account, request.clone()).await,
+        services
+            .request_rename_fixture(account, request.clone())
+            .await,
         Err(Error::Unavailable)
     ));
     assert_eq!(balance(&services, account).await, (100, 0));
@@ -3696,8 +3916,30 @@ async fn round3_historical_ack_does_not_authorize_paid_rename() {
     .execute(&db.pool)
     .await
     .unwrap();
-    services.request(account, request).await.unwrap();
-    assert_eq!(balance(&services, account).await, (30, 70));
+    assert!(
+        restore
+            .notice(notice.as_bytes())
+            .await
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+    // GAME-CHAR-RENAME-V1 lines 47 and 70 require qualified freshness.
+    // The acknowledged notice and terminal enforcement result leave issuance fenced.
+    assert!(matches!(
+        services.request_rename_fixture(account, request).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(balance(&services, account).await, (100, 0));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM character_service_orders),
+                    (SELECT count(*) FROM wallet_reservations)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        (1, 1)
+    );
     db.close().await;
 }
 
@@ -4625,7 +4867,7 @@ async fn postgres_placement_participates_in_shared_service_invariants() {
     }
     // Neither family's eight/two requests alone would exhaust the shared budget.
     assert!(matches!(
-        service.request(actor, rename(fresh)).await,
+        service.request_rename_fixture(actor, rename(fresh)).await,
         Err(Error::BacklogFull)
     ));
 
@@ -4905,7 +5147,9 @@ async fn postgres_placement_clearance_after_compensated_transfer_chain() {
             (expected_coins, 0),
             "{case}"
         );
-        let result = service.request(account, rename(character)).await;
+        let result = service
+            .request_rename_fixture(account, rename(character))
+            .await;
         if allowed {
             assert!(result.is_ok(), "{case}: {result:?}");
         } else {
@@ -5414,5 +5658,199 @@ async fn postgres_deletion_browser_and_exchange_are_default_off() {
             .unwrap(),
         0
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_game_rename_cooldown_blocks_fresh_issuance_after_projection_catches_up() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PostgreSQL required for rename cooldown");
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 200).await;
+
+    let command = service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
+    let decided = current(&db.pool).await;
+    let raw = receipt(&command, true, 1).replace("1790000002", &decided.to_string());
+    service.receive(raw.as_bytes()).await.unwrap();
+    service.receive(raw.as_bytes()).await.unwrap();
+    service
+        .ingest(
+            snapshot(account, character, 2, 9, "ACTIVE", None, decided).as_bytes(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        service
+            .request_rename_fixture(account, rename(character))
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(balance(&service, account).await, (130, 0));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_game_rename_session_refusal_comes_from_game_receipt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PostgreSQL required for rename receipt");
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+    let command = service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
+    assert_eq!(balance(&service, account).await, (30, 70));
+
+    let raw = receipt(&command, false, 1)
+        .replace("CHAR_CMD_INTENT_EXPIRED", "CHAR_CMD_CHARACTER_IN_SESSION");
+    let response = http(
+        router(service.clone(), identities()),
+        "/internal/v2/game-auth/character-commands/receipt",
+        &raw,
+        1,
+    )
+    .await;
+    assert_eq!(response.0, StatusCode::OK);
+    assert_eq!(balance(&service, account).await, (100, 0));
+    let page = browser::show_with(
+        &service,
+        Some(account),
+        &character.to_string(),
+        "en",
+        String::new(),
+        true,
+    )
+    .await;
+    let body = axum::body::to_bytes(page.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("The game reported an active character session.")
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_game_rename_stale_confirmation_refuses_without_an_order() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PostgreSQL required for rename confirmation");
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+    let token = "a".repeat(64);
+    let hash = Sha256::digest(token.as_bytes()).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,authorization_generation) VALUES ($1,$2,repeat('b',64),'test',now()+interval '30 minutes',now()+interval '1 day',now()+interval '5 minutes',1)")
+        .bind(hash).bind(account).execute(&db.pool).await.unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!("__Host-oteryn_session={token}").parse().unwrap(),
+    );
+    let proof = recent(&db.pool, Some(account), &headers).await.unwrap();
+
+    let fields = vec![
+        ("_csrf".into(), "b".repeat(64)),
+        ("request_id".into(), Uuid::now_v7().to_string()),
+        ("action".into(), "rename".into()),
+        ("requested_name".into(), "Aldric Vale".into()),
+        ("confirmed_name".into(), "Aldric".into()),
+        ("confirmed_revision".into(), "8".into()),
+        ("confirm".into(), "yes".into()),
+        ("accepted_price".into(), "70".into()),
+    ];
+    let at = current(&db.pool).await;
+    let updated =
+        snapshot(account, character, 2, 9, "ACTIVE", None, at).replace("Aldric", "Aldric Hill");
+    service.ingest(updated.as_bytes(), false).await.unwrap();
+    let response = browser::submit_with(
+        &service,
+        Some(account),
+        &character.to_string(),
+        "en",
+        Some(proof),
+        fields,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_no_service_issuance(&service, account).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_game_rename_surviving_receipt_keeps_original_generation_and_hold() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PostgreSQL required for rename restore");
+    let service = Services::new(db.pool.clone(), settings());
+    let account = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    seed(&service, account, character, 100).await;
+    let command = service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
+    let other = Uuid::now_v7();
+    seed(&service, account, other, 0).await;
+    let raw = receipt(&command, true, 1);
+    let (_, notice) = restore_notice(1);
+    restore_exchange(&db.pool)
+        .notice(notice.as_bytes())
+        .await
+        .unwrap();
+
+    assert_eq!(balance(&service, account).await, (30, 70));
+    let app = router(service.clone(), identities());
+    for _ in 0..2 {
+        assert_eq!(
+            http(
+                app.clone(),
+                "/internal/v2/game-auth/character-commands/receipt",
+                &raw,
+                1
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(balance(&service, account).await, (30, 70));
+    let evidence: Vec<(String, String)> = sqlx::query_as(
+        "SELECT receipt_json,recovery_generation FROM character_restore_receipts
+         WHERE operation_id=$1 AND superseded_at IS NOT NULL",
+    )
+    .bind(command.operation_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(evidence, vec![(raw, format!("{:020}", 1))]);
+    sqlx::raw_sql(
+        "UPDATE character_service_feed SET updated_at=clock_timestamp();
+         UPDATE account_character_feed SET updated_at=clock_timestamp();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        service.request_rename_fixture(account, rename(other)).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(balance(&service, account).await, (30, 70));
     db.close().await;
 }

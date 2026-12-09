@@ -335,7 +335,9 @@ impl Services {
             cancel: cancel && !deletion_held,
             rename: permits(&Action::Rename {
                 requested_name: String::new(),
-            }) && (credit || price_available),
+            }) && (credit || price_available)
+                && Self::rename_issuance_open(tx).await?
+                && self.rename_cooldown_elapsed(tx, character).await?,
         })
     }
 
@@ -423,33 +425,36 @@ pub(super) async fn submit_with(
             store.issue(actor, request, &proof).await?;
             return Ok(None);
         }
-        let (request, deletion) = parse_form(character, fields)?;
-        let command = if let Some((confirmation, submitted)) = deletion {
-            let schedule = match request.action {
-                Action::Cancel {
-                    deletion_operation_id,
-                } => Some(deletion_operation_id),
-                _ => None,
-            };
-            let expected = deletion_proof(
-                &proof.id_hash,
-                actor,
-                request.character_id,
-                request.request_id,
-                schedule,
-                &confirmation,
-            )?;
-            use subtle::ConstantTimeEq;
-            if !bool::from(expected.ct_eq(&submitted)) {
-                return Err(Error::BadInput);
+        let (request, form) = parse_form(character, fields)?;
+        let command = match form {
+            ConfirmedServiceForm::Deletion(confirmation, submitted) => {
+                let schedule = match request.action {
+                    Action::Cancel {
+                        deletion_operation_id,
+                    } => Some(deletion_operation_id),
+                    _ => None,
+                };
+                let expected = deletion_proof(
+                    &proof.id_hash,
+                    actor,
+                    request.character_id,
+                    request.request_id,
+                    schedule,
+                    &confirmation,
+                )?;
+                use subtle::ConstantTimeEq;
+                if !bool::from(expected.ct_eq(&submitted)) {
+                    return Err(Error::BadInput);
+                }
+                services
+                    .request_confirmed(actor, request, Some(&proof), Some(confirmation))
+                    .await?
             }
-            services
-                .request_confirmed(actor, request, Some(&proof), Some(confirmation))
-                .await?
-        } else {
-            services
-                .request_in_session(actor, request, Some(&proof))
-                .await?
+            ConfirmedServiceForm::Rename(confirmation) => {
+                services
+                    .request_in_session(actor, request, Some(&proof), Some(&confirmation))
+                    .await?
+            }
         };
         Ok(Some(Submitted {
             lang,
@@ -544,7 +549,13 @@ async fn history(
             let receipt = wire::receipt(raw.as_bytes())?;
             if wire::string(&receipt, "outcome")? == "COMMITTED" {
                 let detail = match command.as_str() {
-                    wire::RENAME => Some(wire::string(&receipt, "name")?.to_owned()),
+                    wire::RENAME => Some(format!(
+                        "{} · {} {} · {}",
+                        wire::string(&receipt, "name")?,
+                        text(lang, "rename-previous-name"),
+                        wire::string(&receipt, "previous_name")?,
+                        deadline(lang, wire::number(wire::string(&receipt, "decided_at")?, false)?),
+                    )),
                     wire::SCHEDULE => Some(deadline(
                         lang,
                         wire::number(wire::string(&receipt, "deletion_effective_at")?, false)?,
@@ -556,6 +567,10 @@ async fn history(
                 && wire::string(&receipt, "result_code")? == "CHAR_CMD_CHARACTER_IN_SESSION"
             {
                 ("deletion-in-session", None)
+            } else if command == wire::RENAME
+                && wire::string(&receipt, "result_code")? == "CHAR_CMD_CHARACTER_IN_SESSION"
+            {
+                ("rename-in-session", None)
             } else {
                 ("rejected", None)
             }
@@ -810,12 +825,15 @@ fn deletion_proof(
         .into())
 }
 
-type ConfirmedDeletionForm = (DeletionConfirmation, [u8; 32]);
+enum ConfirmedServiceForm {
+    Deletion(DeletionConfirmation, [u8; 32]),
+    Rename(RenameConfirmation),
+}
 
 fn parse_form(
     character: &str,
     fields: Vec<(String, String)>,
-) -> Result<(Request, Option<ConfirmedDeletionForm>), Error> {
+) -> Result<(Request, ConfirmedServiceForm), Error> {
     let (action, request_id, mut map) = confirmed_fields(fields)?;
     let accepted_price = if action == "rename" {
         Some(
@@ -839,9 +857,15 @@ fn parse_form(
         },
         _ => return Err(Error::BadInput),
     };
-    let deletion = if matches!(action, Action::Schedule | Action::Cancel { .. }) {
-        let name = map.remove("confirmed_name").ok_or(Error::BadInput)?;
-        wire::display_name(&name)?;
+    let name = map.remove("confirmed_name").ok_or(Error::BadInput)?;
+    wire::display_name(&name)?;
+    let form = if matches!(action, Action::Rename { .. }) {
+        let revision = wire::number(
+            &map.remove("confirmed_revision").ok_or(Error::BadInput)?,
+            false,
+        )?;
+        ConfirmedServiceForm::Rename(RenameConfirmation { name, revision })
+    } else {
         let revision = wire::number(
             &map.remove("character_revision").ok_or(Error::BadInput)?,
             false,
@@ -849,9 +873,7 @@ fn parse_form(
         let raw = map.remove("deletion_confirmation").ok_or(Error::BadInput)?;
         let mut proof = [0; 32];
         hex::decode_to_slice(raw, &mut proof).map_err(|_| Error::BadInput)?;
-        Some((DeletionConfirmation { name, revision }, proof))
-    } else {
-        None
+        ConfirmedServiceForm::Deletion(DeletionConfirmation { name, revision }, proof)
     };
     if !map.is_empty() {
         return Err(Error::BadInput);
@@ -864,7 +886,7 @@ fn parse_form(
             character_id: wire::identifier(character)?,
             action,
         },
-        deletion,
+        form,
     ))
 }
 
@@ -1056,6 +1078,8 @@ mod tests {
                 ("confirm".into(), "yes".into()),
                 ("requested_name".into(), "Aldric Vale".into()),
                 ("accepted_price".into(), "70".into()),
+                ("confirmed_name".into(), "Aldric".into()),
+                ("confirmed_revision".into(), "8".into()),
             ]
         };
         assert!(parse_form(&c, fields()).is_ok());

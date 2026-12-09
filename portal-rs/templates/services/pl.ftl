@@ -64,3 +64,6 @@ male = Mężczyzna
 confirm-sex-change = Potwierdzam zmianę płci postaci.
 
 deletion-finalized = Usuwanie zakończone
+
+rename-in-session = Gra zgłosiła aktywną sesję postaci.
+rename-previous-name = wcześniej

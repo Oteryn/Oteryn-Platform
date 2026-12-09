@@ -63,6 +63,8 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="request_id" value="{{ rename_id }}">
 <input type="hidden" name="action" value="rename">
+<input type="hidden" name="confirmed_name" value="{{ name }}">
+<input type="hidden" name="confirmed_revision" value="{{ character_revision }}">
 <input type="hidden" name="accepted_price" value="{% if credit %}0{% else %}{{ price }}{% endif %}">
 <label for="requested-name">{{ self.t("new-name") }}</label>
 <input class="op-input" id="requested-name" name="requested_name" minlength="2" maxlength="29" pattern="[A-Za-z]+( [A-Za-z]+)*" aria-describedby="name-help" autocomplete="off" required>
