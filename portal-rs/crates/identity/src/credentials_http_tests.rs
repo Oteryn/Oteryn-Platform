@@ -40,6 +40,132 @@ async fn security_landing_preserves_the_language() {
 }
 
 #[test]
+fn postgres_sudo_requires_totp_for_enrolled_account() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_SUDO_TOTP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(sudo_totp_flow());
+    }
+    // The route reads its MFA key from the environment. Keep it local to this test process.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "credentials_http::tests::postgres_sudo_requires_totp_for_enrolled_account",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    Ok(())
+}
+
+async fn sudo_totp_flow() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('sudo-mfa@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let mfa = mfa::Mfa::configured(pool.clone())?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
+        .build()?;
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let period = totp.step();
+    let enrollment_step = now()?.as_secs() / period;
+    let enrollment_code = totp.generate(enrollment_step * period).to_string();
+    mfa.confirm(id, "test password", &enrollment_code)
+        .await?
+        .ok_or("confirm enrollment")?;
+
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let hash: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+             idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',
+             native_security_generation FROM accounts WHERE id=$2",
+    )
+    .bind(hash.as_slice())
+    .bind(id)
+    .bind(&csrf)
+    .execute(pool)
+    .await?;
+    let service = configured_service(pool.clone()).ok_or("credentials configuration")?;
+    let app = router(service.clone(), false);
+    let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    let path = "/en/account/sudo?return_to=export";
+    let post_sudo = async |body: &str| {
+        let request = request("POST", path, &cookie, &csrf, body)?;
+        Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(request).await?)
+    };
+    let stored_grants = async || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM web_sessions WHERE account_id=$1 AND sudo_until IS NOT NULL),
+                    (SELECT count(*) FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed')",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+    };
+
+    let response = post_sudo("current_password=test+password").await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], path, "missing TOTP");
+    assert_eq!(stored_grants().await?, (0, 0), "missing TOTP");
+
+    // Exclude the verifier's adjacent counters and allow for a rollover during the request.
+    let step = now()?.as_secs() / period;
+    let nearby_codes: Vec<_> = (step - 1..=step + 2)
+        .map(|step| totp.generate(step * period).to_string())
+        .collect();
+    let wrong_code = (0..=nearby_codes.len())
+        .map(|code| format!("{code:06}"))
+        .find(|code| !nearby_codes.contains(code))
+        .ok_or("incorrect TOTP fixture")?;
+    let response = post_sudo(&format!("current_password=test+password&totp={wrong_code}")).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], path, "incorrect TOTP");
+    assert_eq!(stored_grants().await?, (0, 0), "incorrect TOTP");
+
+    let fresh_step = (now()?.as_secs() / period).max(enrollment_step + 1);
+    let code = totp.generate(fresh_step * period);
+    let response = post_sudo(&format!("current_password=test+password&totp={code}")).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/en/account/privacy/export"
+    );
+    assert_eq!(stored_grants().await?, (1, 1));
+    let rotated = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("rotated cookie")?;
+    let rotated_raw = rotated.split_once('=').ok_or("invalid cookie")?.1;
+    assert_eq!(
+        service.require_sudo(&Sha256::digest(rotated_raw)).await?,
+        Some(id)
+    );
+    db.close().await
+}
+
+#[test]
 fn postgres_public_mfa_confirmation_returns_with_fresh_session()
 -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "PORTAL_MFA_SUDO_RETURN_CHILD";
