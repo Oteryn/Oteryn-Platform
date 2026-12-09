@@ -18,6 +18,7 @@ import './publisher-cases.mjs';
 import './services-cases.mjs';
 import './rename-cases.mjs';
 import './party-cases.mjs';
+import './invalid-field-cases.mjs';
 
 const portal = fileURLToPath(new URL('../../', import.meta.url));
 
