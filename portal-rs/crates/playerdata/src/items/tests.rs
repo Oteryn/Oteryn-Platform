@@ -1127,7 +1127,10 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(r.headers()["cache-control"], "private, no-store");
     let policy = oteryn_web::ratelimit::NamedPolicy::PublicGameData;
-    for _ in 0..=2 * policy.limit() {
+    oteryn_db::test_support::wait_for_rate_window(&db.pool, policy.window_seconds(), 50)
+        .await
+        .unwrap();
+    for _ in 0..=policy.limit() {
         let r = app.clone().oneshot(request(&owner)).await.unwrap();
         if r.status() == StatusCode::TOO_MANY_REQUESTS {
             assert!(r.headers().contains_key("retry-after"));

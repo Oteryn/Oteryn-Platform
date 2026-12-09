@@ -579,64 +579,64 @@ async fn challenge_flow(db: &Database) -> Result {
     let refresh = tokens["refresh_token"].as_str().ok_or("refresh token")?;
     let replay = app.clone().oneshot(token_post(retry)?).await?;
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::OAuthChallengeSource.window_seconds(),
+        45,
+    )
+    .await?;
     // One budget for both routes: from a fresh window, token and challenge
     // requests alternate, forty pass and the forty-first and -second (one of
-    // each) are refused. The limiter's window is wall-clock; a run that
-    // straddles a rollover is repeated once.
-    for round in 0..2 {
-        sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name='oauth-challenge-source'")
-            .execute(&db.pool)
-            .await?;
-        let mut statuses = Vec::new();
-        for n in 0..42 {
-            let request = if n % 2 == 0 {
-                token_post(exchange.replace("native-test", "unknown"))?
-            } else {
-                Request::get(&target)
-                    .header(header::COOKIE, &signed_in)
-                    .header(header::ACCEPT_LANGUAGE, "en")
-                    .body(Body::empty())?
-            };
-            statuses.push(app.clone().oneshot(request).await?.status());
-        }
-        let windows: i64 = sqlx::query_scalar(
-            "SELECT count(DISTINCT window_start) FROM web_rate_limits WHERE limiter_name='oauth-challenge-source'",
-        )
-        .fetch_one(&db.pool)
+    // each) are refused.
+    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name='oauth-challenge-source'")
+        .execute(&db.pool)
         .await?;
-        if windows == 1 {
-            assert!(
-                statuses[..40]
-                    .iter()
-                    .all(|s| *s != StatusCode::TOO_MANY_REQUESTS),
-                "{statuses:?}"
-            );
-            assert_eq!(statuses[40..], [StatusCode::TOO_MANY_REQUESTS; 2]);
-            return assert_challenge_traces(
-                &capture,
-                &[
-                    ("OAuth code", &code),
-                    ("PKCE verifier", VERIFIER),
-                    ("challenge ID", &challenge),
-                    ("challenge answer", &answer),
-                    ("challenge proof", &proof),
-                    ("access token", access),
-                    ("refresh token", refresh),
-                    ("CSRF token", csrf),
-                    (
-                        "signed-in session token",
-                        signed_in.split_once('=').ok_or("session cookie")?.1,
-                    ),
-                    (
-                        "anonymous session token",
-                        guest.split_once('=').ok_or("session cookie")?.1,
-                    ),
-                ],
-            );
-        }
-        assert_eq!(round, 0, "the limiter window rolled over twice");
+    let mut statuses = Vec::new();
+    for n in 0..42 {
+        let request = if n % 2 == 0 {
+            token_post(exchange.replace("native-test", "unknown"))?
+        } else {
+            Request::get(&target)
+                .header(header::COOKIE, &signed_in)
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .body(Body::empty())?
+        };
+        statuses.push(app.clone().oneshot(request).await?.status());
     }
-    Err("the shared budget was never checked".into())
+    let windows: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT window_start) FROM web_rate_limits WHERE limiter_name='oauth-challenge-source'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(windows, 1, "the shared budget must stay in one window");
+    assert!(
+        statuses[..40]
+            .iter()
+            .all(|s| *s != StatusCode::TOO_MANY_REQUESTS),
+        "{statuses:?}"
+    );
+    assert_eq!(statuses[40..], [StatusCode::TOO_MANY_REQUESTS; 2]);
+    assert_challenge_traces(
+        &capture,
+        &[
+            ("OAuth code", &code),
+            ("PKCE verifier", VERIFIER),
+            ("challenge ID", &challenge),
+            ("challenge answer", &answer),
+            ("challenge proof", &proof),
+            ("access token", access),
+            ("refresh token", refresh),
+            ("CSRF token", csrf),
+            (
+                "signed-in session token",
+                signed_in.split_once('=').ok_or("session cookie")?.1,
+            ),
+            (
+                "anonymous session token",
+                guest.split_once('=').ok_or("session cookie")?.1,
+            ),
+        ],
+    )
 }
 
 fn set_cookie(response: &axum::response::Response) -> Result<String> {

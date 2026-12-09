@@ -2,7 +2,7 @@ import { escapeRegex } from '../regex.mjs';
 import crypto from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {test,expect} from '../fixtures.mjs';
-import {csrfRejected,login,mailLink,password,register,submit} from '../helpers.mjs';
+import {csrfRejected,login,mailLink,password,register,submit, ratePolicyWindow, waitForRateWindow } from '../helpers.mjs';
 import {audit,confirmStaffPassword,enrollMfa,loginWithRecoveryCode,query} from '../staff-rbac-helpers.mjs';
 import {cookie,deviceCookie,hash,sessionCookie} from '../security/auth-fixtures.mjs';
 
@@ -101,6 +101,7 @@ async function expectInviteQuota(page,path,form,unlimitedStatus,policy) {
   ))[0];
   const before=await snapshot();
   let attempts=0;
+  await waitForRateWindow(ratePolicyWindow(`${policy}-account`), 45);
   await expect.poll(async()=>{
     for(let attempt=0;attempt<13;attempt++){
       const response=await page.request.post(path,{

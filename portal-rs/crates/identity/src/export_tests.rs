@@ -914,6 +914,12 @@ async fn journal_refusal_audit_has_source_admission() -> TestResult {
         true,
     );
     let query = Some("include_journal=true");
+    oteryn_db::test_support::wait_for_rate_window(
+        &pool,
+        oteryn_web::ratelimit::NamedPolicy::IdentityDataExportSource.window_seconds(),
+        30,
+    )
+    .await?;
     for _ in 0..12 {
         assert_eq!(
             app.clone()

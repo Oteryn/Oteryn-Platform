@@ -13,7 +13,7 @@ pub async fn database(url: &str) -> Result<(PgPool, PgPool, String), sqlx::Error
         .after_connect(move |conn, _| {
             let path = path.clone();
             Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
+                sqlx::query("SELECT set_config('search_path',$1 || ',pg_catalog',false)")
                     .bind(path)
                     .execute(conn)
                     .await?;
@@ -23,6 +23,7 @@ pub async fn database(url: &str) -> Result<(PgPool, PgPool, String), sqlx::Error
         .connect(url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    crate::rate_clock::install(&pool).await?;
     Ok((pool, admin, schema))
 }
 pub async fn close(pool: PgPool, admin: PgPool, schema: String) -> Result<(), sqlx::Error> {
