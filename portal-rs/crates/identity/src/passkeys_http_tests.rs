@@ -372,7 +372,7 @@ async fn finish_browser_login(
 
     let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES ('passkey@example.test','unused','active',now(),'en') RETURNING id")
         .fetch_one(&db.pool).await.unwrap();
-    let pair = rcgen::KeyPair::generate().unwrap();
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let public = pair.public_key_raw();
     let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(
         &rustls::pki_types::PrivatePkcs8KeyDer::from(pair.serialize_der()).into(),
