@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {test, expect} from '../fixtures.mjs';
 import {csrfRejected, exportOptions, pool, submit} from '../helpers.mjs';
 import {post, privatePage, refusesAnonymous, seedPlayer, signIn, strings, sudo} from '../account-helpers.mjs';
+import {entitlementExportSection} from '../account-flows/export-sections.mjs';
 
 const identity = 'crates/identity/src';
 const lifecycle = lang => `${identity}/account_lifecycle_${lang}.ftl`;
@@ -161,12 +162,13 @@ test('sudo unlocks the owner JSON download with an explicit public field set', a
   const data = JSON.parse(await readFile(await download.path(), 'utf8'));
   // The ordinary download also streams every explicit owner projection in export_records.rs.
   const records = await readFile(new URL(`../../${identity}/export_records.rs`, import.meta.url), 'utf8');
-  const projections = [...records.slice(records.indexOf('pub(super) const RECORDS'))
+  const projections = [...records.slice(records.indexOf('pub(super) const RECORDS'), records.indexOf('pub(super) const ENTITLEMENTS'))
     .matchAll(/(?:rows!\(|\n\s*\()\s*"([a-z0-9_]+)",/g)].map(match => match[1]);
   expect(projections.length).toBeGreaterThan(0);
   expect(Object.keys(data).sort()).toEqual([
     'account', 'consents', 'notification_preferences', 'notifications', 'schema_version', 'sessions',
     ...projections,
+    entitlementExportSection(records),
   ].sort());
   expect(data.schema_version).toBe(1);
   expect(data.account).toMatchObject({id: owner.id, email: owner.email, locale: lang, status: 'active'});

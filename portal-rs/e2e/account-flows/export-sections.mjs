@@ -56,8 +56,15 @@ export const exportSections = [
     forum_posts forum_threads news_discussion_replies oauth_tokens payment_events
     payment_provider_webhook_events player_reports referral_campaign_invitations
     referral_email_attempts referral_email_invitations referral_email_refusals referral_invitations
-    staff_character_cases staff_invitations store_operations store_order_lines store_receipts
+    staff_character_cases staff_invitations staff_invites store_operations store_order_lines store_receipts
     stripe_checkouts support_appeal_workflows support_sanction_export_reasons ticket_messages
     ticket_screenshots wallet_op_authorizations wallet_operations wallet_transfer_reversals
     wallet_transfers`,
 ].flatMap(group => group.split(/\s+/));
+
+export function entitlementExportSection(records) {
+  // The first ENTITLEMENTS prefix opens the top-level JSON object.
+  const match = records.match(/pub\(super\) const ENTITLEMENTS:[^\n]+\n\s*\(\s*",\\"([a-z0-9_]+)\\":\{/u);
+  if (!match) throw new Error('Missing ENTITLEMENTS section in export_records.rs');
+  return match[1];
+}
