@@ -1,6 +1,7 @@
 import { expect } from '@playwright/test';
 import pg from 'pg';
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import dns from 'node:dns';
 import { withoutPostgresDefaults } from './postgres-url.mjs';
 dns.setDefaultResultOrder('ipv4first');
@@ -258,7 +259,20 @@ export function isolatedClientSourceHeaders() {
   return { 'x-forwarded-for': `2001:db8:0:${suffix}` };
 }
 
-export async function waitForRateWindow(windowSeconds = 60) {
+// Read the same policy declarations the portal compiles into NamedPolicy.
+const ratePolicies = readFileSync(new URL('../crates/web/src/ratelimit.rs', import.meta.url), 'utf8');
+const ratePolicyWindows = new Map(
+  [...ratePolicies.matchAll(/^\s*\w+, "([a-z0-9-]+)", \d+, (\d+), \w+;$/gm)]
+    .map(([, name, seconds]) => [name, Number(seconds)]),
+);
+
+export function ratePolicyWindow(name) {
+  const seconds = ratePolicyWindows.get(name);
+  if (seconds === undefined) throw new Error(`Unknown rate-limit policy: ${name}`);
+  return seconds;
+}
+
+export async function waitForRateWindow(windowSeconds, headroomSeconds) {
   const db = pool();
   try {
     await expect.poll(async () => {
@@ -267,7 +281,7 @@ export async function waitForRateWindow(windowSeconds = 60) {
         [windowSeconds],
       );
       return row.remaining;
-    }, { timeout: 16_000, intervals: [250] }).toBeGreaterThanOrEqual(15);
+    }, { timeout: (headroomSeconds + 2) * 1000, intervals: [250] }).toBeGreaterThan(headroomSeconds);
   } finally {
     await db.end();
   }

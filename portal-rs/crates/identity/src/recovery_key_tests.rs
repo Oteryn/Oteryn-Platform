@@ -513,7 +513,12 @@ async fn postgres_browser_csrf_authorization_locales_and_rate_limit() -> Result 
         .await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let form = format!("_csrf={}&current_password=wrong", "b".repeat(64));
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::IdentityRecoveryKeyManage.window_seconds(),
+        60,
+    )
+    .await?;
     for _ in 0..5 {
         let response = db
             .app()
@@ -734,7 +739,12 @@ async fn audit02_varied_email_recovery_exhausts_aggregate_source_budget() -> Res
     };
     let cookie = db.session(None).await?;
     let app = db.app();
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::IdentityRecoveryKeyUse.window_seconds(),
+        60,
+    )
+    .await?;
     for n in 0..7 {
         let form = serde_urlencoded::to_string([
             ("_csrf", "b".repeat(64)),

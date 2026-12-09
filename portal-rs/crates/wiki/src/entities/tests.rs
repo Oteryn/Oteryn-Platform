@@ -454,9 +454,13 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
         .execute(&db.pool)
         .await
         .unwrap();
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60)
-        .await
-        .unwrap();
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::WikiSearch.window_seconds(),
+        45,
+    )
+    .await
+    .unwrap();
     for _ in 0..30 {
         assert_eq!(db.get("/en/wiki", true).await.0, StatusCode::OK);
     }
@@ -1423,9 +1427,13 @@ async fn encoded_entity_kind_shares_page_budget() {
     db.entity("creatures", "x", json!({"name":"Creature"}), true, true)
         .await;
     let plain = "/en/wiki/creatures/x";
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60)
-        .await
-        .unwrap();
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::WikiSearch.window_seconds(),
+        45,
+    )
+    .await
+    .unwrap();
     for _ in 0..30 {
         assert_eq!(db.get(plain, true).await.0, StatusCode::OK);
     }

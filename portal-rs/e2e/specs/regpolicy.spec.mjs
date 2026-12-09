@@ -133,7 +133,7 @@ test('staff confirm, close and reopen signup with bilingual reasons and change h
       'x-forwarded-for': `192.0.2.${source}`,
     }});
     const signupCsrf = await signup.locator('input[name=_csrf]').inputValue();
-    await waitForRateWindow(120);
+    await waitForRateWindow(Number(limits.rate_window_seconds), 20);
     const issued = await challenge();
     expect(issued.status()).toBe(200);
     expect((await issued.json()).bits).toBe(17);

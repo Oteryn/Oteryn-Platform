@@ -170,9 +170,13 @@ async fn postgres_browser_csrf_peer_input_and_limiter_refusals() {
             .is_none_or(|v| v.is_empty())
     );
     assert!(value.get("state").is_none());
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60)
-        .await
-        .unwrap();
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::IdentityLoginSource.window_seconds(),
+        30,
+    )
+    .await
+    .unwrap();
     let mut limited = false;
     for _ in 0..21 {
         if app

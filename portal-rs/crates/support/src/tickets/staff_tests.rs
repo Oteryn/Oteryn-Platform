@@ -3760,7 +3760,12 @@ async fn browser_appeals(
         send(staff_cookie, &valid).await?.status(),
         StatusCode::NOT_FOUND
     );
-    oteryn_db::test_support::wait_for_rate_window(pool, 60).await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        pool,
+        oteryn_web::ratelimit::NamedPolicy::SupportEnforcementAppeal.window_seconds(),
+        45,
+    )
+    .await?;
     let invalid = format!("_csrf={csrf}&sanction_version=1&version=1&message=+++");
     let response = send(&owner_cookie, &invalid).await?;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);

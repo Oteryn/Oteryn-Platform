@@ -1127,7 +1127,7 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(r.headers()["cache-control"], "private, no-store");
     let policy = oteryn_web::ratelimit::NamedPolicy::PublicGameData;
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, policy.window_seconds())
+    oteryn_db::test_support::wait_for_rate_window(&db.pool, policy.window_seconds(), 50)
         .await
         .unwrap();
     for _ in 0..=policy.limit() {

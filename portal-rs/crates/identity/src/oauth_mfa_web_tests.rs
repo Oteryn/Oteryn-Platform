@@ -579,7 +579,12 @@ async fn challenge_flow(db: &Database) -> Result {
     let refresh = tokens["refresh_token"].as_str().ok_or("refresh token")?;
     let replay = app.clone().oneshot(token_post(retry)?).await?;
     assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::OAuthChallengeSource.window_seconds(),
+        45,
+    )
+    .await?;
     // One budget for both routes: from a fresh window, token and challenge
     // requests alternate, forty pass and the forty-first and -second (one of
     // each) are refused.

@@ -1,4 +1,4 @@
-import {waitForRateWindow} from '../helpers.mjs';
+import {ratePolicyWindow, waitForRateWindow} from '../helpers.mjs';
 import {readFileSync} from 'node:fs';
 import AxeBuilder from '@axe-core/playwright';
 import {test, expect} from '../fixtures.mjs';
@@ -83,7 +83,7 @@ test('player acknowledges a restriction and sees the staff appeal decision', asy
       form: {...fields, message},
       maxRedirects: 0,
     });
-    await waitForRateWindow();
+    await waitForRateWindow(ratePolicyWindow('support-enforcement-appeal'), 50);
     const invalid = await submitAppeal('  ');
     expect(invalid.status()).toBe(422);
     expect(invalid.headers()['content-language']).toBe(lang);

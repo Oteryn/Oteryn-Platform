@@ -332,7 +332,19 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
             &format!("_csrf={csrf}&{}", form(proof)),
         )
     };
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
+    // Leave time in the hourly window for both the source-window wait and the burst.
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::IdentityRecoveryKeyUse.window_seconds(),
+        90,
+    )
+    .await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        oteryn_web::ratelimit::NamedPolicy::IdentityAnonymousSource.window_seconds(),
+        30,
+    )
+    .await?;
     let response = app.clone().oneshot(submit("incorrect")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_changes)")

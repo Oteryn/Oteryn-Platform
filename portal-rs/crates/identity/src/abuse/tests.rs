@@ -378,7 +378,13 @@ async fn audit02_challenge_locales_share_source_budget_without_more_writes() -> 
     sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
         .execute(&db.pool)
         .await?;
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
+    let policy = super::policy::read(&db.pool).await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        i64::from(policy.values.rate_window_seconds),
+        30,
+    )
+    .await?;
     let app = http::routes::<()>(db.pool.clone());
     for n in 0..7 {
         let path = if n % 2 == 0 {
@@ -418,7 +424,13 @@ async fn challenge_budget_is_keyed_by_resolved_client_ip_not_proxy_peer() -> Tes
     sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
         .execute(&db.pool)
         .await?;
-    oteryn_db::test_support::wait_for_rate_window(&db.pool, 60).await?;
+    let policy = super::policy::read(&db.pool).await?;
+    oteryn_db::test_support::wait_for_rate_window(
+        &db.pool,
+        i64::from(policy.values.rate_window_seconds),
+        30,
+    )
+    .await?;
     let app = http::routes::<()>(db.pool.clone());
     let proxy = "10.0.0.1:443".parse::<std::net::SocketAddr>()?;
     let first: std::net::IpAddr = "203.0.113.7".parse()?;

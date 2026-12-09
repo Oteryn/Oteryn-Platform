@@ -9,6 +9,8 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use sqlx::PgPool;
 use unic_langid::langid;
 
+pub(super) const CONSENT_MUTATION_WINDOW_SECONDS: i64 = 60;
+
 #[derive(Template)]
 #[template(
     config = "../ui/askama.toml",
@@ -167,7 +169,7 @@ pub async fn submit(
         "identity-consent-mutation",
         &account.to_string(),
         10,
-        60,
+        CONSENT_MUTATION_WINDOW_SECONDS,
     )
     .await
     {
