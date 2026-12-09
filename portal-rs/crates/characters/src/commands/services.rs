@@ -612,7 +612,7 @@ mod rename_wire_tests {
 
     #[test]
     fn game_rename_v1_vectors_round_trip_and_bind_receipts() -> Result<(), Error> {
-        let raw = include_str!("fixtures/character-rename-v1/rename-intent-response.json");
+        let raw = include_str!("fixtures-rename-v1/rename-intent-response.json");
         let intent = decode(raw.as_bytes(), 4096)?;
         let request = Intent {
             account_id: uuid(get(&intent, "account_id")?)?,
@@ -640,18 +640,17 @@ mod rename_wire_tests {
         assert_eq!(encoded.as_bytes(), raw.as_bytes());
 
         for bytes in [
-            include_str!("fixtures/character-rename-v1/rename-receipt.json"),
-            include_str!("fixtures/character-rename-v1/rename-expired-receipt.json"),
-            include_str!("fixtures/character-rename-v1/rename-name-unavailable-receipt.json"),
-            include_str!("fixtures/character-rename-v1/rename-pending-store-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-expired-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-name-unavailable-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-pending-store-receipt.json"),
         ] {
             let result = receipt(bytes.as_bytes())?;
             assert_eq!(encode(&result)?.as_bytes(), bytes.as_bytes());
             validate_binding(&result, raw)?;
         }
-        let committed = include_str!("fixtures/character-rename-v1/rename-receipt.json");
-        let changed =
-            include_str!("fixtures/character-rename-v1/rename-changed-intent-response.json");
+        let committed = include_str!("fixtures-rename-v1/rename-receipt.json");
+        let changed = include_str!("fixtures-rename-v1/rename-changed-intent-response.json");
         assert!(validate_binding(&receipt(committed.as_bytes())?, changed).is_err());
         let unrelated = raw.replace(
             get(&intent, "operation_id")?,
@@ -659,8 +658,8 @@ mod rename_wire_tests {
         );
         assert!(validate_binding(&receipt(committed.as_bytes())?, &unrelated).is_err());
         for raw in [
-            include_str!("fixtures/character-rename-v1/rename-read-request.json"),
-            include_str!("fixtures/character-rename-v1/receipt-ack-response.json"),
+            include_str!("fixtures-rename-v1/rename-read-request.json"),
+            include_str!("fixtures-rename-v1/receipt-ack-response.json"),
             changed,
         ] {
             assert_eq!(
