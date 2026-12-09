@@ -1,0 +1,4002 @@
+[
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/account/security/native-devices",
+    "status": 200,
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:171"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/account-closure",
+    "status": 200,
+    "expectation": "route-expectations.json#/537",
+    "source": "crates/identity/src/account_lifecycle_http.rs:781"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/account-closure",
+    "status": 200,
+    "expectation": "route-expectations.json#/537",
+    "source": "crates/identity/src/account_lifecycle_http.rs:781"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/audit-evidence",
+    "status": 200,
+    "expectation": "route-expectations.json#/465",
+    "source": "crates/admin/src/web.rs:693"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/audit-evidence",
+    "status": 200,
+    "expectation": "route-expectations.json#/465",
+    "source": "crates/admin/src/web.rs:693"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/character-cases",
+    "status": 200,
+    "expectation": "route-expectations.json#/386",
+    "source": "crates/admin/src/character_cases/web.rs:31"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/character-cases",
+    "status": 200,
+    "expectation": "route-expectations.json#/386",
+    "source": "crates/admin/src/character_cases/web.rs:31"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/charts",
+    "status": 200,
+    "expectation": "route-expectations.json#/388",
+    "source": "crates/admin/src/charts/mod.rs:31"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/charts",
+    "status": 200,
+    "expectation": "route-expectations.json#/388",
+    "source": "crates/admin/src/charts/mod.rs:31"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/charts/charts.css",
+    "status": 200,
+    "expectation": "route-expectations.json#/389",
+    "source": "crates/admin/src/charts/mod.rs:32"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/charts/charts.css",
+    "status": 200,
+    "expectation": "route-expectations.json#/389",
+    "source": "crates/admin/src/charts/mod.rs:32"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/admin/console/sanctions",
+    "status": 403,
+    "expectation": "route-expectations.json#/422",
+    "source": "crates/admin/src/console/sanctions.rs:296"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/downloads",
+    "status": 200,
+    "expectation": "route-expectations.json#/427",
+    "source": "crates/admin/src/downloads.rs:76"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/downloads",
+    "status": 200,
+    "expectation": "route-expectations.json#/427",
+    "source": "crates/admin/src/downloads.rs:76"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/errors",
+    "status": 200,
+    "expectation": "route-expectations.json#/428",
+    "source": "crates/admin/src/errors/mod.rs:24"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/errors",
+    "status": 200,
+    "expectation": "route-expectations.json#/428",
+    "source": "crates/admin/src/errors/mod.rs:24"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/hunt-journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/366",
+    "source": "crates/playerdata/src/hunts_web.rs:808"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/hunt-journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/366",
+    "source": "crates/playerdata/src/hunts_web.rs:808"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/incidents",
+    "status": 200,
+    "expectation": "route-expectations.json#/466",
+    "source": "crates/admin/src/web.rs:697"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/incidents",
+    "status": 200,
+    "expectation": "route-expectations.json#/466",
+    "source": "crates/admin/src/web.rs:697"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/mail-outbox",
+    "status": 200,
+    "expectation": "route-expectations.json#/458",
+    "source": "crates/admin/src/web.rs:656"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/mail-outbox",
+    "status": 200,
+    "expectation": "route-expectations.json#/458",
+    "source": "crates/admin/src/web.rs:656"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/admin/moderation/enforcement/appeals",
+    "status": 403,
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:181"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/native-login",
+    "status": 200,
+    "expectation": "route-expectations.json#/459",
+    "source": "crates/admin/src/web.rs:657"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/native-login",
+    "status": 200,
+    "expectation": "route-expectations.json#/459",
+    "source": "crates/admin/src/web.rs:657"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/news/discussions",
+    "status": 200,
+    "expectation": "route-expectations.json#/511",
+    "source": "crates/content/src/news/discussion/web.rs:60"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/news/discussions",
+    "status": 200,
+    "expectation": "route-expectations.json#/511",
+    "source": "crates/content/src/news/discussion/web.rs:60"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/newsletter",
+    "status": 200,
+    "expectation": "route-expectations.json#/432",
+    "source": "crates/admin/src/newsletter/http.rs:41"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/newsletter",
+    "status": 200,
+    "expectation": "route-expectations.json#/432",
+    "source": "crates/admin/src/newsletter/http.rs:41"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/admin/operational-mail",
+    "status": 403,
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:25"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/flags",
+    "status": 200,
+    "expectation": "route-expectations.json#/118",
+    "source": "crates/admin/src/operations/mod.rs:52"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/flags",
+    "status": 200,
+    "expectation": "route-expectations.json#/118",
+    "source": "crates/admin/src/operations/mod.rs:52"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/health",
+    "status": 200,
+    "expectation": "route-expectations.json#/119",
+    "source": "crates/admin/src/operations/mod.rs:54"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/health",
+    "status": 200,
+    "expectation": "route-expectations.json#/119",
+    "source": "crates/admin/src/operations/mod.rs:54"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/rate-limits",
+    "status": 200,
+    "expectation": "route-expectations.json#/120",
+    "source": "crates/admin/src/operations/mod.rs:49"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/rate-limits",
+    "status": 200,
+    "expectation": "route-expectations.json#/120",
+    "source": "crates/admin/src/operations/mod.rs:49"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/rate-limits.csv",
+    "status": 200,
+    "expectation": "route-expectations.json#/121",
+    "source": "crates/admin/src/operations/mod.rs:50"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/rate-limits.csv",
+    "status": 200,
+    "expectation": "route-expectations.json#/121",
+    "source": "crates/admin/src/operations/mod.rs:50"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/statistics",
+    "status": 200,
+    "expectation": "route-expectations.json#/122",
+    "source": "crates/admin/src/operations/mod.rs:46"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/statistics",
+    "status": 200,
+    "expectation": "route-expectations.json#/122",
+    "source": "crates/admin/src/operations/mod.rs:46"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/public-projections",
+    "status": 200,
+    "expectation": "route-expectations.json#/464",
+    "source": "crates/admin/src/web.rs:692"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/public-projections",
+    "status": 200,
+    "expectation": "route-expectations.json#/464",
+    "source": "crates/admin/src/web.rs:692"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/referrals",
+    "status": 200,
+    "expectation": "route-expectations.json#/484",
+    "source": "crates/community/src/referrals/operations.rs:37"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/referrals",
+    "status": 200,
+    "expectation": "route-expectations.json#/484",
+    "source": "crates/community/src/referrals/operations.rs:37"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/admin/staff-invites",
+    "status": 403,
+    "expectation": "route-expectations.json#/438",
+    "source": "crates/admin/src/staff_invites/web.rs:68"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/status",
+    "status": 200,
+    "expectation": "route-expectations.json#/447",
+    "source": "crates/admin/src/status/staff.rs:29"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/status",
+    "status": 200,
+    "expectation": "route-expectations.json#/447",
+    "source": "crates/admin/src/status/staff.rs:29"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/store-activation",
+    "status": 200,
+    "expectation": "route-expectations.json#/328",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:35"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/store-activation",
+    "status": 200,
+    "expectation": "route-expectations.json#/328",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:35"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/store-catalog",
+    "status": 200,
+    "expectation": "route-expectations.json#/327",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:28"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/store-catalog",
+    "status": 200,
+    "expectation": "route-expectations.json#/327",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:28"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/system",
+    "status": 200,
+    "expectation": "route-expectations.json#/455",
+    "source": "crates/admin/src/system/mod.rs:34"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/system",
+    "status": 200,
+    "expectation": "route-expectations.json#/455",
+    "source": "crates/admin/src/system/mod.rs:34"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/system/data",
+    "status": 200,
+    "expectation": "route-expectations.json#/456",
+    "source": "crates/admin/src/system/mod.rs:35"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/system/data",
+    "status": 200,
+    "expectation": "route-expectations.json#/456",
+    "source": "crates/admin/src/system/mod.rs:35"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/admin/today",
+    "status": 403,
+    "expectation": "route-expectations.json#/487",
+    "source": "crates/community/src/today/operator.rs:22"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/wiki/game-evidence",
+    "status": 200,
+    "expectation": "route-expectations.json#/383",
+    "source": "crates/wiki/src/web.rs:121"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/wiki/game-evidence",
+    "status": 200,
+    "expectation": "route-expectations.json#/383",
+    "source": "crates/wiki/src/web.rs:121"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/admin/{lang}/world-directories",
+    "status": 403,
+    "expectation": "route-expectations.json#/489",
+    "source": "crates/community/src/world_directories.rs:99"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/console/agents",
+    "status": 403,
+    "expectation": "route-expectations.json#/20",
+    "source": "crates/admin/src/console/mod.rs:683"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/console/agents",
+    "status": 200,
+    "expectation": "route-expectations.json#/20",
+    "source": "crates/admin/src/console/mod.rs:683"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/console/agents",
+    "status": 403,
+    "expectation": "route-expectations.json#/20",
+    "source": "crates/admin/src/console/mod.rs:683"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/console/agents",
+    "status": 200,
+    "expectation": "route-expectations.json#/20",
+    "source": "crates/admin/src/console/mod.rs:683"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/console/analytics-catalog",
+    "status": 403,
+    "expectation": "route-expectations.json#/21",
+    "source": "crates/admin/src/console/mod.rs:687"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/console/analytics-catalog",
+    "status": 200,
+    "expectation": "route-expectations.json#/21",
+    "source": "crates/admin/src/console/mod.rs:687"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/console/analytics-catalog",
+    "status": 403,
+    "expectation": "route-expectations.json#/21",
+    "source": "crates/admin/src/console/mod.rs:687"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/console/analytics-catalog",
+    "status": 200,
+    "expectation": "route-expectations.json#/21",
+    "source": "crates/admin/src/console/mod.rs:687"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/bazaar/history",
+    "status": 200,
+    "expectation": "route-expectations.json#/473",
+    "source": "crates/bazaar/src/history/mod.rs:30"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/display",
+    "status": 200,
+    "expectation": "route-expectations.json#/474",
+    "source": "crates/characters/src/overview/display.rs:50"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal",
+    "status": 200,
+    "expectation": "route-expectations.json#/369",
+    "source": "crates/playerdata/src/progress/web.rs:69"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/journal/items",
+    "status": 200,
+    "expectation": "route-expectations.json#/367",
+    "source": "crates/playerdata/src/items/web.rs:116"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/profile",
+    "status": 200,
+    "expectation": "route-expectations.json#/162",
+    "source": "crates/identity/src/profile_http.rs:34"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/sanctions",
+    "status": 200,
+    "expectation": "route-expectations.json#/560",
+    "source": "crates/support/src/appeals/web.rs:44"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{lang}/account/stats-watches",
+    "status": 200,
+    "expectation": "route-expectations.json#/556",
+    "source": "crates/stats/src/watch/web.rs:52"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note",
+    "status": 200,
+    "expectation": "route-expectations.json#/379",
+    "source": "crates/playerdata/src/reports/http.rs:479"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "security_admin",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "content_editor",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "support",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "moderator",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "operations",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_support",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_operator",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_admin",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_dba",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_security",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_release",
+    "method": "GET",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "security_admin",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "content_editor",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "support",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "moderator",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "operations",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_viewer",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_support",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_master_senior",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_operator",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_admin",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_dba",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_analyst",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_security",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  },
+  {
+    "actor": "game_release",
+    "method": "HEAD",
+    "path": "/{locale}/account/journal/reports/weekly-note/export",
+    "status": 200,
+    "expectation": "route-expectations.json#/381",
+    "source": "crates/playerdata/src/reports/http.rs:486"
+  }
+]

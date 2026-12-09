@@ -1,9 +1,23 @@
 import unittest
 
 from generate import handlers, inventory, role_catalog, sources
+from matrix_cases import cells, existing_cells, generate_cases
 
 
 class AuthorizationInventory(unittest.TestCase):
+    def test_registration_requires_every_catalogue_actor_even_with_boundary_probe(self):
+        route = {
+            "listener": "public", "method": "POST", "path": "/new-resource",
+            "registrations": [{"source": "crates/web/src/lib.rs:1", "guard": {"kind": "logged-in"}}],
+        }
+        snapshot = {"roles": {"support": ["admin.access"], "new_role": []}, "routes": [route]}
+        key = ("public", "POST", "/new-resource")
+        probes = {(*key, None): {"browser-boundaries"}}
+        covered = existing_cells(snapshot, probes)
+        self.assertEqual(cells(snapshot) - covered,
+                         {("support", *key), ("new_role", *key), ("other-owner", *key)})
+        self.assertEqual(generate_cases(snapshot, covered), [])
+
     def test_block_and_direct_permission_arms_are_catalogued(self):
         roles, permissions = role_catalog()
         platform_admin = roles["platform_admin"]
