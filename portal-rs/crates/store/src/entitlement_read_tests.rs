@@ -3,17 +3,16 @@ use sqlx::{Connection, PgPool, migrate::MigrateDatabase, postgres::PgConnectOpti
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn test_options() -> PgConnectOptions {
-    std::env::var("PORTAL_TEST_DATABASE_URL")
-        .expect("PORTAL_TEST_DATABASE_URL is required for entitlement read tests")
-        .parse()
-        .expect("valid PostgreSQL test URL")
+fn test_options() -> Result<PgConnectOptions, Box<dyn std::error::Error>> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")
+        .map_err(|_| "PORTAL_TEST_DATABASE_URL is required for entitlement read tests")?;
+    Ok(url.parse()?)
 }
 
 #[tokio::test]
 async fn entitlement_reads_are_unavailable_when_disabled() -> TestResult {
     // See entitlement_config.rs:28 for exact opt-in parsing coverage.
-    let mut connection = PgConnection::connect_with(&test_options()).await?;
+    let mut connection = PgConnection::connect_with(&test_options()?).await?;
     let mut tx = connection.begin().await?;
     assert!(sqlx::query("SELECT 1 / 0").execute(&mut *tx).await.is_err());
 
@@ -46,7 +45,7 @@ async fn entitlement_reads_are_unavailable_when_disabled() -> TestResult {
 
 #[tokio::test]
 async fn entitlement_runtime_reads_are_scoped_ordered_and_bounded() -> TestResult {
-    let options = test_options().database(&format!("ent2_{}", Uuid::now_v7().simple()));
+    let options = test_options()?.database(&format!("ent2_{}", Uuid::now_v7().simple()));
     let url = sqlx::ConnectOptions::to_url_lossy(&options);
     sqlx::Postgres::create_database(url.as_str()).await?;
     let pool = PgPool::connect_with(options).await?;
@@ -72,7 +71,9 @@ async fn check_runtime_reads(pool: &PgPool) -> TestResult {
     let accounts: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM accounts ORDER BY email")
         .fetch_all(&mut *tx)
         .await?;
-    let [a, b, empty] = accounts.try_into().expect("three fixture accounts");
+    let [a, b, empty]: [Uuid; 3] = accounts.try_into().map_err(|rows: Vec<Uuid>| {
+        format!("expected three fixture accounts, got {}", rows.len())
+    })?;
 
     let rights: Vec<(Uuid, Uuid, Option<Uuid>, Uuid)> = sqlx::query_as(
         "SELECT account_id, entitlement_id, character_id, reservation_id
