@@ -75,6 +75,6 @@ features = ["server", "http1"]
 version = "0.1.21"
 features = ["tokio", "service"]
 [dev-dependencies.rcgen]
-version = "0.13"
+version = "=0.14.10"
 default-features = false
 features = ["aws_lc_rs", "pem"]

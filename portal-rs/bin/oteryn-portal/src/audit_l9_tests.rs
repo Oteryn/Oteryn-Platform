@@ -60,7 +60,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
     let temp = tempfile::tempdir()?;
     let ca = temp.path().join("smtp.pem");
     std::fs::write(&ca, cert.cert.pem())?;
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))

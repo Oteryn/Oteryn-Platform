@@ -1,7 +1,10 @@
 mod flag_boundary {
     //! Exercise the production serve role and worker registry in a disposable schema.
     use super::super::*;
-    use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair,
+    };
     use sha2::{Digest, Sha256};
     use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
     use std::{
@@ -748,7 +751,7 @@ mod flag_boundary {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca_key = KeyPair::generate()?;
-        let ca = params.self_signed(&ca_key)?;
+        let ca = CertifiedIssuer::self_signed(params, ca_key)?;
         fs::write(path.join("ca.pem"), ca.pem())?;
         for (name, purpose) in [
             ("server", ExtendedKeyUsagePurpose::ServerAuth),
@@ -764,7 +767,7 @@ mod flag_boundary {
             let mut params = CertificateParams::new(names)?;
             params.extended_key_usages.push(purpose);
             let key = KeyPair::generate()?;
-            let cert = params.signed_by(&key, &ca, &ca_key)?;
+            let cert = params.signed_by(&key, &ca)?;
             fs::write(path.join(format!("{name}.pem")), cert.pem())?;
             fs::write(path.join(format!("{name}.der")), cert.der())?;
             use std::{io::Write, os::unix::fs::OpenOptionsExt};
