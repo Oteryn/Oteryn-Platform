@@ -27365,6 +27365,33 @@
     },
     {
       "listener": "public",
+      "path": "/{lang}/shop/entitlements",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/store/src/web_entitlements.rs:36",
+          "guard": {
+            "kind": "logged-in"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/shop/entitlements",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/store/src/web_entitlements.rs:36",
+          "guard": {
+            "kind": "logged-in"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
       "path": "/{lang}/shop/history",
       "method": "GET",
       "registrations": [

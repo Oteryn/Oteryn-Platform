@@ -14,6 +14,7 @@ pub mod purchase;
 
 pub mod delivery;
 pub mod web;
+pub mod web_entitlements;
 pub mod web_orders;
 
 /// Shared portal navigation registration.

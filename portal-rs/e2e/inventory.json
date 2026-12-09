@@ -6594,6 +6594,19 @@
       ]
     },
     {
+      "route": "/{lang}/shop/entitlements",
+      "crate": "store",
+      "flags": [
+        "PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/store/src/web_entitlements.rs:36"
+      ]
+    },
+    {
       "route": "/{lang}/account/store-orders",
       "crate": "store",
       "flags": [

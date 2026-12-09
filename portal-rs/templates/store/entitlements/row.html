@@ -1,0 +1,9 @@
+{% macro snapshot(right) %}
+<h3>{{ right.product_id }} · {{ self.text("version") }} {{ right.product_version }}</h3>
+<p>{{ self.text("reference") }}: {{ right.entitlement_id }}</p>
+<p>{{ self.text("status") }}: {{ self.text(right.state.as_str()) }}</p>
+<p>{{ self.text("effective-from") }}: {{ right.effective_from }}</p>
+<p>{{ self.text("effective-until") }}:
+  {% if let Some(until) = right.effective_until %}{{ until }}{% else %}{{ self.text("no-end") }}{% endif %}
+</p>
+{% endmacro %}

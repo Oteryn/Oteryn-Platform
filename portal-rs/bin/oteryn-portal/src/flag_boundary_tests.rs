@@ -2302,6 +2302,12 @@ mod flag_boundary {
             disabled_status: None,
         },
         RoutePrerequisites {
+            flags: &["PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED"],
+            paths: &["/{lang}/shop/entitlements"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
             flags: &["OTERYN_PANEL_STORE_ORDERS_ENABLED"],
             paths: &["/{lang}/account/store-orders"],
             registration_removed: true,
