@@ -4,7 +4,10 @@ use axum::{
     routing::{get, post},
 };
 use oteryn_internal_api::guard::{self, Binding, IdentityMap, JsonRule, RoutePolicy};
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    PublicKeyData,
+};
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -12,16 +15,16 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const PEER: &str = "game-peer.oteryn.internal";
 
 struct Authority {
-    cert: rcgen::Certificate,
-    key: KeyPair,
+    issuer: CertifiedIssuer<'static, KeyPair>,
 }
 impl Authority {
     fn new() -> Result<Self, rcgen::Error> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let cert = params.self_signed(&key)?;
-        Ok(Self { cert, key })
+        Ok(Self {
+            issuer: CertifiedIssuer::self_signed(params, key)?,
+        })
     }
     fn issue(
         &self,
@@ -32,7 +35,7 @@ impl Authority {
         let mut params =
             CertificateParams::new(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>())?;
         params.extended_key_usages = vec![usage];
-        let cert = params.signed_by(&key, &self.cert, &self.key)?;
+        let cert = params.signed_by(&key, &self.issuer)?;
         Ok((cert.pem(), key.serialize_pem()))
     }
     /// Client certificate with exactly the given DNS SAN and subject CN (or none).
@@ -46,7 +49,7 @@ impl Authority {
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, cn);
         }
-        let cert = params.signed_by(&key, &self.cert, &self.key)?;
+        let cert = params.signed_by(&key, &self.issuer)?;
         Ok((cert.pem(), key.serialize_pem()))
     }
 }
@@ -167,7 +170,7 @@ fn write_tls_config(
         .mode(0o600)
         .open(&key_file)?
         .write_all(key.as_bytes())?;
-    let ca_pem = ca.cert.pem();
+    let ca_pem = ca.issuer.pem();
     Ok(Config {
         bind: "127.0.0.1:0".parse()?,
         cert_file: write("cert.pem", &cert)?,
@@ -201,7 +204,7 @@ async fn listener_with(
     let dir = tempfile::tempdir()?;
     let ca = Authority::new()?;
     let config = write_tls_config(dir.path(), &ca)?;
-    let ca_pem = ca.cert.pem();
+    let ca_pem = ca.issuer.pem();
     let tls = config.server_config()?;
     let socket = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = socket.local_addr()?;
@@ -519,12 +522,12 @@ async fn spki_bound_admin_agent_requires_the_pinned_leaf_and_cn() -> TestResult 
 
     let key = KeyPair::generate()?;
     let other_key = KeyPair::generate()?;
-    let pin = Identity::spki_sha256(Sha256::digest(key.public_key_der()).into());
+    let pin = Identity::spki_sha256(Sha256::digest(key.subject_public_key_info()).into());
     let bindings = [
         ("agent-a", pin.clone()),
         (
             "agent-b",
-            Identity::spki_sha256(Sha256::digest(other_key.public_key_der()).into()),
+            Identity::spki_sha256(Sha256::digest(other_key.subject_public_key_info()).into()),
         ),
     ]
     .into_iter()
@@ -565,11 +568,7 @@ async fn spki_bound_admin_agent_requires_the_pinned_leaf_and_cn() -> TestResult 
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, cn);
-        Ok::<_, rcgen::Error>(
-            params
-                .signed_by(key, &fixture.ca.cert, &fixture.ca.key)?
-                .pem(),
-        )
+        Ok::<_, rcgen::Error>(params.signed_by(key, &fixture.ca.issuer)?.pem())
     };
 
     let key_pem = key.serialize_pem();

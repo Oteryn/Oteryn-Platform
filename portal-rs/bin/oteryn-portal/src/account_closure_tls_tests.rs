@@ -1,6 +1,8 @@
 use super::*;
 use ed25519_dalek::Signer;
-use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -8,13 +10,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct Ca(rcgen::Certificate, KeyPair);
+struct Ca(CertifiedIssuer<'static, KeyPair>);
 impl Ca {
     fn new() -> Result<Self> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        Ok(Self(params.self_signed(&key)?, key))
+        Ok(Self(CertifiedIssuer::self_signed(params, key)?))
     }
     fn issue(
         &self,
@@ -24,7 +26,7 @@ impl Ca {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(names)?;
         params.extended_key_usages = vec![usage];
-        let cert = params.signed_by(&key, &self.0, &self.1)?;
+        let cert = params.signed_by(&key, &self.0)?;
         Ok((
             cert.der().clone(),
             PrivateKeyDer::try_from(key.serialize_der())?,

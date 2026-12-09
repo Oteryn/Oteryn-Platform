@@ -9,11 +9,11 @@ use tower::ServiceExt;
 
 #[test]
 fn device_tls_supports_x25519_mlkem768() {
-    let rcgen::CertifiedKey { cert, key_pair } =
+    let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let config = server_config(
         vec![cert.der().clone()],
-        PrivateKeyDer::Pkcs8(key_pair.serialize_der().into()),
+        PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
     )
     .unwrap();
 
@@ -38,11 +38,11 @@ impl Drop for Harness {
 }
 impl Harness {
     pub async fn new(app: Router) -> Self {
-        let rcgen::CertifiedKey { cert, key_pair } =
+        let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let config = server_config(
             vec![cert.der().clone()],
-            PrivateKeyDer::Pkcs8(key_pair.serialize_der().into()),
+            PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
         )
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();
