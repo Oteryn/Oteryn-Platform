@@ -5164,6 +5164,7 @@ async fn postgres_placement_clearance_after_compensated_transfer_chain() {
             world,
             allowed,
             receipts,
+            proof,
         ));
     }
 
@@ -5176,7 +5177,7 @@ async fn postgres_placement_clearance_after_compensated_transfer_chain() {
             .unwrap()
             .contains("RECONCILING")
     );
-    for (_, _, _, _, _, _, receipts) in &attempts {
+    for (_, _, _, _, _, _, receipts, _) in &attempts {
         for (_, replacement) in receipts.iter().rev() {
             service.receive(replacement.as_bytes()).await.unwrap();
         }
@@ -5189,7 +5190,7 @@ async fn postgres_placement_clearance_after_compensated_transfer_chain() {
             .contains("ACKNOWLEDGED")
     );
 
-    for (case, compensated, account, character, world, allowed, receipts) in attempts {
+    for (case, compensated, account, character, world, allowed, receipts, proof) in attempts {
         let character_revision = match compensated {
             [true, false] => 10,
             [false, true] => 9,
@@ -5211,8 +5212,33 @@ async fn postgres_placement_clearance_after_compensated_transfer_chain() {
             (expected_coins, 0),
             "{case}"
         );
-        let result = service
+        let rename_result = service
             .request_rename_fixture(account, rename(character))
+            .await;
+        assert!(
+            matches!(rename_result, Err(Error::Unavailable)),
+            "{case}: {rename_result:?}"
+        );
+
+        // World-transfer issuance reconciles the placement chain under the
+        // publication lock and commits clearance with the new command.
+        let result = store
+            .issue(
+                account,
+                ConfirmedRequest {
+                    request_id: Uuid::now_v7(),
+                    operation_id: Uuid::now_v7(),
+                    character_id: character,
+                    source_world_id: world,
+                    change: Change::WorldTransfer {
+                        destination_world_id: if world == a { b } else { a },
+                    },
+                    expected_character_revision: character_revision,
+                    policy_revision: 1,
+                    expires_at: current(&db.pool).await + 300,
+                },
+                &proof,
+            )
             .await;
         if allowed {
             assert!(result.is_ok(), "{case}: {result:?}");
