@@ -2,13 +2,18 @@ name: Portal Rust dependency scan
 # Review this workflow when the weekly advisory and upgrade report moves to another service.
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'portal-rs/Cargo.lock'
+      - 'portal-rs/deny.toml'
+      - 'deny.toml'
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
 
 concurrency:
   group: portal-rs-deps-scan
@@ -16,6 +21,9 @@ concurrency:
 
 jobs:
   scan:
+    permissions:
+      contents: read
+      issues: write
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -65,10 +73,13 @@ jobs:
           cargo audit --json > "$SCAN_DIR/audit.json" || audit_status=$?
           cargo deny --locked --format json check advisories 2> "$SCAN_DIR/deny.jsonl" || deny_status=$?
           cat "$SCAN_DIR/audit.json" "$SCAN_DIR/deny.jsonl"
-          python3 ../scripts/ci/deps_scan.py --root . \
-            --audit "$SCAN_DIR/audit.json" --audit-status "$audit_status" \
-            --deny "$SCAN_DIR/deny.jsonl" --deny-status "$deny_status" \
-            > "$SCAN_DIR/report.md"
+          {
+            printf 'Scanned commit `%s` ([workflow run](%s/%s/actions/runs/%s)).\n\n' \
+              "$GITHUB_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            python3 ../scripts/ci/deps_scan.py --root . \
+              --audit "$SCAN_DIR/audit.json" --audit-status "$audit_status" \
+              --deny "$SCAN_DIR/deny.jsonl" --deny-status "$deny_status"
+          } > "$SCAN_DIR/report.md"
 
       - name: Publish weekly issue
         env:
