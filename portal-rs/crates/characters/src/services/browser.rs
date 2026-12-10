@@ -18,6 +18,8 @@ struct Page {
     cancel_id: String,
     rename_id: String,
     deletion_id: String,
+    schedule_confirmation: String,
+    cancel_confirmation: String,
     schedule: bool,
     cancel: bool,
     rename: bool,
@@ -175,6 +177,35 @@ pub(super) async fn show_with(
             .deletion
             .map(|(id, _, effective)| (id, Some(effective)))
             .unwrap_or_default();
+        let schedule_id = Uuid::now_v7();
+        let cancel_id = Uuid::now_v7();
+        let session_hash: Option<Vec<u8>> = if schedule || cancel {
+            sqlx::query_scalar(
+                "SELECT id_hash FROM web_sessions WHERE account_id=$1 AND csrf_token=$2
+                 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+            )
+            .bind(actor)
+            .bind(&csrf)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        let confirmation = DeletionConfirmation {
+            name: state.name.clone(),
+            revision: state.character_revision,
+        };
+        let proof_for = |request_id, deletion| {
+            session_hash
+                .as_deref()
+                .map(|key| {
+                    deletion_proof(key, actor, character, request_id, deletion, &confirmation)
+                })
+                .transpose()
+                .map(|proof| proof.map(hex::encode).unwrap_or_default())
+        };
+        let schedule_confirmation = proof_for(schedule_id, None)?;
+        let cancel_confirmation = proof_for(cancel_id, Some(deletion_id))?;
         let price = services
             .settings
             .rename_price
@@ -193,8 +224,10 @@ pub(super) async fn show_with(
             character: character.to_string(),
             name: state.name.clone(),
             csrf,
-            schedule_id: Uuid::now_v7().to_string(),
-            cancel_id: Uuid::now_v7().to_string(),
+            schedule_id: schedule_id.to_string(),
+            cancel_id: cancel_id.to_string(),
+            schedule_confirmation,
+            cancel_confirmation,
             rename_id: Uuid::now_v7().to_string(),
             deletion_id: deletion_id.to_string(),
             schedule,
@@ -282,11 +315,13 @@ impl Services {
         let permits = |action: &Action| {
             can_mutate && self.settings.permits(action) && state.permits(action, current).is_ok()
         };
+        let schedule = permits(&Action::Schedule);
         let cancel = state.deletion.is_some_and(|(deletion_operation_id, _, _)| {
             permits(&Action::Cancel {
                 deletion_operation_id,
             })
         });
+        let deletion_held = (schedule || cancel) && deletion_restore_hold(tx).await?;
         let price_available = self
             .settings
             .rename_price
@@ -296,11 +331,13 @@ impl Services {
             waiting,
             can_mutate,
             credit,
-            schedule: permits(&Action::Schedule),
-            cancel,
+            schedule: schedule && !deletion_held,
+            cancel: cancel && !deletion_held,
             rename: permits(&Action::Rename {
                 requested_name: String::new(),
-            }) && (credit || price_available),
+            }) && (credit || price_available)
+                && Self::rename_issuance_open(tx).await?
+                && self.rename_cooldown_elapsed(tx, character).await?,
         })
     }
 
@@ -388,10 +425,37 @@ pub(super) async fn submit_with(
             store.issue(actor, request, &proof).await?;
             return Ok(None);
         }
-        let request = parse_form(character, fields)?;
-        let command = services
-            .request_in_session(actor, request, Some(&proof))
-            .await?;
+        let (request, form) = parse_form(character, fields)?;
+        let command = match form {
+            ConfirmedServiceForm::Deletion(confirmation, submitted) => {
+                let schedule = match request.action {
+                    Action::Cancel {
+                        deletion_operation_id,
+                    } => Some(deletion_operation_id),
+                    _ => None,
+                };
+                let expected = deletion_proof(
+                    &proof.id_hash,
+                    actor,
+                    request.character_id,
+                    request.request_id,
+                    schedule,
+                    &confirmation,
+                )?;
+                use subtle::ConstantTimeEq;
+                if !bool::from(expected.ct_eq(&submitted)) {
+                    return Err(Error::BadInput);
+                }
+                services
+                    .request_confirmed(actor, request, Some(&proof), Some(confirmation))
+                    .await?
+            }
+            ConfirmedServiceForm::Rename(confirmation) => {
+                services
+                    .request_in_session(actor, request, Some(&proof), Some(&confirmation))
+                    .await?
+            }
+        };
         Ok(Some(Submitted {
             lang,
             character,
@@ -485,7 +549,13 @@ async fn history(
             let receipt = wire::receipt(raw.as_bytes())?;
             if wire::string(&receipt, "outcome")? == "COMMITTED" {
                 let detail = match command.as_str() {
-                    wire::RENAME => Some(wire::string(&receipt, "name")?.to_owned()),
+                    wire::RENAME => Some(format!(
+                        "{} · {} {} · {}",
+                        wire::string(&receipt, "name")?,
+                        text(lang, "rename-previous-name"),
+                        wire::string(&receipt, "previous_name")?,
+                        deadline(lang, wire::number(wire::string(&receipt, "decided_at")?, false)?),
+                    )),
                     wire::SCHEDULE => Some(deadline(
                         lang,
                         wire::number(wire::string(&receipt, "deletion_effective_at")?, false)?,
@@ -493,6 +563,14 @@ async fn history(
                     _ => None,
                 };
                 ("committed", detail)
+            } else if matches!(command.as_str(), wire::SCHEDULE | wire::CANCEL)
+                && wire::string(&receipt, "result_code")? == "CHAR_CMD_CHARACTER_IN_SESSION"
+            {
+                ("deletion-in-session", None)
+            } else if command == wire::RENAME
+                && wire::string(&receipt, "result_code")? == "CHAR_CMD_CHARACTER_IN_SESSION"
+            {
+                ("rename-in-session", None)
             } else {
                 ("rejected", None)
             }
@@ -710,7 +788,52 @@ fn parse_placement_form(
     })
 }
 
-fn parse_form(character: &str, fields: Vec<(String, String)>) -> Result<Request, Error> {
+// HMAC-SHA256 uses the server-only session hash as a fixed 32-byte key.
+// The domain and complete form scope prevent replay against another request.
+fn deletion_proof(
+    key: &[u8],
+    actor: Uuid,
+    character: Uuid,
+    request: Uuid,
+    schedule: Option<Uuid>,
+    confirmation: &DeletionConfirmation,
+) -> Result<[u8; 32], Error> {
+    let key: &[u8; 32] = key.try_into().map_err(|_| Error::Unavailable)?;
+    let payload = serde_json::to_vec(&(
+        "character-deletion-confirmation-v1",
+        actor,
+        character,
+        request,
+        schedule,
+        confirmation,
+    ))
+    .map_err(|_| Error::BadInput)?;
+    let mut inner_pad = [0x36; 64];
+    let mut outer_pad = [0x5c; 64];
+    for (index, byte) in key.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
+    let inner = Sha256::new()
+        .chain_update(inner_pad)
+        .chain_update(payload)
+        .finalize();
+    Ok(Sha256::new()
+        .chain_update(outer_pad)
+        .chain_update(inner)
+        .finalize()
+        .into())
+}
+
+enum ConfirmedServiceForm {
+    Deletion(DeletionConfirmation, [u8; 32]),
+    Rename(RenameConfirmation),
+}
+
+fn parse_form(
+    character: &str,
+    fields: Vec<(String, String)>,
+) -> Result<(Request, ConfirmedServiceForm), Error> {
     let (action, request_id, mut map) = confirmed_fields(fields)?;
     let accepted_price = if action == "rename" {
         Some(
@@ -734,17 +857,39 @@ fn parse_form(character: &str, fields: Vec<(String, String)>) -> Result<Request,
         },
         _ => return Err(Error::BadInput),
     };
+    let name = map.remove("confirmed_name").ok_or(Error::BadInput)?;
+    wire::display_name(&name)?;
+    let form = if matches!(action, Action::Rename { .. }) {
+        let revision = wire::number(
+            &map.remove("confirmed_revision").ok_or(Error::BadInput)?,
+            false,
+        )?;
+        ConfirmedServiceForm::Rename(RenameConfirmation { name, revision })
+    } else {
+        let revision = wire::number(
+            &map.remove("character_revision").ok_or(Error::BadInput)?,
+            false,
+        )?;
+        let raw = map.remove("deletion_confirmation").ok_or(Error::BadInput)?;
+        let mut proof = [0; 32];
+        hex::decode_to_slice(raw, &mut proof).map_err(|_| Error::BadInput)?;
+        ConfirmedServiceForm::Deletion(DeletionConfirmation { name, revision }, proof)
+    };
     if !map.is_empty() {
         return Err(Error::BadInput);
     }
     action_json(&action)?;
-    Ok(Request {
-        accepted_price,
-        request_id,
-        character_id: wire::identifier(character)?,
-        action,
-    })
+    Ok((
+        Request {
+            accepted_price,
+            request_id,
+            character_id: wire::identifier(character)?,
+            action,
+        },
+        form,
+    ))
 }
+
 pub struct SudoProof {
     id_hash: Vec<u8>,
     account: Uuid,
@@ -933,6 +1078,8 @@ mod tests {
                 ("confirm".into(), "yes".into()),
                 ("requested_name".into(), "Aldric Vale".into()),
                 ("accepted_price".into(), "70".into()),
+                ("confirmed_name".into(), "Aldric".into()),
+                ("confirmed_revision".into(), "8".into()),
             ]
         };
         assert!(parse_form(&c, fields()).is_ok());
@@ -958,6 +1105,8 @@ mod tests {
                 cancel_id: Uuid::now_v7().to_string(),
                 rename_id: Uuid::now_v7().to_string(),
                 deletion_id: String::new(),
+                schedule_confirmation: String::new(),
+                cancel_confirmation: String::new(),
                 schedule: true,
                 cancel: false,
                 rename: true,

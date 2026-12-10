@@ -32,7 +32,9 @@ view-status = Zobacz status zgłoszenia
 active = Aktywna według najnowszego stanu gry
 awaiting-projection = Oczekiwanie na aktualny stan z gry
 deletion-pending = Usunięcie zaplanowane w grze
-deletion-deadline-reached = Anulowanie jest niedostępne. Oczekiwanie na potwierdzenie końcowego stanu z gry.
+deletion-deadline-reached = Usunięcie nadal oczekuje w grze. Anulowanie jest obecnie niedostępne.
+deletion-in-session = Gra zgłosiła, że postać była w sesji.
+deletion-offline-hint = Wyloguj postać, zanim poprosisz grę o zaplanowanie lub anulowanie usunięcia.
 grace-remaining = Czas na anulowanie w chwili otwarcia strony · { $days } dni { $hours } godz. { $minutes } min
 grace-final-minute = W chwili otwarcia strony na anulowanie pozostała mniej niż minuta.
 channel-transfer = Transfer kanału
@@ -62,3 +64,6 @@ male = Mężczyzna
 confirm-sex-change = Potwierdzam zmianę płci postaci.
 
 deletion-finalized = Usuwanie zakończone
+
+rename-in-session = Gra zgłosiła aktywną sesję postaci.
+rename-previous-name = wcześniej

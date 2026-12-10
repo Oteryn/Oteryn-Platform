@@ -1,0 +1,166 @@
+{
+  "files": {
+    "receipt-ack-response.json": {
+      "bytes": 42,
+      "sha256": "bf28af47bae2d8e806729dad9681dea7f02dcbd063c75625e07432c95ebee116"
+    },
+    "rename-changed-intent-response.json": {
+      "bytes": 559,
+      "sha256": "813c2eb149df0ad2ce03cfb052731f8e68c0430aee68d0b53e041ac151265070"
+    },
+    "rename-expired-receipt.json": {
+      "bytes": 320,
+      "sha256": "7265da0b79081920e97e78603d9d06304242a1210423d6647d3d2cf0d812746c"
+    },
+    "rename-intent-response.json": {
+      "bytes": 559,
+      "sha256": "5016bc5cd7cc2e1fb5d6b26bcfad1b92912f3f96002ef55bcd827946f44a9504"
+    },
+    "rename-name-unavailable-receipt.json": {
+      "bytes": 322,
+      "sha256": "e0c4f4c33ef4bee7ad21440e98d57a303a1eb372a150c2cb46e4eb40dea2eab3"
+    },
+    "rename-pending-store-receipt.json": {
+      "bytes": 324,
+      "sha256": "d432a0ae004194d44c12798fdac5d8b51f89d16dbd3db66c218e58da52ac9a09"
+    },
+    "rename-read-request.json": {
+      "bytes": 260,
+      "sha256": "f6d367dbffab31b2dc920cdf32d6e5836a9bafae75f089aa4beefc31fd3e9dee"
+    },
+    "rename-receipt.json": {
+      "bytes": 537,
+      "sha256": "cfcfaf5310004b591ae211efad214ebce4423128b17d046abda3aae1381f2c31"
+    }
+  },
+  "cases": [
+    {
+      "case": "rename",
+      "given": "Historical v2 Game decision before #3882 for an offline ACTIVE character at revision 10 with no pending same-character Store service and a free global name key.",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-receipt.json",
+      "ack": "receipt-ack-response.json",
+      "new_mutations": 1,
+      "settlements": 0,
+      "decision": "This retained receipt attests the Game rename and still replays. Since #3882 a valid fresh generation-1 portal rename receives CHAR_CMD_UNSUPPORTED until a trusted ADM5 purchase binding exists."
+    },
+    {
+      "case": "exact retry",
+      "given": "Stored successful receipt, name now occupied by this character",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-receipt.json",
+      "new_mutations": 0,
+      "settlements": 0,
+      "new_cooldowns": 0
+    },
+    {
+      "case": "changed binding",
+      "given": "Same operation with a changed requested name after a decision",
+      "request": "rename-read-request.json",
+      "response": "rename-changed-intent-response.json",
+      "decision": "operation conflict",
+      "receipt": null,
+      "new_mutations": 0,
+      "settlements": 0
+    },
+    {
+      "case": "name unavailable",
+      "given": "Historical alternative first decision before #3882; another operation holds the requested comparison key",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-name-unavailable-receipt.json",
+      "new_mutations": 0,
+      "settlements": 0
+    },
+    {
+      "case": "cooldown",
+      "given": "The bound policy for the prior qualified commit has not elapsed at confirmation or at issuance",
+      "request": null,
+      "response": null,
+      "receipt": null,
+      "new_mutations": 0,
+      "settlements": 0
+    },
+    {
+      "case": "pending Store service refusal",
+      "given": "Historical alternative first decision before #3882 with a pending Store service for the same character, including a hold on the requested name.",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-pending-store-receipt.json",
+      "result_code": "CHAR_CMD_LIFECYCLE_CONFLICT",
+      "decision": "Keep the Store hold. Since #3882 the fresh refusal is CHAR_CMD_UNSUPPORTED and this retained receipt still replays.",
+      "new_mutations": 0,
+      "settlements": 0,
+      "releases": 0
+    },
+    {
+      "case": "admin World placement with pending Store service",
+      "given": "Admin World placement for a character with an ADM5 hold and all other placement preconditions satisfied.",
+      "request": null,
+      "response": null,
+      "receipt": null,
+      "decision": "Since #3882 preview and commit return ADM_PRECONDITION_FAILED. Preserve the source World and the pending ADM5 hold.",
+      "settlements": 0,
+      "releases": 0
+    },
+    {
+      "case": "pending reservation recovery",
+      "given": "Lost result with an unresolved original paid hold",
+      "decision": "Reconcile the original in-game purchase in its bound World. Keep the name hold and exclude another same-character Store service until matching terminal evidence. Admin World placement is covered separately.",
+      "new_mutations": 0,
+      "settlements": 0,
+      "releases": 0
+    },
+    {
+      "case": "same comparison key",
+      "given": "Historical alternative first decision before #3882; current name is ALDRICVALE and requested display name is Aldric Vale",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-name-unavailable-receipt.json",
+      "new_mutations": 0,
+      "settlements": 0,
+      "new_cooldowns": 0
+    },
+    {
+      "case": "reopened with surviving receipt",
+      "given": "Platform reopened the operation at generation 2, and Game retained the exact generation 1 receipt",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-receipt.json",
+      "platform_status": 409,
+      "decision": "Retain receipt bytes and reconcile without a new mutation.",
+      "new_mutations": 0,
+      "settlements": 0,
+      "releases": 0,
+      "new_cooldowns": 0
+    },
+    {
+      "case": "first decision at intent expiry",
+      "given": "Before #3882, Game is in generation 1 and the first decision occurs at the original intent expiry.",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": "rename-expired-receipt.json",
+      "new_mutations": 0
+    },
+    {
+      "case": "reopened with lost receipt and expired intent",
+      "given": "Game committed in generation 1. The restore lost the mutation and receipt. Platform lists the same intent in generation 2 at its original expiry.",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "receipt": null,
+      "new_mutations": 0,
+      "settlements": 0,
+      "new_cooldowns": 0,
+      "decision": "Defer without recording an outcome. Reconcile the original operation."
+    },
+    {
+      "case": "name changed after confirmation",
+      "given": "Before #3882, Platform preserves the CharacterRevision bound to the confirmed name, and a later Game rename advances it before decision",
+      "request": "rename-read-request.json",
+      "response": "rename-intent-response.json",
+      "result_code": "CHAR_CMD_STALE_PRECONDITION",
+      "new_mutations": 0
+    }
+  ]
+}

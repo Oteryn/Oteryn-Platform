@@ -6298,7 +6298,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 28,
+    "line": 29,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
@@ -6306,7 +6306,10 @@
     "fields": [
       "_csrf",
       "action",
+      "character_revision",
       "confirm",
+      "confirmed_name",
+      "deletion_confirmation",
       "request_id"
     ],
     "buttons": [
@@ -6315,7 +6318,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 40,
+    "line": 44,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
@@ -6323,7 +6326,10 @@
     "fields": [
       "_csrf",
       "action",
+      "character_revision",
       "confirm",
+      "confirmed_name",
+      "deletion_confirmation",
       "deletion_operation_id",
       "request_id"
     ],
@@ -6333,7 +6339,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 55,
+    "line": 62,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
@@ -6343,6 +6349,8 @@
       "accepted_price",
       "action",
       "confirm",
+      "confirmed_name",
+      "confirmed_revision",
       "request_id",
       "requested_name"
     ],
@@ -6352,7 +6360,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 76,
+    "line": 85,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",
@@ -6372,7 +6380,7 @@
   },
   {
     "template": "templates/services/manage.html",
-    "line": 96,
+    "line": 105,
     "action": "/{lang}/account/characters/{character}/services",
     "method": "POST",
     "route_pattern": "/{lang}/account/characters/{character}/services",

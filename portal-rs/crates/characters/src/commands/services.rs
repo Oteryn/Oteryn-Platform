@@ -562,7 +562,7 @@ pub fn validate_binding(v: &Value, raw: &str) -> Result<(), Error> {
     }
     let command = get(v, "command")?;
     if command != get(&intent, "command")?
-        || (matches!(command, WORLD_TRANSFER | SEX_CHANGE)
+        || (matches!(command, RENAME | WORLD_TRANSFER | SEX_CHANGE)
             && get(v, "operation_id")? != get(&intent, "operation_id")?)
     {
         return Err(Error::BadInput);
@@ -605,3 +605,68 @@ pub use super::wire::{
 #[cfg(test)]
 #[path = "world_transfer_wire_tests.rs"]
 mod world_transfer_wire_tests;
+
+#[cfg(test)]
+mod rename_wire_tests {
+    use super::*;
+
+    #[test]
+    fn game_rename_v1_vectors_round_trip_and_bind_receipts() -> Result<(), Error> {
+        let raw = include_str!("fixtures-rename-v1/rename-intent-response.json");
+        let intent = decode(raw.as_bytes(), 4096)?;
+        let request = Intent {
+            account_id: uuid(get(&intent, "account_id")?)?,
+            character_id: uuid(get(&intent, "character_id")?)?,
+            expected_character_revision: counter(
+                get(&intent, "expected_character_revision")?,
+                false,
+            )?,
+            action: Action::Rename {
+                requested_name: get(&intent, "requested_name")?.into(),
+            },
+        };
+        let encoded = encode_intent(
+            request.action.command(),
+            request.action.variant(),
+            IntentEnvelope {
+                operation_id: uuid(get(&intent, "operation_id")?)?,
+                issuer_decision_id: uuid(get(&intent, "issuer_decision_id")?)?,
+                source_revision: counter(get(&intent, "source_revision")?, false)?,
+                issued_at_source: counter(get(&intent, "issued_at_source")?, false)?,
+                expires_at_source: counter(get(&intent, "expires_at_source")?, false)?,
+            },
+            request.binding()?,
+        )?;
+        assert_eq!(encoded.as_bytes(), raw.as_bytes());
+
+        for bytes in [
+            include_str!("fixtures-rename-v1/rename-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-expired-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-name-unavailable-receipt.json"),
+            include_str!("fixtures-rename-v1/rename-pending-store-receipt.json"),
+        ] {
+            let result = receipt(bytes.as_bytes())?;
+            assert_eq!(encode(&result)?.as_bytes(), bytes.as_bytes());
+            validate_binding(&result, raw)?;
+        }
+        let committed = include_str!("fixtures-rename-v1/rename-receipt.json");
+        let changed = include_str!("fixtures-rename-v1/rename-changed-intent-response.json");
+        assert!(validate_binding(&receipt(committed.as_bytes())?, changed).is_err());
+        let unrelated = raw.replace(
+            get(&intent, "operation_id")?,
+            "0192a000-0000-7000-8000-000000000007",
+        );
+        assert!(validate_binding(&receipt(committed.as_bytes())?, &unrelated).is_err());
+        for raw in [
+            include_str!("fixtures-rename-v1/rename-read-request.json"),
+            include_str!("fixtures-rename-v1/receipt-ack-response.json"),
+            changed,
+        ] {
+            assert_eq!(
+                encode(&decode(raw.as_bytes(), 4096)?)?.as_bytes(),
+                raw.as_bytes()
+            );
+        }
+        Ok(())
+    }
+}
