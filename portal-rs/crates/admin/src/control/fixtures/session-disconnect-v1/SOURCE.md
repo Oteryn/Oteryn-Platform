@@ -1,10 +1,9 @@
 # character.session.disconnect schemas
 
 Repository: `Oteryn/Oteryn-Game` (read-only).
-Commit: `b60061de51dda5e7a571fa7e08246f1be9d7fd6c` (`origin/staging`; first added
-by `34727e9098`, #3851). Game `origin/main` (`ec35ed82577d7f9db15a7b61a7c6ab5ea2871b9f`)
-does not contain these schemas yet; re-pin to the `main` commit once they are
-promoted.
+Commit: `a16dc6528b464034a4f978d12ef453a44c81d72c` (`origin/main`, promotion
+#3942; first added by `34727e9098`, #3851). The bytes are unchanged from the
+earlier `origin/staging` pin `b60061de51dda5e7a571fa7e08246f1be9d7fd6c`.
 Source root: `docs/contracts/admin-control/v1/`.
 The files are copied byte for byte with `git show <commit>:<path>`.
 
