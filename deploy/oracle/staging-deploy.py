@@ -750,6 +750,8 @@ def configure(directory, sha):
         'OTERYN_DATABASE_URL': f'postgres://portal:{db_password}@postgres:5432/{PORTAL_DB}',
     })
     portal.update(character)
+    if listener.get('x-game-lcfa'):
+        portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'] = character['OTERYN_LCFA_SOURCE_AUTHORITY']
     env_file(directory, 'portal.env', portal)
     origin = public_origin()
     host = origin.split('://', 1)[1]
@@ -857,6 +859,14 @@ def refresh_fixtures():
         return 0
 
 
+def character_profile(directory):
+    overlay = directory / CHARACTER_COMPOSE
+    try:
+        return json.loads(overlay.read_text())
+    except FileNotFoundError:
+        return {}
+
+
 def ready(directory):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
@@ -882,8 +892,14 @@ def ready(directory):
             return False
         run(['docker', 'exec', worker, '/app/oteryn-portal', 'check-readiness',
              'worker', started], timeout=3)
-        return run(inspect, output=True, timeout=2).strip() == started
-    except (OSError, subprocess.SubprocessError):
+        if run(inspect, output=True, timeout=2).strip() != started:
+            return False
+        if 'staging-gateway' in character_profile(directory).get('services', {}):
+            compose(directory, 'exec', '-T', 'staging-gateway', '/app/oteryn-portal',
+                    'check-readiness', 'gateway', timeout=3,
+                    env={'COMPOSE_PROFILES': 'character-services'})
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
@@ -893,6 +909,8 @@ def wait_ready(directory, timeout=90):
         if ready(directory):
             return
         time.sleep(1)
+    if 'staging-gateway' in character_profile(directory).get('services', {}):
+        raise Refusal('portal, worker or gateway readiness deadline expired')
     raise Refusal('portal or worker readiness deadline expired')
 
 
@@ -940,8 +958,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         compose(directory, *STAGING_PSQL, data=sample_sql)
     except subprocess.SubprocessError:
         raise Refusal('staging sample data could not be applied') from None
-    optional = directory / CHARACTER_COMPOSE
-    profile = json.loads(optional.read_text()) if optional.is_file() else {}
+    profile = character_profile(directory)
     if profile.get('x-game-lcfa'):
         compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']

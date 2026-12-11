@@ -744,6 +744,9 @@ class StagingDeploy(unittest.TestCase):
         self.assertNotIn('staging-gateway', compose_config()['services'])
         env = {'COMPOSE_PROFILES': 'character-services'}
         services = compose_config(env=env)['services']
+        for service in ('portal', 'portal-public'):
+            self.assertEqual(services[service]['environment']['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'],
+                             values['OTERYN_LCFA_SOURCE_AUTHORITY'])
         relay = services['character-services']
         self.assertEqual({(port['host_ip'], str(port['published'])) for port in relay['ports']},
                          {('127.0.0.1', '18444'), ('127.0.0.1', '18445'), ('127.0.0.1', '18081')})
@@ -780,6 +783,14 @@ class StagingDeploy(unittest.TestCase):
         staging.configure(self.root, SHA)
         self.assertFalse(overlay.exists())
         self.assertFalse((self.root / staging.CHARACTER_GATEWAY_ENV).exists())
+
+    def test_character_staff_authority_stays_sample_without_lcfa_handoff(self):
+        staging = self.staging
+        with self.root_character_file('OTERYN_LCFA_SOURCE_AUTHORITY=fixture-portfolio\n'):
+            staging.configure(self.root, SHA)
+        portal = dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
+        self.assertEqual(portal['OTERYN_LCFA_SOURCE_AUTHORITY'], 'fixture-portfolio')
+        self.assertEqual(portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'], 'staging-sample')
 
     def test_character_listener_refuses_incomplete_tls_and_non_loopback_gateway_issuer(self):
         staging = self.staging
@@ -1100,6 +1111,35 @@ class StagingDeploy(unittest.TestCase):
                 if len(states) > 1:
                     run.assert_any_call(['docker', 'exec', worker, '/app/oteryn-portal',
                                          'check-readiness', 'worker', started], timeout=3)
+
+    def test_staging_gateway_release_check_gates_readiness(self):
+        staging = self.staging
+        worker = 'a' * 64
+        started = '2026-11-29T00:00:00Z'
+        gateway_args = ('exec', '-T', 'staging-gateway', '/app/oteryn-portal',
+                        'check-readiness', 'gateway')
+        refused = subprocess.CalledProcessError(1, gateway_args)
+        overlay = self.root / staging.CHARACTER_COMPOSE
+        for service, result in (('staging-gateway', refused), ('staging-gateway', None),
+                                ('character-services', None)):
+            with self.subTest(service=service, result=result), \
+                    patch.object(staging.http.client, 'HTTPConnection') as http, \
+                    patch.object(staging, 'compose', side_effect=[worker, result]) as compose, \
+                    patch.object(staging, 'run', side_effect=[started, None, started]), \
+                    patch.object(staging.time, 'monotonic', side_effect=[0, 0, 2]), \
+                    patch.object(staging.time, 'sleep'):
+                overlay.write_text(json.dumps({'services': {service: {}}}))
+                http.return_value.getresponse.return_value.status = 200
+                if result is not None:
+                    with self.assertRaisesRegex(staging.Refusal, 'readiness deadline expired'):
+                        staging.wait_ready(self.root, 1)
+                else:
+                    staging.wait_ready(self.root, 1)
+                if service == 'staging-gateway':
+                    compose.assert_called_with(self.root, *gateway_args, timeout=3,
+                                               env={'COMPOSE_PROFILES': 'character-services'})
+                else:
+                    self.assertEqual(compose.call_count, 1)
 
     def test_playwright_keeps_no_failure_artifacts_in_the_bounded_tmp(self):
         for option in ("trace: 'off'", "screenshot: 'off'", "video: 'off'"):
