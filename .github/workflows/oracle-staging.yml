@@ -21,4 +21,4 @@ permissions: {}
 
 jobs:
   staging:
-    uses: Oteryn/Oteryn-Platform/.github/workflows/oracle-staging-deploy.yml@refs/heads/main
+    uses: Oteryn/Oteryn-Platform/.github/workflows/oracle-staging-deploy.yml@main
