@@ -1,0 +1,8 @@
+name: zz probe main
+on:
+  push:
+    branches: ['claude/wfprobe-1211']
+permissions: {}
+jobs:
+  staging:
+    uses: Oteryn/Oteryn-Platform/.github/workflows/oracle-staging-deploy.yml@main
