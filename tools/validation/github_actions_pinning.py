@@ -63,9 +63,10 @@ def classify_uses(value: str) -> tuple[str, str | None]:
     target, ref = value.rsplit("@", 1)
     if not target or not ref or not EXTERNAL_TARGET_RE.fullmatch(target):
         return "malformed", "external uses reference must match owner/repo[/path]@ref"
-    # The staging runner group binds the reusable workflow to its protected branch ref.
+    # The staging runner group binds the reusable workflow to its protected branch.
+    # GitHub accepts only the branch name here; a fully qualified ref fails at startup.
     if (
-        ref == "refs/heads/main"
+        ref == "main"
         and ".." not in target
         and SAME_REPO_WORKFLOW_RE.fullmatch(target)
     ):
