@@ -15,7 +15,9 @@ x-app: &app
   <<: *confined
   image: ${STAGING_IMAGE:?}
   pull_policy: never
-  env_file: portal.env
+  env_file:
+    - path: portal.env
+      format: raw
   volumes:
     - trust:/trust:ro
   tmpfs:
@@ -63,7 +65,10 @@ services:
     command: [serve]
   portal-public:
     <<: *app
-    env_file: [portal.env, public.env]
+    env_file:
+      - path: portal.env
+        format: raw
+      - public.env
     environment:
       # The local ingress can name the client in forwarded mode.
       TRUSTED_PROXIES: 172.21.255.250
@@ -75,6 +80,41 @@ services:
     cpus: 0.1
     mem_limit: 256m
     command: [serve]
+  character-services:
+    <<: *confined
+    profiles: [character-services]
+    image: node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+    user: '1000:1000'
+    cpus: 0.05
+    mem_limit: 64m
+    networks: [net, ingress]
+    entrypoint: [node, -e]
+    command:
+      - |
+        const net = require('node:net');
+        for (const port of process.env.STAGING_CHARACTER_SERVICES_PORTS.split(',').map(Number)) {
+          net.createServer(client => {
+            const portal = net.connect(port, 'portal-public');
+            client.on('error', () => portal.destroy());
+            portal.on('error', () => client.destroy());
+            client.on('close', () => portal.destroy());
+            portal.on('close', () => client.destroy());
+            client.pipe(portal).pipe(client);
+          }).listen(port, '0.0.0.0');
+        }
+  staging-gateway:
+    <<: *confined-process
+    profiles: [character-services]
+    image: ${STAGING_IMAGE:?}
+    pull_policy: never
+    network_mode: service:portal-public
+    cpus: 0.1
+    mem_limit: 128m
+    env_file:
+      - path: character-gateway.env
+        format: raw
+        required: false
+    command: [gateway]
   cloudflared:
     <<: *confined-process
     profiles: [edge-tunnel]
@@ -105,7 +145,8 @@ services:
   worker:
     <<: *app
     env_file:
-      - portal.env
+      - path: portal.env
+        format: raw
       # A retained deployment can predate the worker origin override.
       - path: worker.env
         required: false
