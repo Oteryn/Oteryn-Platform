@@ -605,6 +605,193 @@ class StagingDeploy(unittest.TestCase):
         self.assertIn('/' + staging.TEST_DB + '\n', (self.root / 'pg-tests.env').read_text())
         self.assertNotIn('/' + staging.PORTAL_DB, (self.root / 'pg-tests.env').read_text())
 
+    def character_file(self, content):
+        path = self.root / 'character-services.env'
+        path.write_text(content)
+        path.chmod(0o600)
+        return path
+
+    def root_character_file(self, content):
+        path = self.character_file(content)
+        staging = self.staging
+        read = staging.character_services_environment
+
+        def as_root_file():
+            info = Mock(st_mode=path.stat().st_mode, st_uid=0, st_gid=0, st_size=path.stat().st_size)
+            with patch.object(staging.os, 'fstat', return_value=info):
+                return read()
+
+        return patch.object(staging, 'character_services_environment', side_effect=as_root_file)
+
+    def test_character_services_runbook_matches_the_allowlist(self):
+        lines = (HERE / 'CHARACTER_SERVICES.md').read_text().splitlines()
+        documented = [line.split('`', 2)[1] for line in lines if line.startswith('| `')]
+        self.assertCountEqual(documented, self.staging.CHARACTER_KEYS)
+
+    def test_character_file_absent_preserves_pinned_portal_env(self):
+        staging = self.staging
+        with patch.object(staging, 'test_accounts', return_value={}), \
+                patch.object(staging.secrets, 'token_urlsafe', return_value='fixed'):
+            staging.configure(self.root, SHA)
+        digest = hashlib.sha256((self.root / 'portal.env').read_bytes()).hexdigest()
+        self.assertEqual(digest, '78604078120172ff9f8990ffb59e09d7d97fe07d5817017bdd9d8394a2835c92')
+        self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
+
+    def test_character_file_applies_values_and_redacts_them(self):
+        staging = self.staging
+        config = {
+            'OTERYN_CHARACTER_SERVICES_ENABLED': 'true',
+            'OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED': 'true',
+            'PORTAL_GAME_RESTORE_NOTICE_ENABLED': 'true',
+            'PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY': 'fixture-authority',
+            'PORTAL_CHARACTER_SERVICES_PROJECTION_AUTHORITY': 'fixture-projection',
+        }
+        with self.root_character_file('# staging only\n\n' + ''.join(f'{k}={v}\n' for k, v in config.items())):
+            *_, sensitive = staging.configure(self.root, SHA)
+        self.assertTrue(set(config.values()).issubset(sensitive))
+        rendered = dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
+        self.assertEqual({key: rendered[key] for key in config}, config)
+        for key in set(staging.OFF) - config.keys():
+            self.assertEqual(rendered[key], 'false', key)
+        self.assertEqual(rendered['OTERYN_ENV'], 'testing')
+        self.assertEqual(staging.safe_line('fixture-authority', sensitive), '[redacted]')
+
+    def test_character_file_refuses_mode_owner_and_nonregular_inputs(self):
+        staging = self.staging
+        path = self.character_file('OTERYN_CHARACTER_SERVICES_ENABLED=true\n')
+        checks = ((0o644, 0, 0, 1), (0o600, 1, 0, 1), (0o600, 0, 1, 1),
+                  (0o600, 0, 0, 0))
+        for mode, uid, gid, size in checks:
+            with self.subTest(mode=mode, uid=uid, gid=gid, size=size), patch.object(
+                    staging.os, 'fstat', return_value=Mock(st_mode=stat.S_IFREG | mode,
+                                                          st_uid=uid, st_gid=gid, st_size=size)):
+                with self.assertRaisesRegex(staging.Refusal, 'root-owned regular file'):
+                    staging.configure(self.root, SHA)
+        path.unlink()
+        target = path.with_name('elsewhere')
+        target.write_text('OTERYN_CHARACTER_SERVICES_ENABLED=true\n')
+        path.symlink_to(target)
+        with self.assertRaisesRegex(staging.Refusal, 'root-owned regular file'):
+            staging.configure(self.root, SHA)
+        path.unlink()
+        os.mkfifo(path, 0o600)
+        with self.assertRaisesRegex(staging.Refusal, 'root-owned regular file'):
+            staging.configure(self.root, SHA)
+
+    def test_character_file_refuses_unknown_and_commerce_keys_without_values(self):
+        staging = self.staging
+        for key in ('UNKNOWN', 'OTERYN_STORE_ENABLED', 'OTERYN_PAYMENTS_ENABLED', 'OTERYN_BAZAAR_ENABLED',
+                    'OTERYN_ADMIN_COMMERCE', 'OTERYN_SHOP_ENABLED', 'OTERYN_SEASON_PASS_ENABLED',
+                    'OTERYN_REFUNDS_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED', 'OTERYN_ENV'):
+            with self.subTest(key=key), self.root_character_file(f'{key}=hidden-fixture-value\n'):
+                with self.assertRaisesRegex(staging.Refusal, key) as error:
+                    staging.configure(self.root, SHA)
+                self.assertNotIn('hidden-fixture-value', str(error.exception))
+                self.assertFalse((self.root / 'portal.env').exists())
+
+    def test_character_file_refuses_duplicates_and_malformed_lines(self):
+        staging = self.staging
+        key = 'PORTAL_OAUTH_CONFIG'
+        for content in (f'{key}=one\n{key}=two\n', f'{key} no separator\n', '# comment only\n'):
+            with self.subTest(content=content), self.root_character_file(content):
+                with self.assertRaises(staging.Refusal):
+                    staging.configure(self.root, SHA)
+
+    def test_character_login_profile_publishes_only_loopback_and_mounts_by_role(self):
+        staging = self.staging
+        tls = staging.CHARACTER_TLS_DIRECTORY
+        state = staging.CHARACTER_STATE_DIRECTORY
+        values = {
+            'PORTAL_OAUTH_CONFIG': '{"enabled":true,"clients":[{"client_id":"$literal","redirect_uris":[]}]}',
+            'GATEWAY_NATIVE_LOGIN_ENABLED': 'true', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED': 'true',
+            'PORTAL_NATIVE_PROTOCOL3_ENABLED': 'true', 'PORTAL_GAME_TICKETS_ENABLED': 'true',
+            'PORTAL_NATIVE_ADMISSIONS_ENABLED': 'true', 'PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED': 'true',
+            'GAME_AUTH_NATIVE_EVIDENCE_ENABLED': 'true',
+            'GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY': 'evidence.fixture.invalid',
+            'PORTAL_LCFA_INTERNAL_IDENTITY': 'lcfa.fixture.invalid',
+            'OTERYN_LCFA_SOURCE_AUTHORITY': 'fixture-portfolio',
+            'OTERYN_PLATFORM_BASE_URL': 'http://127.0.0.1:8091',
+            'PORTAL_NATIVE_ADMISSION_BIND': '127.0.0.1:8091', staging.GATEWAY_BIND: '0.0.0.0:18081',
+            staging.CHARACTER_TLS_BIND: '0.0.0.0:18444', staging.NATIVE_TLS_BIND: '0.0.0.0:18445',
+            staging.GATEWAY_TOKEN: f'{tls}/gateway-token', staging.GATEWAY_HASH: f'{tls}/gateway-hash',
+            staging.CUSTODY: f'{state}/custody/issuer', staging.WRAPPING_KEY: f'{tls}/wrapping-key',
+            staging.WITNESS: f'{state}/witness',
+            **{key: f'{tls}/{key}.pem' for key in (*staging.CHARACTER_TLS_FILES, *staging.NATIVE_TLS_FILES)},
+        }
+        private = {key for key in values if key.endswith('_KEY_FILE')} | {staging.GATEWAY_TOKEN,
+                                                                           staging.GATEWAY_HASH}
+
+        def metadata(path, key):
+            if key in ('character-services-tls', 'character-services-state'):
+                return Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0)
+            if key in ('witness', 'custody'):
+                return Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=10001)
+            if key in private:
+                return Mock(st_mode=stat.S_IFREG | 0o600, st_uid=10001, st_size=1)
+            return Mock(st_mode=stat.S_IFREG | 0o644, st_uid=0, st_size=1)
+
+        with self.root_character_file(''.join(f'{k}={v}\n' for k, v in values.items())), \
+                patch.object(staging, 'staging_character_metadata', side_effect=metadata):
+            *_, sensitive = staging.configure(self.root, SHA)
+        self.assertTrue(set(values.values()).issubset(sensitive))
+        overlay = self.root / staging.CHARACTER_COMPOSE
+        self.assertEqual(overlay.stat().st_mode & 0o777, 0o600)
+
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        def compose_config(**kwargs):
+            return json.loads(staging.compose(self.root, 'config', '--format', 'json', output=True, **kwargs))
+
+        self.assertNotIn('staging-gateway', compose_config()['services'])
+        env = {'COMPOSE_PROFILES': 'character-services'}
+        services = compose_config(env=env)['services']
+        relay = services['character-services']
+        self.assertEqual({(port['host_ip'], str(port['published'])) for port in relay['ports']},
+                         {('127.0.0.1', '18444'), ('127.0.0.1', '18445'), ('127.0.0.1', '18081')})
+        self.assertNotIn('ports', services['portal-public'])
+        # Compose escapes dollars when reserializing its resolved model.
+        portal = dict(line.split('=', 1) for line in (self.root / 'portal.env').read_text().splitlines())
+        self.assertEqual(portal['PORTAL_OAUTH_CONFIG'], values['PORTAL_OAUTH_CONFIG'])
+        self.assertEqual(services['portal-public']['environment']['PORTAL_OAUTH_CONFIG'].replace('$$', '$'),
+                         values['PORTAL_OAUTH_CONFIG'])
+        self.assertEqual(services['portal-public']['environment']['PORTAL_NATIVE_PROTOCOL3_ENABLED'], 'true')
+        self.assertEqual(services['portal']['environment']['PORTAL_NATIVE_ADMISSIONS_ENABLED'], 'false')
+        self.assertEqual(services['staging-gateway']['network_mode'], 'service:portal-public')
+        self.assertEqual(set(services['staging-gateway']['environment']),
+                         set(staging.CHARACTER_GATEWAY_KEYS) | {'OTERYN_ENV'})
+        self.assertEqual({m['target'] for m in services['staging-gateway']['volumes']},
+                         {values[staging.GATEWAY_TOKEN]})
+        public_files = {m['target']: m for m in services['portal-public']['volumes']}
+        self.assertNotIn(values[staging.GATEWAY_TOKEN], public_files)
+        self.assertTrue(public_files[values[staging.GATEWAY_HASH]]['read_only'])
+        self.assertFalse(public_files[values[staging.WITNESS]].get('read_only', False))
+        self.assertFalse(public_files[f'{state}/custody'].get('read_only', False))
+
+        (self.root / 'run').mkdir()
+        tunnel = {'COMPOSE_PROFILES': 'edge-tunnel'}
+        with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
+                patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
+                patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'):
+            staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL')
+        compose.assert_any_call(self.root, *staging.STAGING_PSQL, data=staging.GAME_LCFA_HANDOFF)
+        self.assertEqual(compose.call_args.args[-3:], ('cloudflared', 'character-services', 'staging-gateway'))
+        self.assertEqual(compose.call_args.kwargs['env']['COMPOSE_PROFILES'], 'edge-tunnel,character-services')
+
+        (self.root / 'character-services.env').unlink()
+        staging.configure(self.root, SHA)
+        self.assertFalse(overlay.exists())
+        self.assertFalse((self.root / staging.CHARACTER_GATEWAY_ENV).exists())
+
+    def test_character_listener_refuses_incomplete_tls_and_non_loopback_gateway_issuer(self):
+        staging = self.staging
+        with self.root_character_file(f'{staging.NATIVE_TLS_BIND}=0.0.0.0:18445\n'):
+            with self.assertRaisesRegex(staging.Refusal, 'missing OTERYN_NATIVE_TLS_CERT_FILE'):
+                staging.configure(self.root, SHA)
+        config = ('GATEWAY_NATIVE_LOGIN_ENABLED=true\nGATEWAY_LISTEN_ADDR=0.0.0.0:18081\n'
+                  'OTERYN_PLATFORM_SERVICE_TOKEN_FILE=fixture\nPORTAL_GATEWAY_TOKEN_SHA256_FILE=fixture\n'
+                  'OTERYN_PLATFORM_BASE_URL=https://external.invalid\n')
+        with self.root_character_file(config), self.assertRaisesRegex(staging.Refusal, 'loopback admission'):
+            staging.configure(self.root, SHA)
+
     def test_credentials_are_created_once_and_reused(self):
         staging = self.staging
         first = staging.test_accounts()
@@ -639,7 +826,7 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         compose = (HERE / 'staging.compose.yml').read_text()
         worker = compose.split('\n  worker:\n', 1)[1].split('\n  sample-feed:', 1)[0]
-        self.assertIn('env_file:\n      - portal.env', worker)
+        self.assertIn('env_file:\n      - path: portal.env\n        format: raw', worker)
         self.assertIn('- path: worker.env\n        required: false', worker)
 
         for origin in (staging.ORIGIN, 'https://staging.example.com'):
@@ -759,7 +946,8 @@ class StagingDeploy(unittest.TestCase):
                         [i for i, entry in enumerate(command.call_args_list)
                          if entry.args[0][10:12] == ['up', '-d'] and 'portal-public' in entry.args[0]][0])
         self.assertEqual(compose[-1], ['up', '-d', 'portal', 'portal-public', 'worker', 'ingress', 'sample-feed'])
-        self.assertEqual(command.call_args_list[0].kwargs['env'], {'COMPOSE_PROFILES': 'edge-tunnel'})
+        self.assertEqual(command.call_args_list[0].kwargs['env'],
+                         {'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
         self.assertNotIn('env', command.call_args_list[-1].kwargs)
         removals = [item for item in commands if item[:3] == ['docker', 'volume', 'rm']]
         self.assertEqual([item[-1] for item in removals], [

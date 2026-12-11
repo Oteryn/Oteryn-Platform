@@ -1105,6 +1105,14 @@ portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
 STARTTLS catcher. No Game server or payment provider is connected.
 
+### Optional character services and game login
+
+The standard staging stack can opt into character services and desktop game
+login through the root-owned `character-services.env` host file. The staging
+helper regenerates the service configuration on each deploy and publishes any
+configured Game listener ports to host loopback. Configure desktop access at
+the staging edge. [Host file, allowlist and networking](CHARACTER_SERVICES.md)
+
 ### Retained staging fixtures
 
 Install and enable the host timer alongside the three staging files above.

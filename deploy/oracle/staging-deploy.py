@@ -61,6 +61,56 @@ OFF = (
     'PORTAL_PLAYERDATA_G9_INGEST_ENABLED', 'PORTAL_PLAYERDATA_G10_INGEST_ENABLED',
     'PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED', 'PORTAL_ACCOUNT_CLOSURE_ENABLED',
 )
+CHARACTER_TLS_FILES = (
+    'OTERYN_INTERNAL_TLS_CERT_FILE', 'OTERYN_INTERNAL_TLS_KEY_FILE',
+    'OTERYN_INTERNAL_TLS_CLIENT_CA_FILE',
+)
+NATIVE_TLS_FILES = ('OTERYN_NATIVE_TLS_CERT_FILE', 'OTERYN_NATIVE_TLS_KEY_FILE')
+NATIVE_TLS_BIND = 'OTERYN_NATIVE_TLS_BIND'
+GATEWAY_BIND = 'GATEWAY_LISTEN_ADDR'
+GATEWAY_TOKEN = 'OTERYN_PLATFORM_SERVICE_TOKEN_FILE'
+GATEWAY_HASH = 'PORTAL_GATEWAY_TOKEN_SHA256_FILE'
+CUSTODY = 'PORTAL_NATIVE_ADMISSION_KEY_CUSTODY_FILE'
+WRAPPING_KEY = 'PORTAL_NATIVE_ADMISSION_KEY_WRAPPING_KEY_FILE'
+WITNESS = 'GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY'
+CHARACTER_STATE_DIRECTORY = '/run/character-services-state'
+CHARACTER_TLS_BIND = 'OTERYN_INTERNAL_TLS_BIND'
+CHARACTER_TLS_DIRECTORY = '/run/character-services-tls'
+CHARACTER_COMPOSE = 'character-services.compose.json'
+CHARACTER_GATEWAY_ENV = 'character-gateway.env'
+CHARACTER_GATEWAY_KEYS = (
+    'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
+    GATEWAY_BIND, GATEWAY_TOKEN, 'OTERYN_PLATFORM_BASE_URL',
+)
+CHARACTER_KEYS = frozenset((
+    'OTERYN_CHARACTER_SERVICES_ENABLED', 'OTERYN_CHARACTER_SERVICES_SCHEDULE_ENABLED',
+    'OTERYN_CHARACTER_SERVICES_CANCEL_ENABLED', 'OTERYN_CHARACTER_SERVICES_RENAME_ENABLED',
+    'OTERYN_CHARACTER_SERVICES_PROJECTION_ENABLED', 'OTERYN_CHARACTER_SERVICES_EXCHANGE_ENABLED',
+    'OTERYN_CHARACTER_COMMANDS_ENABLED', 'PORTAL_CHARACTER_COMMANDS_ENABLED',
+    'PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED', 'PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED',
+    'PORTAL_GAME_RESTORE_NOTICE_ENABLED', 'OTERYN_WALLET_ENABLED', 'OTERYN_LCFA_ENABLED',
+    'OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY', 'OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY',
+    'PORTAL_CHARACTER_SERVICES_PROJECTION_AUTHORITY', 'OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS',
+    'PORTAL_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS', 'PORTAL_CHARACTER_SERVICES_FRESHNESS_SECONDS',
+    'OTERYN_CHARACTER_RENAME_PRODUCT_ID', 'OTERYN_CHARACTER_RENAME_PRODUCT_VERSION',
+    'OTERYN_CHARACTER_RENAME_PRICE', 'OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY',
+    'PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY', 'PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY',
+    'OTERYN_LCFA_SOURCE_AUTHORITY', 'PORTAL_LCFA_INTERNAL_IDENTITY',
+    'PORTAL_CHARACTER_COMMAND_IDENTITIES', 'PORTAL_CHARACTER_SERVICES_IDENTITY',
+    'PORTAL_GAME_RESTORE_NOTICE_IDENTITY', CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES,
+    'PORTAL_OAUTH_CONFIG', 'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
+    'PORTAL_NATIVE_PROTOCOL3_ENABLED', 'PORTAL_GAME_TICKETS_ENABLED',
+    'PORTAL_NATIVE_ADMISSIONS_ENABLED', 'PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED',
+    'PORTAL_NATIVE_ADMISSION_BIND', 'OTERYN_PLATFORM_BASE_URL', GATEWAY_BIND, GATEWAY_TOKEN, GATEWAY_HASH,
+    'OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED', 'OTERYN_NATIVE_DEVICE_PROJECTION_AUTHORITY',
+    'GAME_AUTH_NATIVE_EVIDENCE_ENABLED', 'GAME_AUTH_NATIVE_EVIDENCE_ACTIVATED',
+    'GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY', 'GAME_AUTH_NATIVE_EVIDENCE_SOURCE_AUTHORITY',
+    'GAME_AUTH_NATIVE_EVIDENCE_FRESH_ACCOUNT_PURPOSE', 'GAME_AUTH_NATIVE_EVIDENCE_FRESH_ACCOUNT_SCOPE',
+    'GAME_AUTH_NATIVE_EVIDENCE_FRESH_KEY_PURPOSE', 'GAME_AUTH_NATIVE_EVIDENCE_CLOCK_UNCERTAINTY_SECONDS',
+    'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED', 'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES',
+    'GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED', 'GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES',
+    CUSTODY, WRAPPING_KEY, WITNESS, NATIVE_TLS_BIND, *NATIVE_TLS_FILES,
+))
 # The deployed staging profile keeps the read-only public features. By design,
 # it has no Game or payment fixture configuration.
 PUBLIC_FLAGS = (
@@ -130,6 +180,17 @@ PASSWORD_RANGES_FRESH = (
     "SELECT count(*) = 1048576 FROM registration_password_ranges "
     "WHERE complete AND expires_at > now() + interval '7 days'"
 )
+# Preserve the other synthetic feeds. At epoch 1 a null authority prevents the
+# sample refresher from racing the first real LCFA watermark.
+GAME_LCFA_HANDOFF = b"""BEGIN;
+DELETE FROM account_characters c USING account_character_snapshots s
+WHERE c.account_id = s.account_id AND s.source_authority = 'staging-sample';
+DELETE FROM account_character_snapshots WHERE source_authority = 'staging-sample';
+UPDATE account_character_feed SET highest_epoch = '1', watermark_epoch = NULL,
+    source_authority = NULL, complete_through = NULL, observed_at = NULL, updated_at = now()
+WHERE id = 1 AND (highest_epoch IS NULL OR source_authority = 'staging-sample');
+COMMIT;
+"""
 ACCOUNT_FLAGS = (
     'LOGIN', 'MFA', 'PASSKEYS', 'PASSWORD_RESET', 'SESSIONS', 'CREDENTIALS',
     'EMAIL_CHANGE', 'RECOVERY_KEYS', 'OVERVIEW_ENABLED', 'PRIVACY_ENABLED',
@@ -411,6 +472,174 @@ def tunnel_environment():
     }
 
 
+def character_services_environment():
+    name = 'character-services.env'
+    refusal = f'{name} must be a nonempty root-owned regular file (0600)'
+    try:
+        fd = os.open(ROOT / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise Refusal(refusal) from None
+    values = {}
+    try:
+        with os.fdopen(fd, encoding='utf-8') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or (info.st_uid, info.st_gid) != (0, 0) or info.st_size == 0):
+                raise Refusal(refusal)
+            for number, line in enumerate(stream, 1):
+                line = line.rstrip('\n')
+                if not line.strip() or line.lstrip().startswith('#'):
+                    continue
+                key, separator, value = line.partition('=')
+                if not separator or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                    raise Refusal(f'{name}: expected KEY=VALUE on line {number}')
+                if key not in CHARACTER_KEYS:
+                    raise Refusal(f'{name}: key {key} is not allowed')
+                if key in values:
+                    raise Refusal(f'{name}: duplicate key {key}')
+                if not value.strip() or not value.isprintable():
+                    raise Refusal(f'{name}: invalid value for {key}')
+                values[key] = value
+    except (OSError, UnicodeError):
+        raise Refusal(f'{name} could not be read as UTF-8') from None
+    if not values:
+        raise Refusal(f'{name} must contain a character setting')
+    return values
+
+
+def character_bind(source, target, *, read_only=True):
+    return {'type': 'bind', 'source': str(source), 'target': target,
+            'read_only': read_only, 'bind': {'create_host_path': False}}
+
+
+def require_character_keys(values, keys):
+    for key in keys:
+        if key not in values:
+            raise Refusal(f'character-services.env: missing {key}')
+
+
+def character_port(key, value, host):
+    bind = re.fullmatch(re.escape(host) + r':([1-9][0-9]{0,4})', value)
+    if not bind or not 1024 <= int(bind[1]) <= 65535:
+        raise Refusal(f'character-services.env: invalid staging address for {key}')
+    return bind[1]
+
+
+def staging_character_metadata(path, key):
+    try:
+        return path.lstat()
+    except OSError:
+        raise Refusal(f'character-services mount unavailable for {key}') from None
+
+
+def character_root_directory(name):
+    directory = ROOT / name
+    info = staging_character_metadata(directory, name)
+    if (not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != (0, 0)
+            or info.st_mode & 0o022):
+        raise Refusal(f'{name} must be root-owned without group or other write access')
+    return directory
+
+
+def character_mount_file(values, key, *, private):
+    target = values[key]
+    filename = target.removeprefix(CHARACTER_TLS_DIRECTORY + '/')
+    if target == filename or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', filename):
+        raise Refusal(f'character-services.env: invalid container path for {key}')
+    source = character_root_directory('character-services-tls') / filename
+    info = staging_character_metadata(source, key)
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise Refusal(f'character-services mount must be nonempty and regular for {key}')
+    if private:
+        if info.st_uid != 10001 or stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
+            raise Refusal(f'{key} requires a file owned by UID 10001 with mode 0400 or 0600')
+    elif info.st_mode & 0o022 or not info.st_mode & 0o004:
+        raise Refusal(f'{key} requires a readable file without group or other write access')
+    return character_bind(source, target)
+
+
+def character_state_mount(name):
+    path = character_root_directory('character-services-state') / name
+    info = staging_character_metadata(path, name)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 10001 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise Refusal(f'character-services state directory {name} requires UID 10001 and mode 0700')
+    return character_bind(path, f'{CHARACTER_STATE_DIRECTORY}/{name}', read_only=False)
+
+
+def character_compose(values):
+    internal_mounts = []
+    public_mounts = []
+    ports = []
+    services = {}
+    for bind, files, mounts in (
+        (CHARACTER_TLS_BIND, CHARACTER_TLS_FILES, internal_mounts),
+        (NATIVE_TLS_BIND, NATIVE_TLS_FILES, public_mounts),
+    ):
+        keys = (bind, *files)
+        if any(key in values for key in keys):
+            require_character_keys(values, keys)
+            ports.append(character_port(bind, values[bind], '0.0.0.0'))
+            mounts.extend(character_mount_file(values, key, private=key.endswith('_KEY_FILE'))
+                          for key in files)
+
+    issuer = values.get('PORTAL_NATIVE_ADMISSION_BIND', '127.0.0.1:8091')
+    issuer_port = character_port('PORTAL_NATIVE_ADMISSION_BIND', issuer, '127.0.0.1')
+    if values.get('GATEWAY_NATIVE_LOGIN_ENABLED') == 'true':
+        require_character_keys(values, (GATEWAY_BIND, GATEWAY_TOKEN, GATEWAY_HASH, 'OTERYN_PLATFORM_BASE_URL'))
+        if issuer_port == '8082':
+            raise Refusal('PORTAL_NATIVE_ADMISSION_BIND overlaps the gateway release listener')
+        if values['OTERYN_PLATFORM_BASE_URL'] != f'http://{issuer}':
+            raise Refusal('OTERYN_PLATFORM_BASE_URL must address the loopback admission listener')
+        ports.append(character_port(GATEWAY_BIND, values[GATEWAY_BIND], '0.0.0.0'))
+        services['staging-gateway'] = {'volumes': [character_mount_file(values, GATEWAY_TOKEN, private=True)]}
+    if GATEWAY_HASH in values:
+        public_mounts.append(character_mount_file(values, GATEWAY_HASH, private=True))
+    if WRAPPING_KEY in values:
+        public_mounts.append(character_mount_file(values, WRAPPING_KEY, private=True))
+    if CUSTODY in values:
+        expected = f'{CHARACTER_STATE_DIRECTORY}/custody/'
+        if not values[CUSTODY].startswith(expected) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_.-]*', values[CUSTODY].removeprefix(expected)):
+            raise Refusal(f'character-services.env: invalid container path for {CUSTODY}')
+        public_mounts.append(character_state_mount('custody'))
+    if WITNESS in values:
+        if values[WITNESS] != f'{CHARACTER_STATE_DIRECTORY}/witness':
+            raise Refusal(f'character-services.env: invalid container path for {WITNESS}')
+        public_mounts.append(character_state_mount('witness'))
+
+    if len(set(ports)) != len(ports) or {'8080', '8082', '18080', issuer_port} & set(ports):
+        raise Refusal('character-services listener ports must be distinct from each other and staging listeners')
+    if internal_mounts:
+        services['portal'] = {'volumes': internal_mounts}
+    if public_mounts or internal_mounts:
+        # Only portal-public owns the gateway issuer and its exclusive custody lock.
+        public = internal_mounts + public_mounts
+        targets = [mount['target'] for mount in public]
+        if 'staging-gateway' in services:
+            targets.append(values[GATEWAY_TOKEN])
+        if len(set(targets)) != len(targets):
+            raise Refusal('character-services mount paths must be distinct')
+        services['portal-public'] = {'volumes': public}
+        services.setdefault('portal', {})['environment'] = {
+            'PORTAL_NATIVE_ADMISSIONS_ENABLED': 'false',
+            'OTERYN_NATIVE_TLS_BIND': '', 'OTERYN_NATIVE_TLS_CERT_FILE': '', 'OTERYN_NATIVE_TLS_KEY_FILE': '',
+        }
+    if ports:
+        services['character-services'] = {
+            'ports': [f'127.0.0.1:{port}:{port}' for port in ports],
+            'environment': {'STAGING_CHARACTER_SERVICES_PORTS': ','.join(ports)},
+        }
+    game_lcfa = (values.get('OTERYN_LCFA_ENABLED', 'true') == 'true'
+                 and 'PORTAL_LCFA_INTERNAL_IDENTITY' in values)
+    if game_lcfa:
+        require_character_keys(values, ('OTERYN_LCFA_SOURCE_AUTHORITY', CHARACTER_TLS_BIND))
+        if values['OTERYN_LCFA_SOURCE_AUTHORITY'] == 'staging-sample':
+            raise Refusal('OTERYN_LCFA_SOURCE_AUTHORITY must differ from the staging sample authority')
+    return {'services': services, 'x-game-lcfa': game_lcfa} if services or game_lcfa else {}
+
+
 def random_hex_key():
     return hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
 
@@ -470,6 +699,20 @@ def test_accounts():
 
 
 def configure(directory, sha):
+    character = character_services_environment()
+    listener = character_compose(character)
+    overlay = directory / CHARACTER_COMPOSE
+    if listener:
+        write(overlay, json.dumps(listener) + '\n')
+    else:
+        overlay.unlink(missing_ok=True)
+    if 'staging-gateway' in listener.get('services', {}):
+        env_file(directory, CHARACTER_GATEWAY_ENV, {
+            'OTERYN_ENV': 'testing',
+            **{key: character[key] for key in CHARACTER_GATEWAY_KEYS if key in character},
+        })
+    else:
+        (directory / CHARACTER_GATEWAY_ENV).unlink(missing_ok=True)
     db_password, smtp_password, test_password = (secrets.token_urlsafe(32) for _ in range(3))
     browser_password = secrets.token_urlsafe(32)
     test_db = f'postgres://staging_tests:{test_password}@127.0.0.1:5432/{TEST_DB}'
@@ -506,6 +749,7 @@ def configure(directory, sha):
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{ORIGIN}/en/unsubscribe', 'SSL_CERT_FILE': '/trust/ca.pem',
         'OTERYN_DATABASE_URL': f'postgres://portal:{db_password}@postgres:5432/{PORTAL_DB}',
     })
+    portal.update(character)
     env_file(directory, 'portal.env', portal)
     origin = public_origin()
     host = origin.split('://', 1)[1]
@@ -537,14 +781,18 @@ def configure(directory, sha):
                  portal['OTERYN_MFA_KEY'], portal['OTERYN_RESET_DELIVERY_KEY'],
                  portal['OTERYN_NOTIFY_UNSUBSCRIBE_KEY']]
     sensitive.extend(value for entry in accounts.values() for value in entry.values())
+    sensitive.extend(character.values())
     return smtp_password, test_password, accounts, sensitive
 
 
 def compose(directory, *args, qualification=False, **kwargs):
     project = f'{PROJECT}-qualification' if qualification else PROJECT
+    files = ['-f', str(ROOT / 'staging.compose.yml')]
+    overlay = directory / CHARACTER_COMPOSE
+    if not qualification and overlay.is_file():
+        files.extend(['-f', str(overlay)])
     return run(['docker', 'compose', '-p', project, '--project-directory', str(directory),
-                '--env-file', str(directory / 'compose.env'), '-f',
-                str(ROOT / 'staging.compose.yml'), *args], **kwargs)
+                '--env-file', str(directory / 'compose.env'), *files, *args], **kwargs)
 
 
 def install_tls(directory, smtp_password=None):
@@ -671,9 +919,9 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     tunnel = tunnel_environment()
     if tunnel:
         compose(directory, 'pull', 'cloudflared', env=tunnel)
-    # Include cloudflared in teardown even when the operator removed the token.
+    # Tear down optional services even when their host configuration was removed.
     compose(directory, 'down', '--remove-orphans', '--timeout', '15',
-            env={'COMPOSE_PROFILES': 'edge-tunnel'})
+            env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
@@ -692,10 +940,24 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         compose(directory, *STAGING_PSQL, data=sample_sql)
     except subprocess.SubprocessError:
         raise Refusal('staging sample data could not be applied') from None
+    optional = directory / CHARACTER_COMPOSE
+    profile = json.loads(optional.read_text()) if optional.is_file() else {}
+    if profile.get('x-game-lcfa'):
+        compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
+    profiles = tunnel.copy()
     if tunnel:
-        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', *services,
-                'cloudflared', env=tunnel)
+        services.append('cloudflared')
+    listeners = [name for name in ('character-services', 'staging-gateway')
+                 if name in profile.get('services', {})]
+    if listeners:
+        services.extend(listeners)
+        profiles['COMPOSE_PROFILES'] = ','.join(
+            profile for profile in (profiles.get('COMPOSE_PROFILES'), 'character-services') if profile)
+    if tunnel:
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', *services, env=profiles)
+    elif profiles:
+        compose(directory, 'up', '-d', *services, env=profiles)
     else:
         compose(directory, 'up', '-d', *services)
     wait_ready(directory)
@@ -849,7 +1111,7 @@ start().then(code => {process.exitCode = code;}, () => {process.exitCode = 1;});
 
 
 def safe_line(value, sensitive):
-    for secret in sensitive:
+    for secret in sorted(sensitive, key=len, reverse=True):
         value = value.replace(secret, '[redacted]')
     return ''.join(char if char.isprintable() else ' ' for char in value)[:300]
 
