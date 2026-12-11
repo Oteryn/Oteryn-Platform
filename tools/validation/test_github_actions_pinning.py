@@ -29,7 +29,7 @@ class GitHubActionsPinningTests(unittest.TestCase):
                 with self.subTest(suffix=suffix):
                     value = (
                         "Oteryn/Oteryn-Platform/.github/workflows/"
-                        f"oracle-staging-deploy.{suffix}@refs/heads/main"
+                        f"oracle-staging-deploy.{suffix}@main"
                     )
                     path.write_text(f"jobs:\n  deploy:\n    uses: {value}\n", encoding="utf-8")
                     inventory, findings = pinning.scan_files([path], Path(tmp))
@@ -50,19 +50,20 @@ class GitHubActionsPinningTests(unittest.TestCase):
         repo = "Oteryn/Oteryn-Platform"
         workflow = ".github/workflows/deploy.yml"
         for value in (
-            f"Other/Oteryn-Platform/{workflow}@refs/heads/main",
-            f"Oteryn/Other/{workflow}@refs/heads/main",
-            f"oteryn/Oteryn-Platform/{workflow}@refs/heads/main",
-            f"Oteryn/oteryn-platform/{workflow}@refs/heads/main",
-            f"{repo}/{workflow}@main",
+            f"Other/Oteryn-Platform/{workflow}@main",
+            f"Oteryn/Other/{workflow}@main",
+            f"oteryn/Oteryn-Platform/{workflow}@main",
+            f"Oteryn/oteryn-platform/{workflow}@main",
+            f"{repo}/{workflow}@refs/heads/main",
+            f"{repo}/{workflow}@Main",
             f"{repo}/{workflow}@refs/heads/dev",
             f"{repo}/{workflow}@refs/tags/v1",
             f"{repo}/{workflow}@v1",
-            f"{repo}/workflows/deploy.yml@refs/heads/main",
-            f"{repo}/.github/workflows/nested/deploy.yml@refs/heads/main",
-            f"{repo}/.github/workflows/../deploy.yml@refs/heads/main",
-            f"{repo}/.github/workflows/deploy..candidate.yml@refs/heads/main",
-            f"{repo}/.github/actions/x@refs/heads/main",
+            f"{repo}/workflows/deploy.yml@main",
+            f"{repo}/.github/workflows/nested/deploy.yml@main",
+            f"{repo}/.github/workflows/../deploy.yml@main",
+            f"{repo}/.github/workflows/deploy..candidate.yml@main",
+            f"{repo}/.github/actions/x@main",
         ):
             with self.subTest(value=value):
                 kind, error = pinning.classify_uses(value)
