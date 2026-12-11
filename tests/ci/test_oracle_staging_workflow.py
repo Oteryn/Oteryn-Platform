@@ -10,7 +10,7 @@ def test_oracle_staging_delegates_to_protected_main_without_secrets():
     jobs = caller.split("\njobs:\n", 1)[1]
     assert jobs.splitlines() == [
         "  staging:",
-        "    uses: Oteryn/Oteryn-Platform/.github/workflows/oracle-staging-deploy.yml@refs/heads/main",
+        "    uses: Oteryn/Oteryn-Platform/.github/workflows/oracle-staging-deploy.yml@main",
     ]
 
 
