@@ -2,7 +2,7 @@ import { staffLogin } from '../staff-login.mjs';
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, submit, waitForLoginBudget } from '../helpers.mjs';
-import { confirmStaffPassword, freshTotpCode, loginWithRecoveryCode, query, rolePage } from '../staff-rbac-helpers.mjs';
+import { confirmStaffPassword, freshTotpCode, isolatedSeededAdmin, loginWithRecoveryCode, query, rolePage } from '../staff-rbac-helpers.mjs';
 import { withSoleRoleHolder } from '../staff-fixture-database.mjs';
 import { accountRoles, adminContext, builtInPermissions, expectAuditEntry, permissionCatalog, postAdmin, roleAction, roleAudit, seedAdminAccount, seedAdminMfa } from '../admin-helpers.mjs';
 
@@ -93,12 +93,12 @@ test('roles page labels, validation, self-grant and last administrator protectio
   await expect(staff.getByText(lang === 'pl' ? 'Rola' : 'Role', { exact: true })).toHaveCount(2);
   const labels = lang === 'pl' ? [
     'UUID konta członka zespołu', 'Przypisz rolę', 'Odbierz rolę', 'Dostępne uprawnienia',
-    'Nadanie roli uprzywilejowanej wymaga zatwierdzenia przez drugiego administratora.', 'Klucz nowej roli',
+    'Nadanie lub odebranie roli uprzywilejowanej innej osobie wymaga zgody drugiego administratora.', 'Klucz nowej roli',
     'Utwórz rolę', 'Nowy zestaw uprawnień (oddzielone spacjami)',
     'Zapisz uprawnienia',
   ] : [
     'Staff account UUID', 'Assign role', 'Revoke role', 'Available permissions',
-    'A second administrator must approve a privileged grant.', 'New role key',
+    'A second administrator must approve granting or revoking another person’s privileged role.', 'New role key',
     'Create role', 'Replacement permissions (separated by spaces)',
     'Save permissions',
   ];
@@ -156,7 +156,7 @@ test('roles page labels, validation, self-grant and last administrator protectio
 });
 
 for (const key of [...platformRoles, ...gameRoles]) {
-  test(`only ${key} · grant, MFA, permission matrix and revoke`, async ({ page }, info) => {
+  test(`only ${key} · grant, MFA, permission matrix and revoke`, async ({ browser, page }, info) => {
     const lang = info.project.metadata.locale;
     const staff = manager.page;
     // Give each role case independent login and MFA account quotas.
@@ -336,14 +336,48 @@ for (const key of [...platformRoles, ...gameRoles]) {
 
     await rolePage(staff, role);
     await roleAction(staff, 'revoke', { account: account.id, role }, 303);
-    expect(await accountRoles(account.id)).toEqual([]);
+    if (managesRoles) {
+      // Revoking another person's role-managing role only files a request;
+      // a second administrator's approval removes it.
+      expect(await accountRoles(account.id)).toEqual([key]);
+      const requests = await query(
+        'SELECT id, version FROM privileged_role_grants WHERE target=$1 AND role=$2 AND revocation AND approved_by IS NULL AND declined_by IS NULL',
+        [account.id, role],
+      );
+      expect(requests).toHaveLength(1);
+      await expectAuditEntry({
+        action: 'rbac.role.revoke_requested', actor: manager.id, target: account.id,
+        before: null, after: { role, version: 1 },
+      });
+      const approver = await isolatedSeededAdmin(browser, info);
+      matrixActorIds.push(approver.account.id);
+      try {
+        await approver.page.goto('/admin/roles');
+        const csrf = await approver.page.locator('input[name=_csrf]').first().inputValue();
+        const approved = await postAdmin(approver.page, '/admin/roles', {
+          action: 'approve-revoke', grant_request: requests[0].id, version: String(requests[0].version),
+          reason: 'role_assignment', _csrf: csrf,
+        });
+        expect(approved.status()).toBe(303);
+      } finally {
+        await approver.context.close();
+      }
+      expect(await accountRoles(account.id)).toEqual([]);
+      await expectAuditEntry({
+        action: 'rbac.role.revoked', actor: approver.account.id, target: account.id,
+        before: { role, assigned: true },
+        after: { role, assigned: false, requested_by: manager.id, version: 2 },
+      });
+    } else {
+      expect(await accountRoles(account.id)).toEqual([]);
+      await expectAuditEntry({
+        action: 'rbac.role.revoked', actor: manager.id, target: account.id,
+        before: { role, assigned: true }, after: { role, assigned: false },
+      });
+    }
     const denied = await page.request.get('/admin', { maxRedirects: 0 });
     expect(denied.status()).toBe(303);
     expect(denied.headers().location).toBe(staffLogin('GET', '/admin'));
-    await expectAuditEntry({
-      action: 'rbac.role.revoked', actor: manager.id, target: account.id,
-      before: { role, assigned: true }, after: { role, assigned: false },
-    });
   });
 }
 
