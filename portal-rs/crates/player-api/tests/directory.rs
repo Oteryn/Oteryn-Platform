@@ -410,6 +410,32 @@ async fn fixtures(app: &Router, pool: &PgPool, client: Uuid) -> TestResult {
     let renamed = json(&call(app, Some(ACCESS), StatusCode::OK).await?)?;
     assert!(renamed["epoch"].as_u64().ok_or("missing owner epoch")? > owner_epoch);
     assert_eq!(renamed["worlds"][0]["characters"][0]["name"], "Renamed");
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,
+             target_account_id,binding_json,intent_json,receipt_json,state)
+         SELECT uuidv7(),uuidv7(),'sale','TransferCharacterOwnership',account_id,uuidv7(),
+             jsonb_build_object('character_id',character_id)::text,'{}',
+             jsonb_build_object('character_id',character_id,'outcome','COMMITTED',
+                 'from_account_id',account_id,'projection_epoch',1,'character_revision',3,'to_projection_revision',1)::text,
+             'TERMINAL'
+         FROM account_characters WHERE account_id=$1 AND name='Renamed'",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    call(app, Some(ACCESS), StatusCode::SERVICE_UNAVAILABLE).await?;
+    sqlx::raw_sql(
+        "DELETE FROM account_characters WHERE name='Renamed';
+         UPDATE account_character_snapshots SET projection_revision='3',content_digest=sha256('sold');",
+    )
+    .execute(pool)
+    .await?;
+    let sold = json(&call(app, Some(ACCESS), StatusCode::OK).await?)?;
+    assert!(sold["epoch"].as_u64() > renamed["epoch"].as_u64());
+    assert_eq!(
+        sold["worlds"][0]["characters"],
+        serde_json::json!([{"id":"019a5f4a-5000-7000-8000-000000000002","name":"Brenna"}])
+    );
     assert_eq!(
         fixture(&call(app, None, StatusCode::OK).await?, ANONYMOUS)?,
         public_epoch
