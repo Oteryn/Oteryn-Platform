@@ -48,7 +48,7 @@ impl PublicVisibility for FailClosed {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub enabled: bool,
-    /// Maximum age of an individual snapshot while the family watermark is fresh.
+    /// Maximum age of the family cut, subject to the contract freshness limit.
     pub stale_after: Duration,
 }
 impl Default for Config {
@@ -197,9 +197,9 @@ enum Roster {
     Missing,
 }
 
-fn snapshot_is_stale(observed: u64, serving: u64, max_age: Duration) -> bool {
+fn roster_is_stale(observed: u64, cut: u64, serving: u64, max_age: Duration) -> bool {
     observed > serving.saturating_add(CLOCK_UNCERTAINTY_SECONDS)
-        || serving.saturating_sub(observed) > max_age.as_secs()
+        || serving.saturating_sub(cut) > max_age.as_secs()
 }
 
 async fn load_inner(state: &Online, query: &Query) -> Result<Roster, Unavailable> {
@@ -268,7 +268,9 @@ async fn load_inner(state: &Online, query: &Query) -> Result<Roster, Unavailable
             observed,
             id: id.clone(),
             as_of: row.try_get("as_of").map_err(|_| Unavailable::Failure)?,
-            stale: snapshot_is_stale(observed, observed_now, state.config.stale_after),
+            stale: fresh_cut.is_none_or(|cut| {
+                roster_is_stale(observed, cut, observed_now, state.config.stale_after)
+            }),
             characters: Vec::new(),
         };
         if world.stale {
@@ -379,7 +381,7 @@ async fn load_inner(state: &Online, query: &Query) -> Result<Roster, Unavailable
         return Ok(Roster::Missing);
     }
     for world in &mut worlds {
-        if snapshot_is_stale(world.observed, serving, state.config.stale_after) {
+        if roster_is_stale(world.observed, cut, serving, state.config.stale_after) {
             world.stale = true;
             world.characters.clear();
         }
