@@ -1335,7 +1335,7 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
         .execute(&db.pool)
         .await?;
     crate::test_staff::proof(&db.pool, target).await?;
-    for decision in ["expire", "decline-revoke", "approve-revoke"] {
+    for decision in ["expire", "decline-revoke", "reassigned", "approve-revoke"] {
         assert_eq!(
             post_role(
                 requester_app.clone(),
@@ -1398,6 +1398,25 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
             Err(super::Error::Denied)
         ));
         if decision == "expire" {
+            sqlx::query("UPDATE privileged_role_grants SET expires_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        } else if decision == "reassigned" {
+            // The target loses the role and receives it again while the request is
+            // pending; approving the old request must not remove the new assignment.
+            sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+                .bind(target)
+                .bind(role)
+                .execute(&db.pool)
+                .await?;
+            sqlx::query(assign)
+                .bind(target)
+                .bind(role)
+                .execute(&db.pool)
+                .await?;
+            assert_eq!(review("approve-revoke").await?, StatusCode::FORBIDDEN);
+            assert!(assigned().await?);
             sqlx::query("UPDATE privileged_role_grants SET expires_at=now() WHERE id=$1")
                 .bind(id)
                 .execute(&db.pool)

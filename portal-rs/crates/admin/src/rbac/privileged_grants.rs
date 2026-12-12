@@ -119,8 +119,10 @@ impl<A: AccountStateReader> Authorizer<A> {
             crate::create_receipt::Receipt::Replay(_) => return Ok(()),
         };
         let created = sqlx::query(
-            "INSERT INTO privileged_role_grants (id, target, role, requester, role_key, permissions, revocation)
-             SELECT $1,$2,$3,$4,$5,$6,$7
+            "INSERT INTO privileged_role_grants
+                 (id, target, role, requester, role_key, permissions, revocation, assignment_created_at)
+             SELECT $1,$2,$3,$4,$5,$6,$7,
+                    CASE WHEN $7 THEN (SELECT created_at FROM account_roles WHERE account_id=$2 AND role_id=$3) END
              WHERE $7 = EXISTS (SELECT 1 FROM account_roles WHERE account_id=$2 AND role_id=$3)",
         )
         .bind(id)
@@ -172,8 +174,10 @@ impl<A: AccountStateReader> Authorizer<A> {
         }
         // Discover immutable subjects before acquiring the ordered account locks.
         let revocation = review != Review::Grant;
-        let (requester, target, role): (Uuid, Uuid, Uuid) =
-            sqlx::query_as("SELECT requester, target, role FROM privileged_role_grants WHERE id=$1 AND revocation=$2")
+        // A revocation is bound to the assignment it was requested for: a later
+        // re-assignment of the same role has a different created_at.
+        let (requester, target, role, assignment): (Uuid, Uuid, Uuid, Option<time::OffsetDateTime>) =
+            sqlx::query_as("SELECT requester, target, role, assignment_created_at FROM privileged_role_grants WHERE id=$1 AND revocation=$2")
                 .bind(id).bind(revocation)
                 .fetch_optional(&self.pool)
                 .await?
@@ -240,12 +244,15 @@ impl<A: AccountStateReader> Authorizer<A> {
             if !oteryn_db::protected_role_survives(&mut tx, target, Some(role)).await? {
                 return Err(Error::Denied);
             }
-            if sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
-                .bind(target)
-                .bind(role)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
+            if sqlx::query(
+                "DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2 AND created_at=$3",
+            )
+            .bind(target)
+            .bind(role)
+            .bind(assignment.ok_or(Error::Denied)?)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
                 != 1
             {
                 return Err(Error::Denied);

@@ -3227,7 +3227,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 81,
+    "line": 82,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3242,13 +3242,21 @@
     "buttons": [
       {
         "name": "action",
+        "value": "approve-revoke"
+      },
+      {
+        "name": "action",
+        "value": "decline-revoke"
+      },
+      {
+        "name": "action",
         "value": "approve-grant"
       }
     ]
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 94,
+    "line": 100,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3268,7 +3276,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 105,
+    "line": 111,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3288,7 +3296,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 115,
+    "line": 121,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
