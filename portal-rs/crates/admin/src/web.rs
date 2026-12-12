@@ -1833,6 +1833,9 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         "request-grant" | "approve-grant" if grant_flag.is_none() => {
             return StatusCode::NOT_FOUND.into_response();
         }
+        "request-grant" | "approve-grant" if !s.grant_confirmation => {
+            return staff_actions::Error::Forbidden.response(chrome);
+        }
         "request-grant" | "approve-grant" | "approve-revoke" | "decline-revoke" => {
             let reason =
                 match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
