@@ -152,10 +152,12 @@ try {
     } catch(e) { environments={error:e.message}; }
     print({threadId,status:thread.thread?.status,execution,environments});
   } else if(command==='list') {
-    const result=await rpc('ThreadService','ListThreads',{limit:30,sortKey:'THREAD_SORT_KEY_CREATED_AT',sortDirection:'SORT_DIRECTION_DESC'});
+    const request={limit:30,sortKey:'THREAD_SORT_KEY_CREATED_AT',sortDirection:'SORT_DIRECTION_DESC'};
+    if(opt('--cursor')) request.cursor=opt('--cursor');
+    const result=await rpc('ThreadService','ListThreads',request);
     print({threads:(result.data?.values??[]).filter(t=>t.environments?.values?.some(e=>e.environmentConfigId===CONFIG_ID)).map(t=>({id:t.id,name:t.name,status:t.status,createdAt:t.createdAt,environments:t.environments})),nextCursor:result.nextCursor});
   } else {
-    throw Error('Usage: node codex-cloud.mjs check | submit --prompt-file task.txt [--title title] [--branch ref] [--model m] [--effort e] | status THREAD_ID | poll THREAD_ID | send THREAD_ID --prompt-file followup.txt [--model m] [--effort e] | list');
+    throw Error('Usage: node codex-cloud.mjs check | submit --prompt-file task.txt [--title title] [--branch ref] [--model m] [--effort e] | status THREAD_ID | poll THREAD_ID | send THREAD_ID --prompt-file followup.txt [--model m] [--effort e] | list [--cursor nextCursor] | configs');
   }
 } catch(error) {
   process.stderr.write(`ERROR: ${error.message}\n`);
