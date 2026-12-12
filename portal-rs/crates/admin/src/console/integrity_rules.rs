@@ -703,10 +703,10 @@ async fn alerts(
          CROSS JOIN LATERAL (
              SELECT * FROM admin_integrity_evaluations
              WHERE mode=bucket.mode_key AND (status='hit')=bucket.hit
-             ORDER BY window_start DESC, id DESC LIMIT 100
+             ORDER BY acknowledged_at NULLS FIRST, window_start DESC, id DESC LIMIT 100
          ) e
          JOIN admin_integrity_rule_versions v USING(rule_id, version)
-         ORDER BY window_start DESC, id DESC")
+         ORDER BY acknowledged_at NULLS FIRST, window_start DESC, id DESC")
         .fetch_all(&mut *tx).await.map_err(unavailable)?;
     let mut alerts = Vec::new();
     let mut shadow = Vec::new();

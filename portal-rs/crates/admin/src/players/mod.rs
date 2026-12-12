@@ -350,7 +350,8 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         self.check(context, Permission::ManageSupportTickets)
             .await?;
         self.target(id).await?;
-        valid_text(body, 4000)?;
+        let body = oteryn_web::normalize_textarea(body);
+        valid_text(&body, 4000)?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
         crate::rbac::authorize_mutation(
@@ -392,7 +393,8 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     ) -> Result<(), Error> {
         self.check(context, Permission::ManageSupportTickets)
             .await?;
-        valid_text(reason, 500)?;
+        let reason = oteryn_web::normalize_textarea(reason);
+        valid_text(&reason, 500)?;
         self.target(id).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
@@ -449,7 +451,8 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     ) -> Result<i64, Error> {
         self.check_kick(context, id).await?;
         valid_id(request)?;
-        valid_text(reason, 500)?;
+        let reason = oteryn_web::normalize_textarea(reason);
+        valid_text(&reason, 500)?;
         if request.get_version_num() != 7 || request.get_variant() != uuid::Variant::RFC4122 {
             return Err(Error::BadInput);
         }
@@ -572,7 +575,8 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         if !self.flags.coin_holds {
             return Err(Error::NotFound);
         }
-        valid_text(reason, 500)?;
+        let reason = oteryn_web::normalize_textarea(reason);
+        valid_text(&reason, 500)?;
         valid_id(hold)?;
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
@@ -710,7 +714,8 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         self.check(context, Permission::ManageSupportTickets)
             .await?;
         valid_id(evidence)?;
-        valid_text(reason, 500)?;
+        let reason = oteryn_web::normalize_textarea(reason);
+        valid_text(&reason, 500)?;
         self.target(id).await?;
         if id == context.account {
             return Err(Error::Denied);

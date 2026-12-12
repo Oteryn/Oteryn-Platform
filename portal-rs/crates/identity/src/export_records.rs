@@ -722,7 +722,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     rows!(
         "payment_provider_webhook_events",
         "event_type, outcome, received_at",
-        "order_reference IN (SELECT id::text FROM coin_purchase_orders WHERE payer_account_id=$1)"
+        "order_reference IN (SELECT provider_reference FROM payment_intents WHERE account_id=$1)"
     ),
     rows!(
         "player_reports",

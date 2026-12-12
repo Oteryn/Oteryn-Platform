@@ -154,10 +154,10 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/registration_policy.html:19` · `POST /admin/registration-policy` · `attempt_limit`, `challenge_limit`, `enabled`, `rate_window_seconds`, `reason_en`, `reason_pl`, `revision`, `work_bits`, `work_ttl_seconds`
 - `templates/admin/registration_policy.html:71` · `POST /admin/registration-policy/confirm` · `current_password`, `totp`
 - `templates/admin/roles.html:56` · `POST /admin/roles` · `account`, `action`, `request_key`, `role`
-- `templates/admin/roles.html:81` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
-- `templates/admin/roles.html:94` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:105` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:115` · `POST /admin/roles` · `action`, `permissions`, `role`
+- `templates/admin/roles.html:82` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
+- `templates/admin/roles.html:100` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:111` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:121` · `POST /admin/roles` · `action`, `permissions`, `role`
 - `templates/admin/staff-invite.html:28` · `POST /{lang}/staff-invite` · `token`
 - `templates/admin/staff-invites.html:19` · `POST /admin/staff-invites` · `approve`, `reason`
 - `templates/admin/staff-invites.html:29` · `POST /admin/staff-invites` · `email`, `reason`, `request_key`, `role`

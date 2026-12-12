@@ -756,7 +756,11 @@ async fn save_page(
     )
     .await?;
     let (mut form, restored_from) = match change {
-        Change::Staff(form) | Change::Operator(form) => (form, None),
+        Change::Staff(mut form) => {
+            form.body = oteryn_web::normalize_textarea(&form.body);
+            (form, None)
+        }
+        Change::Operator(form) => (form, None),
         Change::Restore { source, form } => {
             let target = revision_target(slug, locale)?;
             if form.expected_revision.is_empty() {
@@ -865,8 +869,24 @@ async fn save_page(
             if final_approved {
                 content["final_approved"] = json!(true);
             }
-            if old.is_some_and(|v| v != content) {
-                return Err(SaveError::ImmutableVersion);
+            // An edition may hold CRLF (saved before textarea normalization, or published
+            // by the operator from a CRLF file). Compare both sides with normalized line
+            // endings and keep the stored body byte for byte, so the live page still
+            // matches its immutable snapshot.
+            if let Some(stored) = old {
+                let normalized = |mut v: serde_json::Value| {
+                    if let Some(body) = v["body"].as_str() {
+                        v["body"] = json!(oteryn_web::normalize_textarea(body));
+                    }
+                    v
+                };
+                if normalized(stored.clone()) != normalized(content.clone()) {
+                    return Err(SaveError::ImmutableVersion);
+                }
+                if let Some(body) = stored["body"].as_str() {
+                    form.body = body.to_owned();
+                    content["body"] = json!(body);
+                }
             }
             sqlx::query("INSERT INTO page_legal_versions(page_id,locale,version,content) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(id).bind(locale).bind(&form.legal_version).bind(content).execute(&mut *tx).await?;
         }

@@ -1343,7 +1343,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:81",
+      "source": "templates/admin/roles.html:82",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
@@ -1357,12 +1357,20 @@
       "submits": [
         {
           "name": "action",
+          "value": "approve-revoke"
+        },
+        {
+          "name": "action",
+          "value": "decline-revoke"
+        },
+        {
+          "name": "action",
           "value": "approve-grant"
         }
       ]
     },
     {
-      "source": "templates/admin/roles.html:94",
+      "source": "templates/admin/roles.html:100",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
@@ -1380,7 +1388,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:105",
+      "source": "templates/admin/roles.html:111",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
@@ -1398,7 +1406,7 @@
       ]
     },
     {
-      "source": "templates/admin/roles.html:115",
+      "source": "templates/admin/roles.html:121",
       "ordinal": 1,
       "action": "/admin/roles",
       "actionVariants": [],
