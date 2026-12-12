@@ -81,7 +81,15 @@ async fn scenario(case: &str) -> TestResult {
     let Some((root, db, schema)) = database().await? else {
         return Ok(());
     };
+    if case == "unchanged" {
+        sqlx::query("UPDATE public_snapshots SET watermark=watermark-120 WHERE NOT is_watermark")
+            .execute(&db)
+            .await?;
+    }
     if case == "stale" {
+        sqlx::query("UPDATE public_snapshots SET watermark=watermark-5 WHERE is_watermark")
+            .execute(&db)
+            .await?;
         sqlx::query("UPDATE public_snapshots SET watermark=1 WHERE NOT is_watermark")
             .execute(&db)
             .await?;
@@ -108,7 +116,11 @@ async fn scenario(case: &str) -> TestResult {
     }
     let config = Config {
         enabled: case != "disabled",
-        stale_after: Duration::from_secs(600),
+        stale_after: Duration::from_secs(match case {
+            "unchanged" => 30,
+            "stale" => 1,
+            _ => 600,
+        }),
     };
     let visibility: Arc<dyn PublicVisibility> =
         if matches!(case, "unavailable" | "unavailable_without_cut") {
@@ -186,7 +198,7 @@ async fn scenario(case: &str) -> TestResult {
                     StatusCode::NOT_FOUND
                 );
             }
-            if case == "fresh" {
+            if matches!(case, "fresh" | "unchanged") {
                 assert!(!html.contains("Data is stale"));
             }
             if case == "list" {
@@ -230,6 +242,7 @@ db_test!(fail_closed_without_cut, "unavailable_without_cut");
 db_test!(flag_off_404, "disabled");
 db_test!(bad_query_400, "bad");
 
+db_test!(online_unchanged_world_keeps_roster, "unchanged");
 db_test!(fresh_snapshot, "fresh");
 db_test!(
     fresh_cut_reports_missing_world_snapshots,

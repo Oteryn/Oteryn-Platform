@@ -339,3 +339,39 @@ async fn attempt_counter_wait(pool: &PgPool) -> Result {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn deleted_thread_frees_subscription_slot() -> Result {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    forum_database(&url, subscription_limit).await
+}
+
+async fn subscription_limit(pool: &PgPool) -> Result {
+    oteryn_db::migrate(pool).await?;
+    let mut tx = pool.begin().await?;
+    let reader = account(&mut tx, 2, true).await?;
+    let board: Uuid = sqlx::query_scalar(
+        "INSERT INTO forum_boards(name_pl,name_en,position,visibility)
+         VALUES('Dyskusje','Discussions',100,'public') RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let mail = Origins::configured(Some("https://portal.example.test"), None);
+    let old = model::create_thread(&mut tx, board, reader, "Old thread").await?;
+    assert!(player::subscription(&mut tx, &mail, "public", reader, old, true).await?);
+    for i in 1..100 {
+        let id = model::create_thread(&mut tx, board, reader, &format!("Thread {i}")).await?;
+        assert!(player::subscription(&mut tx, &mail, "public", reader, id, true).await?);
+    }
+    let new = model::create_thread(&mut tx, board, reader, "New thread").await?;
+    assert!(matches!(
+        player::subscription(&mut tx, &mail, "public", reader, new, true).await,
+        Err(Error::Limit)
+    ));
+    sqlx::query("UPDATE forum_threads SET deleted_at=now() WHERE id=$1")
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    assert!(player::subscription(&mut tx, &mail, "public", reader, new, true).await?);
+    Ok(())
+}
