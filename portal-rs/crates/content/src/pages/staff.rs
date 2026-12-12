@@ -756,7 +756,11 @@ async fn save_page(
     )
     .await?;
     let (mut form, restored_from) = match change {
-        Change::Staff(form) | Change::Operator(form) => (form, None),
+        Change::Staff(mut form) => {
+            form.body = oteryn_web::normalize_textarea(&form.body);
+            (form, None)
+        }
+        Change::Operator(form) => (form, None),
         Change::Restore { source, form } => {
             let target = revision_target(slug, locale)?;
             if form.expected_revision.is_empty() {

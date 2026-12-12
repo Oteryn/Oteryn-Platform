@@ -572,6 +572,26 @@ Updated English source",
             .status(),
         StatusCode::OK
     );
+    let english_revision = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT e.revision FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+             WHERE p.slug=$1 AND e.locale='en'",
+        )
+        .bind(&slug)
+        .fetch_one(&pool)
+    };
+    let before = english_revision().await?;
+    let mut browser_form = form.clone();
+    browser_form.body = form.body.replace('\n', "\r\n");
+    persist_current(&pool, &auth, ctx, &slug, "en", &browser_form).await?;
+    assert_eq!(english_revision().await?, before);
+    assert_eq!(
+        app.clone()
+            .oneshot(Request::get(format!("/pl/pages/{slug}")).body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
     // Saving the same source, or changing only publication metadata, keeps approval.
     for published in ["2020-01-01T00:00:00Z", "2020-01-02T00:00:00Z"] {
         form.published_at = published.into();
