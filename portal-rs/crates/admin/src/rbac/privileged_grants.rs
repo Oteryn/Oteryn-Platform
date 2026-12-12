@@ -59,6 +59,37 @@ async fn protected_role_snapshot(
 }
 
 impl<A: AccountStateReader> Authorizer<A> {
+    /// A grant additionally needs the ordinary grant permission, and the role must
+    /// stay within what `account` (the requester or the approver) holds itself.
+    async fn check_contained(
+        connection: &mut PgConnection,
+        account: Uuid,
+        role_key: &str,
+        permissions: &[String],
+    ) -> Result<(), Error> {
+        // Ownership is never handed out through this workflow.
+        if role_key == "owner" {
+            return Err(Error::Denied);
+        }
+        Self::check_permission(&mut *connection, account, Permission::GrantRoles).await?;
+        for permission in permissions {
+            let permission = permission.parse().map_err(|_| Error::Denied)?;
+            Self::check_permission(&mut *connection, account, permission).await?;
+        }
+        Ok(())
+    }
+
+    /// Grants need a recent password confirmation from the acting manager.
+    async fn check_grant_step_up(
+        connection: &mut PgConnection,
+        context: CheckContext,
+    ) -> Result<(), Error> {
+        if !crate::staff_actions::recent_password_in(connection, context).await? {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     async fn check_grant_manager(
         &self,
         connection: &mut PgConnection,
@@ -98,6 +129,10 @@ impl<A: AccountStateReader> Authorizer<A> {
             return Err(Error::Denied);
         }
         let (role_key, permissions) = protected_role_snapshot(&mut tx, role).await?;
+        if !revocation {
+            Self::check_grant_step_up(&mut tx, context).await?;
+            Self::check_contained(&mut tx, context.account, &role_key, &permissions).await?;
+        }
         let id = match crate::create_receipt::reserve(
             &mut tx,
             if revocation {
@@ -237,8 +272,15 @@ impl<A: AccountStateReader> Authorizer<A> {
             tx.commit().await?;
             return Ok(());
         }
-        if protected_role_snapshot(&mut tx, role).await? != (role_key, permissions) {
+        if protected_role_snapshot(&mut tx, role).await? != (role_key.clone(), permissions.clone())
+        {
             return Err(Error::Denied);
+        }
+        if !revocation {
+            Self::check_grant_step_up(&mut tx, context).await?;
+            for account in [context.account, requester] {
+                Self::check_contained(&mut tx, account, &role_key, &permissions).await?;
+            }
         }
         let change = if revocation {
             if !oteryn_db::protected_role_survives(&mut tx, target, Some(role)).await? {
@@ -262,7 +304,21 @@ impl<A: AccountStateReader> Authorizer<A> {
                 role,
             }
         } else {
-            if !super::storage::grant(&mut tx, target, role).await? {
+            let granted = super::storage::grant(&mut tx, target, role)
+                .await
+                .or_else(|error| {
+                    // An account in a reversible assisted email change cannot gain roles.
+                    if error
+                        .as_database_error()
+                        .and_then(|error| error.constraint())
+                        == Some("role_grant_assisted_email_reversible")
+                    {
+                        Ok(false)
+                    } else {
+                        Err(error)
+                    }
+                })?;
+            if !granted {
                 return Err(Error::Denied);
             }
             Change::Grant {
