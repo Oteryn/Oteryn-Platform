@@ -7546,3 +7546,79 @@ async fn postgres_money_lane_refund_boundaries_and_replay_races() -> TestResult 
     assert_eq!(oteryn_db::outbox::claim(&h.pool, 5, 60).await?.len(), 1);
     h.close().await
 }
+
+#[tokio::test]
+async fn postgres_dispute_carry_spent_and_repaid() -> TestResult {
+    for (spent, repaid, reverse, units) in [
+        (100, 0, false, 124),
+        (100, 49, false, 124),
+        (76, 0, false, 124),
+        (70, 0, false, 124),
+        (70, 10, false, 124),
+        (100, 0, true, 124),
+        (100, 0, false, 125),
+    ] {
+        let (mut h, mut provider) =
+            Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        h.enable_dispute_reinstatement(&mut provider)?;
+        let order = capture_refund_order(&h).await?;
+        let ledger = TestCoinHost(h.pool.clone()).ledger();
+        let mut tx = h.pool.begin().await?;
+        ledger
+            .adjust_in(
+                &mut tx,
+                Uuid::now_v7(),
+                h.payer,
+                -spent,
+                h.payer,
+                "fixture spend",
+            )
+            .await?;
+        tx.commit().await?;
+        let now = webhook::now()?;
+        let mut ids = ["dp_first", "du_second"];
+        for id in ids {
+            let mut loss = proved_loss(&order, id, now - 4, units);
+            loss["data"]["object"]["id"] = json!(id);
+            h.deliver(&loss, StatusCode::ACCEPTED).await?;
+            h.run_recovery(&provider).await?;
+        }
+        let debt = || async {
+            oteryn_wallet::outstanding_debt(&mut *h.pool.acquire().await?, h.payer).await
+        };
+        assert_eq!(debt().await?, units * 200 / 499 - (100 - spent));
+        if repaid > 0 {
+            let mut tx = h.pool.begin().await?;
+            ledger
+                .adjust_in(
+                    &mut tx,
+                    Uuid::now_v7(),
+                    h.payer,
+                    repaid,
+                    h.payer,
+                    "fixture repayment",
+                )
+                .await?;
+            tx.commit().await?;
+            assert_eq!(debt().await?, units * 200 / 499 - (100 - spent) - repaid);
+        }
+        if reverse {
+            ids.reverse();
+        }
+        for (n, id) in ids.into_iter().enumerate() {
+            let name = format!("win_{id}");
+            let mut win = qualified_dispute(&order, &name, "won", now - 1);
+            win["data"]["object"]["id"] = json!(id);
+            win["data"]["object"]["amount"] = json!(units);
+            h.deliver(&win, StatusCode::ACCEPTED).await?;
+            h.run_recovery(&provider).await?;
+            assert_eq!(h.journal_status(&format!("evt_{name}")).await?, "applied");
+            assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+            let net = 100 - spent + repaid - if n == 0 { units * 100 / 499 } else { 0 };
+            assert_eq!(debt().await?, (-net).max(0));
+            h.assert_state(&order, OrderState::Paid, net.max(0)).await?;
+        }
+        h.close().await?;
+    }
+    Ok(())
+}
