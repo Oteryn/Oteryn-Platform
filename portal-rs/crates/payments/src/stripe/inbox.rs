@@ -117,7 +117,9 @@ struct Effect {
 
 pub(super) fn dispute_status(status: &str) -> Option<&'static str> {
     Some(match status {
-        "needs_response" | "under_review" => "open",
+        "needs_response" | "under_review" | "appeal_needs_response" | "appeal_under_review" => {
+            "open"
+        }
         "warning_needs_response" | "warning_under_review" => "inquiry",
         "won" => "won",
         "lost" => "lost",
@@ -206,7 +208,7 @@ fn normalize(body: &[u8], env: Envelope) -> Result<Option<Effect>, Error> {
         | "charge.dispute.funds_withdrawn"
         | "charge.dispute.funds_reinstated" => {
             let dispute: ProviderDispute = object(env.data.object)?;
-            if !stripe_id(&dispute.id, "dp_")
+            if !super::webhook::dispute_id(&dispute.id)
                 || !stripe_id(&dispute.charge, "ch_")
                 || dispute.reason.is_empty()
                 || dispute.reason.len() > 64

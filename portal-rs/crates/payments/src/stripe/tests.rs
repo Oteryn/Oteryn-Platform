@@ -2799,6 +2799,44 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
 }
 
 #[tokio::test]
+async fn postgres_appeal_dispute_fixtures_are_open() -> TestResult {
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(&order, "appeal_capture", now - 3, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    for (id, status) in [
+        ("dp_first", "appeal_needs_response"),
+        ("du_second", "appeal_under_review"),
+    ] {
+        let mut notice = qualified_dispute(&order, id, status, now - 1);
+        notice["type"] = json!("charge.dispute.updated");
+        notice["data"]["object"]["id"] = json!(id);
+        h.deliver(&notice, StatusCode::OK).await?;
+        let recorded: String =
+            sqlx::query_scalar("SELECT status FROM stripe_dispute_revisions WHERE dispute_id=$1")
+                .bind(id)
+                .fetch_one(&h.pool)
+                .await?;
+        assert_eq!(recorded, "open");
+    }
+    let mut created = dispute(&order, "alternate", "created", "needs_response");
+    created["data"]["object"]["id"] = json!("du_alternate");
+    assert!(
+        webhook::parse(&serde_json::to_vec(&created)?, true)?
+            .effect
+            .is_some()
+    );
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_prevented_stripe_dispute_is_journaled_without_debit() -> TestResult {
     let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
     let order = h.new_order().await?;

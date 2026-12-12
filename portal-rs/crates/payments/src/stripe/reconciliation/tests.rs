@@ -23,6 +23,7 @@ struct StripeMock {
     require_single: bool,
     prevented: AtomicBool,
     late_dispute: bool,
+    appeals: bool,
     unavailable: AtomicBool,
     fail_charge_continuation: AtomicBool,
     refuse_charge_restart: AtomicBool,
@@ -210,6 +211,12 @@ impl Transport for StripeMock {
                 "/v1/disputes/dp_pending" if self.late_dispute => json!({
                     "id":"dp_pending","charge":"ch_mismatch","amount":499,"currency":"pln","status":"lost","livemode":false,
                 }),
+                "/v1/disputes" if self.appeals => list(vec![
+                    json!({"id":"du_first","charge":"ch_match","amount":499,"currency":"pln",
+                           "status":"appeal_needs_response","livemode":false}),
+                    json!({"id":"dp_second","charge":"ch_match","amount":499,"currency":"pln",
+                           "status":"appeal_under_review","livemode":false}),
+                ]),
                 "/v1/disputes" => list(vec![
                     json!({
                         "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln","status":if self.prevented.load(Ordering::Relaxed) { "prevented" } else { "needs_response" },"livemode":false,
@@ -566,6 +573,31 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn reconciliation_appeal_dispute_fixtures_are_open() -> TestResult {
+    let (root, pool, schema) = reconciliation_database().await?;
+    let service = reconciliation(
+        pool.clone(),
+        Arc::new(StripeMock {
+            appeals: true,
+            ..StripeMock::default()
+        }),
+    );
+    let end = OffsetDateTime::UNIX_EPOCH + Duration::days(4);
+    let window = Window {
+        start: end - Duration::days(3),
+        end,
+    };
+    let records = scan_provider_fixture(&service.0, window).await?.0;
+    for id in ["du_first", "dp_second"] {
+        assert_eq!(
+            records[&("dispute", id.into())].fact.status.as_deref(),
+            Some("open")
+        );
+    }
+    close_reconciliation_db(root, pool, schema).await
 }
 
 #[tokio::test]
