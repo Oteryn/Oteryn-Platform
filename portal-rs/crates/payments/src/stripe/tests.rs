@@ -7188,3 +7188,98 @@ async fn postgres_browser_stripe_checkout_rechecks_session_after_order_lock() ->
     }
     h.close().await
 }
+
+#[tokio::test]
+async fn postgres_superseded_pending_loss_releases_bazaar_wait() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    seed_mature_trust_history(&h).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    sqlx::query(
+        "UPDATE coin_purchase_quotes q
+         SET maturity_policy=jsonb_set(q.maturity_policy,'{trust_methods}',$2)
+         FROM coin_purchase_orders o WHERE o.quote_id=q.id AND o.id=$1",
+    )
+    .bind(order.order_id)
+    .bind(json!(["stripe:card:pl:3ds_authenticated"]))
+    .execute(&h.pool)
+    .await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(&order, "wait_capture", now - 3, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    let mut tx = h.pool.begin().await?;
+    let seller = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+        VALUES ($1,$2,now(),'unused','active','en')",
+    )
+    .bind(seller)
+    .bind(format!("{seller}@example.invalid"))
+    .execute(&mut *tx)
+    .await?;
+    let listing = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at,
+             leader,leader_max,reservation,tibia_funding,mature_coin_funding)
+         VALUES($1,$2,'character','auction','coins',4,false,'awaiting_delivery',now(),$3,4,$1,true,true)"
+    ).bind(listing).bind(seller).bind(h.payer).execute(&mut *tx).await?;
+    async fn reserve(
+        tx: &mut sqlx::PgConnection,
+        listing: Uuid,
+        payer: Uuid,
+        amount: i64,
+    ) -> TestResult {
+        let operation = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id)
+            VALUES($1,'reserve',$2,$3,$4)",
+        )
+        .bind(operation)
+        .bind(payer)
+        .bind(amount)
+        .bind(listing)
+        .execute(&mut *tx)
+        .await?;
+        oteryn_wallet::bazaar_funding::reserve_in(tx, operation, (listing, payer), amount).await?;
+        Ok(())
+    }
+    reserve(&mut tx, listing, h.payer, 4).await?;
+    sqlx::query("INSERT INTO bazaar_coin_holds(id,account_id,amount) VALUES($1,$2,4)")
+        .bind(listing)
+        .bind(h.payer)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO bazaar_game_outbox(operation_id,issuance_key,listing_id,actor_id,command,
+             source_revision,intent,binding_digest,projection_epoch,recovery_generation)
+         VALUES($1,'pending-loss-fixture',$2,$3,'BindBazaarCharacterTransfer',1,$4,repeat('a',64),1,1)",
+    ).bind(Uuid::now_v7()).bind(listing).bind(h.payer)
+     .bind(json!({"purpose":"BAZAAR_SETTLEMENT"}).to_string()).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let loss = qualified_dispute(&order, "wait_loss", "lost", now - 2);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    let waits = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM bazaar_reversal_waits WHERE order_id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+    };
+    assert_eq!(waits().await?, 1);
+    h.deliver(
+        &qualified_dispute(&order, "wait_win", "won", now - 1),
+        StatusCode::OK,
+    )
+    .await?;
+    h.run_recovery(&provider).await?;
+    h.deliver(&loss, StatusCode::OK).await?;
+    assert_eq!(h.journal_status("evt_wait_loss").await?, "ignored");
+    assert_eq!(waits().await?, 0);
+    let mut tx = h.pool.begin().await?;
+    reserve(&mut tx, Uuid::now_v7(), h.payer, 1).await?;
+    tx.rollback().await?;
+    h.close().await
+}
