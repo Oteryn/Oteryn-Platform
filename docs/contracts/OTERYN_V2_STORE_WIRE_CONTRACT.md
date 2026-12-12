@@ -441,7 +441,7 @@ Result codes: `200`, `400`, `401`, `413`, `429`, `503`.
 
 Every fulfilment unit of an `ACCEPTED` purchase gets one DELIVER intent, `PREMIUM_TIME` and `COSMETIC` included. This keeps semantic contract §6.1 literally true: no purchase with a Game effect exists without its intent.
 
-- **ITEM.** A committed DELIVER means Game shows the line in the account's Store inbox. Nothing is minted. The line is Platform's entitlement (`DECIDED` S-1, option (a)).
+- **ITEM.** A committed DELIVER means Game has minted the item (DUR-03) into the buying character's Store inbox in the same transaction as its receipt (`DECIDED` S-1, amended S-1a 2026-12-12: option (b), Global behaviour). The buying character is the one Game recorded with the purchase (§5.3 `character_id`). Platform's entitlement stays `UNCLAIMED` until the CLAIM receipt. The DELIVER members and `delivered_quantity` are unchanged.
 - **COSMETIC and PREMIUM_TIME.** A committed DELIVER means Game has registered the grant in its consumer view. Usability still comes only from the Platform entitlement through the Profile-B fence (premium snapshot read; generic contract). A Game record is evidence, never authority.
 
 Whether the owner wants Profile-B units to bypass the intent instead is open question Q5.
@@ -450,7 +450,7 @@ Whether the owner wants Profile-B units to bypass the intent instead is open que
 
 1. When Platform stores a committed ITEM DELIVER receipt, it writes in the same transaction one CLAIM intent with a new Platform `operation_id`. That id is distinct from `delivery_operation_id`, which keeps one receipt per key (semantic contract §5).
 2. The CLAIM intent stays pending until the player claims, and it never expires (S-6).
-3. When the player claims, Game mints into one `CharacterInventory` (DUR-03) and publishes the CLAIM receipt with `character_id`, `world_id` and `minted_units_digest`. Platform marks the line `CLAIMED`.
+3. When the player claims, Game moves the inbox item minted at DELIVER into one `CharacterInventory` and mints nothing new. It publishes the CLAIM receipt with `character_id`, `world_id`, `minted_quantity` and `minted_units_digest`; the digest covers the unit identities minted at DELIVER and moved by this claim (S-1a). Platform marks the line `CLAIMED`.
 4. Reconcile metrics treat a pending CLAIM as waiting for the player, not as delivery lag.
 
 ### 6.3 Reversals (semantic contract §8)
@@ -458,7 +458,7 @@ Whether the owner wants Profile-B units to bypass the intent instead is open que
 Each case below applies only to ITEM units:
 
 - **Unclaimed line.** Platform writes a REVOKE_UNCLAIMED intent with a new `reversal_operation_id`. Game serializes it against the CLAIM on the line:
-  - if the revoke commits first, Game also publishes the pending CLAIM as `REJECTED` / `STORE_LINE_REVOKED`;
+  - if the revoke commits first, Game removes the minted inbox item in the same transaction (S-1a) and also publishes the pending CLAIM as `REJECTED` / `STORE_LINE_REVOKED`;
   - if the claim committed first, the revoke is `REJECTED` / `STORE_LINE_ALREADY_CLAIMED`, and Platform continues with the next case.
 - **Claimed line.** Platform writes a RECLAIM intent that binds `claim_operation_id` and `claim_receipt_digest`. Game reclaims only the exact recorded units still present and untraded in the claiming character's possession (S-3). The receipt is `STORE_RECLAIMED`, or `STORE_RECLAIM_SHORTFALL` with the shortfall.
 - **Shortfall.** Platform locks the account pending resolution and opens manual support review (S-4). It writes a FLAG intent with the shortfall, and Game records its append-only audit row (§8.4). The FLAG never removes anything.
