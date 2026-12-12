@@ -446,7 +446,7 @@ impl CoinPurchases {
             .prior_capture_refunded_minor
             .saturating_add(voluntary_minor)
             .min(order.minor_units);
-        if matches!(phase, CapturePhase::Refund) && minor <= known_refunded && !voluntary.absorbed {
+        if matches!(phase, CapturePhase::Refund) && minor <= known_refunded {
             return Ok(Some(Outcome::Ignored));
         }
         let first: Option<bool> =
@@ -809,10 +809,12 @@ async fn capture_totals(
             SELECT r.*,
                    CASE WHEN w.id IS NOT NULL THEN 'won' ELSE r.phase END AS effective_phase,
                    w.id IS NOT NULL AS reinstated,
-                   COALESCE(c.gross,0) AS compensated
+                   COALESCE((SELECT sum(o.amount)::bigint FROM wallet_operations o
+                             WHERE o.reference_id=r.id AND o.reason='stripe-dispute-reinstatement'),0)
+                   + COALESCE(c.waived,0) AS compensated
             FROM coin_capture_reversals r
             LEFT JOIN stripe_dispute_credit_compensations w USING (order_id,dispute_id)
-            LEFT JOIN coin_reversal_compensations c ON c.reversal_id=r.id
+            LEFT JOIN coin_reversal_compensation_totals c ON c.reversal_id=r.id
             WHERE r.order_id=$1
               AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements retired
                               WHERE retired.reversal_id=r.id AND retired.order_id=r.order_id)
@@ -852,6 +854,8 @@ async fn capture_totals(
 
 #[derive(sqlx::FromRow)]
 struct ReinstatementLiability {
+    compensated: i64,
+    returned: i64,
     id: Uuid,
     account: Uuid,
     gross: i64,
@@ -921,19 +925,12 @@ async fn reinstate_dispute(
         )
         .map_err(|_| Error::InvalidInput)?
     };
-    let dispute_reversed: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(coins),0)::bigint FROM coin_capture_reversals
-         WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'",
-    )
-    .bind(order.id)
-    .bind(dispute)
-    .fetch_one(&mut *tx)
-    .await?;
+    // The floor applies to cumulative principal. A later loss can therefore
+    // carry part of the debit released by winning an earlier dispute.
     let restore = totals
         .reversed_coins
         .saturating_sub(surviving.saturating_sub(withheld).max(0))
-        .max(0)
-        .min(dispute_reversed);
+        .max(0);
     let restore_withheld = (withheld - surviving).max(0);
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
@@ -956,7 +953,9 @@ async fn reinstate_dispute(
     // after the seller allocations. Keep any principal still lost to refunds.
     let liabilities: Vec<ReinstatementLiability> = sqlx::query_as(
         "WITH lost AS (
-             SELECT * FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
+             SELECT r.* FROM coin_capture_reversals r WHERE r.order_id=$1 AND r.phase='lost'
+               AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements retired
+                               WHERE retired.reversal_id=r.id AND retired.order_id=r.order_id)
          ), seller AS (
              SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
                     COALESCE(a.gross_before, orig.gross_before + sum(a.gross) OVER (
@@ -969,10 +968,9 @@ async fn reinstate_dispute(
              JOIN wallet_bazaar_sale_allocations orig ON orig.id=a.sale_allocation_id
              JOIN bazaar_settlements s ON s.id=orig.sale_id
              WHERE r.order_id=$1
-         )
-         SELECT * FROM (
-             SELECT r.id,r.payer AS account,r.coins-r.allocated AS gross,r.coins-r.allocated AS net,
-                    r.debited,CASE WHEN r.debited>0 THEN r.id END AS operation,
+         ), recovery AS (
+             SELECT r.id,r.payer AS account,r.coins-r.allocated AS gross,
+                    r.coins-r.allocated AS net,r.debited,CASE WHEN r.debited>0 THEN r.id END AS operation,
                     0::bigint AS gross_before,false AS legacy_offset,
                     1::bigint AS price,1::bigint AS proceeds,
                     r.created_at,9223372036854775807::bigint AS position
@@ -982,17 +980,30 @@ async fn reinstate_dispute(
                     a.gross_before,a.legacy_offset,a.price,a.proceeds,a.created_at,a.position
              FROM seller a JOIN bazaar_capture_reversal_allocations b USING(id)
              JOIN lost r ON r.id=b.reversal_id
-         ) recovery ORDER BY created_at DESC,position DESC,id DESC",
-    ).bind(order.id).bind(dispute).fetch_all(&mut *tx).await?;
+         )
+         SELECT r.*,COALESCE(c.gross,0) AS compensated,
+                COALESCE(c.waived,0)+COALESCE((SELECT sum(o.amount)::bigint FROM wallet_operations o
+                    WHERE o.reference_id=r.id AND o.reason='stripe-dispute-reinstatement'),0) AS returned
+         FROM recovery r LEFT JOIN coin_reversal_compensation_totals c ON c.reversal_id=r.id
+         ORDER BY r.created_at DESC,r.position DESC,r.gross_before DESC,r.id DESC",
+    ).bind(order.id).fetch_all(&mut *tx).await?;
     // Reopen the purchase before returning a debit to its original lot.
     if covered < order.minor_units {
         sqlx::query("UPDATE payment_intents SET state='succeeded',updated_at=now() WHERE id=$1 AND state='chargeback'")
             .bind(event.intent_id).execute(&mut *tx).await?;
     }
     let mut remaining = restore;
-    for liability in liabilities {
+    for mut liability in liabilities {
         if remaining == 0 {
             break;
+        }
+        // Prior wins waive debt, return repayments, then undo wallet debits.
+        // Older payer carries only have a wallet operation, without a gross entry.
+        liability.gross -= liability.compensated.max(liability.returned);
+        liability.net -= liability.returned;
+        liability.debited = liability.debited.min(liability.net);
+        if liability.gross == 0 {
+            continue;
         }
         let gross = remaining.min(liability.gross);
         let net_at = |quantity| {
@@ -1402,7 +1413,7 @@ async fn recover(
                 s.amount AS price,s.seller_net,
                 COALESCE((SELECT sum(r.gross-COALESCE(c.gross,0))::bigint
                     FROM bazaar_capture_reversal_allocations r
-                    LEFT JOIN coin_reversal_compensations c ON c.reversal_id=r.id
+                    LEFT JOIN coin_reversal_compensation_totals c ON c.reversal_id=r.id
                     WHERE r.sale_allocation_id=a.id),0) AS reversed_gross
          FROM wallet_bazaar_sale_allocations a JOIN bazaar_settlements s ON s.id=a.sale_id
          WHERE a.purchase_id=$1 AND s.buyer=$2 AND s.completed_at IS NOT NULL
@@ -2055,6 +2066,82 @@ mod tests {
     #[tokio::test]
     async fn provider_chargeback_fully_recovers_with_nonzero_payer_debit() -> TestResult {
         provider_full_recovery(1, 499).await
+    }
+
+    #[tokio::test]
+    async fn dispute_carry_seller_splits() -> TestResult {
+        let (admin, pool, schema) = payment_test_pool().await?;
+        let sale = seller_sale(&pool, 500, 0).await?;
+        // At 500 coins / 499 minor units every full split carries one coin.
+        for (first, spent) in (1..499).map(|n| (n, 0)).chain([(124, 450), (375, 200)]) {
+            let mut tx = pool.begin().await?;
+            if spent > 0 {
+                Host(pool.clone())
+                    .ledger()
+                    .with_coin_maturity(true)
+                    .adjust_in(
+                        &mut tx,
+                        Uuid::now_v7(),
+                        sale.seller,
+                        -spent,
+                        sale.seller,
+                        "fixture seller spend",
+                    )
+                    .await?;
+            }
+            for (name, units, won) in [
+                ("dp_first", first, false),
+                ("dp_second", 499 - first, false),
+                ("dp_first", first, true),
+                ("dp_second", 499 - first, true),
+            ] {
+                let event = CoinEvent {
+                    event_id: format!("{name}_{won}"),
+                    intent_id: sale.intent_id,
+                    provider_reference: sale.provider_reference.clone(),
+                    amount: Amount {
+                        minor_units: units,
+                        currency: sale.order.price.currency.clone(),
+                    },
+                    state: EventState::Chargeback,
+                };
+                sqlx::query("INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,$2,'pending')")
+                    .bind(&event.event_id).bind(&[0_u8;32][..]).execute(&mut *tx).await?;
+                if won {
+                    let order =
+                        reversal_order(&mut tx, sale.intent_id, sale.service.provider.name())
+                            .await?;
+                    assert_eq!(
+                        reinstate_dispute(&mut tx, &event, &order, name).await?,
+                        Some(Outcome::Applied)
+                    );
+                    let remaining = if name == "dp_first" { 499 - first } else { 0 };
+                    let balance: i64 = sqlx::query_scalar(
+                        "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+                    )
+                    .bind(sale.seller)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let expected = 450 - spent - remaining * 450 / 500;
+                    assert_eq!(balance, expected.max(0), "split {first}");
+                    assert_eq!(
+                        wallet::outstanding_debt(&mut tx, sale.seller).await?,
+                        (-expected).max(0)
+                    );
+                } else {
+                    assert_eq!(
+                        sale.service
+                            .capture_reversal_in(&mut tx, &event, CapturePhase::Lost(name, true))
+                            .await?,
+                        Some(Outcome::Applied)
+                    );
+                }
+            }
+            tx.rollback().await?;
+        }
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
+        Ok(())
     }
 
     #[tokio::test]

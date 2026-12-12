@@ -66,6 +66,70 @@ async fn anonymous_redirects_and_default_flag_hides_routes() -> TestResult {
     }
     Ok(())
 }
+#[tokio::test]
+async fn refund_checkout_link_preserves_locale() -> TestResult {
+    let db = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let pool = &db.pool;
+    let settings = crate::coin::CoinSettings::from_lookup(|key| match key {
+        "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+        "OTERYN_ENV" => Some("testing".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+        _ => None,
+    });
+    let service = Arc::new(CoinPurchases::new(
+        pool.clone(),
+        settings,
+        crate::TestProvider::new(&[9; 32])?,
+        Arc::new(crate::property_tests::Host(pool.clone())),
+    ));
+    let app = crate::coin_http::router_with_login(pool.clone(), Some(service), true);
+    for lang in ["pl", "en"] {
+        let locale = Locale::parse(lang).map_err(|_| "locale")?;
+        let mut page = Page::new(locale, "payments");
+        let path = crate::coin::checkout_path(Uuid::now_v7());
+        page.rows.push(Entry {
+            id: Uuid::now_v7(),
+            amount: "100 PLN".into(),
+            status: locale.text("PAID"),
+            date: "2026-01-01".into(),
+            receipt: None,
+            payment: None,
+            refund_checkout: Some(format!("{path}?lang={lang}")),
+        });
+        let html = page.render()?;
+        let href = html
+            .split("href=\"")
+            .skip(1)
+            .filter_map(|part| part.split_once('"'))
+            .map(|(url, _)| url)
+            .find(|url| url.starts_with(&path))
+            .ok_or("missing refund checkout link")?;
+        let response = app
+            .clone()
+            .oneshot(Request::get(href).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{href}");
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/{lang}/login")
+        );
+        for (suffix, status) in [
+            ("&stripe_return=success", StatusCode::SEE_OTHER),
+            ("?lang=en", StatusCode::NOT_FOUND),
+            ("&lang=pl", StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("{href}{suffix}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status, "{href}{suffix}");
+        }
+    }
+    db.finish().await
+}
+
 struct Database {
     pool: PgPool,
     admin: PgPool,
