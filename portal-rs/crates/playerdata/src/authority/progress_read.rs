@@ -96,19 +96,25 @@ pub(crate) async fn read_character_progress(
     // Ownership_revision is bound by admission. For skull the envelope projection
     // revision is the Game table revision, so it cannot identify the ownership cut.
     let rows = sqlx::query(
-        "SELECT payload,expires_ms,occurred_ms,kind FROM (
+        "SELECT payload,expires_ms,occurred_ms FROM (
             SELECT DISTINCT ON (entity_key) payload,expires_ms,occurred_ms,kind
             FROM pd_records WHERE stream_key=$1 AND character_id=$2
             AND ownership_revision=$3 AND split_part(scope_key,'|',5)=$4
             AND source_revision<=$5::text::numeric
             ORDER BY entity_key,source_revision DESC
-         ) AS current ORDER BY occurred_ms DESC LIMIT 201",
+         ) AS current
+         WHERE kind <> 'REMOVE' AND occurred_ms >= $6
+           AND (NOT $7 OR expires_ms > $8)
+         ORDER BY occurred_ms DESC LIMIT 201",
     )
     .bind(key)
     .bind(character.to_string())
     .bind(cut.character_revision.to_string())
     .bind(format!("{}:{recovery}", recovery.len()))
     .bind(row.try_get::<String, _>("through")?)
+    .bind(floor)
+    .bind(matches!(family, "skill_history" | "pvp"))
+    .bind(i64::try_from(latest_now).map_err(|_| Error::Unavailable)?)
     .fetch_all(&mut *tx)
     .await?;
     if rows.len() > 200 {
@@ -116,22 +122,13 @@ pub(crate) async fn read_character_progress(
     }
     let mut observations = Vec::new();
     for row in rows {
-        if row.try_get::<String, _>("kind")? == "REMOVE" {
-            continue;
-        }
         let occurred_ms: i64 = row.try_get("occurred_ms")?;
-        if occurred_ms < floor {
-            continue;
-        }
         if occurred_ms > observed {
             return Err(Error::Unavailable);
         }
         let expires =
             u64::try_from(row.try_get::<i64, _>("expires_ms")?).map_err(|_| Error::Unavailable)?;
         if expires <= latest_now {
-            if matches!(family, "skill_history" | "pvp") {
-                continue;
-            }
             return Err(Error::Unavailable);
         }
         let bytes: Vec<u8> = row.try_get("payload")?;

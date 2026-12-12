@@ -1359,6 +1359,7 @@ const MERCHANT: &str = "acct_qualification";
 
 #[derive(Default)]
 struct QualifiedRemote {
+    refuse_refund: bool,
     sandbox: bool,
     merchant: Option<&'static str>,
     fail_first: Option<Timeout>,
@@ -1438,7 +1439,7 @@ impl Transport for QualifiedRemote {
                     {
                         return Err(Error::Unavailable);
                     }
-                    let refund = json!({"id":"re_qualified","status":"succeeded","amount":amount,
+                    let refund = json!({"id":"re_qualified","status":if self.refuse_refund {"failed"} else {"succeeded"},"amount":amount,
                                        "currency":"pln","payment_intent":form.get("payment_intent")});
                     if self.lose_refund_response {
                         let mut refund = refund.clone();
@@ -4064,6 +4065,86 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
             .len(),
         1
     );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_refused_pre_credit_then_wallet_refund() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let remote = Arc::new(QualifiedRemote {
+        refuse_refund: true,
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "refused_pre_credit",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let dispatch = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    );
+    let mut tx = h.pool.begin().await?;
+    let booking = dispatch
+        .queue_in(&mut tx, intent, Uuid::now_v7(), None, Uuid::now_v7(), None)
+        .await?;
+    assert_eq!(booking.coins, 0);
+    tx.commit().await?;
+    let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    dispatch.deliver(&jobs[0]).await?;
+    assert!(oteryn_db::outbox::finish(&h.pool, &jobs[0], None, false).await?);
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.coins.reconcile(h.payer, order.request_id).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let request = Uuid::now_v7();
+    let mut tx = h.pool.begin().await?;
+    dispatch
+        .queue_in(&mut tx, intent, request, Some(20), h.payer, Some(h.payer))
+        .await?;
+    tx.rollback().await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let original: String =
+        sqlx::query_scalar("SELECT idempotency_key FROM outbox WHERE id=$1 AND state='done'")
+            .bind(jobs[0].id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(original, order.order_id.to_string());
+    h.coins
+        .refund_order(h.payer, order.order_id, request, 20)
+        .await?;
+    h.assert_state(&order, OrderState::Paid, 80).await?;
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM outbox WHERE kind='payments.coin_refund' AND state='pending'
+         AND payload->>'order'=$1 AND payload->>'request_id'=$2 AND payload->>'coins'='20'",
+    )
+    .bind(order.order_id.to_string())
+    .bind(request.to_string())
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(pending, 1);
     h.close().await
 }
 

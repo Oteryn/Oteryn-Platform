@@ -1209,6 +1209,7 @@ struct Page {
     editorial_links: Vec<(&'static str, String)>,
     section_links: Vec<(&'static str, String)>,
     privileged_grants: Option<Vec<PendingGrant>>,
+    grants_enabled: bool,
     request_key: Uuid,
     grant_viewer: Uuid,
     next_grant: Option<Uuid>,
@@ -1339,8 +1340,15 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     } else {
         vec![]
     };
-    let privileged_grants = if manage && grant_flag.is_some() && uri.path() == "/admin/roles" {
-        match privileged_grants::pending(&s.pool, query.grant_after, ROLE_PAGE_SIZE).await {
+    let privileged_grants = if manage && uri.path() == "/admin/roles" {
+        match privileged_grants::pending(
+            &s.pool,
+            query.grant_after,
+            ROLE_PAGE_SIZE,
+            grant_flag.is_some(),
+        )
+        .await
+        {
             Ok(rows) => Some(rows),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
@@ -1624,6 +1632,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     oteryn_web::render(&Page {
         section_links,
         privileged_grants,
+        grants_enabled: grant_flag.is_some(),
         request_key: Uuid::now_v7(),
         grant_viewer: context.account,
         next_grant,
@@ -1824,7 +1833,7 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         "request-grant" | "approve-grant" if grant_flag.is_none() => {
             return StatusCode::NOT_FOUND.into_response();
         }
-        "request-grant" | "approve-grant" => {
+        "request-grant" | "approve-grant" | "approve-revoke" | "decline-revoke" => {
             let reason =
                 match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
                     Ok(reason) => reason,
@@ -1832,17 +1841,29 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                 };
             if form.action == "request-grant" {
                 s.auth
-                    .request_privileged_grant(
+                    .request_privileged_change(
                         context,
                         form.account,
                         form.role,
                         reason,
                         form.request_key,
+                        false,
                     )
                     .await
             } else {
+                let review = match form.action.as_str() {
+                    "approve-revoke" => privileged_grants::Review::Revoke,
+                    "decline-revoke" => privileged_grants::Review::DeclineRevoke,
+                    _ => privileged_grants::Review::Grant,
+                };
                 s.auth
-                    .approve_privileged_grant(context, form.grant_request, form.version, reason)
+                    .review_privileged_change(
+                        context,
+                        form.grant_request,
+                        form.version,
+                        review,
+                        reason,
+                    )
                     .await
             }
         }
@@ -1942,7 +1963,15 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                     Ok(reason) => reason,
                     Err(error) => return error.response(chrome),
                 };
-            revoke(&s, context, form.account, form.role, reason).await
+            revoke(
+                &s,
+                context,
+                form.account,
+                form.role,
+                reason,
+                form.request_key,
+            )
+            .await
         }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -1984,30 +2013,12 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     account: Uuid,
     role: Uuid,
     reason: &'static str,
+    request_key: Option<Uuid>,
 ) -> Result<(), Error> {
     if account.is_nil() || role.is_nil() {
         return Err(Error::InvalidInput);
     }
-    // Discover a potential survivor with bounded keyset batches, without holding
-    // the RBAC fence. Its state and membership are rechecked after account locks.
-    let mut cursor = None;
-    let mut survivor = None;
-    loop {
-        let batch = holder_batch(&s.pool, role, account, cursor).await?;
-        if batch.is_empty() {
-            break;
-        }
-        cursor = batch.last().copied();
-        for candidate in batch {
-            if s.auth.account_active(candidate).await {
-                survivor = Some(candidate);
-                break;
-            }
-        }
-        if survivor.is_some() {
-            break;
-        }
-    }
+    let survivor = s.auth.survivor(account, role).await?;
     let mut tx = s.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
@@ -2038,6 +2049,17 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     .bind(role)
     .fetch_one(&mut *tx)
     .await?;
+    if assigned
+        && account != context.account
+        && crate::rbac::requires_grant_approval(&mut tx, &[role]).await?
+    {
+        // The request transaction rechecks privilege and membership under its own locks.
+        tx.rollback().await?;
+        return s
+            .auth
+            .request_privileged_change(context, account, role, reason, request_key, true)
+            .await;
+    }
     if assigned && !oteryn_db::protected_role_survives(&mut tx, account, Some(role)).await? {
         return Err(Error::Denied);
     }
