@@ -438,6 +438,7 @@ fn localized_responsive_labelled_template() {
             editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
             section_links: Vec::new(),
             privileged_grants: None,
+            grants_enabled: false,
             request_key: Uuid::now_v7(),
             grant_viewer: Uuid::nil(),
             next_grant: None,
@@ -1329,6 +1330,17 @@ async fn database_navigation_authorization_csrf_and_owner() {
             .await
             .unwrap();
         assert_eq!(response.status(), status);
+        if status == StatusCode::SEE_OTHER {
+            let assigned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+            )
+            .bind(target)
+            .bind(ordinary)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(assigned, action == "grant");
+        }
     }
 
     let response = app(pool.clone(), identity, true)
@@ -1370,7 +1382,15 @@ async fn database_navigation_authorization_csrf_and_owner() {
         pool: pool.clone(),
     };
     assert!(matches!(
-        revoke(&panel, context, actor, owner, staff_actions::ROLE_REASON).await,
+        revoke(
+            &panel,
+            context,
+            actor,
+            owner,
+            staff_actions::ROLE_REASON,
+            None
+        )
+        .await,
         Err(Error::Denied)
     ));
     assert!(matches!(
@@ -1422,8 +1442,25 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .await
         .unwrap();
     let (first, second) = tokio::join!(
-        revoke(&panel, context, actor, owner, staff_actions::ROLE_REASON),
-        revoke(&panel, context, other, owner, staff_actions::ROLE_REASON)
+        revoke(
+            &panel,
+            context,
+            actor,
+            owner,
+            staff_actions::ROLE_REASON,
+            None
+        ),
+        revoke(
+            &panel,
+            CheckContext {
+                account: other,
+                ..context
+            },
+            other,
+            owner,
+            staff_actions::ROLE_REASON,
+            None
+        )
     );
     assert_ne!(first.is_ok(), second.is_ok());
     let holders: i64 = sqlx::query_scalar("SELECT count(*) FROM account_roles WHERE role_id=$1")
@@ -1449,7 +1486,8 @@ async fn database_navigation_authorization_csrf_and_owner() {
             context,
             actor,
             explicit_owner,
-            staff_actions::ROLE_REASON
+            staff_actions::ROLE_REASON,
+            None
         )
         .await,
         Err(Error::Denied)

@@ -1296,6 +1296,131 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
 }
 
 #[tokio::test]
+async fn panel_protected_revoke_requires_independent_live_approval() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(&db.pool)
+        .await?;
+    let assign = "INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)";
+    sqlx::query(assign)
+        .bind(approver)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let requester_app = enabled(requester);
+    let approver_app = enabled(approver);
+    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    let submit = |action| format!("action={action}&account={target}&role={role}");
+    let assigned = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(role)
+        .fetch_one(&db.pool)
+        .await
+    };
+    sqlx::query(assign)
+        .bind(target)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    crate::test_staff::proof(&db.pool, target).await?;
+    for decision in ["expire", "decline-revoke", "approve-revoke"] {
+        assert_eq!(
+            post_role(
+                requester_app.clone(),
+                &cookie,
+                &csrf,
+                format!("{}&reason=role_assignment", submit("revoke"))
+            )
+            .await?,
+            StatusCode::SEE_OTHER
+        );
+        assert!(assigned().await?);
+        let (second_cookie, second_csrf, html) =
+            role_page(&db, approver_app.clone(), approver).await?;
+        assert!(html.contains("decline-revoke") && html.contains("approve-revoke"));
+        let id: Uuid = html
+            .split("name=\"grant_request\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .ok_or("missing revoke form")?
+            .parse()?;
+        let requested: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='rbac.role.revoke_requested' AND actor=$2)")
+            .bind(id).bind(requester).fetch_one(&db.pool).await?;
+        assert!(requested);
+        let form =
+            |action| format!("action={action}&grant_request={id}&version=1&reason=role_assignment");
+        let review = |action| {
+            post_role(
+                approver_app.clone(),
+                &second_cookie,
+                &second_csrf,
+                form(action),
+            )
+        };
+        assert_eq!(
+            post_role(
+                requester_app.clone(),
+                &cookie,
+                &csrf,
+                form("approve-revoke")
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(review("approve-grant").await?, StatusCode::FORBIDDEN);
+        let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
+        assert!(matches!(
+            auth.review_privileged_change(
+                CheckContext {
+                    account: approver,
+                    mfa_verified: false,
+                    session_proof: Some(crate::test_staff::proof(&db.pool, approver).await?),
+                    ..db.actor
+                },
+                id,
+                1,
+                super::privileged_grants::Review::Revoke,
+                "role_assignment"
+            )
+            .await,
+            Err(super::Error::Denied)
+        ));
+        if decision == "expire" {
+            sqlx::query("UPDATE privileged_role_grants SET expires_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        } else {
+            assert_eq!(review(decision).await?, StatusCode::SEE_OTHER);
+        }
+        assert_eq!(review("approve-revoke").await?, StatusCode::FORBIDDEN);
+        assert_eq!(assigned().await?, decision != "approve-revoke");
+        let credentials: (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1),
+                    EXISTS(SELECT 1 FROM account_mfa_tokens WHERE account_id=$1)",
+        )
+        .bind(target)
+        .fetch_one(&db.pool)
+        .await?;
+        let retained = decision != "approve-revoke";
+        assert_eq!(credentials, (retained, retained));
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn panel_protected_grant_requires_independent_live_approval() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Fixture::open(5).await?;
