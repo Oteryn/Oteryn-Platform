@@ -607,6 +607,7 @@ async fn mutate(
                         account,
                         id,
                         enabled,
+                        actor.staff(),
                     )
                     .await?;
                     reader.location(&path, &[("page", &page)], None)
@@ -722,6 +723,7 @@ pub async fn subscription(
     account: Uuid,
     thread: Uuid,
     enabled: bool,
+    staff: bool,
 ) -> Result<bool, Error> {
     if !enabled {
         return Ok(sqlx::query(
@@ -744,10 +746,12 @@ pub async fn subscription(
                    JOIN forum_threads t ON t.id=s.thread_id
                    JOIN forum_boards b ON b.id=t.board_id
                   WHERE s.account_id=$1 AND t.deleted_at IS NULL
-                    AND b.visibility IN ('public','signed-in'))>=100",
+                    AND (b.visibility IN ('public','signed-in')
+                         OR ($3 AND b.visibility='staff')))>=100",
     )
     .bind(account)
     .bind(thread)
+    .bind(staff)
     .fetch_one(&mut *db)
     .await?;
     if subscribed {

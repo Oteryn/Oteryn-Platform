@@ -352,9 +352,16 @@ async fn apply(
             } else {
                 let enabled = input.enabled()?;
                 let page = input.page()?;
-                let changed =
-                    player::subscription(tx, &state.mail, &board.visibility, account, id, enabled)
-                        .await?;
+                let changed = player::subscription(
+                    tx,
+                    &state.mail,
+                    &board.visibility,
+                    account,
+                    id,
+                    enabled,
+                    true,
+                )
+                .await?;
                 Ok(Change {
                     target: id,
                     before: json!({"subscribed":enabled ^ changed}),
