@@ -756,7 +756,11 @@ async fn save_page(
     )
     .await?;
     let (mut form, restored_from) = match change {
-        Change::Staff(form) | Change::Operator(form) => (form, None),
+        Change::Staff(mut form) => {
+            form.body = oteryn_web::normalize_textarea(&form.body);
+            (form, None)
+        }
+        Change::Operator(form) => (form, None),
         Change::Restore { source, form } => {
             let target = revision_target(slug, locale)?;
             if form.expected_revision.is_empty() {
@@ -865,7 +869,14 @@ async fn save_page(
             if final_approved {
                 content["final_approved"] = json!(true);
             }
-            if old.is_some_and(|v| v != content) {
+            // Editions saved before textarea normalization may hold CRLF bodies;
+            // compare them as the browser now submits them, never rewrite them.
+            if old.is_some_and(|mut v| {
+                if let Some(body) = v["body"].as_str() {
+                    v["body"] = json!(oteryn_web::normalize_textarea(body));
+                }
+                v != content
+            }) {
                 return Err(SaveError::ImmutableVersion);
             }
             sqlx::query("INSERT INTO page_legal_versions(page_id,locale,version,content) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING").bind(id).bind(locale).bind(&form.legal_version).bind(content).execute(&mut *tx).await?;
