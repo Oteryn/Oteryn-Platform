@@ -275,7 +275,7 @@ impl Journal {
             .map(|(hunts, _)| hunts)
     }
 
-    pub(super) async fn read_page(
+    pub(crate) async fn read_page(
         &self,
         account: Uuid,
         now: i64,

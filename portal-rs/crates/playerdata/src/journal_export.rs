@@ -5,7 +5,7 @@
 //! request so the family readers prove their current cuts and retention floors.
 use crate::{
     authority::{self, DbClock, JournalLoginAuthority, progress_read::read_character_progress},
-    hunts::{Filter, Source, journal::Journal},
+    hunts::{Filter, JOURNAL_PAGE_SIZE, MAX_HUNT_OFFSET, Source, journal::Journal},
     logins::{self, Logins},
     store::{self, Freshness, TrustedTime, http::Clock},
 };
@@ -220,19 +220,33 @@ async fn sessions(
             return None;
         }
         let cut = session_cut(pool, owner, source).await?;
-        let hunts = Journal {
+        let journal = Journal {
             pool: pool.clone(),
             source: source.clone(),
-        }
-        .read(owner, now, &Filter::default(), &[])
-        .await
-        .ok()?;
+        };
+        let mut hunts = Vec::new();
+        let mut filter = Filter::default();
+        let truncated = loop {
+            let (page, more) = journal.read_page(owner, now, &filter, &[]).await.ok()?;
+            hunts.extend(page);
+            if !more {
+                break false;
+            }
+            // Offsets count candidates, including those suppressed by ownership checks.
+            let next = filter.offset.unwrap_or_default() + JOURNAL_PAGE_SIZE;
+            if next > MAX_HUNT_OFFSET {
+                break true;
+            }
+            filter.offset = Some(next);
+        };
         if session_cut(pool, owner, source).await? != cut {
             return None;
         }
         Some((
             if cut.gap {
                 Availability::Gap
+            } else if truncated {
+                Availability::Partial
             } else {
                 Availability::Available
             },
