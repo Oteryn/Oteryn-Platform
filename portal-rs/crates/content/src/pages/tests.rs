@@ -798,6 +798,12 @@ Updated English source",
     .fetch_one(&pool)
     .await?;
     assert_eq!(snapshot, legacy);
+    let live: String = sqlx::query_scalar(
+        "SELECT e.body FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug='terms-of-service' AND e.locale='en'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(live, form.body);
     use oteryn_admin::web::PanelConfig;
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(ctx.account)
@@ -1441,6 +1447,31 @@ async fn operator_publishes_bilingual_signup_editions() -> Result<(), Box<dyn st
             ("terms".into(), terms.into(), "pl".into())
         ]
     );
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_republishes_identical_crlf_edition() -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
+    let actor = legal_operator(&pool, "content_editor").await?;
+    let edition = || {
+        let mut edition = legal_edition("terms-of-service", "en", "terms-crlf-edition");
+        edition.body = "First line.\r\nSecond line.".into();
+        edition
+    };
+    publish_legal_edition(&pool, actor, edition()).await?;
+    publish_legal_edition(&pool, actor, edition()).await?;
+    let (live, snapshot): (String, serde_json::Value) = sqlx::query_as(
+        "SELECT e.body,v.content FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         JOIN page_legal_versions v ON v.page_id=e.page_id AND v.locale=e.locale AND v.version=e.legal_version
+         WHERE p.slug='terms-of-service' AND e.locale='en'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(live, "First line.\r\nSecond line.");
+    assert_eq!(snapshot["body"], live);
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }
