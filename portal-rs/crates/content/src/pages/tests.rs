@@ -783,6 +783,21 @@ Updated English source",
         .fetch_one(&pool)
         .await?
     );
+    // An edition saved before CRLF normalization stays saveable unchanged and is not rewritten.
+    form.legal_version = "test-v4".into();
+    form.body = format!("{}\r\nSecond line.", form.body);
+    let legacy = serde_json::json!({"title":form.title,"body":form.body,"effective":form.legal_effective_date});
+    sqlx::query("INSERT INTO page_legal_versions(page_id,locale,version,content) SELECT id,'en','test-v4',$1 FROM pages WHERE slug='terms-of-service'")
+        .bind(&legacy)
+        .execute(&pool)
+        .await?;
+    persist_current(&pool, &auth, ctx, "terms-of-service", "en", &form).await?;
+    let snapshot: serde_json::Value = sqlx::query_scalar(
+        "SELECT content FROM page_legal_versions WHERE locale='en' AND version='test-v4'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(snapshot, legacy);
     use oteryn_admin::web::PanelConfig;
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(ctx.account)
