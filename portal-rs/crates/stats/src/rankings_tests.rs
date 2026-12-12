@@ -223,6 +223,32 @@ async fn postgres_missing_experience_and_gaps_are_unavailable() -> Result {
     dispose(db).await
 }
 #[tokio::test]
+async fn no_vocation_from_game_in_public_facts() -> Result {
+    let db = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
+    let mut c = character();
+    c.vocation = 6;
+    let none = Filters {
+        vocation: Some(0),
+        ..filters()
+    };
+    let ranking = state(db.clone(), vec![c.clone()])
+        .load(Kind::Oldest, today(), &none)
+        .await
+        .unwrap();
+    assert_eq!(ranking.total, 1);
+    assert_eq!(ranking.rows[0].character.vocation, 0);
+    c.vocation = 7;
+    assert_eq!(
+        state(db, vec![c])
+            .load(Kind::Oldest, today(), &none)
+            .await
+            .unwrap_err(),
+        Error::Unavailable
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn oldest_anniversaries_and_unknown_creation() -> Result {
     let db = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
     let mut a = character();
@@ -684,6 +710,7 @@ async fn configured_cases(db: &PgPool) -> Result {
         ("Mismatched Knight", 2, false, false, true),
         ("Visible Druid", 1, false, false, false),
         ("Unclassified Vocation", 6, false, false, false),
+        ("Invalid Vocation", 7, false, false, false),
     ] {
         let c = Character {
             id: Uuid::now_v7(),
@@ -743,6 +770,13 @@ async fn configured_cases(db: &PgPool) -> Result {
         ("name-changes", "<dd>Name changes</dd>"),
         ("transfers", "<dd>World transfers</dd>"),
     ] {
+        let (status, body) = ranking_response(&app, slug, "").await?;
+        assert_eq!(status, 200);
+        assert!(!body.contains("Invalid Vocation"), "{slug}");
+        let (status, body) = ranking_response(&app, slug, "vocation=0").await?;
+        assert_eq!(status, 200);
+        assert!(body.contains("Unclassified Vocation"), "{slug}");
+        assert!(!body.contains("Invalid Vocation"), "{slug}");
         let (status, body) = ranking_response(&app, slug, &query).await?;
         if status != 200 {
             return Err(format!("{slug} returned {status}, expected 200").into());

@@ -157,6 +157,15 @@ impl std::fmt::Debug for Rankings {
             .finish_non_exhaustive()
     }
 }
+// Game uses 6 for None, while ranking filters use 0.
+fn ranking_vocation(id: u8) -> Option<u8> {
+    match id {
+        0..=5 => Some(id),
+        6 => Some(0),
+        _ => None,
+    }
+}
+
 impl Rankings {
     pub async fn load(&self, kind: Kind, today: Date, filters: &Filters) -> Result<Ranking, Error> {
         if !self.enabled {
@@ -181,12 +190,12 @@ impl Rankings {
             return Err(Error::Unavailable);
         }
         let mut characters = BTreeMap::new();
-        for c in public {
+        for mut c in public {
+            c.vocation = ranking_vocation(c.vocation).ok_or(Error::Unavailable)?;
             if c.name.is_empty()
                 || c.name.len() > 256
                 || c.world_name.is_empty()
                 || c.world_name.len() > 256
-                || c.vocation > 5
                 || c.created.is_some_and(|d| d > today)
                 || characters.contains_key(&c.id)
             {

@@ -110,7 +110,7 @@ impl EventCatalog {
              JOIN character_profiles pref ON pref.account_id=a.id AND pref.character_id=c.character_id
              LEFT JOIN world_status w ON w.id=c.world_id
              WHERE p.names=1 AND c.availability='AVAILABLE'
-               AND p.profile->>'vocation' IN ('0','1','2','3','4','5')
+               AND p.profile->>'vocation' ~ '^[0-9]$'
                AND uuid_extract_version(a.id)=7 AND uuid_extract_version(c.character_id)=7
                AND a.email_verified_at IS NOT NULL AND NOT a.character_profiles_hidden AND NOT pref.hidden
                AND NOT public_projection_conflicted('character_profile',p.subject)
@@ -130,29 +130,31 @@ impl EventCatalog {
         if rows.len() > 100_000 {
             return Err(Error::Unavailable);
         }
-        let characters = rows
-            .into_iter()
-            .map(|row| {
-                let pvp = match row.try_get::<&str, _>("pvp_type")? {
-                    "open" => Pvp::Open,
-                    "optional" => Pvp::Optional,
-                    "hardcore" => Pvp::Hardcore,
-                    _ => return Err(Error::Unavailable),
-                };
-                Ok(Character {
-                    id: row.try_get("character_id")?,
-                    name: row.try_get("name")?,
-                    world: row.try_get("world_id")?,
-                    world_name: row.try_get("world_name")?,
-                    vocation: row
-                        .try_get::<&str, _>("vocation")?
-                        .parse()
-                        .map_err(|_| Error::Unavailable)?,
-                    pvp,
-                    created: None,
-                })
-            })
-            .collect::<Result<_, Error>>()?;
+        let mut characters = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row
+                .try_get::<&str, _>("vocation")?
+                .parse()
+                .map_err(|_| Error::Unavailable)?;
+            let Some(vocation) = super::ranking_vocation(id) else {
+                continue;
+            };
+            let pvp = match row.try_get::<&str, _>("pvp_type")? {
+                "open" => Pvp::Open,
+                "optional" => Pvp::Optional,
+                "hardcore" => Pvp::Hardcore,
+                _ => return Err(Error::Unavailable),
+            };
+            characters.push(Character {
+                id: row.try_get("character_id")?,
+                name: row.try_get("name")?,
+                world: row.try_get("world_id")?,
+                world_name: row.try_get("world_name")?,
+                vocation,
+                pvp,
+                created: None,
+            });
+        }
         Ok((tx, characters, deadline))
     }
 }
