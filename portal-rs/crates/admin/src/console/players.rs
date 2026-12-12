@@ -222,7 +222,7 @@ pub(crate) async fn record_read(
 }
 #[derive(Debug)]
 pub(crate) struct Retry {
-    pub request: Uuid,
+    pub request: String,
     pub character: String,
     pub world: String,
     pub operation: &'static str,
@@ -241,6 +241,16 @@ async fn read_snapshot<B: Backend>(
     match state.backend.players(actor, input, operation).await {
         Err(Error::Retryable(request, status, world)) => {
             let character = input.character.clone().ok_or(Error::Unavailable)?;
+            // Keep the original UUID for first-page retries. The existing hidden
+            // request field carries only source IDs, never Game cursor values.
+            let request = match (input.inventory_after, input.sanctions_after) {
+                (None, None) => request.to_string(),
+                (inventory, sanctions) => format!(
+                    "{request}:{}:{}",
+                    inventory.map(|id| id.to_string()).unwrap_or_default(),
+                    sanctions.map(|id| id.to_string()).unwrap_or_default()
+                ),
+            };
             page.retries.push(Retry {
                 request,
                 character,
@@ -655,7 +665,7 @@ pub(super) struct RetryForm {
     character: String,
     world: Option<String>,
     operation: String,
-    request: Uuid,
+    request: String,
     lang: Option<String>,
     _csrf: String,
 }
@@ -666,6 +676,15 @@ pub(super) async fn retry<B: Backend>(
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     axum::Form(form): axum::Form<RetryForm>,
 ) -> Result<axum::response::Redirect, Error> {
+    let mut ids = form.request.split(':');
+    let parse = |id: &str| id.parse::<Uuid>().map_err(|_| Error::BadInput);
+    let request = parse(ids.next().ok_or(Error::BadInput)?)?;
+    let source = |id: Option<&str>| id.filter(|id| !id.is_empty()).map(parse).transpose();
+    let inventory_after = source(ids.next())?;
+    let sanctions_after = source(ids.next())?;
+    if ids.next().is_some() {
+        return Err(Error::BadInput);
+    }
     let operation = match form.operation.as_str() {
         "player.character.get" => "player.character.get",
         "player.inventory.get" => "player.inventory.get",
@@ -678,8 +697,8 @@ pub(super) async fn retry<B: Backend>(
         lang: form.lang,
         character: Some(form.character),
         world: form.world,
-        inventory_after: None,
-        sanctions_after: None,
+        inventory_after,
+        sanctions_after,
     };
     input.validate()?;
     state.check(actor, "game.player.read").await?;
@@ -687,7 +706,7 @@ pub(super) async fn retry<B: Backend>(
     state
         .backend
         .for_session(session)
-        .retry_player_query(actor, &input, operation, form.request)
+        .retry_player_query(actor, &input, operation, request)
         .await?;
     Ok(axum::response::Redirect::to(&format!(
         "/admin/console/players?{query}"

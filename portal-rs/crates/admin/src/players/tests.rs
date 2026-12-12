@@ -258,6 +258,8 @@ async fn postgres_read_note_and_logout_success_refusal_bad_input() {
             .await
             .unwrap();
     assert_eq!(count, 7);
+    s.note(c, db.target, "first\r\nsecond").await.unwrap();
+    assert_eq!(s.notes(c, db.target).await.unwrap()[0], "first\nsecond");
     db.close().await;
 }
 #[tokio::test]
