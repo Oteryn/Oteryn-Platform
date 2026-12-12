@@ -145,7 +145,10 @@ fn watch_term(reason: &str, days: &str) -> Result<(String, i32)> {
     if !(1..=90).contains(&days) {
         return Err(INVALID);
     }
-    Ok((bounded(reason)?.to_owned(), days))
+    Ok((
+        bounded(&oteryn_web::normalize_textarea(reason))?.to_owned(),
+        days,
+    ))
 }
 
 async fn audit(
@@ -427,7 +430,7 @@ async fn open(
         "INSERT INTO admin_integrity_cases(subject,summary,alert_id) VALUES($1,$2,$3) RETURNING id",
     )
     .bind(&subject)
-    .bind(bounded(&form.summary)?)
+    .bind(bounded(&oteryn_web::normalize_textarea(&form.summary))?.to_owned())
     .bind(form.alert_id)
     .fetch_one(&mut *tx)
     .await
@@ -544,8 +547,14 @@ enum CaseChange {
     },
 }
 
+#[test]
+fn multiline_evidence_normalizes_browser_newlines() {
+    assert_eq!(evidence("note", "a\r\nb").as_deref(), Ok("a\nb"));
+}
+
 fn evidence(kind: &str, value: &str) -> Result<String> {
-    let value = bounded(value)?;
+    let normalized = oteryn_web::normalize_textarea(value);
+    let value = bounded(&normalized)?;
     match kind {
         "note" => Ok(value.to_owned()),
         "character" if super::players::valid_character_id(value) => Ok(value.to_owned()),
@@ -655,7 +664,7 @@ async fn change_case(
         }
         CaseChange::Close { outcome, .. } => {
             sqlx::query("UPDATE admin_integrity_cases SET outcome=$2,closed_at=clock_timestamp() WHERE id=$1")
-                .bind(id).bind(bounded(outcome)?).execute(&mut *tx).await.map_err(storage)?;
+                .bind(id).bind(bounded(&oteryn_web::normalize_textarea(outcome))?.to_owned()).execute(&mut *tx).await.map_err(storage)?;
             ("console.integrity.case.closed", json!({"case_id":id}))
         }
     };
@@ -879,7 +888,8 @@ async fn change_watch(
             )
         }
         WatchChange::End { reason, .. } => {
-            let reason = bounded(reason)?;
+            let normalized = oteryn_web::normalize_textarea(reason);
+            let reason = bounded(&normalized)?;
             if !active(expires, ended, now) {
                 return Err(CONFLICT);
             }

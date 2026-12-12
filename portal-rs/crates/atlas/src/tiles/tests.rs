@@ -330,3 +330,25 @@ fn sparse_chunks_preserve_native_origin_and_transparent_gaps() {
     assert_eq!(*tile.get_pixel(1, 0), Rgba([0, 0, 0, 0]));
     assert_eq!(*tile.get_pixel(2, 0), Rgba([4, 5, 6, 255]));
 }
+
+#[test]
+fn game_minimaps_decode_side_by_side_in_world_coordinates() {
+    let fixture = Fixture::new();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let report = build(
+        TilePipeline { enabled: true },
+        &source,
+        &fixture.output(),
+        "release-a",
+    )
+    .unwrap();
+    assert_eq!(
+        report.manifests[0].bounds,
+        Bounds {
+            min_x: 31872,
+            min_y: 30976,
+            max_x: 32896,
+            max_y: 31488,
+        }
+    );
+}

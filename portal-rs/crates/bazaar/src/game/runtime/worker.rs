@@ -391,6 +391,10 @@ impl Runtime {
         }
         match l.state {
             State::Draft => {
+                let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                let cancelling = cancelling || l.ends_at <= now;
                 if cancelling
                     && self
                         .authority()
@@ -420,12 +424,12 @@ impl Runtime {
                     self.transfer(&mut tx, &l, "BAZAAR_LISTING_ESCROW", None)
                         .await?;
                 }
-                if !self
-                    .authority()
-                    .escrow_ready(&mut tx, &l)
-                    .await
-                    .map_err(core_error)?
-                {
+                let ready = if cancelling {
+                    self.authority().settlement_escrow_ready(&mut tx, &l).await
+                } else {
+                    self.authority().escrow_ready(&mut tx, &l).await
+                };
+                if !ready.map_err(core_error)? {
                     tx.commit().await?;
                     return Ok(());
                 }

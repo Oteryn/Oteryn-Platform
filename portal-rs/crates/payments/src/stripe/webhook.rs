@@ -175,6 +175,10 @@ pub(super) struct Event {
     pub(super) effect: Option<Effect>,
 }
 
+pub(super) fn dispute_id(value: &str) -> bool {
+    stripe_id(value, "dp_") || stripe_id(value, "du_")
+}
+
 pub(super) fn stripe_id(value: &str, prefix: &str) -> bool {
     value.starts_with(prefix)
         && value.len() > prefix.len()
@@ -255,13 +259,19 @@ pub(super) fn parse(body: &[u8], live: bool) -> Result<Event, Error> {
         }
         "charge.dispute.created" | "charge.dispute.closed" => {
             let dispute: Dispute = serde_json::from_value(envelope.data.object).map_err(invalid)?;
-            if !stripe_id(&dispute.id, "dp_") {
+            if !dispute_id(&dispute.id) {
                 return Err(Error::InvalidInput);
             }
             let won = match (&*envelope.kind, &*dispute.status) {
                 ("charge.dispute.closed", "won") => true,
                 ("charge.dispute.closed", "lost")
-                | ("charge.dispute.created", "needs_response" | "under_review") => false,
+                | (
+                    "charge.dispute.created",
+                    "needs_response"
+                    | "under_review"
+                    | "appeal_needs_response"
+                    | "appeal_under_review",
+                ) => false,
                 (
                     _,
                     "warning_needs_response"

@@ -135,22 +135,22 @@ pub struct Party {
     pub members: BTreeMap<u8, BTreeMap<String, i64>>,
 }
 
-fn rows(rows: &BTreeMap<String, i64>, max: usize, zero: bool) -> bool {
-    rows.len() <= max && rows.iter().all(|(k, n)| key(k) && *n >= i64::from(!zero))
+// The G-9 codec bounds each segment. A session can span many segments.
+fn rows(rows: &BTreeMap<String, i64>) -> bool {
+    rows.iter().all(|(k, n)| key(k) && *n > 0)
 }
 fn damage(rows: &[Damage]) -> bool {
     let mut seen = BTreeSet::new();
-    rows.len() <= 8192
-        && rows.iter().all(|d| {
-            key(&d.damage_type_key)
-                && d.amount > 0
-                && match (&d.source_kind, &d.source_key) {
-                    (Source::Monster, Some(k)) => key(k),
-                    (Source::Monster, None) | (_, Some(_)) => false,
-                    (_, None) => true,
-                }
-                && seen.insert((&d.damage_type_key, d.source_kind, &d.source_key))
-        })
+    rows.iter().all(|d| {
+        key(&d.damage_type_key)
+            && d.amount > 0
+            && match (&d.source_kind, &d.source_key) {
+                (Source::Monster, Some(k)) => key(k),
+                (Source::Monster, None) | (_, Some(_)) => false,
+                (_, None) => true,
+            }
+            && seen.insert((&d.damage_type_key, d.source_kind, &d.source_key))
+    })
 }
 impl Session {
     pub fn validate(&self) -> Result<(), Error> {
@@ -169,15 +169,14 @@ impl Session {
             || self.experience_lost < 0
             || self.healing_done < 0
             || self.healing_received < 0
-            || self.places.len() > 256
             || self
                 .places
                 .iter()
                 .any(|(place, seconds)| *seconds < 0 || (!place.is_empty() && !key(place)))
             || sum != Some(self.duration_seconds)
-            || !rows(&self.loot, 4096, false)
-            || !rows(&self.supplies, 4096, false)
-            || !rows(&self.monsters_killed, 4096, false)
+            || !rows(&self.loot)
+            || !rows(&self.supplies)
+            || !rows(&self.monsters_killed)
             || !damage(&self.damage_dealt)
             || !damage(&self.damage_taken)
         {
@@ -189,7 +188,7 @@ impl Session {
                 || party.members.len() > 64
                 || party.members.keys().any(|slot| *slot > 63)
                 || party.members.get(&party.subject_slot) != Some(&self.loot)
-                || party.members.values().any(|r| !rows(r, 4096, false)))
+                || party.members.values().any(|r| !rows(r)))
         {
             return Err(Error::Invalid);
         }
@@ -348,8 +347,8 @@ fn split_party(
     Ok(transfers)
 }
 
-const MAX_HUNT_OFFSET: i64 = 10_000;
-const JOURNAL_PAGE_SIZE: i64 = 20;
+pub(crate) const MAX_HUNT_OFFSET: i64 = 10_000;
+pub(crate) const JOURNAL_PAGE_SIZE: i64 = 20;
 const PROJECTED_PAGE_SIZE: i64 = 50;
 
 /// Strictly bounded list filters; timestamps are UTC Unix seconds, end exclusive.

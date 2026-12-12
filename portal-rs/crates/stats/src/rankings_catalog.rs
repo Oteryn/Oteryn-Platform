@@ -251,9 +251,9 @@ impl GrowthCatalog {
             return Ok(None);
         };
         let profile = Profile::deserialize(profile).map_err(|_| Error::Unavailable)?;
-        if profile.vocation > 5 {
+        let Some(vocation) = super::ranking_vocation(profile.vocation) else {
             return Ok(None);
-        }
+        };
         let world = profile.world_id.to_string();
         let preferences = self
             .privacy
@@ -289,7 +289,7 @@ impl GrowthCatalog {
             name: profile.name,
             world: profile.world_id,
             world_name: candidate.world_name.clone().ok_or(Error::Unavailable)?,
-            vocation: profile.vocation,
+            vocation,
             pvp,
             created: None,
         }))

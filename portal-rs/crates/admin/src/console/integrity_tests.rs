@@ -517,6 +517,15 @@ async fn postgres_active_alert_can_open_audited_case(
             .status(),
         StatusCode::NOT_FOUND
     );
+    sqlx::query(
+        "INSERT INTO admin_integrity_evaluations
+         (rule_id,version,window_start,mode,status,hit_count,acknowledged_at)
+         SELECT $1,1,now() + n * interval '1 hour','active','hit',1,now()
+         FROM generate_series(1,100) n",
+    )
+    .bind(rule)
+    .execute(pool)
+    .await?;
     let alerts = app
         .clone()
         .oneshot(
@@ -527,6 +536,7 @@ async fn postgres_active_alert_can_open_audited_case(
         .await?;
     assert_eq!(alerts.status(), StatusCode::OK);
     let html = axum::body::to_bytes(alerts.into_body(), 256 * 1024).await?;
+    assert!(std::str::from_utf8(&html)?.contains(&active.to_string()));
     let body = rendered_alert_submission(std::str::from_utf8(&html)?)?;
     let result = app
         .clone()

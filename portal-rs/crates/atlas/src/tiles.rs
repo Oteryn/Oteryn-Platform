@@ -1,7 +1,7 @@
 //! Offline minimap pipeline for a pinned world version.
 //!
 //! Input is a directory of `minimap-32-<x>-<y>-<floor>-<hash>.bmp.lzma`
-//! chunks. Coordinates are native map pixels. Output is
+//! chunks. Game coordinates are in 32-world-unit steps. Output is
 //! `<version>/<floor>/<z>/<x>/<y>.webp`, with local tile coordinates and z=0
 //! the smallest level. Edge tiles are transparently padded to 256 square pixels.
 //! Only manifests published by a successful build should be activated by the caller.
@@ -330,7 +330,18 @@ fn render(
         if chunk_count > 4096 {
             return Err(invalid("input exceeds chunk limit").into());
         }
-        let image = decode(&path)?;
+        let (image, framed) = decode(&path)?;
+        // Unframed BMPs already use native coordinates.
+        let (x, y) = if framed {
+            let world = |value: u32| {
+                value
+                    .checked_mul(32)
+                    .ok_or_else(|| invalid("map coordinate overflow"))
+            };
+            (world(x)?, world(y)?)
+        } else {
+            (x, y)
+        };
         total_pixels += u64::from(image.width()) * u64::from(image.height());
         if total_pixels > MAX_PIXELS {
             return Err(invalid("input exceeds pixel limit").into());
@@ -510,7 +521,26 @@ impl Write for BoundedBuffer {
     }
 }
 
-fn decode(path: &Path) -> Result<RgbaImage> {
+fn game_payload(raw: &[u8]) -> Result<Option<&[u8]>> {
+    let start = raw.iter().position(|&byte| byte != 0).unwrap_or(raw.len());
+    let Some(mut payload) = raw[start..].strip_prefix(&[0x70, 0x0a]) else {
+        return Ok(None);
+    };
+    // Game stores two variable-length integers before the LZMA-alone header.
+    for _ in 0..2 {
+        let end = payload
+            .iter()
+            .position(|byte| byte & 0x80 == 0)
+            .ok_or_else(|| invalid("truncated minimap framing"))?;
+        payload = &payload[end + 1..];
+    }
+    if payload.len() < 13 {
+        return Err(invalid("truncated LZMA header").into());
+    }
+    Ok(Some(payload))
+}
+
+fn decode(path: &Path) -> Result<(RgbaImage, bool)> {
     let mut compressed = Vec::new();
     fs::File::open(path)?
         .take(MAX_BYTES as u64 + 1)
@@ -518,11 +548,18 @@ fn decode(path: &Path) -> Result<RgbaImage> {
     if compressed.len() > MAX_BYTES {
         return Err(invalid("compressed minimap exceeds byte limit").into());
     }
+    let game = game_payload(&compressed)?;
     let mut bmp = BoundedBuffer(Vec::new());
     lzma_rs::lzma_decompress_with_options(
-        &mut Cursor::new(compressed),
+        &mut Cursor::new(game.unwrap_or(&compressed)),
         &mut bmp,
         &lzma_rs::decompress::Options {
+            // Game's size field is not the BMP length. Decode to the end marker.
+            unpacked_size: if game.is_some() {
+                lzma_rs::decompress::UnpackedSize::ReadHeaderButUseProvided(None)
+            } else {
+                Default::default()
+            },
             memlimit: Some(MAX_BYTES),
             ..Default::default()
         },
@@ -540,7 +577,7 @@ fn decode(path: &Path) -> Result<RgbaImage> {
     {
         return Err(invalid("invalid minimap dimensions").into());
     }
-    Ok(image)
+    Ok((image, game.is_some()))
 }
 
 fn hash(bytes: &[u8]) -> String {

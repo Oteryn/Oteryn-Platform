@@ -183,7 +183,7 @@ fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[9; 32])
 }
 
-async fn activate(db: &BrowserFixture, listing: Uuid) -> String {
+async fn prepare_activation(db: &BrowserFixture, listing: Uuid) -> String {
     let character: Uuid =
         sqlx::query_scalar("SELECT asset_id FROM bazaar_authority_assets WHERE listing_id=$1")
             .bind(listing)
@@ -225,7 +225,13 @@ async fn activate(db: &BrowserFixture, listing: Uuid) -> String {
     )
     .await;
     tx.commit().await.unwrap();
-    character_handoff(db, listing, &hash, (uid("11"), uid("40")), "locked", "2").await;
+    record_character_handoff(db, listing, &hash, (uid("11"), uid("40")), "locked", "2").await;
+    hash
+}
+
+async fn activate(db: &BrowserFixture, listing: Uuid) -> String {
+    let hash = prepare_activation(db, listing).await;
+    db.runtime.tick().await.unwrap();
     assert_eq!(listing_state(db, listing).await, crate::State::Active);
     hash
 }
@@ -2585,5 +2591,64 @@ async fn review_expired_auction_detail_does_not_offer_bid_or_payment() {
     assert!(html.contains(r#"data-state="returning""#));
     assert!(!html.contains(r#"name="maximum""#));
     assert!(!html.contains(r#"name="action" value="pay""#));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn psw_bazaar_overdue_draft_returns_and_keeps_deposit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = fixture(100).await;
+    create(&db, auction(uid("61"))).await.unwrap();
+    let listing = create(&db, auction(uid("31"))).await.unwrap();
+    let hash = prepare_activation(&db, listing).await;
+    assert_eq!(deposit(&db, listing).await, (50, false));
+    sqlx::query("UPDATE bazaar_listings SET ends_at=now()-interval '1 second' WHERE id=$1")
+        .bind(listing)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.runtime.tick().await.unwrap();
+    assert_eq!(listing_state(&db, listing).await, crate::State::Draft);
+    character_handoff(&db, listing, &hash, (uid("40"), uid("11")), "RETURNED", "3").await;
+    assert_eq!(listing_state(&db, listing).await, crate::State::Cancelled);
+    assert_eq!(available(&db).await, 50);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn psw_bazaar_stale_draft_stays_unpublished() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let mut db = fixture(100).await;
+    let listing = create(&db, auction(uid("31"))).await.unwrap();
+    prepare_activation(&db, listing).await;
+    recovery_tests::recover_character(&mut db, listing).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(listing_state(&db, listing).await, crate::State::Draft);
+    db.end().await;
+}
+
+#[tokio::test]
+async fn psw_bazaar_tibia_settles_after_epoch_advance() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, hash) = tibia_fixture(true, false).await;
+    fund(&db, uid("13"), 150).await;
+    coin_bid(&db, listing, uid("13"), 121).await.unwrap();
+    recovery_tests::recover_character(&mut db, listing).await;
+    close(&db, listing, 1).await;
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    character_handoff(
+        &db,
+        listing,
+        &hash,
+        (uid("40"), uid("13")),
+        "DELIVERED",
+        "3",
+    )
+    .await;
+    assert_eq!(listing_state(&db, listing).await, crate::State::Completed);
+    assert_eq!(portfolio(&db, uid("13")).await, (50, 0));
     db.end().await;
 }

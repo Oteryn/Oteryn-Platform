@@ -117,6 +117,9 @@ fn account_role_deletions_check_protected_role_survival() -> Result<(), Box<dyn 
         }
     }
     checked.sort_unstable();
-    assert_eq!(checked, ["rbac/storage.rs", "web.rs"]);
+    assert_eq!(
+        checked,
+        ["rbac/privileged_grants.rs", "rbac/storage.rs", "web.rs"]
+    );
     Ok(())
 }

@@ -1158,7 +1158,7 @@ impl Authority {
             // snapshot cannot authorize publication or a new bid.
             if require_current_snapshot
                 && state == "locked"
-                && listing.state == crate::State::Active
+                && matches!(listing.state, crate::State::Draft | crate::State::Active)
                 && number(
                     signed.get("snapshot").ok_or(Error::Invalid)?,
                     "projection_epoch",

@@ -507,7 +507,11 @@ impl Runtime {
         {
             return Ok(Some("seller_unavailable"));
         }
-        if !self.authority().escrow_ready(db, listing).await? {
+        if !self
+            .authority()
+            .settlement_escrow_ready(db, listing)
+            .await?
+        {
             return Ok(Some("escrow_unavailable"));
         }
         let total: i64 = sqlx::query_scalar(

@@ -99,6 +99,14 @@ fn app_for(db: &Fixture, actor: Uuid) -> Router {
         true,
     )
 }
+/// Confirm the password on every browser session of `account` (the panel step-up).
+async fn confirm_password(db: &Fixture, account: Uuid) -> TestResult {
+    sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '15 minutes' WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
 async fn insert_account(db: &Fixture, id: Uuid, status: &str) -> TestResult {
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused',$3,'en',now())")
         .bind(id).bind(format!("{id}@local.test")).bind(status).execute(&db.pool).await?;
@@ -1296,6 +1304,306 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
 }
 
 #[tokio::test]
+async fn panel_protected_revoke_requires_independent_live_approval() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(&db.pool)
+        .await?;
+    let assign = "INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)";
+    sqlx::query(assign)
+        .bind(approver)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let requester_app = enabled(requester);
+    let approver_app = enabled(approver);
+    let (cookie, csrf, _) = role_page(&db, requester_app.clone(), requester).await?;
+    let submit = |action| format!("action={action}&account={target}&role={role}");
+    let assigned = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(role)
+        .fetch_one(&db.pool)
+        .await
+    };
+    sqlx::query(assign)
+        .bind(target)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    crate::test_staff::proof(&db.pool, target).await?;
+    for decision in ["expire", "decline-revoke", "reassigned", "approve-revoke"] {
+        assert_eq!(
+            post_role(
+                requester_app.clone(),
+                &cookie,
+                &csrf,
+                format!("{}&reason=role_assignment", submit("revoke"))
+            )
+            .await?,
+            StatusCode::SEE_OTHER
+        );
+        assert!(assigned().await?);
+        let (second_cookie, second_csrf, html) =
+            role_page(&db, approver_app.clone(), approver).await?;
+        assert!(html.contains("decline-revoke") && html.contains("approve-revoke"));
+        let id: Uuid = html
+            .split("name=\"grant_request\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .ok_or("missing revoke form")?
+            .parse()?;
+        let requested: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='rbac.role.revoke_requested' AND actor=$2)")
+            .bind(id).bind(requester).fetch_one(&db.pool).await?;
+        assert!(requested);
+        let form =
+            |action| format!("action={action}&grant_request={id}&version=1&reason=role_assignment");
+        let review = |action| {
+            post_role(
+                approver_app.clone(),
+                &second_cookie,
+                &second_csrf,
+                form(action),
+            )
+        };
+        assert_eq!(
+            post_role(
+                requester_app.clone(),
+                &cookie,
+                &csrf,
+                form("approve-revoke")
+            )
+            .await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(review("approve-grant").await?, StatusCode::FORBIDDEN);
+        let auth = Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()));
+        assert!(matches!(
+            auth.review_privileged_change(
+                CheckContext {
+                    account: approver,
+                    mfa_verified: false,
+                    session_proof: Some(crate::test_staff::proof(&db.pool, approver).await?),
+                    ..db.actor
+                },
+                id,
+                1,
+                super::privileged_grants::Review::Revoke,
+                "role_assignment"
+            )
+            .await,
+            Err(super::Error::Denied)
+        ));
+        if decision == "expire" {
+            sqlx::query("UPDATE privileged_role_grants SET expires_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        } else if decision == "reassigned" {
+            // The target loses the role and receives it again while the request is
+            // pending; approving the old request must not remove the new assignment.
+            sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+                .bind(target)
+                .bind(role)
+                .execute(&db.pool)
+                .await?;
+            sqlx::query(assign)
+                .bind(target)
+                .bind(role)
+                .execute(&db.pool)
+                .await?;
+            assert_eq!(review("approve-revoke").await?, StatusCode::FORBIDDEN);
+            assert!(assigned().await?);
+            sqlx::query("UPDATE privileged_role_grants SET expires_at=now() WHERE id=$1")
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+        } else {
+            assert_eq!(review(decision).await?, StatusCode::SEE_OTHER);
+        }
+        assert_eq!(review("approve-revoke").await?, StatusCode::FORBIDDEN);
+        assert_eq!(assigned().await?, decision != "approve-revoke");
+        let credentials: (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1),
+                    EXISTS(SELECT 1 FROM account_mfa_tokens WHERE account_id=$1)",
+        )
+        .bind(target)
+        .fetch_one(&db.pool)
+        .await?;
+        let retained = decision != "approve-revoke";
+        assert_eq!(credentials, (retained, retained));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn panel_privileged_grant_stays_within_requester_and_approver() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let target = Uuid::now_v7();
+    insert_account(&db, target, "active").await?;
+    let role_id = |key: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM roles WHERE key=$1")
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+        }
+    };
+    let custom: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('grant_managers') RETURNING id")
+            .fetch_one(&db.pool)
+            .await?;
+    for permission in ["admin.access", "admin.roles.manage", "admin.roles.grant"] {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+            .bind(custom)
+            .bind(permission)
+            .execute(&db.pool)
+            .await?;
+    }
+    let pair = |role: Uuid| {
+        let db = &db;
+        async move {
+            let accounts = [Uuid::now_v7(), Uuid::now_v7()];
+            for account in accounts {
+                insert_account(db, account, "active").await?;
+                sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+                    .bind(account)
+                    .bind(role)
+                    .execute(&db.pool)
+                    .await?;
+            }
+            TestResult::Ok(accounts)
+        }
+    };
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let request = |actor: Uuid, role: Uuid| {
+        let routes = enabled(actor);
+        let db = &db;
+        async move {
+            let (cookie, csrf, _) = role_page(db, routes.clone(), actor).await?;
+            confirm_password(db, actor).await?;
+            post_role(
+                routes,
+                &cookie,
+                &csrf,
+                format!("action=request-grant&account={target}&role={role}&reason=role_assignment"),
+            )
+            .await
+        }
+    };
+    let requests = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM privileged_role_grants WHERE target=$1")
+            .bind(target)
+            .fetch_one(&db.pool)
+            .await
+    };
+    let platform_admin = role_id("platform_admin").await?;
+    let security_admin = role_id("security_admin").await?;
+
+    // Managers holding only the role-management permissions cannot hand out more.
+    let [managers, _] = pair(custom).await?;
+    assert_eq!(
+        request(managers, platform_admin).await?,
+        StatusCode::FORBIDDEN
+    );
+    let [security, _] = pair(security_admin).await?;
+    assert_eq!(
+        request(security, platform_admin).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(requests().await?, 0);
+
+    // Full administrators may grant a role they contain, and the approver is
+    // checked again when approving.
+    let [requester, approver] = pair(platform_admin).await?;
+    assert_eq!(
+        request(requester, security_admin).await?,
+        StatusCode::SEE_OTHER
+    );
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM privileged_role_grants WHERE target=$1")
+        .bind(target)
+        .fetch_one(&db.pool)
+        .await?;
+    let approver_app = enabled(approver);
+    let (cookie, csrf, _) = role_page(&db, approver_app.clone(), approver).await?;
+    confirm_password(&db, approver).await?;
+    let approve = || {
+        post_role(
+            approver_app.clone(),
+            &cookie,
+            &csrf,
+            format!("action=approve-grant&grant_request={id}&version=1&reason=role_assignment"),
+        )
+    };
+    sqlx::query("UPDATE account_roles SET role_id=$2 WHERE account_id=$1")
+        .bind(approver)
+        .bind(custom)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(approve().await?, StatusCode::FORBIDDEN);
+    let assigned = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(security_admin)
+        .fetch_one(&db.pool)
+        .await
+    };
+    assert!(!assigned().await?);
+    sqlx::query("UPDATE account_roles SET role_id=$2 WHERE account_id=$1")
+        .bind(approver)
+        .bind(platform_admin)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(approve().await?, StatusCode::SEE_OTHER);
+    assert!(assigned().await?);
+
+    // Ownership is never granted through the workflow, even by a full administrator.
+    let owner: Uuid = sqlx::query_scalar(
+        "INSERT INTO roles(key) VALUES('owner') ON CONFLICT (key) DO UPDATE SET key=EXCLUDED.key RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        post_role(
+            approver_app.clone(),
+            &cookie,
+            &csrf,
+            format!("action=request-grant&account={target}&role={owner}&reason=role_assignment"),
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    let owner_requests: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM privileged_role_grants WHERE role=$1")
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(owner_requests, 0);
+    let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM account_roles WHERE role_id=$1")
+        .bind(owner)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(owners, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_protected_grant_requires_independent_live_approval() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Fixture::open(5).await?;
@@ -1344,16 +1652,18 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
         .await?,
         StatusCode::UNPROCESSABLE_ENTITY
     );
-    assert_eq!(
+    // A grant request needs a recent password confirmation.
+    let request_grant = || {
         post_role(
             requester_app.clone(),
             &cookie,
             &csrf,
-            format!("{}&reason=role_assignment", submit("request-grant"))
+            format!("{}&reason=role_assignment", submit("request-grant")),
         )
-        .await?,
-        StatusCode::SEE_OTHER
-    );
+    };
+    assert_eq!(request_grant().await?, StatusCode::FORBIDDEN);
+    confirm_password(&db, requester).await?;
+    assert_eq!(request_grant().await?, StatusCode::SEE_OTHER);
     let assigned = || async {
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
@@ -1367,6 +1677,7 @@ async fn panel_protected_grant_requires_independent_live_approval() -> TestResul
     let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
     assert!(html.contains(&target.to_string()));
     assert!(html.contains("platform_admin"));
+    confirm_password(&db, approver).await?;
     let request: Uuid = html
         .split("name=\"grant_request\" value=\"")
         .nth(1)
@@ -1503,6 +1814,7 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
 
     let approver_app = enabled(approver);
     let (second_cookie, second_csrf, html) = role_page(&db, approver_app.clone(), approver).await?;
+    crate::test_staff::recent_password(&db.pool, &second_cookie).await?;
     let request: Uuid = html
         .split("name=\"grant_request\" value=\"")
         .nth(1)

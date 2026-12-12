@@ -1203,6 +1203,30 @@ async fn postgres_worker_captures_experience_on_successive_cuts() -> Result {
         .await?;
     assert_eq!(experience(character.day).await?.as_deref(), Some("100"));
 
+    let guild = Uuid::now_v7();
+    sqlx::query(
+        "UPDATE public_snapshots SET version=version+1,
+         payload=jsonb_set(payload,'{profile,0,guild}',$1)
+         WHERE family='character_profile' AND NOT is_watermark",
+    )
+    .bind(json!([{"guild_id":guild}]))
+    .execute(&db)
+    .await?;
+    job.run_configured(
+        experience_config,
+        Some(character.observed_at + time::Duration::DAY.whole_seconds()),
+    )
+    .await?;
+    let recorded: Option<Uuid> = sqlx::query_scalar(
+        "SELECT guild FROM stats_character_daily WHERE character_ref=$1 AND day=$2",
+    )
+    .bind(character.character_ref)
+    .bind(character.day)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(recorded, Some(guild));
+    assert_eq!(experience(character.day).await?.as_deref(), Some("100"));
+
     let first_day = character.day;
     character.day += time::Duration::DAY;
     character.observed_at += time::Duration::DAY.whole_seconds();

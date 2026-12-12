@@ -6,7 +6,10 @@ use super::{
     DENSE_PAGE_SIZE, Fact, Key, PageCursor, PageSource, PayoutStatement, Remote, ScanError,
     StripeProvider, Window, evidence_digest,
 };
-use crate::{Error, stripe::webhook::stripe_id};
+use crate::{
+    Error,
+    stripe::webhook::{dispute_id, stripe_id},
+};
 
 const PAGE_SIZE: usize = 50;
 const MAX_REFUND_PAGES: usize = 20;
@@ -492,7 +495,7 @@ impl<'a> Scan<'a> {
                 };
                 self.charge_fact(&charge, kind)
             }
-            "dispute" if stripe_id(id, "dp_") => {
+            "dispute" if dispute_id(id) => {
                 let Some(dispute) = self
                     .read(&format!("disputes/{id}"), |dispute: &Option<Dispute>| {
                         if let Some(dispute) = dispute {
@@ -639,10 +642,11 @@ impl<T> List<T> {
     ) -> Result<(), Error> {
         for item in &self.data {
             let reference = id(item);
-            if !stripe_id(reference, prefix)
-                || after == Some(reference)
-                || !seen.insert(reference.to_owned())
-            {
+            let valid = match prefix {
+                "dp_" => dispute_id(reference),
+                _ => stripe_id(reference, prefix),
+            };
+            if !valid || after == Some(reference) || !seen.insert(reference.to_owned()) {
                 return Err(Error::Unavailable);
             }
         }

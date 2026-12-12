@@ -206,6 +206,15 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
                  VALUES(uuidv7(),$1,'fixture','owner payment reference',123,'EUR','succeeded')")
         .bind(id).execute(&pool).await?;
     sqlx::query(
+        "INSERT INTO payment_provider_webhook_events
+             (event_id,body_sha256,event_type,order_reference,outcome)
+         VALUES ('r',sha256('r'),'refund','owner payment reference','applied'),
+                ('c',sha256('c'),'chargeback','owner payment reference','applied'),
+                ('other',sha256('other'),'refund','other reference','unknown_order')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
         "WITH requests AS (
              INSERT INTO character_placement_requests(operation_id,account_id,request_id,character_id,
                   source_world_id,requested_sex,expected_character_revision,policy_revision,expires_at)
@@ -267,6 +276,13 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     assert_eq!(data["ticket_messages"].as_array().map(Vec::len), Some(1));
     assert_eq!(data["ticket_messages"][0]["body"], "visible staff reply");
     assert_eq!(data["payment_intents"][0]["amount"], 123);
+    let events = data["payment_provider_webhook_events"]
+        .as_array()
+        .ok_or("missing webhook events")?;
+    assert_eq!(events.len(), 2);
+    for kind in ["refund", "chargeback"] {
+        assert!(events.iter().any(|event| event["event_type"] == kind));
+    }
     for section in ["character_placement_requests", "character_placement_orders"] {
         assert_eq!(data[section].as_array().map(Vec::len), Some(1));
         assert_eq!(data[section][0]["operation_id"], placement.to_string());

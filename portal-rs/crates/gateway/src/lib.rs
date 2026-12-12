@@ -139,35 +139,65 @@ pub async fn serve_until(
     app: Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_with_accept(async move || listener.accept().await, app, shutdown).await
+}
+
+async fn accept_with_retry<T>(
+    accept: &mut impl AsyncFnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut delay = Duration::from_millis(25);
+    for _ in 0..7 {
+        match accept().await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => {
+                tracing::warn!(%error, "gateway accept failed, retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
+    accept().await
+}
+
+async fn serve_with_accept(
+    mut accept: impl AsyncFnMut() -> std::io::Result<(tokio::net::TcpStream, SocketAddr)>,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()> {
     let (drain, draining) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            () = &mut shutdown => break,
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
-                let app = app.clone().layer(axum::Extension(ConnectInfo(peer)));
-                let mut draining = draining.clone();
-                connections.spawn(async move {
-                    let service = hyper_util::service::TowerToHyperService::new(app);
-                    let mut builder = hyper::server::conn::http1::Builder::new();
-                    builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(BODY_DEADLINE);
-                    let connection = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-                    tokio::pin!(connection);
-                    tokio::select! {
-                        _ = &mut connection => {},
-                        _ = draining.changed() => {
-                            connection.as_mut().graceful_shutdown();
-                            let _ = connection.await;
-                        }
-                    }
-                });
+    'serving: loop {
+        let pending = accept_with_retry(&mut accept);
+        tokio::pin!(pending);
+        let (stream, peer) = loop {
+            tokio::select! {
+                () = &mut shutdown => break 'serving,
+                accepted = &mut pending => break accepted?,
+                _ = connections.join_next(), if !connections.is_empty() => {}
             }
-            _ = connections.join_next(), if !connections.is_empty() => {}
-        }
+        };
+        let app = app.clone().layer(axum::Extension(ConnectInfo(peer)));
+        let mut draining = draining.clone();
+        connections.spawn(async move {
+            let service = hyper_util::service::TowerToHyperService::new(app);
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(BODY_DEADLINE);
+            let connection =
+                builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = &mut connection => {},
+                _ = draining.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
     }
-    drop(listener);
+    drop(accept);
     let _ = drain.send(true);
     if tokio::time::timeout(SHUTDOWN_DEADLINE, async {
         while connections.join_next().await.is_some() {}
@@ -1381,4 +1411,40 @@ mod proxy_budget_tests {
         assert!(source_of(&request("10.0.0.1:40000", "spoofed")?, &[]).is_err());
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn serves_after_transient_accept_error() -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut fail_once = true;
+    let accept = async move || {
+        if std::mem::take(&mut fail_once) {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        listener.accept().await
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let app = Router::new().route("/", get(|| async { "served" }));
+    let server = serve_with_accept(accept, app, async {
+        let _ = stopped.await;
+    });
+    let client = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await?;
+        assert!(response.ends_with("served"));
+        let _ = stop.send(());
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(server, client)
+    })
+    .await??;
+    Ok(())
 }

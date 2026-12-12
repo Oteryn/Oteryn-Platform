@@ -776,6 +776,46 @@ async fn exercise_reads(
         assert_eq!(request.target.character_id.as_deref(), Some("c-1"));
         assert_eq!(request.target.world_id.as_deref(), Some("world-a"));
         assert_eq!(request.params.0, json!({"cursor":cursor,"limit":100}));
+        let id = request.request_id;
+        let operation = request.operation.clone();
+        answer_with_status(
+            internal,
+            agent_key,
+            request,
+            Value::Null,
+            signer::Status::Rejected,
+        )
+        .await?;
+        let html = browser_get(&reads, cookie, &continuation).await?;
+        let form = html
+            .split(&format!("data-operation=\"{operation}\""))
+            .nth(1)
+            .and_then(|s| s.split("</form>").next())
+            .ok_or_else(missing)?;
+        let retry = form
+            .split("name=\"request\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .ok_or_else(missing)?;
+        assert!(retry.contains(&id.to_string()));
+        let csrf = form
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .ok_or_else(missing)?;
+        let response = reads.clone().oneshot(
+            Request::post("/admin/console/players/retry")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&operation={operation}&character=c-1&world=world-a&request={retry}&lang=en"
+                )))?,
+        ).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let request = poll(internal).await?.pop().ok_or_else(missing)?;
+        assert_eq!(request.params.0, json!({"cursor":cursor,"limit":100}));
         let (value, row) = if field == "inventory_after" {
             assert_eq!(request.operation, "player.inventory.get");
             (

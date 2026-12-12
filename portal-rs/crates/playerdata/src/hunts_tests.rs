@@ -605,12 +605,25 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
     let world = record["record"]["world_id"]
         .as_str()
         .ok_or("missing world")?;
+    let places = |range: std::ops::Range<usize>| {
+        let start = range.start;
+        let entries = range
+            .map(|i| {
+                let seconds = if i == start { 60 } else { 0 };
+                format!(r#"{{"place_key":"place:cave{i:03}","duration_seconds":"{seconds}"}}"#)
+            })
+            .collect::<Vec<_>>();
+        entries.join(",")
+    };
+    let original = r#"{"place_key":"place:cave","duration_seconds":"60"}"#;
     let first = segment
+        .replace(original, &places(0..128))
         .replace("\"1793836800\"", &format!("\"{start}\""))
         .replace("\"1793836860\"", &format!("\"{}\"", start + 60))
         .replace("\"SESSION_END\"", "\"CONTEXT_CHANGE\"")
         .replace("\"final_segment\":true", "\"final_segment\":false");
     let final_segment = segment
+        .replace(original, &places(128..257))
         .replace("\"1793836800\"", &format!("\"{}\"", start + 60))
         .replace("\"1793836860\"", &format!("\"{}\"", start + 120))
         .replace("\"source_revision\":\"1\"", "\"source_revision\":\"3\"")
@@ -680,6 +693,9 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
     .execute(&pool)
     .await?;
 
+    sqlx::query("INSERT INTO pd_g9_catalogue_keys SELECT $1,'fixture.v1','place:cave' || lpad(n::text,3,'0') FROM generate_series(0,256) n")
+        .bind(&binding.authority).execute(&pool).await?;
+
     let identity = Identity::san("sessions.oteryn.internal")?;
     let identities = IdentityMap::new(vec![Binding {
         identity: identity.clone(),
@@ -741,6 +757,7 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
     assert_eq!(result[0].session.session_id, session);
     assert_eq!(result[0].session.character_id, character);
     assert_eq!(result[0].session.duration_seconds, 120);
+    assert_eq!(result[0].session.places.len(), 257);
     assert_eq!(result[0].session.experience_gained, 200);
     assert_eq!(result[0].session.party, None);
     assert_eq!(result[0].drops.len(), 1);

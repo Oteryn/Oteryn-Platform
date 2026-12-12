@@ -67,11 +67,12 @@ impl Field {
     ) -> Result<Edit, Error> {
         match (self, value.trim()) {
             (Self::Note, note) => {
-                super::valid_text(note, 4000).map_err(|_| Error::Invalid)?;
+                let note = oteryn_web::normalize_textarea(note);
+                super::valid_text(&note, 4000).map_err(|_| Error::Invalid)?;
                 let submission = submission.filter(|id| !id.is_nil()).ok_or(Error::Invalid)?;
                 Ok(Edit::Note {
                     submission,
-                    body: note.to_owned(),
+                    body: note,
                 })
             }
             (Self::Flag, "yes") => Ok(Edit::Flag(true)),
@@ -327,6 +328,10 @@ mod tests {
     #[test]
     fn account_edit_validation_is_typed_and_fails_closed() {
         let disabled = Settings::default();
+        assert!(matches!(
+            Field::Note.validate("first\r\nsecond", &disabled, Some(Uuid::now_v7())),
+            Ok(Edit::Note { body, .. }) if body == "first\nsecond"
+        ));
         let enabled = Settings {
             status: true,
             email_origin: Some("https://example.test".into()),

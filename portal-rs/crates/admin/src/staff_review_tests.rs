@@ -153,11 +153,16 @@ fn panel_config(admin_panel: bool) -> PanelConfig {
 }
 
 fn child(test: &str) -> TestResult<bool> {
+    child_with(test, &[])
+}
+
+fn child_with(test: &str, extra: &[(&str, &str)]) -> TestResult<bool> {
     if std::env::var_os("PORTAL_STAFF_REVIEW_CHILD").is_some() {
         return Ok(false);
     }
     let output = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", test, "--nocapture"])
+        .envs(extra.iter().copied())
         .env("PORTAL_STAFF_REVIEW_CHILD", "1")
         .env("OTERYN_ADMIN_PANEL", "true")
         .env("OTERYN_ADMIN_HOST", STAFF)
@@ -216,12 +221,14 @@ async fn assert_receipt(
 
 #[tokio::test]
 async fn staff_duplicate_create_requests_return_one_receipt() -> TestResult {
-    if child(
+    // Privileged grant requests need password confirmation to be available.
+    if child_with(
         concat!(
             module_path!(),
             "::staff_duplicate_create_requests_return_one_receipt"
         )
         .trim_start_matches("oteryn_admin::"),
+        &[("OTERYN_ACCOUNT_CREDENTIALS", "true")],
     )? {
         return Ok(());
     }
@@ -263,6 +270,12 @@ async fn staff_duplicate_create_requests_return_one_receipt() -> TestResult {
     assert_eq!(db.audit_count(actor.actor, "incident.created").await?, 1);
 
     let path = "/admin/roles";
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '15 minutes' WHERE account_id=$1",
+    )
+    .bind(actor.actor)
+    .execute(&db.pool)
+    .await?;
     let key = actor.hidden(&app, path, "request_key").await?;
     let roles: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM roles WHERE key IN ('platform_admin','security_admin') ORDER BY key",
