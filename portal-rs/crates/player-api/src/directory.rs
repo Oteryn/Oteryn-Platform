@@ -127,7 +127,7 @@ impl Directory {
             None
         };
         let principal = owner.map(|(_, principal)| principal);
-        let (public_revision, owner_revision, mut worlds) = self
+        let (public_revision, owner_revision, roster_size, mut worlds) = self
             .read_public(principal)
             .await
             .map_err(|_| DirectoryError::ReadUnavailable)?;
@@ -146,7 +146,13 @@ impl Directory {
         }
 
         if let Some((_, principal)) = owner {
-            for character in projected_characters(&self.api, principal).await? {
+            let characters = projected_characters(&self.api, principal).await?;
+            // A committed transfer can hide rows before the snapshot revision advances.
+            // Wait for republication instead of serving a smaller roster at the old epoch.
+            if usize::try_from(roster_size).ok() != Some(characters.len()) {
+                return Err(DirectoryError::ReadUnavailable);
+            }
+            for character in characters {
                 let world_id = character.world_id.to_string();
                 if let Some(world) = worlds.iter_mut().find(|world| world.id == world_id) {
                     if !display_text(&character.name, MAX_CHARACTER_NAME) {
@@ -191,13 +197,14 @@ impl Directory {
     async fn read_public(
         &self,
         owner: Option<Principal>,
-    ) -> Result<(i64, i64, Vec<World>), sqlx::Error> {
+    ) -> Result<(i64, i64, i64, Vec<World>), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let (public, roster) = sqlx::query_as(
-            "SELECT e.revision, coalesce(s.directory_revision,0)
+        let (public, roster, roster_size) = sqlx::query_as(
+            "SELECT e.revision, coalesce(s.directory_revision,0),
+                    (SELECT count(*) FROM account_characters c WHERE c.account_id=s.account_id)
              FROM client_directory_epoch e
              LEFT JOIN account_character_snapshots s ON s.account_id=$1
              WHERE e.id=1",
@@ -207,7 +214,7 @@ impl Directory {
         .await?;
         let worlds = public_worlds(&mut tx).await?;
         tx.commit().await?;
-        Ok((public, roster, worlds))
+        Ok((public, roster, roster_size, worlds))
     }
 }
 
