@@ -1050,7 +1050,6 @@ async fn booked_in(tx: &mut PgConnection, order: Uuid) -> Result<Option<(Uuid, i
 #[derive(sqlx::FromRow)]
 struct Payout {
     paid: bool,
-    absorbed: bool,
     prior_capture_refunded_minor: i64,
     minor_units: i64,
 }
@@ -1062,7 +1061,6 @@ async fn payout_in(
 ) -> Result<Option<Payout>, sqlx::Error> {
     sqlx::query_as(
         "SELECT action='coin_purchase.refund_dispatched' AS paid,
-                action='coin_purchase.refund_superseded' AS absorbed,
                 COALESCE((after->>'prior_capture_refunded_minor')::bigint,0) AS prior_capture_refunded_minor,
                 (after->'amount'->>'minor_units')::bigint AS minor_units
          FROM audit_log WHERE request_id=$1 AND target=$2
@@ -1084,7 +1082,8 @@ async fn settle_in(
         RefundOutcome::Paid(reference) => (reference, "coin_purchase.refund_dispatched", false),
         RefundOutcome::Refused(reference) => (reference, "coin_purchase.refund_refused", true),
         RefundOutcome::Superseded(reference) => {
-            (reference, "coin_purchase.refund_superseded", false)
+            // Return the booking to its lot before the same transaction debits the full loss.
+            (reference, "coin_purchase.refund_superseded", true)
         }
     };
     let paid = action == "coin_purchase.refund_dispatched";
@@ -1151,7 +1150,6 @@ pub(crate) async fn returned_coins_in(tx: &mut PgConnection, order: Uuid) -> Res
 pub(crate) struct PaidRefund {
     pub coins: i64,
     pub minor_units: i64,
-    pub absorbed: bool,
     pub prior_capture_refunded_minor: i64,
 }
 
@@ -1163,10 +1161,9 @@ pub(crate) async fn paid_refund_in(
         return Ok(PaidRefund::default());
     };
     match payout_in(tx, order, request).await? {
-        Some(payout) if payout.paid || payout.absorbed => Ok(PaidRefund {
+        Some(payout) if payout.paid => Ok(PaidRefund {
             coins,
             minor_units: payout.minor_units,
-            absorbed: payout.absorbed,
             prior_capture_refunded_minor: payout.prior_capture_refunded_minor,
         }),
         Some(_) => Ok(PaidRefund::default()),

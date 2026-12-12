@@ -446,7 +446,7 @@ impl CoinPurchases {
             .prior_capture_refunded_minor
             .saturating_add(voluntary_minor)
             .min(order.minor_units);
-        if matches!(phase, CapturePhase::Refund) && minor <= known_refunded && !voluntary.absorbed {
+        if matches!(phase, CapturePhase::Refund) && minor <= known_refunded {
             return Ok(Some(Outcome::Ignored));
         }
         let first: Option<bool> =

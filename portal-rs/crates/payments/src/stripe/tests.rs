@@ -6398,7 +6398,8 @@ fn proved_loss(order: &CoinOrder, name: &str, timestamp: i64, minor: i64) -> Val
 async fn postgres_full_dispute_supersedes_undispatched_refund() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote::default());
-    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let (mut h, mut provider) = Harness::qualified(remote.clone()).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
     let order = h.new_order().await?;
     let timestamp = webhook::now()?;
     h.start(&order).await?;
@@ -6413,6 +6414,7 @@ async fn postgres_full_dispute_supersedes_undispatched_refund() -> TestResult {
         .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
         .await?;
     let mut wrong_capture = proved_loss(&order, "wrong_capture", timestamp, 499);
+    wrong_capture["data"]["object"]["id"] = json!("dp_wrong_capture");
     wrong_capture["data"]["object"]["charge"] = json!("ch_unrelated");
     h.deliver(&wrong_capture, StatusCode::ACCEPTED).await?;
     h.deliver(&wrong_capture, StatusCode::OK).await?;
@@ -6427,7 +6429,7 @@ async fn postgres_full_dispute_supersedes_undispatched_refund() -> TestResult {
     crate::refund_policy::Dispatch::for_checkout(
         h.pool.clone(),
         provider.environment.clone(),
-        Some(provider),
+        Some(provider.clone()),
     )
     .deliver(&jobs[0])
     .await?;
@@ -6445,6 +6447,12 @@ async fn postgres_full_dispute_supersedes_undispatched_refund() -> TestResult {
             .refunds
             .is_empty()
     );
+    let win = qualified_dispute(&order, "reserved_win", "won", timestamp + 1);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
     h.close().await
 }
 
