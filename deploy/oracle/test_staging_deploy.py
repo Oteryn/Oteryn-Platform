@@ -303,6 +303,15 @@ class StagingDeploy(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
                     staging.verify_image('oteryn-staging:aaaaaaaa-arm64', SHA)
 
+    def test_release_build_stage_has_compile_time_static_assets(self):
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        sources = dockerfile.split(' AS sources\n')[1].split('\nFROM ')[0]
+        self.assertIn('COPY static ./static\n', sources)
+        self.assertIn('FROM sources AS build\n', dockerfile)
+        calendar = (HERE.parents[1] / 'portal-rs/crates/content/src/events/web/calendar.rs').read_text()
+        self.assertIn('static/css/events-calendar.css', calendar)
+        self.assertTrue((HERE.parents[1] / 'portal-rs/static/css/events-calendar.css').is_file())
+
     def test_browser_image_exposes_the_atlas_at_the_local_launcher_path(self):
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
         _, browser = dockerfile.split(' AS browser\n')
