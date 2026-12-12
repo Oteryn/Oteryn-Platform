@@ -446,7 +446,7 @@ impl CoinPurchases {
             .prior_capture_refunded_minor
             .saturating_add(voluntary_minor)
             .min(order.minor_units);
-        if matches!(phase, CapturePhase::Refund) && minor <= known_refunded && !voluntary.absorbed {
+        if matches!(phase, CapturePhase::Refund) && minor <= known_refunded {
             return Ok(Some(Outcome::Ignored));
         }
         let first: Option<bool> =
@@ -809,7 +809,9 @@ async fn capture_totals(
             SELECT r.*,
                    CASE WHEN w.id IS NOT NULL THEN 'won' ELSE r.phase END AS effective_phase,
                    w.id IS NOT NULL AS reinstated,
-                   COALESCE(c.gross,0) AS compensated
+                   COALESCE((SELECT sum(o.amount)::bigint FROM wallet_operations o
+                             WHERE o.reference_id=r.id AND o.reason='stripe-dispute-reinstatement'),0)
+                   + COALESCE(c.waived,0) AS compensated
             FROM coin_capture_reversals r
             LEFT JOIN stripe_dispute_credit_compensations w USING (order_id,dispute_id)
             LEFT JOIN coin_reversal_compensations c ON c.reversal_id=r.id
@@ -921,19 +923,12 @@ async fn reinstate_dispute(
         )
         .map_err(|_| Error::InvalidInput)?
     };
-    let dispute_reversed: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(sum(coins),0)::bigint FROM coin_capture_reversals
-         WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'",
-    )
-    .bind(order.id)
-    .bind(dispute)
-    .fetch_one(&mut *tx)
-    .await?;
+    // The floor applies to cumulative principal. A later loss can therefore
+    // carry part of the debit released by winning an earlier dispute.
     let restore = totals
         .reversed_coins
         .saturating_sub(surviving.saturating_sub(withheld).max(0))
-        .max(0)
-        .min(dispute_reversed);
+        .max(0);
     let restore_withheld = (withheld - surviving).max(0);
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
@@ -956,7 +951,9 @@ async fn reinstate_dispute(
     // after the seller allocations. Keep any principal still lost to refunds.
     let liabilities: Vec<ReinstatementLiability> = sqlx::query_as(
         "WITH lost AS (
-             SELECT * FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
+             SELECT r.*,COALESCE((SELECT sum(o.amount)::bigint FROM wallet_operations o
+                 WHERE o.reference_id=r.id AND o.reason='stripe-dispute-reinstatement'),0) AS returned
+             FROM coin_capture_reversals r WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
          ), seller AS (
              SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
                     COALESCE(a.gross_before, orig.gross_before + sum(a.gross) OVER (
@@ -971,12 +968,12 @@ async fn reinstate_dispute(
              WHERE r.order_id=$1
          )
          SELECT * FROM (
-             SELECT r.id,r.payer AS account,r.coins-r.allocated AS gross,r.coins-r.allocated AS net,
-                    r.debited,CASE WHEN r.debited>0 THEN r.id END AS operation,
+             SELECT r.id,r.payer AS account,r.coins-r.allocated-r.returned AS gross,
+                    r.coins-r.allocated-r.returned AS net,r.debited-r.returned AS debited,CASE WHEN r.debited>0 THEN r.id END AS operation,
                     0::bigint AS gross_before,false AS legacy_offset,
                     1::bigint AS price,1::bigint AS proceeds,
                     r.created_at,9223372036854775807::bigint AS position
-             FROM lost r WHERE r.coins>r.allocated
+             FROM lost r WHERE r.coins>r.allocated+r.returned
              UNION ALL
              SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
                     a.gross_before,a.legacy_offset,a.price,a.proceeds,a.created_at,a.position
@@ -1047,6 +1044,36 @@ async fn reinstate_dispute(
             .map_err(wallet_error)?;
         }
         remaining -= gross;
+    }
+    if remaining > 0 {
+        // Return the rounding carry from still outstanding payer debits.
+        // Keep the liability row available for a later win on that dispute.
+        let debits: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT r.id,r.debited-COALESCE((SELECT sum(o.amount)::bigint FROM wallet_operations o
+                WHERE o.reference_id=r.id AND o.reason='stripe-dispute-reinstatement'),0)
+             FROM coin_capture_reversals r
+             WHERE r.order_id=$1 AND r.dispute_id<>$2 AND r.phase='lost' AND r.debited>0
+             ORDER BY r.created_at DESC,r.id DESC",
+        )
+        .bind(order.id)
+        .bind(dispute)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, available) in debits {
+            let coins = remaining.min(available);
+            if coins > 0 {
+                oteryn_wallet::bazaar_funding::restore_chargeback_in(
+                    tx,
+                    order.payer,
+                    id,
+                    Some(id),
+                    coins,
+                )
+                .await
+                .map_err(wallet_error)?;
+                remaining -= coins;
+            }
+        }
     }
     if remaining != 0 {
         return Err(Error::InvalidInput);
