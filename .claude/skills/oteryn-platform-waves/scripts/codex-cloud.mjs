@@ -64,11 +64,13 @@ function stateFile(id) {
 
 try {
   if(command==='configs') {
+    let listed=false, lastError;
     for (const m of ['ListConfigs','ListEnvironmentConfigs']) {
       try { const r=await rpc('EnvironmentConfigService',m,{}); const v=r.data?.values??r.configs?.values??r.configs??r.data??r;
-        print((Array.isArray(v)?v:[v]).map(c=>({id:c.id,name:c.name,status:c.status}))); break; }
-      catch(e){ process.stderr.write(m+': '+e.message+'\n'); }
+        print((Array.isArray(v)?v:[v]).map(c=>({id:c.id,name:c.name,status:c.status}))); listed=true; break; }
+      catch(e){ lastError=e; process.stderr.write(m+': '+e.message+'\n'); }
     }
+    if(!listed) throw lastError ?? Error('No environment config listing method succeeded.');
   } else if(command==='check') {
     const c=await checkedConfig();
     print({name:c.name,environmentConfigId:c.id,status:c.status,versionId:c.version_id,latestReadyVersionId:c.latest_ready_version_id,route:'modern',legacyFallback:false});
