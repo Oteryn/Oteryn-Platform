@@ -117,7 +117,9 @@ struct Effect {
 
 pub(super) fn dispute_status(status: &str) -> Option<&'static str> {
     Some(match status {
-        "needs_response" | "under_review" => "open",
+        "needs_response" | "under_review" | "appeal_needs_response" | "appeal_under_review" => {
+            "open"
+        }
         "warning_needs_response" | "warning_under_review" => "inquiry",
         "won" => "won",
         "lost" => "lost",
@@ -206,7 +208,7 @@ fn normalize(body: &[u8], env: Envelope) -> Result<Option<Effect>, Error> {
         | "charge.dispute.funds_withdrawn"
         | "charge.dispute.funds_reinstated" => {
             let dispute: ProviderDispute = object(env.data.object)?;
-            if !stripe_id(&dispute.id, "dp_")
+            if !super::webhook::dispute_id(&dispute.id)
                 || !stripe_id(&dispute.charge, "ch_")
                 || dispute.reason.is_empty()
                 || dispute.reason.len() > 64
@@ -592,11 +594,23 @@ impl Service {
         {
             // The qualified inbox owns finality. Clear its linked recovery
             // wait even when newer dispute evidence superseded this event.
+            let scoped = scoped_event_id(environment, merchant, id)?;
+            if matches!(outcome, Some(Outcome::Ignored)) {
+                // A superseded loss has no applied reversal to archive the wait against.
+                sqlx::query(
+                    "DELETE FROM bazaar_reversal_waits w USING stripe_events e
+                     WHERE e.event_id=$1 AND w.provider_event_id=e.event_id
+                       AND w.order_id=e.pending_loss_order",
+                )
+                .bind(&scoped)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 "UPDATE stripe_events SET outcome=$2,pending_loss_order=NULL,
                      pending_loss_dispute=NULL,pending_loss_amount=NULL WHERE event_id=$1",
             )
-            .bind(scoped_event_id(environment, merchant, id)?)
+            .bind(scoped)
             .bind(outcome.map_or("ignored", Outcome::as_str))
             .execute(&mut *tx)
             .await?;
