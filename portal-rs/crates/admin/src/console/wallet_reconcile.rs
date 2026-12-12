@@ -130,7 +130,8 @@ WITH accounts AS MATERIALIZED (
       AND ($2::uuid IS NULL OR account_id > $2)
     ORDER BY account_id LIMIT 128
 ), lots AS MATERIALIZED (
-    SELECT l.account_id, l.purchase_id, l.credit_operation_id, l.matures_at, l.credited, l.remaining
+    SELECT l.account_id, l.purchase_id, l.credit_operation_id, l.matures_at,
+           l.credited::numeric + l.restored_withheld AS credited, l.remaining
     FROM accounts a JOIN wallet_purchase_lots l USING (account_id)
 ), reservations AS MATERIALIZED (
     SELECT r.account_id, r.id, r.amount,
@@ -204,7 +205,7 @@ WITH accounts AS MATERIALIZED (
     FROM lots l
     LEFT JOIN wallet_bazaar_sale_allocations sale ON $3 AND sale.seller_lot_id = l.purchase_id
     CROSS JOIN LATERAL (
-        SELECT l.credited::numeric - CASE WHEN sale.seller_lot_id IS NULL THEN debt.paid
+        SELECT l.credited - CASE WHEN sale.seller_lot_id IS NULL THEN debt.paid
             -- Capture proceeds repay debt in position order, including untracked slices.
             ELSE least(sale.net, greatest(0, debt.paid - (
                 SELECT coalesce(sum(previous.net), 0) FROM wallet_bazaar_sale_allocations previous
@@ -358,6 +359,17 @@ mod tests {
             output,
             "Wallet lot reconciliation: 2 account(s) checked, 0 violation(s)\n"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restored_withheld_increases_lot_capacity() -> Result<(), Box<dyn std::error::Error>> {
+        let (code, output) = run_case(
+            "UPDATE wallet_purchase_lots SET restored_withheld = 1, remaining = 71;",
+            Some(ACCOUNT),
+        )
+        .await?;
+        assert_eq!(code, ExitCode::SUCCESS, "{output}");
         Ok(())
     }
 
