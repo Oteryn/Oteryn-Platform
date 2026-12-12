@@ -6087,6 +6087,18 @@ async fn character_handoff(
     status: &str,
     revision: &str,
 ) {
+    record_character_handoff(db, listing, hash, parties, status, revision).await;
+    db.runtime.tick().await.unwrap();
+}
+
+async fn record_character_handoff(
+    db: &BrowserFixture,
+    listing: Uuid,
+    hash: &str,
+    parties: (Uuid, Uuid),
+    status: &str,
+    revision: &str,
+) {
     db.runtime.tick().await.unwrap();
     let bind = newest_intent(db, listing, Command::Bind).await;
     let character = id(text(&bind.value, "character_id").unwrap()).unwrap();
@@ -6116,7 +6128,6 @@ async fn character_handoff(
     )
     .await;
     tx.commit().await.unwrap();
-    db.runtime.tick().await.unwrap();
 }
 
 #[tokio::test]
