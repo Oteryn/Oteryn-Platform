@@ -38,7 +38,12 @@ struct Settings {
     progress_read: bool,
     login_read: bool,
     progress: crate::journal::Settings,
+    /// Serialized bytes the hunt and rare-drop records may use in one export.
+    hunts_budget: usize,
 }
+
+/// Half of the identity download limit (16 MiB), so the other families still fit.
+const HUNTS_EXPORT_BYTES: usize = 8 * 1024 * 1024;
 
 impl Settings {
     fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
@@ -50,6 +55,7 @@ impl Settings {
             progress_read: enabled("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED"),
             login_read: enabled("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
             progress: crate::journal::Settings::from_lookup(&get),
+            hunts_budget: HUNTS_EXPORT_BYTES,
         }
     }
 }
@@ -224,11 +230,28 @@ async fn sessions(
             pool: pool.clone(),
             source: source.clone(),
         };
-        let mut hunts = Vec::new();
+        let mut sessions = Vec::new();
+        let mut drops = Vec::new();
+        let mut used = 0_usize;
         let mut filter = Filter::default();
-        let truncated = loop {
+        let truncated = 'pages: loop {
             let (page, more) = journal.read_page(owner, now, &filter, &[]).await.ok()?;
-            hunts.extend(page);
+            for hunt in page {
+                let (session, hunt_drops) = export_hunt(hunt);
+                let size = serde_json::to_vec(&session).ok()?.len()
+                    + hunt_drops
+                        .iter()
+                        .map(|drop| serde_json::to_vec(drop).map(|bytes| bytes.len()))
+                        .sum::<Result<usize, _>>()
+                        .ok()?;
+                // Stop before the download limit; the section is marked partial.
+                if size > settings.hunts_budget.saturating_sub(used) {
+                    break 'pages true;
+                }
+                used += size;
+                sessions.push(session);
+                drops.extend(hunt_drops);
+            }
             if !more {
                 break false;
             }
@@ -250,44 +273,14 @@ async fn sessions(
             } else {
                 Availability::Available
             },
-            hunts,
+            sessions,
+            drops,
         ))
     }
     .await;
-    let Some((availability, hunts)) = result else {
+    let Some((availability, sessions, drops)) = result else {
         return unavailable(["hunts", "rare_drops"]);
     };
-    let mut sessions = Vec::new();
-    let mut drops = Vec::new();
-    for hunt in hunts {
-        let mut session = hunt.session;
-        let session_id = session.session_id;
-        for damage in session
-            .damage_dealt
-            .iter_mut()
-            .chain(&mut session.damage_taken)
-        {
-            if damage.source_kind == Source::Player {
-                damage.source_key = None;
-            }
-        }
-        sessions.push(json!({
-            "session_id": session_id, "character_id": session.character_id,
-            "started_at": session.started_at, "ended_at": session.ended_at,
-            "duration_seconds": session.duration_seconds, "experience_gained": session.experience_gained,
-            "experience_lost": session.experience_lost, "places": session.places,
-            "loot": session.loot, "supplies": session.supplies, "damage_dealt": session.damage_dealt,
-            "damage_taken": session.damage_taken, "healing_done": session.healing_done,
-            "healing_received": session.healing_received, "monsters_killed": session.monsters_killed
-        }));
-        for drop in hunt.drops.into_iter().flatten() {
-            drops.push(json!({
-                "session_id": session_id, "occurred_at": drop.occurred_at, "item_key": drop.item_key,
-                "quantity": drop.quantity, "monster_key": drop.monster_key, "place_key": drop.place_key,
-                "rarity_rule_key": drop.rarity_rule_key
-            }));
-        }
-    }
     [
         (
             "hunts",
@@ -305,6 +298,37 @@ async fn sessions(
         ),
     ]
     .into()
+}
+
+/// One hunt as its export session record and rare-drop records.
+fn export_hunt(hunt: crate::hunts::journal::Hunt) -> (Value, Vec<Value>) {
+    let mut session = hunt.session;
+    let session_id = session.session_id;
+    for damage in session
+        .damage_dealt
+        .iter_mut()
+        .chain(&mut session.damage_taken)
+    {
+        if damage.source_kind == Source::Player {
+            damage.source_key = None;
+        }
+    }
+    let record = json!({
+        "session_id": session_id, "character_id": session.character_id,
+        "started_at": session.started_at, "ended_at": session.ended_at,
+        "duration_seconds": session.duration_seconds, "experience_gained": session.experience_gained,
+        "experience_lost": session.experience_lost, "places": session.places,
+        "loot": session.loot, "supplies": session.supplies, "damage_dealt": session.damage_dealt,
+        "damage_taken": session.damage_taken, "healing_done": session.healing_done,
+        "healing_received": session.healing_received, "monsters_killed": session.monsters_killed
+    });
+    let drops = hunt.drops.into_iter().flatten().map(|drop| json!({
+            "session_id": session_id, "occurred_at": drop.occurred_at, "item_key": drop.item_key,
+            "quantity": drop.quantity, "monster_key": drop.monster_key, "place_key": drop.place_key,
+            "rarity_rule_key": drop.rarity_rule_key
+        }))
+    .collect();
+    (record, drops)
 }
 
 async fn progress(

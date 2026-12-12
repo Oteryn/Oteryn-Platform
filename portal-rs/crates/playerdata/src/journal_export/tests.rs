@@ -172,7 +172,7 @@ async fn exercise(db: &PgPool, large: bool) -> TestResult {
                  VALUES($1,$2,1,3,1,$3)")
         .bind(owner).bind(login).bind(observed).execute(db).await?;
 
-    let settings = Settings::from_lookup(|key| match key {
+    let mut settings = Settings::from_lookup(|key| match key {
         "OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED"
         | "OTERYN_PLAYERDATA_HUNTS_READ"
         | "OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"
@@ -197,6 +197,24 @@ async fn exercise(db: &PgPool, large: bool) -> TestResult {
         assert_eq!(hunts["availability"], "available");
         assert_eq!(pvp["availability"], "available");
         assert!(!pvp.to_string().contains(&removed.to_string()));
+        // Hunts stop at the byte budget and are marked partial instead of failing the download.
+        let size = |section: &serde_json::Value| -> usize {
+            section["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|record| record.to_string().len())
+                .sum()
+        };
+        let full = size(hunts) + size(&export["g9"]["rare_drops"]);
+        settings.hunts_budget = full / 2;
+        let bounded = serde_json::to_value(assemble_with(db, owner, &settings).await?)?;
+        let hunts = &bounded["g9"]["hunts"];
+        let kept = hunts["records"].as_array().map_or(0, Vec::len);
+        assert_eq!(hunts["availability"], "partial");
+        assert_eq!(bounded["g9"]["rare_drops"]["availability"], "partial");
+        assert!(kept > 0 && kept < 21, "kept {kept} of 21 hunts");
+        assert!(size(hunts) + size(&bounded["g9"]["rare_drops"]) <= full / 2);
         return Ok(());
     }
     assert_eq!(export["g9"]["hunts"]["availability"], "gap");
