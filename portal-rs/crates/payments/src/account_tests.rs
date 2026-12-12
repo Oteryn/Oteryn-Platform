@@ -115,6 +115,17 @@ async fn refund_checkout_link_preserves_locale() -> TestResult {
             response.headers()[header::LOCATION],
             format!("/{lang}/login")
         );
+        for (suffix, status) in [
+            ("&stripe_return=success", StatusCode::SEE_OTHER),
+            ("?lang=en", StatusCode::NOT_FOUND),
+            ("&lang=pl", StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("{href}{suffix}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status, "{href}{suffix}");
+        }
     }
     db.finish().await
 }

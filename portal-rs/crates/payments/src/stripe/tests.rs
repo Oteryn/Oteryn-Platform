@@ -2825,6 +2825,18 @@ async fn postgres_appeal_dispute_fixtures_are_open() -> TestResult {
                 .await?;
         assert_eq!(recorded, "open");
     }
+    for (name, field, value) in [
+        ("unknown", "status", json!("future_status")),
+        ("null_status", "status", Value::Null),
+        ("null_amount", "amount", Value::Null),
+        ("null_currency", "currency", Value::Null),
+        ("empty_id", "id", json!("du_")),
+        ("wrong_id", "id", json!("other_123")),
+    ] {
+        let mut bad = qualified_dispute(&order, name, "needs_response", now);
+        bad["data"]["object"][field] = value;
+        h.deliver(&bad, StatusCode::BAD_REQUEST).await?;
+    }
     let mut created = dispute(&order, "alternate", "created", "needs_response");
     created["data"]["object"]["id"] = json!("du_alternate");
     assert!(
@@ -6743,27 +6755,41 @@ async fn postgres_payment_history_links_only_to_matching_refund_checkout() -> Te
             },
         );
         let app = crate::coin_http::router_with_account(h.pool.clone(), service, history);
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get("/en/panel/payments")
-                    .header("cookie", cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(html.contains(&path), link);
-        let response = app
-            .oneshot(
-                Request::get(&path)
-                    .header("cookie", cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), status);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(html.contains("name=\"refund_request\""), link);
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/panel/payments"))
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(html.contains(&path), link);
+            let href = html
+                .split("href=\"")
+                .skip(1)
+                .filter_map(|part| part.split_once('"'))
+                .map(|(url, _)| url)
+                .find(|url| url.starts_with(&path));
+            let expected = format!("{path}?lang={lang}");
+            assert_eq!(href, link.then_some(expected.as_str()));
+            for target in std::iter::once(path.as_str()).chain(href) {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(target)
+                            .header("cookie", cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), status);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                assert_eq!(html.contains("name=\"refund_request\""), link);
+            }
+        }
     }
     h.close().await
 }
@@ -7278,8 +7304,164 @@ async fn postgres_superseded_pending_loss_releases_bazaar_wait() -> TestResult {
     h.deliver(&loss, StatusCode::OK).await?;
     assert_eq!(h.journal_status("evt_wait_loss").await?, "ignored");
     assert_eq!(waits().await?, 0);
+    let mut stale = loss.clone();
+    stale["id"] = json!("evt_wait_late_loss");
+    h.deliver(&stale, StatusCode::ACCEPTED).await?;
+    h.deliver(&stale, StatusCode::OK).await?;
+    assert_eq!(h.journal_status("evt_wait_late_loss").await?, "ignored");
+    assert_eq!(h.deliver(&stale, StatusCode::OK).await?["replay"], true);
+    assert_eq!(waits().await?, 0);
     let mut tx = h.pool.begin().await?;
     reserve(&mut tx, Uuid::now_v7(), h.payer, 1).await?;
     tx.rollback().await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_money_lane_reversal_sweep() -> TestResult {
+    use crate::coin::{CoinEvent, EventState};
+    use crate::coin_store::{CapturePhase, withheld_capture_coins};
+    use crate::provider_webhook::Outcome;
+    let (mut h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
+    let order = capture_refund_order(&h).await?;
+    let (intent_id, provider_reference): (Uuid, String) = sqlx::query_as(
+        "SELECT i.id,i.provider_reference FROM payment_intents i JOIN coin_purchase_orders o
+         ON o.payment_intent_id=i.id WHERE o.id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    let mut event = CoinEvent {
+        intent_id,
+        provider_reference,
+        event_id: String::new(),
+        state: EventState::Chargeback,
+        amount: crate::Amount {
+            minor_units: 1,
+            currency: order.price.currency.clone(),
+        },
+    };
+    // Every surviving principal, including the empty and full capture.
+    for minor in 0..=499 {
+        let mut tx = h.pool.begin().await?;
+        for (name, amount, phase) in [
+            ("first", 499 - minor, CapturePhase::Lost("dp_first", true)),
+            ("second", minor, CapturePhase::Lost("du_second", true)),
+            ("win", 499 - minor, CapturePhase::Won("dp_first")),
+        ] {
+            if amount == 0 {
+                continue;
+            }
+            event.event_id = format!("evt_{name}");
+            event.amount.minor_units = amount;
+            sqlx::query(
+                "INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,$2,'pending')",
+            )
+            .bind(&event.event_id)
+            .bind(&[0_u8; 32][..])
+            .execute(&mut *tx)
+            .await?;
+            assert!(
+                matches!(
+                    h.coins.capture_reversal_in(&mut tx, &event, phase).await?,
+                    Some(Outcome::Applied)
+                ),
+                "{name} {minor}"
+            );
+        }
+        let withheld = withheld_capture_coins(&mut tx, order.order_id, 499, 100).await?;
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
+                .bind(order.order_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        assert_eq!(withheld, minor * 100 / 499, "{minor}");
+        assert_eq!(remaining, 100 - withheld, "{minor}");
+        tx.rollback().await?;
+    }
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_money_lane_refund_boundaries_and_replay_races() -> TestResult {
+    use crate::refund_policy::Refusal;
+    let (mut h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
+    let order = capture_refund_order(&h).await?;
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+        VALUES ($1,$2,now(),'unused','active','en')",
+    )
+    .bind(other)
+    .bind(format!("{other}@example.invalid"))
+    .execute(&h.pool)
+    .await?;
+    let key = Uuid::now_v7();
+    assert_eq!(
+        h.coins.refund_order(other, order.order_id, key, 1).await,
+        Err(Refusal::UnavailablePurchase)
+    );
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let dispatch = h
+        .coins
+        .refund_dispatch_for_order()
+        .ok_or("missing dispatch")?;
+    for coins in 0..=101 {
+        let mut tx = h.pool.begin().await?;
+        let result = dispatch
+            .queue_in(&mut tx, intent, key, Some(coins), h.payer, Some(h.payer))
+            .await;
+        match coins {
+            0 => assert_eq!(result, Err(Refusal::InvalidAmount)),
+            101 => assert_eq!(result, Err(Refusal::ExceedsUnspent { available: 100 })),
+            _ => {
+                let refund = result?;
+                assert_eq!(refund.amount.minor_units, coins * 499 / 100);
+                assert_eq!(refund.amount.currency, "PLN");
+                let remaining: i64 = sqlx::query_scalar(
+                    "SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1",
+                )
+                .bind(order.order_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                assert_eq!(remaining, 100 - coins);
+            }
+        }
+        tx.rollback().await?;
+    }
+    let book = || h.coins.refund_order(h.payer, order.order_id, key, 40);
+    let (left, right) = tokio::join!(book(), book());
+    let booked = left?;
+    assert_eq!(right?, booked);
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    let now = webhook::now()?;
+    let loss = proved_loss(&order, "race_loss", now - 2, 499);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    let (retry, applied) = tokio::join!(book(), h.deliver(&loss, StatusCode::OK));
+    applied?;
+    assert_eq!(retry?, booked);
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    assert_eq!(
+        h.coins.refund_order(h.payer, order.order_id, key, 1).await,
+        Err(Refusal::AlreadyRequested)
+    );
+    let win = qualified_dispute(&order, "race_win", "won", now - 1);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    let (retry, late, won) = tokio::join!(
+        book(),
+        h.deliver(&loss, StatusCode::OK),
+        h.deliver(&win, StatusCode::OK)
+    );
+    assert_eq!(retry?, booked);
+    assert_eq!(late?["replay"], true);
+    won?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert_eq!(oteryn_db::outbox::claim(&h.pool, 5, 60).await?.len(), 1);
     h.close().await
 }

@@ -24,6 +24,7 @@ struct StripeMock {
     prevented: AtomicBool,
     late_dispute: bool,
     appeals: bool,
+    dispute_rows: Option<Vec<serde_json::Value>>,
     unavailable: AtomicBool,
     fail_charge_continuation: AtomicBool,
     refuse_charge_restart: AtomicBool,
@@ -211,6 +212,9 @@ impl Transport for StripeMock {
                 "/v1/disputes/dp_pending" if self.late_dispute => json!({
                     "id":"dp_pending","charge":"ch_mismatch","amount":499,"currency":"pln","status":"lost","livemode":false,
                 }),
+                "/v1/disputes" if self.dispute_rows.is_some() => {
+                    list(self.dispute_rows.clone().unwrap_or_default())
+                }
                 "/v1/disputes" if self.appeals => list(vec![
                     json!({"id":"du_first","charge":"ch_match","amount":499,"currency":"pln",
                            "status":"appeal_needs_response","livemode":false}),
@@ -1339,4 +1343,64 @@ impl Transport for BusyStripe {
             serde_json::to_vec(&data).map_err(|_| Error::Unavailable)
         })
     }
+}
+
+#[tokio::test]
+async fn postgres_money_lane_dispute_status_sweep() -> TestResult {
+    let (root, pool, schema) = reconciliation_database().await?;
+    let end = OffsetDateTime::UNIX_EPOCH + Duration::days(4);
+    let window = Window {
+        start: end - Duration::days(3),
+        end,
+    };
+    let cases = [
+        ("needs_response", "open"),
+        ("under_review", "open"),
+        ("appeal_needs_response", "open"),
+        ("appeal_under_review", "open"),
+        ("warning_needs_response", "inquiry"),
+        ("warning_under_review", "inquiry"),
+        ("won", "won"),
+        ("lost", "lost"),
+        ("prevented", "prevented"),
+        ("warning_closed", "withdrawn"),
+        ("withdrawn", "withdrawn"),
+    ];
+    let fixture = |id: &str, status: serde_json::Value| json!({"id":id,"charge":"ch_match","amount":499,"currency":"pln","status":status,"livemode":false});
+    let mock = |rows| {
+        reconciliation(
+            pool.clone(),
+            Arc::new(StripeMock {
+                dispute_rows: Some(rows),
+                ..StripeMock::default()
+            }),
+        )
+    };
+    for prefix in ["du", "dp"] {
+        let service = mock(
+            cases
+                .iter()
+                .map(|(status, _)| fixture(&format!("{prefix}_{status}"), json!(status)))
+                .collect(),
+        );
+        let records = scan_provider_fixture(&service.0, window).await?.0;
+        for (status, expected) in cases {
+            let fact = &records[&("dispute", format!("{prefix}_{status}"))].fact;
+            assert_eq!(fact.status.as_deref(), Some(expected));
+            assert_eq!(
+                fact.status.as_deref(),
+                crate::stripe::inbox::dispute_status(status)
+            );
+            assert_eq!(fact.amount, 499);
+            assert_eq!(fact.currency, "PLN");
+        }
+    }
+    for status in [json!("future_unknown"), json!(null)] {
+        let service = mock(vec![fixture("du_invalid", status)]);
+        assert!(matches!(
+            scan_provider_fixture(&service.0, window).await,
+            Err(ScanError::Payment(Error::Unavailable))
+        ));
+    }
+    close_reconciliation_db(root, pool, schema).await
 }
