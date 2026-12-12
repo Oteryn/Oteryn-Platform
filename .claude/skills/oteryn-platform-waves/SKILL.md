@@ -63,6 +63,14 @@ Review bursts and fix rounds also run as parallel Codex Cloud tasks (one
 per area, then one holistic check): `oteryn-platform-review`
 `references/review-burst.md`.
 
+Launch Codex Cloud tasks with `scripts/codex-cloud.mjs` (the modern route;
+the legacy `codex cloud exec` refuses new tasks). Set
+`OTERYN_PLATFORM_CODEX_ENV_CONFIG_ID` to the Oteryn-Platform environment id
+(`node scripts/codex-cloud.mjs configs` lists them; never commit the id), then
+`check`, `submit --prompt-file F --title T [--branch B]`, `poll`/`status <thread>`,
+`send <thread> --prompt-file F`, `list`. Defaults: model `gpt-6.3-astra`,
+effort `low` (owner 2026-12-12); stagger several submits 30-60 s apart.
+
 ## 5. Land the wave
 
 1. Review each returned unit (`oteryn-platform-review`) and push it to its
