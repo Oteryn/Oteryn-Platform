@@ -159,6 +159,12 @@ async fn pg_signed_completion_before_expiry_reconciles_after_local_expiry() -> T
         Status::Succeeded
     );
     assert!(store.claim_pending("agent-a", 1, 1).await?.is_empty());
+
+    assert_eq!(
+        store.record_result(&evidence, 1).await?.result_id,
+        row.result_id
+    );
+    evidence.payload["agent_build"] = json!("different");
     assert!(matches!(
         store.record_result(&evidence, 1).await,
         Err(Error::IllegalTransition)

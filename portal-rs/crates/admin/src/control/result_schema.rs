@@ -13,6 +13,20 @@ static ENVELOPE: LazyLock<Option<jsonschema::Validator>> = LazyLock::new(|| {
     jsonschema::validator_for(&schema).ok()
 });
 
+pub(super) fn valid_preview(value: &Value) -> bool {
+    static PREVIEW: LazyLock<Option<jsonschema::Validator>> = LazyLock::new(|| {
+        let schema: Value = serde_json::from_str(PINNED).ok()?;
+        jsonschema::validator_for(&json!({
+            "$defs": schema["$defs"],
+            "$ref": "#/$defs/Preview"
+        }))
+        .ok()
+    });
+    PREVIEW
+        .as_ref()
+        .is_some_and(|schema| schema.is_valid(value))
+}
+
 type Validators = HashMap<(&'static str, Option<&'static str>), jsonschema::Validator>;
 
 static V1: LazyLock<Option<Validators>> =

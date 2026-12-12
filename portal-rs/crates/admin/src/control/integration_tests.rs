@@ -232,6 +232,65 @@ async fn stored_evidence_accepts_bound_proof_refuses_replay_foreign_stale_and_au
 }
 
 #[tokio::test]
+async fn pg_stale_preview_cannot_be_approved() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let (s, _) = session(&db.pool, 0).await?;
+    let (other, _) = session(&db.pool, 0).await?;
+    let service = Controls::new(db.pool.clone(), Auth, Verifier, true);
+    let id = Uuid::now_v7();
+    let request = input(id, s.account_id().await.ok_or("account")?, true);
+    store::Store::new(db.pool.clone(), store::Config { enabled: true })
+        .enqueue(&request)
+        .await?;
+    // The fixture represents a previously verified successful dry-run result.
+    sqlx::query("UPDATE admin_control_requests SET status='succeeded' WHERE request_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let (_, op) = service.authorized(&s, &request.operation).await?;
+    sqlx::query("INSERT INTO admin_control_previews(id,requester,operation,permission,intent_digest,preview_digest,preview,reason,created_at) VALUES($1,$2,$3,$4,repeat('a',64),repeat('b',64),'{}',$5,now()-interval '16 minutes')")
+        .bind(id).bind(request.actor).bind(&request.operation).bind(op.permission).bind(json!(reason())).execute(&db.pool).await?;
+    bound(&other, id, 0).await?;
+    assert_eq!(
+        service.approve_request(&other, id).await.err(),
+        Some(Refusal::DryRunRequired)
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn pg_malformed_preview_refused() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let (s, _) = session(&db.pool, 0).await?;
+
+    let service = Controls::new(db.pool.clone(), Auth, Verifier, true);
+    let id = Uuid::now_v7();
+    let request = input(id, s.account_id().await.ok_or("account")?, true);
+    store::Store::new(db.pool.clone(), store::Config { enabled: true })
+        .enqueue(&request)
+        .await?;
+    // The fixture represents a previously verified successful dry-run result.
+    sqlx::query("UPDATE admin_control_requests SET status='succeeded' WHERE request_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO admin_control_agents(agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch) VALUES('test','test',$1,'[]',ARRAY['test'],'{}',1)").bind(vec![1u8;32]).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO admin_control_results(request_id,agent_id,status,payload) VALUES($1,'test','succeeded',$2)").bind(id).bind(json!({"dry_run_preview":{"effects":false,"digest":42}})).execute(&db.pool).await?;
+    bound(&s, id, 0).await?;
+    assert_eq!(
+        service.record_request_preview(&s, id).await.err(),
+        Some(Refusal::DryRunRequired)
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn stored_approval_refuses_self_expired_and_rolls_back_with_audit() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::open().await? else {
@@ -251,7 +310,7 @@ async fn stored_approval_refuses_self_expired_and_rolls_back_with_audit() -> Tes
         .execute(&db.pool)
         .await?;
     sqlx::query("INSERT INTO admin_control_agents(agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch) VALUES('test','test',$1,'[]',ARRAY['test'],'{}',1)").bind(vec![1u8;32]).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO admin_control_results(request_id,agent_id,status,payload) VALUES($1,'test','succeeded',$2)").bind(id).bind(json!({"dry_run_preview":{"effect":"archive"}})).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO admin_control_results(request_id,agent_id,status,payload) VALUES($1,'test','succeeded',$2)").bind(id).bind(json!({"dry_run_preview":{"digest":"archive","effects":[]}})).execute(&db.pool).await?;
     bound(&s, id, 0).await?;
     service.record_request_preview(&s, id).await?;
     assert_eq!(
@@ -275,6 +334,7 @@ async fn stored_approval_refuses_self_expired_and_rolls_back_with_audit() -> Tes
         .execute(&db.pool)
         .await?;
     let approval = service.approve_request(&other, id).await?;
+    assert_eq!(service.approve_request(&other, id).await?, approval);
     let at: i64 = sqlx::query_scalar("SELECT approved_at FROM admin_control_approvals WHERE id=$1")
         .bind(approval)
         .fetch_one(&db.pool)
@@ -293,7 +353,9 @@ async fn stored_approval_refuses_self_expired_and_rolls_back_with_audit() -> Tes
     let mut final_request = input(final_id, s.account_id().await.ok_or("account")?, true);
     final_request.dry_run = false;
     final_request.issued_at = OffsetDateTime::now_utc();
-    let preview_digest = hex_digest(&canonical::encode_wire(&json!({"effect":"archive"}))?);
+    let preview_digest = hex_digest(&canonical::encode_wire(
+        &json!({"digest":"archive","effects":[]}),
+    )?);
     final_request.params = json!({"preview_digest":preview_digest});
     final_request.params_digest =
         Sha256::digest(canonical::encode_wire(&final_request.params)?).to_vec();

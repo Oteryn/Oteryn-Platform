@@ -182,7 +182,7 @@ async fn step_page<A: Authority, T: TotpVerifier>(
         return refusal(locale, Refusal::InvalidInput);
     }
     if let Err(e) = s.authority.staff(&session).await {
-        return refusal(locale, e);
+        return request_refusal(locale, e, query.request_id);
     }
     match session.csrf_token().await {
         Ok(csrf) => {
@@ -235,7 +235,7 @@ async fn step_submit<A: Authority, T: TotpVerifier>(
         .await
     {
         Ok(_) => message(locale, StatusCode::OK, "done"),
-        Err(e) => refusal(locale, e),
+        Err(e) => request_refusal(locale, e, query.request_id),
     }
 }
 async fn approval_page<A: Authority, T: TotpVerifier>(
@@ -282,7 +282,7 @@ async fn approval_page<A: Authority, T: TotpVerifier>(
     .await;
     match result {
         Ok(page) => oteryn_web::render(&page),
-        Err(e) => refusal(locale, e),
+        Err(e) => request_refusal(locale, e, id),
     }
 }
 async fn approval_submit<A: Authority, T: TotpVerifier>(
@@ -302,11 +302,15 @@ async fn approval_submit<A: Authority, T: TotpVerifier>(
 }
 /// Preserve the target request while obtaining a new proof for a submission.
 pub fn refusal_for_request(headers: &HeaderMap, error: Refusal, request_id: Uuid) -> Response {
+    request_refusal(Locale::from(headers), error, request_id)
+}
+
+fn request_refusal(locale: Locale, error: Refusal, request_id: Uuid) -> Response {
     if error == Refusal::StepUpRequired {
         return Redirect::to(&format!("/admin/control/step-up?request_id={request_id}"))
             .into_response();
     }
-    refusal_response(headers, error)
+    refusal(locale, error)
 }
 /// Submission handlers reuse this mapping for typed policy refusals.
 pub fn refusal_response(headers: &HeaderMap, error: Refusal) -> Response {

@@ -111,8 +111,8 @@ impl TotpVerifier for Verifier {
         Ok(true)
     }
 
-    async fn grant_valid(&self, _: Uuid, _: &str) -> Result<bool, Refusal> {
-        Ok(true)
+    async fn grant_valid(&self, _: Uuid, grant: &str) -> Result<bool, Refusal> {
+        Ok(grant != "expired-test-grant")
     }
     async fn verify_totp(
         &self,
@@ -586,6 +586,34 @@ async fn pg_forms_csrf_locales_and_step_up_redirect() -> TestResult {
             .to_vec(),
     )?;
     assert!(body.contains("Nieprawidłowe dane"));
+    session
+        .set(
+            SessionKey::<String>::new(oteryn_identity::mfa::SESSION_GRANT_KEY),
+            &"expired-test-grant".to_owned(),
+        )
+        .await?;
+    let retry = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/admin/control/step-up?request_id={request_id}"))
+                .header("host", "admin.test")
+                .header("cookie", &cookie)
+                .header("origin", "https://admin.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("code=123456&_csrf={csrf}")))?,
+        )
+        .await?;
+    assert_eq!(retry.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        retry.headers()["location"],
+        format!("/admin/control/step-up?request_id={request_id}")
+    );
+    session
+        .set(
+            SessionKey::<String>::new(oteryn_identity::mfa::SESSION_GRANT_KEY),
+            &"test-grant".to_owned(),
+        )
+        .await?;
     let response = app
         .oneshot(
             Request::post(format!(

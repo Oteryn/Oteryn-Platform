@@ -717,6 +717,16 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?
     );
+    assert!(
+        refuse_invalid_result(
+            &mut tx,
+            delivered,
+            &invalid,
+            &serde_json::to_value(&invalid)?,
+            now,
+        )
+        .await?
+    );
     tx.commit().await?;
     assert_eq!(
         store.get(id).await?.ok_or(Error::NotFound)?.status,
@@ -1036,6 +1046,62 @@ async fn exercise_sanction_replay(
             .await,
         Err(CommandError::Store(Error::Conflict))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_schedule_admission_and_operation_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = crate::control::tests::Database::open()
+        .await
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let requester = staff(pool, 10, true).await?;
+    let store = Store::new(pool.clone(), Config { enabled: true })
+        .with_phase2_allowlist(Phase2Allowlist::new(vec!["world.restart".into()])?);
+    let service = Commands::new(pool.clone(), store, None, true);
+    let op = service.operation("world.restart")?;
+    let params = json!({"operation_id":Uuid::now_v7(),"countdown_seconds":30});
+    let mut tx = pool.begin().await?;
+    let due = OffsetDateTime::now_utc() + Duration::minutes(1);
+    let id = service
+        .preview_in(&mut tx, requester, op, &target(), &params, Some(due))
+        .await?;
+    assert_eq!(
+        service
+            .preview_in(&mut tx, requester, op, &target(), &params, Some(due))
+            .await?,
+        id
+    );
+    let changed = service
+        .preview_in(
+            &mut tx,
+            requester,
+            op,
+            &target(),
+            &params,
+            Some(due + Duration::seconds(1)),
+        )
+        .await;
+    let late = service
+        .preview_in(
+            &mut tx,
+            requester,
+            op,
+            &target(),
+            &json!({"countdown_seconds":30}),
+            Some(due + Duration::minutes(5)),
+        )
+        .await;
+    tx.rollback().await?;
+    db.close().await;
+    assert_eq!(
+        [
+            matches!(changed, Err(CommandError::Store(Error::Conflict))),
+            matches!(late, Err(CommandError::Store(Error::InvalidInput)))
+        ],
+        [true, true]
+    );
     Ok(())
 }
 
@@ -1412,7 +1478,7 @@ async fn poll_during_scheduler_tick(
 
     sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=due_at-interval '1 second' WHERE intent_id=$1")
         .bind(first_due).execute(pool).await?;
-    // Pause the scheduler after its account and RBAC locks, before ownership.
+    // Pause the scheduler at the intent row while it holds ownership and RBAC.
     let mut gate = pool.begin().await?;
     sqlx::query("SELECT id FROM admin_control_command_intents WHERE id=$1 FOR UPDATE")
         .bind(first_due)
@@ -1423,6 +1489,12 @@ async fn poll_during_scheduler_tick(
         .await?;
     let (tick, poll) = tokio::join!(service.tick(), async move {
         let scheduler_pid = wait_for_blocked_backend(&mut gate, gate_pid).await?;
+        let owns: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND granted AND mode='ShareLock' AND objid=(hashtextextended('admin-control-ownership',0) & 4294967295)::oid)")
+            .bind(scheduler_pid).fetch_one(&mut *gate).await?;
+        assert!(
+            owns,
+            "scheduler must acquire shared ownership before locking the intent"
+        );
         let (response, release) = tokio::join!(
             post_dispatch(app, "channel", game_poll(1, 0), true, offer),
             async move {

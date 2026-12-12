@@ -531,7 +531,7 @@ async fn postgres_hello_channel_results_and_snapshots() {
     let mut conflict = chunk;
     conflict["chunks"][0]["data"] = json!(URL_SAFE_NO_PAD.encode(b"other"));
     assert_eq!(
-        post(app, "stream", conflict, true).await.status(),
+        post(app.clone(), "stream", conflict, true).await.status(),
         StatusCode::CONFLICT
     );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM analytics_cache")
@@ -539,6 +539,25 @@ async fn postgres_hello_channel_results_and_snapshots() {
         .await
         .unwrap();
     assert_eq!(count, 1);
+    sqlx::query("INSERT INTO analytics_cache(agent_id,cache_key,owner_epoch,payload) SELECT 'agent-a',n::text,2,'{}' FROM generate_series(1,256) n")
+        .execute(&db.pool).await.unwrap();
+    assert_eq!(
+        post(
+            app,
+            "rollups",
+            json!({"agent_id":"agent-a","owner_epoch":2,"key":"recent","payload":{}}),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let keys: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM analytics_cache WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(keys, 256);
     db.close().await;
 }
 #[tokio::test]
@@ -755,6 +774,20 @@ async fn postgres_hello_and_rollups_wait_for_control_before_http_ownership() {
     let hello =
         tokio::spawn(async move { post(hello_app, "hello", hello_body(1), true).await.status() });
     wait_for_ownership_lock(&db, blocker_pid).await;
+    let second_app = router.clone();
+    let second = tokio::spawn(async move {
+        post(second_app, "hello", hello_body(1), true)
+            .await
+            .status()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name=$1 AND wait_event='advisory'")
+                .bind(&db.schema).fetch_one(&db.root).await.unwrap();
+            if waiting == 2 { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("both handlers must reach PostgreSQL independently");
     let http_available: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('admin-control-http',0))",
     )
@@ -763,6 +796,7 @@ async fn postgres_hello_and_rollups_wait_for_control_before_http_ownership() {
     .unwrap();
     blocker.rollback().await.unwrap();
     let status = hello.await.unwrap();
+    assert_eq!(second.await.unwrap(), StatusCode::OK);
     assert!(
         http_available,
         "hello acquired HTTP ownership while waiting for control ownership"

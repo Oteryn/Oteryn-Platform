@@ -135,7 +135,9 @@ impl<A: Authority, T: TotpVerifier> Controls<A, T> {
         };
         let preview = payload
             .get("dry_run_preview")
-            .filter(|v| !v.is_null() && v.to_string().len() <= 65536)
+            .filter(|v| {
+                v.to_string().len() <= 65536 && crate::control::result_schema::valid_preview(v)
+            })
             .ok_or(Refusal::DryRunRequired)?;
         let preview_digest =
             hex_digest(&canonical::encode_wire(preview).map_err(|_| Refusal::DryRunRequired)?);
@@ -183,6 +185,24 @@ impl<A: Authority, T: TotpVerifier> Controls<A, T> {
             .await?;
         let now = Self::now_in(&mut tx).await?;
         store::Store::lock_control_request(&mut tx, request_id, true).await?;
+        let current: bool = sqlx::query_scalar("SELECT created_at > clock_timestamp()-interval '15 minutes' AND created_at <= clock_timestamp() FROM admin_control_previews WHERE id=$1")
+            .bind(request_id).fetch_one(&mut *tx).await?;
+        if !current {
+            return Err(Refusal::DryRunRequired);
+        }
+        if let Some((id, admin)) = sqlx::query_as::<_, (Uuid, Uuid)>(
+            "SELECT id,admin_id FROM admin_control_approvals WHERE preview_id=$1",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if admin != identity.admin_id {
+                return Err(Refusal::Denied);
+            }
+            tx.commit().await?;
+            return Ok(id);
+        }
         let id = Uuid::now_v7();
         sqlx::query("INSERT INTO admin_control_approvals(id,preview_id,admin_id,step_up_at,approved_at) VALUES($1,$2,$3,$4,$5)")
             .bind(id).bind(request_id).bind(identity.admin_id).bind(step.step_up_at).bind(now).execute(&mut *tx).await?;
