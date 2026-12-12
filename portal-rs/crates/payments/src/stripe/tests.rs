@@ -6395,6 +6395,50 @@ fn proved_loss(order: &CoinOrder, name: &str, timestamp: i64, minor: i64) -> Val
 }
 
 #[tokio::test]
+async fn postgres_cumulative_dispute_rounding_with_and_without_withholding() -> TestResult {
+    for withheld in [false, true] {
+        let (mut h, mut provider) =
+            Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        h.enable_dispute_reinstatement(&mut provider)?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        let now = webhook::now()?;
+        let capture = charge_capture(&order, "round_capture", now - 10, authenticated_card());
+        let first = proved_loss(&order, "round_first", now - 5, 124);
+        if !withheld {
+            h.deliver(&capture, StatusCode::OK).await?;
+        }
+        h.deliver(&first, StatusCode::ACCEPTED).await?;
+        if withheld {
+            h.deliver(&capture, StatusCode::OK).await?;
+        }
+        h.run_recovery(&provider).await?;
+        if withheld {
+            h.coins.reconcile(h.payer, order.request_id).await?;
+        }
+        h.assert_state(&order, OrderState::Paid, 76).await?;
+        let mut second = proved_loss(&order, "round_second", now - 4, 124);
+        second["data"]["object"]["id"] = json!("dp_second");
+        h.deliver(&second, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        h.assert_state(&order, OrderState::Paid, 51).await?;
+        let mut win = qualified_dispute(&order, "round_win", "won", now - 2);
+        win["data"]["object"]["amount"] = json!(124);
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        h.assert_state(&order, OrderState::Paid, 76).await?;
+        win["id"] = json!("evt_round_second_win");
+        win["data"]["object"]["id"] = json!("dp_second");
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        h.assert_state(&order, OrderState::Paid, 100).await?;
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_full_dispute_supersedes_undispatched_refund() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let remote = Arc::new(QualifiedRemote::default());
