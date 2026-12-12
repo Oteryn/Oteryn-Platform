@@ -317,6 +317,30 @@ impl Dispatch {
                 return Ok(refund);
             }
         } else {
+            // Claims and recovery require the active job to use the locked order's ID.
+            // Retire only a completed pre-credit refusal. A worker may still be
+            // acknowledging it, in which case the payer can retry without a debit.
+            let existing: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "SELECT j.id, p.request_id FROM outbox j
+                 LEFT JOIN stripe_pre_credit_refunds p ON p.order_id=$1 AND p.outcome='refused'
+                   AND j.state='done' AND j.payload->>'request_id'=p.request_id::text
+                   AND j.payload->>'order'=p.order_id::text AND j.payload->>'coins'='0'
+                 WHERE j.kind=$2 AND j.idempotency_key=$1::uuid::text FOR UPDATE OF j",
+            )
+            .bind(refund.order)
+            .bind(JOB_KIND)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((job, prior)) = existing {
+                let prior = prior
+                    .filter(|id| *id != request_id)
+                    .ok_or(Refusal::Unavailable)?;
+                sqlx::query("UPDATE outbox SET idempotency_key=$2 WHERE id=$1")
+                    .bind(job)
+                    .bind(format!("pre-credit:{prior}"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
             let account = sqlx::query_scalar("SELECT account_id FROM payment_intents WHERE id=$1")
                 .bind(intent)
                 .fetch_one(&mut *tx)
