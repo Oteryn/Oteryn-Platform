@@ -61,17 +61,18 @@
 {% call role_reason("membership-reason") %}{% endcall %}
 <div class="op-row">
 {% if can_grant %}<button class="op-button" name="action" value="grant">{{ grant }}</button>{% endif %}
-{% if privileged_grants.is_some() %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}
+{% if grants_enabled %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}
 <button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button>
 </div></form>
 <details><summary>{% if lang == "pl" %}Dostępne uprawnienia{% else %}Available permissions{% endif %}</summary><ul>{% for permission in self.permission_catalog() %}<li><code>{{ permission.as_str() }}</code></li>{% endfor %}</ul></details>
-<p>{% if lang == "pl" %}Nadanie roli uprzywilejowanej wymaga zatwierdzenia przez drugiego administratora.{% else %}A second administrator must approve a privileged grant.{% endif %}</p>
+<p>{% if lang == "pl" %}Nadanie lub odebranie roli uprzywilejowanej innej osobie wymaga zgody drugiego administratora.{% else %}A second administrator must approve granting or revoking another person’s privileged role.{% endif %}</p>
 {% if let Some(grants) = privileged_grants %}
 <section class="op-stack">
-<h3>{% if lang == "pl" %}Wnioski o nadanie ról{% else %}Pending role grants{% endif %}</h3>
+<h3>{% if lang == "pl" %}Wnioski o nadanie i odebranie ról{% else %}Pending role grants and revocations{% endif %}</h3>
 {% if grants.is_empty() %}<p>{% if lang == "pl" %}Brak oczekujących wniosków.{% else %}No pending requests.{% endif %}</p>{% endif %}
 {% for grant in grants %}
 <div class="op-panel op-stack">
+{% if grant.revocation %}<strong>{% if lang == "pl" %}Odebranie roli{% else %}Role revocation{% endif %}</strong>{% endif %}
 <p>{{ role_label }} <code>{{ grant.role_key }}</code></p>
 <p>{{ account_label }} <code>{{ grant.target }}</code></p>
 <p>{% if lang == "pl" %}Wnioskodawca{% else %}Requested by{% endif %} <code>{{ grant.requester }}</code></p>
@@ -83,7 +84,12 @@
 <input type="hidden" name="grant_request" value="{{ grant.id }}">
 <input type="hidden" name="version" value="{{ grant.version }}">
 <label>{{ reason_label }} <select class="op-input" name="reason" required><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></label>
+{% if grant.revocation %}
+<button class="op-button" name="action" value="approve-revoke">{% if lang == "pl" %}Zatwierdź i odbierz rolę{% else %}Approve and revoke role{% endif %}</button>
+<button class="op-button op-button--secondary" name="action" value="decline-revoke">{% if lang == "pl" %}Odrzuć wniosek{% else %}Decline revocation{% endif %}</button>
+{% else %}
 <button class="op-button" name="action" value="approve-grant">{% if lang == "pl" %}Zatwierdź i nadaj rolę{% else %}Approve and grant role{% endif %}</button>
+{% endif %}
 </form>
 {% endif %}
 </div>
