@@ -11,6 +11,7 @@ COPY bin ./bin
 COPY crates ./crates
 COPY migrations ./migrations
 COPY templates ./templates
+COPY static ./static
 
 FROM sources AS build
 ARG OTERYN_BUILD_COMMIT
@@ -25,7 +26,6 @@ RUN --network=none \
     && grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal
 
 FROM sources AS builder
-COPY static ./static
 COPY test-support ./test-support
 COPY docs ./docs
 COPY --from=e2e support/admin-control-results.json /src/e2e/support/admin-control-results.json
