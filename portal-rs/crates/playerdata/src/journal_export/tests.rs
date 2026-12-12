@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-async fn exercise(db: &PgPool) -> TestResult {
+async fn exercise(db: &PgPool, large: bool) -> TestResult {
     let owner = Uuid::now_v7();
     let other = Uuid::now_v7();
     let current = Uuid::now_v7();
@@ -73,13 +73,14 @@ async fn exercise(db: &PgPool) -> TestResult {
         .execute(db)
         .await?;
 
+    let through = if large { 23_i64 } else { 3 };
     for (actor, stream, through, conflicted) in [
-        (owner, generation, 3_i64, false),
+        (owner, generation, through, false),
         (other, foreign_generation, 1, true),
     ] {
         sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation,conflicted,highest_seen,stored_through,applied_through)
-                     VALUES($1,$2,$3,true,3,$4,$5::bigint+2,$5::bigint,$5::bigint)")
-            .bind(source).bind(actor).bind(stream).bind(conflicted).bind(through).execute(db).await?;
+                     VALUES($1,$2,$3,true,3,$4,$5::bigint+$6,$5::bigint,$5::bigint)")
+            .bind(source).bind(actor).bind(stream).bind(conflicted).bind(through).bind(if large { 0_i64 } else { 2 }).execute(db).await?;
     }
     let mut excluded = Vec::new();
     for (actor, stream, revision, character, experience, purged) in [
@@ -88,7 +89,13 @@ async fn exercise(db: &PgPool) -> TestResult {
         (owner, generation, 3, current, 301, true),
         (other, foreign_generation, 1, sold, 401, false),
         (owner, generation, 5, current, 503, false),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        (4..=through)
+            .filter(|&n| n != 5)
+            .map(|n| (owner, generation, n, current, 100, false)),
+    ) {
         let session = Uuid::now_v7();
         let segment = Uuid::now_v7();
         let record = json!({
@@ -123,22 +130,33 @@ async fn exercise(db: &PgPool) -> TestResult {
         family: "pvp".into(),
     };
     let key = store::stream_key(&scope);
-    let observed = now_ms - 20_000;
+    let published = if large { 202_i64 } else { 2 };
+    let observed = if large { now_ms } else { now_ms - 20_000 };
     sqlx::query("INSERT INTO pd_streams(stream_key,authority,account_id,family,progress,highest_seen,stored_through,applied_through,published_through,observed_ms,baseline_complete,watermark_recovery,recovery_high_water)
-                 VALUES($1,$2,$3,'pvp',true,2,2,2,2,$4,true,3,3)")
-        .bind(&key).bind(source).bind(&scope.account).bind(observed).execute(db).await?;
-    for (revision, kind) in [(1_i64, "UPSERT"), (2, "REMOVE")] {
-        let death = Uuid::now_v7();
+                 VALUES($1,$2,$3,'pvp',true,$5::bigint,$5::bigint,$5::bigint,$5::bigint,$4,true,3,3)")
+        .bind(&key).bind(source).bind(&scope.account).bind(observed).bind(published).execute(db).await?;
+    let removed = Uuid::now_v7();
+    for revision in 1..=published {
+        let kind = if revision == published {
+            "REMOVE"
+        } else {
+            "UPSERT"
+        };
+        let death = if large && (revision == 1 || revision == published) {
+            removed
+        } else {
+            Uuid::now_v7()
+        };
         let event = json!({
             "death_occurrence_id":death, "role":"KILL", "counterpart_character_id":sold,
             "justification":"JUSTIFIED", "points_milli":0
         });
         sqlx::query("INSERT INTO pd_records(stream_key,source_revision,authority,recovery_generation,record_id,entity_key,character_id,scope_key,kind,occurred_ms,coverage_ms,digest,payload,expires_ms,ownership_revision)
-                     VALUES($1,$2::bigint,$3,'3',$4,$4,$5,$6,$7,$8,$8,decode(repeat('00',32),'hex'),$9,$10,'1')")
+                     VALUES($1,$2::bigint,$3,'3',$11,$4,$5,$6,$7,$8,$8,decode(repeat('00',32),'hex'),$9,$10,'1')")
             .bind(&key).bind(revision).bind(source).bind(death.to_string()).bind(current.to_string())
             .bind(store::subject_key(&scope)).bind(kind).bind(observed)
             .bind((kind == "UPSERT").then(|| event.to_string().into_bytes()))
-            .bind(now_ms+1_000_000).execute(db).await?;
+            .bind(now_ms+1_000_000).bind(Uuid::now_v7().to_string()).execute(db).await?;
     }
 
     let login_scope = Scope {
@@ -166,6 +184,21 @@ async fn exercise(db: &PgPool) -> TestResult {
         _ => None,
     });
     let export = serde_json::to_value(assemble_with(db, owner, &settings).await?)?;
+    if large {
+        let hunts = &export["g9"]["hunts"];
+        let pvp = &export["g11"]["pvp"];
+        assert_eq!(
+            (
+                hunts["records"].as_array().map(Vec::len),
+                pvp["records"].as_array().map(Vec::len)
+            ),
+            (Some(21), Some(200))
+        );
+        assert_eq!(hunts["availability"], "available");
+        assert_eq!(pvp["availability"], "available");
+        assert!(!pvp.to_string().contains(&removed.to_string()));
+        return Ok(());
+    }
     assert_eq!(export["g9"]["hunts"]["availability"], "gap");
     let hunts = export["g9"]["hunts"]["records"]
         .as_array()
@@ -230,6 +263,15 @@ async fn exercise(db: &PgPool) -> TestResult {
 
 #[tokio::test]
 async fn exports_only_current_serveable_journal_data() -> TestResult {
+    run_export(false).await
+}
+
+#[tokio::test]
+async fn exports_only_live_progress_and_all_hunt_pages() -> TestResult {
+    run_export(true).await
+}
+
+async fn run_export(large: bool) -> TestResult {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("SKIPPED journal export PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(());
@@ -257,7 +299,7 @@ async fn exports_only_current_serveable_journal_data() -> TestResult {
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
-    let result = exercise(&pool).await;
+    let result = exercise(&pool, large).await;
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     result
