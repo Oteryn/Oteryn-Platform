@@ -130,6 +130,16 @@ An absent operation permits retry, never proves that an in-flight request failed
 Game retains unresolved intents durably and reconciles before releasing its gold.
 Platform does not claim atomicity across the Game gold database.
 
+### Opening fee on a refused SELL reserve
+
+The offer opening fee is Game gold: Game holds it, and Platform never debits or
+releases it (owner decision 2026-12-12). A terminal Platform refusal of an opening
+reserve (insufficient_transferable, account_inactive, transfer_blocked,
+unknown_account, invalid) returns the held opening fee exactly once and closes the
+offer; unavailable, idempotency_conflict or a timeout keeps the hold until
+reconcile. An offer that was created and is later cancelled or expires still
+forfeits the fee.
+
 ## Fixtures
 
 `fixtures/coin-wire-v1/manifest.json` lists every route, valid request and response,
