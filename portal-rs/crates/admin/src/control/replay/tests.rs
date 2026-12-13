@@ -433,6 +433,10 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
             let signer = confirmation?;
             assert_eq!(signer.session_ref, session_ref);
             assert_eq!(signer.step_up_at, Some(signing_time(created_at)?));
+            assert!(matches!(
+                confirmed_actor(pool, &mut tx, &saved_work, &hash, confirmation_cutoff).await,
+                Err(Error::Forbidden)
+            ));
         } else {
             assert!(matches!(confirmation, Err(Error::Forbidden)));
         }
@@ -676,6 +680,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     )
     .await?;
     let (reader, approval) = recovery::fresh_replay_reader(pool, &mfa, work).await?;
+    confirm_history(&hash).await?;
     let continuation_ref = issue(
         pool,
         make(reader, &hash),

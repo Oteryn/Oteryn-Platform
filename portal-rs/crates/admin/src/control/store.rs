@@ -708,9 +708,8 @@ impl Store {
             if world != input.target.world_id {
                 return Err(Error::InvalidInput);
             }
-            dispatch::check_logical_identity(tx, input.request_id, input.admin_operation_id)
-                .await?;
         }
+        dispatch::check_logical_identity(tx, input.request_id, input.admin_operation_id).await?;
         let inserted: Option<Request> = sqlx::query_as(
             "INSERT INTO admin_control_requests (request_id, admin_operation_id, operation, operation_version,
                 kind, target, params, params_digest, dry_run, risk_class, actor, reason, approvals,
@@ -1318,6 +1317,19 @@ impl Store {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
+        let retry = sqlx::query_as(
+            "SELECT * FROM admin_control_results WHERE request_id=$1 AND agent_id=$2
+             AND status=$3 AND payload=$4 AND game_ledger_id IS NOT DISTINCT FROM $5
+             AND error_code IS NOT DISTINCT FROM $6",
+        )
+        .bind(input.request_id)
+        .bind(&input.agent_id)
+        .bind(input.status)
+        .bind(&input.payload)
+        .bind(&input.game_ledger_id)
+        .bind(&input.error_code)
+        .fetch_optional(&mut **tx)
+        .await?;
         if phase2_signed(tx, request.request_id).await? {
             if !negotiated && delivery_epoch(tx, &input.agent_id, input.request_id).await? != epoch
             {
@@ -1332,17 +1344,14 @@ impl Store {
             {
                 return Err(Error::InvalidInput);
             }
-            let retry = sqlx::query_as("SELECT * FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3")
-                .bind(input.request_id).bind(&input.agent_id).bind(&input.payload)
-                .fetch_optional(&mut **tx).await?;
             if !valid_phase2_receipt(tx, &request, &receipt, &input.payload, now, retry.is_some())
                 .await?
             {
                 return Err(Error::InvalidInput);
             }
-            if let Some(result) = retry {
-                return Ok(result);
-            }
+        }
+        if let Some(previous) = retry {
+            return Ok(previous);
         }
         let mut reconcile = (request.status == Status::Expired
             && request.delivered_at.is_some()
@@ -1651,12 +1660,13 @@ fn validate_request(input: &NewRequest) -> Result<(), Error> {
                 || input.target != Target::default()
                 || !result_schema::valid_phase2_params(&input.operation, &input.params)))
         || !input.params.is_object()
-        || input.params.to_string().len() > 1048576
+        || input.params.to_string().len() > dispatch::MAX_REQUEST
         || input.params_digest.len() != 32
         || !input.reason.is_object()
         || input.reason.to_string().len() > 16384
         || input.approvals.len() > 32
         || input.expires_at <= input.issued_at
+        || input.expires_at - input.issued_at > Duration::minutes(5)
         || input.nonce.len() != 16
         || !bounded(&input.signer_key_id, 128)
         || input.canonical_envelope.is_empty()

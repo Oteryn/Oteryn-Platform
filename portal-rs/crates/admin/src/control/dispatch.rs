@@ -16,7 +16,7 @@ pub(super) const HEADER: &str = "oteryn-admin-dispatch";
 pub(super) const MAX_EPOCH: i64 = 9_007_199_254_740_991;
 pub(super) const KEY_REGISTRY_ENV: &str = "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON";
 pub(super) const EVIDENCE_PEERS_ENV: &str = "PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON";
-const MAX_REQUEST: usize = 256 * 1024;
+pub(super) const MAX_REQUEST: usize = 256 * 1024;
 
 pub(crate) fn enabled() -> bool {
     // A legacy deployment can leave both settings unset. If either setting
@@ -522,7 +522,10 @@ pub(super) async fn check_logical_identity(
     lock_identities(connection).await?;
     let conflict: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM admin_control_deliveries
-           WHERE delivery_id IN ($1,$2) AND (logical_request_id, admin_operation_id) <> ($1,$2))",
+           WHERE delivery_id IN ($1,$2) AND (logical_request_id, admin_operation_id) <> ($1,$2))
+         OR EXISTS (SELECT 1 FROM admin_control_requests
+           WHERE (request_id=$2 OR admin_operation_id=$1)
+             AND (request_id,admin_operation_id) <> ($1,$2))",
     )
     .bind(request_id)
     .bind(operation_id)

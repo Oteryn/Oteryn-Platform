@@ -133,7 +133,6 @@ struct Context {
     store: store::Store,
     binding: AgentBinding,
     registry: Option<Arc<dispatch::Registry>>,
-    gate: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Debug)]
 pub struct HttpError(pub(super) StatusCode, pub(super) &'static str);
@@ -237,7 +236,6 @@ pub(crate) fn router_with_catalog_reads(
     if enabled && (pool.options().get_max_connections() < 2 || !result_schema::initialize()) {
         return Err(guard::ConfigError);
     }
-    let gate = Arc::new(tokio::sync::Mutex::new(()));
     // Shared by every configured agent. At most two 90 MiB wire requests
     // may be in receipt, decoding, or storage at the same time.
     let stream_slots = Arc::new(Semaphore::new(2));
@@ -259,7 +257,6 @@ pub(crate) fn router_with_catalog_reads(
                 .with_catalog_reads(catalog_reads),
             binding: binding.clone(),
             registry: registry.clone(),
-            gate: gate.clone(),
         };
         let small = Router::new()
             .route("/hello", post(hello))
@@ -510,7 +507,6 @@ async fn hello(
     let digest = URL_SAFE_NO_PAD
         .decode(&h.catalog_digest)
         .map_err(|_| HttpError::invalid())?;
-    let _permit = ctx.gate.lock().await;
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     // Control ownership precedes HTTP ownership (crates/admin/src/rbac/README.md).
@@ -919,7 +915,6 @@ async fn record_result(
     };
     let payload = serde_json::to_value(&e).map_err(|_| HttpError::invalid())?;
     let status = store::Status::from(e.status);
-    let _permit = ctx.gate.lock().await;
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     // Control ownership precedes HTTP ownership (crates/admin/src/rbac/README.md).
@@ -1329,7 +1324,6 @@ async fn heartbeat(
     if p.health.as_ref().is_some_and(|h| !h.0.is_object()) {
         return Err(HttpError::invalid());
     }
-    let _permit = ctx.gate.lock().await;
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     store::ownership_lock(&mut tx, false).await?;
@@ -1352,7 +1346,6 @@ async fn rollups(
     if p.key.trim().is_empty() || p.key.len() > 256 || !p.payload.0.is_object() {
         return Err(HttpError::invalid());
     }
-    let _permit = ctx.gate.lock().await;
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     store::ownership_lock(&mut tx, false).await?;
@@ -1360,7 +1353,16 @@ async fn rollups(
     telemetry_session(&mut tx, &ctx, p.owner_epoch).await?;
     sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp(),updated_at=clock_timestamp() WHERE agent_id=$1 AND owner_epoch=$2").bind(&p.agent_id).bind(p.owner_epoch).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO analytics_cache(agent_id,cache_key,owner_epoch,payload) VALUES($1,$2,$3,$4) ON CONFLICT(agent_id,cache_key) DO UPDATE SET owner_epoch=EXCLUDED.owner_epoch,payload=EXCLUDED.payload,updated_at=clock_timestamp() WHERE analytics_cache.owner_epoch<=EXCLUDED.owner_epoch")
-        .bind(p.agent_id).bind(p.key).bind(p.owner_epoch).bind(p.payload.0).execute(&mut *tx).await?;
+        .bind(&p.agent_id).bind(p.key).bind(p.owner_epoch).bind(p.payload.0).execute(&mut *tx).await?;
+    // The agent row is locked until commit, serializing per-agent eviction.
+    sqlx::query(
+        "DELETE FROM analytics_cache WHERE agent_id=$1 AND cache_key IN (
+        SELECT cache_key FROM analytics_cache WHERE agent_id=$1
+        ORDER BY updated_at DESC,cache_key OFFSET 256)",
+    )
+    .bind(&p.agent_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(json!({"status":"stored"})))
 }

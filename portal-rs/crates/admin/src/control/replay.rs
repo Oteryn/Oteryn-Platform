@@ -544,6 +544,7 @@ pub(crate) async fn confirm_actor(
 
 #[derive(sqlx::FromRow)]
 struct ActorConfirmation {
+    id: Uuid,
     id_hash: Vec<u8>,
     mfa_hash: Vec<u8>,
     ip: String,
@@ -558,7 +559,7 @@ async fn confirmed_actor(
     now: OffsetDateTime,
 ) -> Result<signer::Actor, Error> {
     let confirmation: ActorConfirmation = sqlx::query_as(
-        "SELECT s.id_hash,sha256(convert_to(s.data->>'mfa_grant','UTF8')) AS mfa_hash,
+        "SELECT a.id,s.id_hash,sha256(convert_to(s.data->>'mfa_grant','UTF8')) AS mfa_hash,
                 coalesce(s.ip::text,'') AS ip,a.created_at
          FROM audit_log a JOIN web_sessions s ON s.account_id=a.actor
            AND a.target=encode(sha256(s.id_hash),'hex')
@@ -566,7 +567,7 @@ async fn confirmed_actor(
            AND a.created_at>=$5::timestamptz-interval '5 minutes' AND a.created_at<=$5
            AND least(s.idle_expires_at,s.absolute_expires_at)>clock_timestamp()
            AND s.data->>'mfa_grant' IS NOT NULL
-         ORDER BY a.created_at DESC LIMIT 1 FOR SHARE OF s",
+         ORDER BY a.created_at DESC,a.id DESC LIMIT 1 FOR SHARE OF s",
     )
     .bind(work.actor)
     .bind(work.request_id)
@@ -602,6 +603,33 @@ async fn confirmed_actor(
     let roles = sqlx::query_scalar(
         "SELECT r.key FROM roles r JOIN account_roles a ON a.role_id=r.id WHERE a.account_id=$1 ORDER BY r.key",
     ).bind(work.actor).fetch_all(&mut **tx).await?;
+    // original() holds the request row lock through issuance and audit commit.
+    let consumed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
+           AND action='console.command.replay_confirmation_consumed' AND target=$2)",
+    )
+    .bind(work.request_id)
+    .bind(confirmation.id.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    if consumed {
+        return Err(Error::Forbidden);
+    }
+    audit::append(
+        tx,
+        audit::Entry {
+            context: audit::AuditContext {
+                actor: Some(work.actor),
+                request_id: work.request_id,
+            },
+            action: "console.command.replay_confirmation_consumed",
+            target: &confirmation.id.to_string(),
+            before: Value::Null,
+            after: json!({"history_ref":history_ref}),
+        },
+    )
+    .await
+    .map_err(store::Error::Audit)?;
     let step_up = signing_time(confirmation.created_at)?;
     Ok(signer::Actor {
         admin_id: work.actor.to_string(),

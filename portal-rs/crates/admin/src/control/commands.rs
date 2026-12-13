@@ -616,7 +616,10 @@ impl Commands {
                 .await?;
             let original: Option<(Uuid, bool)> = sqlx::query_as(
                 "SELECT id, requester=$2 AND operation=$3 AND target=$4 AND params=$5
-                 FROM admin_control_command_intents WHERE params ? 'operation_id' AND params->>'operation_id'=$1
+                        AND s.due_at IS NOT DISTINCT FROM $6
+                 FROM admin_control_command_intents i
+                 LEFT JOIN admin_control_scheduled_commands s ON s.intent_id=i.id
+                 WHERE params ? 'operation_id' AND params->>'operation_id'=$1
                  ORDER BY (dispatched IS NOT NULL) DESC, id LIMIT 1",
             )
             .bind(operation_id)
@@ -624,6 +627,7 @@ impl Commands {
             .bind(op.name)
             .bind(Json(target))
             .bind(params)
+            .bind(due_at)
             .fetch_optional(&mut **tx)
             .await?;
             match original {
@@ -1839,24 +1843,19 @@ pub(super) async fn refuse_invalid_result(
     if !console_command {
         return Ok(false);
     }
-    if request.operation == "node.drain" {
-        audit::append(
-            tx,
-            audit::Entry {
-                context: audit::AuditContext {
-                    actor: None,
-                    request_id: request.request_id,
-                },
-                action: "console.command.result_refused",
-                target: &request.request_id.to_string(),
-                before: json!({"status": request.status}),
-                after: json!({"status": request.status, "agent": result.agent_id}),
-            },
-        )
-        .await?;
+    let refused: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
+         AND action='console.command.result_refused' AND after->>'agent'=$2)",
+    )
+    .bind(request.request_id)
+    .bind(&result.agent_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if refused {
         return Ok(true);
     }
-    if request.status.permits(Status::Failed)
+    if request.operation == "node.drain"
+        || request.status.permits(Status::Failed)
         || (request.status == Status::Expired
             && request.delivered_at.is_some()
             && result

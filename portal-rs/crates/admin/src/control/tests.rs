@@ -27,13 +27,13 @@ use std::collections::BTreeSet;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-struct Database {
-    pool: PgPool,
+pub(super) struct Database {
+    pub(super) pool: PgPool,
     root: PgPool,
     schema: String,
 }
 impl Database {
-    async fn open() -> Option<Self> {
+    pub(super) async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("skipping admin-control PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -69,7 +69,7 @@ impl Database {
     fn store(&self) -> Store {
         Store::new(self.pool.clone(), Config { enabled: true })
     }
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.pool.close().await;
         oteryn_db::test_support::drop_fixture_schema(&self.root, &self.schema)
             .await
@@ -247,6 +247,50 @@ async fn disabled_and_bad_input_fail_without_a_database() {
 }
 
 #[tokio::test]
+async fn pg_control_admission_limits() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let store = db.store();
+    let mut large = request();
+    large.params = json!({"data":"x".repeat(256 * 1024)});
+    let mut long = request();
+    long.expires_at = long.issued_at + Duration::minutes(6);
+    let first = request();
+    store.enqueue(&first).await.unwrap();
+    let mut collision = request();
+    collision.request_id = first.admin_operation_id;
+    let mut reverse = request();
+    reverse.admin_operation_id = first.request_id;
+    let refused = [
+        matches!(store.enqueue(&large).await, Err(Error::InvalidInput)),
+        matches!(store.enqueue(&long).await, Err(Error::InvalidInput)),
+        matches!(store.enqueue(&collision).await, Err(Error::Conflict)),
+        matches!(store.enqueue(&reverse).await, Err(Error::Conflict)),
+    ];
+    db.close().await;
+    assert_eq!(refused, [true; 4]);
+}
+
+#[tokio::test]
+async fn pg_identical_terminal_result_returns_original() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let store = db.store();
+    store.register_agent(&hello("agent-a", 1)).await.unwrap();
+    let work = delivered(&store).await;
+    let receipt = result(work.request_id, Status::Succeeded);
+    let original = store.record_result(&receipt, 1).await.unwrap();
+    let retry = store.record_result(&receipt, 1).await.unwrap();
+    assert_eq!(original.received_at, retry.received_at);
+    assert_eq!(count(&db.pool, work.request_id).await, 1);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn pg_enqueue_idempotency_and_console_queries() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {
@@ -353,7 +397,10 @@ async fn pg_every_result_transition_and_terminal_refusals() {
         for to in statuses {
             let input = arrange(&store, from).await;
             let before = count(&db.pool, input.request_id).await;
-            let response = store.record_result(&result(input.request_id, to), 1).await;
+            // Exercise a new transition, independently of exact receipt retries.
+            let mut next = result(input.request_id, to);
+            next.payload["sequence"] = json!(before + 1);
+            let response = store.record_result(&next, 1).await;
             if allowed.contains(&(from, to)) {
                 let row = response.unwrap();
                 assert_eq!(row.status, to);

@@ -33,6 +33,27 @@ fn request() -> RequestEnvelope {
     })).unwrap()
 }
 #[test]
+fn verify_rejects_disabled_ring() {
+    let mut ring = KeyRing::new(true);
+    ring.add(key(1)).unwrap();
+    let mut req = request();
+    ring.sign(&mut req, "platform-admin-signer-1", 50).unwrap();
+    ring.enabled = false;
+    assert!(matches!(ring.verify(&req, 50), Err(Error::Disabled)));
+}
+
+#[test]
+fn verify_rejects_expired_request() {
+    let mut ring = KeyRing::new(true);
+    ring.add(key(1)).unwrap();
+    let mut req = request();
+    req.issued_at = "1970-01-01T00:00:10Z".into();
+    req.expires_at = "1970-01-01T00:00:50Z".into();
+    ring.sign(&mut req, "platform-admin-signer-1", 10).unwrap();
+    assert!(ring.verify(&req, 50).is_err());
+}
+
+#[test]
 fn round_trip_and_rotation() {
     let mut ring = KeyRing::new(true);
     ring.add(key(1)).unwrap();

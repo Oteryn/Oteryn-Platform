@@ -311,6 +311,17 @@ impl KeyRing {
         Ok(())
     }
     pub fn verify(&self, request: &RequestEnvelope, now: i64) -> Result<(), Error> {
+        if !self.enabled {
+            return Err(Error::Disabled);
+        }
+        let expires = time::OffsetDateTime::parse(
+            &request.expires_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map_err(|_| Error::Envelope)?;
+        if expires.unix_timestamp() <= now {
+            return Err(Error::Untrusted);
+        }
         let key = self
             .keys
             .iter()

@@ -47,7 +47,8 @@ impl Commands {
     ) -> Result<(), CommandError> {
         if sqlx::query(
             "INSERT INTO admin_control_scheduled_commands (intent_id,due_at,next_check_at)
-            SELECT $1,$2,$2 WHERE $2>clock_timestamp()",
+            SELECT $1,$2,$2 WHERE $2>clock_timestamp()
+              AND $2<date_trunc('second',clock_timestamp())+interval '5 minutes'",
         )
         .bind(id)
         .bind(due)
@@ -342,6 +343,8 @@ impl Commands {
     async fn run_due(&self, id: Uuid, requester: Uuid, approver: Uuid) -> Result<(), CommandError> {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
+        // Match channel admission: ownership precedes account, RBAC and intent locks.
+        ownership_lock(&mut tx, true).await?;
         rbac::lock_accounts_and_mutation(&mut tx, &[requester, approver]).await?;
         let mut intent: Intent =
             sqlx::query_as("SELECT i.*, NULL::uuid AS rejected_by FROM admin_control_command_intents i WHERE id=$1 FOR UPDATE")
@@ -434,7 +437,6 @@ impl Commands {
             tx.commit().await?;
             return Ok(());
         };
-        ownership_lock(&mut tx, true).await?;
         if let Some(receipt) = preview_receipt(&mut tx, recheck).await? {
             if preview_digest(&intent, Some(&schedule), &receipt)? != approval.preview_digest {
                 return reconfirm(tx, &intent, "commands-schedule-changed").await;
@@ -480,8 +482,8 @@ fn approval_deadline(
     Some(deadline(requester)?.min(deadline(reviewer)?))
 }
 
-/// Collect and lock the complete participant set before the channel takes its
-/// ownership lock. A schedule queued after discovery is considered next poll.
+/// Under shared ownership, lock all participants before selecting requests.
+/// A schedule queued after discovery is considered next poll.
 pub(in crate::control) async fn authorize_delivery(
     tx: &mut Tx<'_>,
     pool: &PgPool,
