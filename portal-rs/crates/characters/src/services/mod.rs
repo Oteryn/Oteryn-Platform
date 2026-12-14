@@ -346,7 +346,7 @@ impl Services {
             if let Some(proof) = proof { proof.revalidate(&mut tx).await?; }
             return Ok(commands::CommandStatus{operation_id:row.try_get("id")?,command:row.try_get("command")?,intent_json:row.try_get("intent_json")?,receipt_json:row.try_get("receipt_json")?});
         }
-        if request.is_deletion() && deletion_restore_hold(&mut tx).await? {
+        if matches!(request.action, Action::Schedule) && deletion_restore_hold(&mut tx).await? {
             return Err(Error::Unavailable);
         }
         // Bazaar custody writers take the issuer row before Character publication.
@@ -893,7 +893,9 @@ fn wallet_error(e: oteryn_wallet::Error) -> Error {
     }
 }
 // The restore writer takes this scope's lock exclusively. Acknowledgement
-// drains the notice, but v2 still cannot prove a fresh attempt in generation 2+.
+// drains the notice, but v2 still cannot prove a fresh schedule in generation
+// 2+. Game may commit a cancel bound to the exact retained pending schedule and
+// character revision in the current generation, so cancel is not held here.
 async fn deletion_restore_hold(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM character_restore_notices)")

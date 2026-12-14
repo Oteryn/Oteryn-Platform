@@ -321,7 +321,9 @@ impl Services {
                 deletion_operation_id,
             })
         });
-        let deletion_held = (schedule || cancel) && deletion_restore_hold(tx).await?;
+        // A restored scope holds fresh scheduling only. An exact cancel of the
+        // retained pending schedule stays available (GAME-CHAR-DELETION-V1).
+        let schedule_held = schedule && deletion_restore_hold(tx).await?;
         let price_available = self
             .settings
             .rename_price
@@ -331,8 +333,8 @@ impl Services {
             waiting,
             can_mutate,
             credit,
-            schedule: schedule && !deletion_held,
-            cancel: cancel && !deletion_held,
+            schedule: schedule && !schedule_held,
+            cancel,
             rename: permits(&Action::Rename {
                 requested_name: String::new(),
             }) && (credit || price_available)
