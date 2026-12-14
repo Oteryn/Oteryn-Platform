@@ -5576,7 +5576,8 @@ async fn postgres_deletion_terminal_state_requires_the_game_tombstone() {
 }
 
 #[tokio::test]
-async fn postgres_deletion_restore_fences_fresh_issuance_and_retains_original_binding() {
+async fn postgres_deletion_restore_fences_fresh_schedule_keeps_cancel_and_retains_original_binding()
+{
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open().await.unwrap();
     let services = Services::new(db.pool.clone(), settings());
@@ -5696,23 +5697,99 @@ async fn postgres_deletion_restore_fences_fresh_issuance_and_retains_original_bi
         StatusCode::SERVICE_UNAVAILABLE
     );
 
-    assert_eq!(
-        pending_browser.submit(&services, cancel).await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    // GAME-CHAR-DELETION-V1 (Game PR #3898): Game may commit a cancel bound to
+    // the exact retained pending schedule in the current recovery generation,
+    // so the restored scope keeps the owner's cancel available.
     assert!(
-        !pending_browser
+        pending_browser
             .page(&services)
             .await
             .1
             .contains("value=\"cancel\"")
     );
     assert_eq!(
+        pending_browser.submit(&services, cancel).await,
+        StatusCode::ACCEPTED
+    );
+    let cancelled = deletion_command(&services, pending_account).await;
+    assert_eq!(cancelled.command, wire::CANCEL);
+    assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM character_commands")
             .fetch_one(&db.pool)
             .await
             .unwrap(),
-        1
+        2
+    );
+    // The committed cancel receipt in the current generation is accepted as
+    // terminal, not held as lost to restore.
+    let app = router(services.clone(), identities());
+    assert_eq!(
+        http(app, DELETION_RECEIPT_PATH, &receipt(&cancelled, true, 4), 1)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert!(
+        deletion_command(&services, pending_account)
+            .await
+            .receipt_json
+            .is_some()
+    );
+    assert!(
+        !restore
+            .queue()
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| { row.operation_id == Some(cancelled.operation_id) })
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_deletion_cancel_submitted_before_deadline_settles_after_it() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.unwrap();
+    let services = Services::new(db.pool.clone(), settings());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&services, account, character, 0).await;
+    let browser = DeletionBrowser::new(&services, account, character).await;
+    let app = router(services.clone(), identities());
+    let now = current(&db.pool).await;
+    let effective = now + 120;
+    let pending = snapshot(
+        account,
+        character,
+        2,
+        9,
+        "DELETION_PENDING",
+        Some((Uuid::now_v7(), now - 1, effective)),
+        now,
+    );
+    assert_eq!(
+        http(app.clone(), DELETION_STATE_PATH, &pending, 2).await.0,
+        StatusCode::OK
+    );
+    let cancel = browser.form(&services, "cancel").await;
+    assert_eq!(
+        browser.submit(&services, cancel).await,
+        StatusCode::ACCEPTED
+    );
+    let command = deletion_command(&services, account).await;
+    assert_eq!(command.command, wire::CANCEL);
+    // Game decides a cancel submitted before the deadline even when its
+    // decision lands after it; Platform accepts that committed receipt.
+    let late = receipt(&command, true, 3).replace(
+        "\"decided_at\":\"1790000002\"",
+        &format!("\"decided_at\":\"{}\"", effective + 60),
+    );
+    assert_eq!(
+        http(app, DELETION_RECEIPT_PATH, &late, 1).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        deletion_command(&services, account).await.receipt_json,
+        Some(late)
     );
     db.close().await;
 }
