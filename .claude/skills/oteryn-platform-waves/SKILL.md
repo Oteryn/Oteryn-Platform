@@ -68,8 +68,11 @@ the legacy `codex cloud exec` refuses new tasks). Set
 `OTERYN_PLATFORM_CODEX_ENV_CONFIG_ID` to the Oteryn-Platform environment id
 (`node scripts/codex-cloud.mjs configs` lists them; never commit the id), then
 `check`, `submit --prompt-file F --title T [--branch B]`, `poll`/`status <thread>`,
-`send <thread> --prompt-file F`, `list`. Defaults: model `gpt-6.3-astra`,
-effort `low` (owner 2026-12-12); stagger several submits 30-60 s apart.
+`send <thread> --prompt-file F`, `list`. Code writing (packets, work
+sessions, review-finding fixes) uses model `gpt-6.2-sol` at effort `high`
+(owner 2026-12-15); pass `--model gpt-6.2-sol --effort high` explicitly on
+every submit and send. Codex Cloud runs light checks only, never heavy tests or
+the PostgreSQL suite. Stagger several submits 30-60 s apart.
 
 ## 5. Land the wave
 
