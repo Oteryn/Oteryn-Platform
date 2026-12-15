@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fixed-route adapter for the saved modern Oteryn-Platform Codex Cloud environment.
 // Adapted from Oteryn-Game .claude/skills/oteryn-waves/scripts/codex-cloud.mjs (f212fa46).
-// Owner default (2026-12-15): code writing uses model gpt-6.2-sol, effort high.
+// Owner default (2026-12-15): code writing uses model gpt-6.2-sol, effort medium.
 // Uses the installed desktop client's RPC contract; this is not an official CLI API.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -108,7 +108,7 @@ try {
       threadId,clientUserMessageId:state.clientUserMessageId,
       sandboxPolicy:{workspaceWrite:{writableRoots:{values:['/workspace']},networkAccess:true}},
       input:{values:[{text:{text:prompt}}]},
-      model:opt('--model')??process.env.OTERYN_CODEX_MODEL??'gpt-6.2-sol',effort:opt('--effort')??process.env.OTERYN_CODEX_EFFORT??'high',
+      model:opt('--model')??process.env.OTERYN_CODEX_MODEL??'gpt-6.2-sol',effort:opt('--effort')??process.env.OTERYN_CODEX_EFFORT??'medium',
       deferredEnvironment:true
     });
     state.admitted=true;
@@ -134,7 +134,7 @@ try {
       threadId,clientUserMessageId:crypto.randomUUID(),
       sandboxPolicy:{workspaceWrite:{writableRoots:{values:['/workspace']},networkAccess:true}},
       input:{values:[{text:{text:prompt}}]},
-      model:opt('--model')??process.env.OTERYN_CODEX_MODEL??'gpt-6.2-sol',effort:opt('--effort')??process.env.OTERYN_CODEX_EFFORT??'high',
+      model:opt('--model')??process.env.OTERYN_CODEX_MODEL??'gpt-6.2-sol',effort:opt('--effort')??process.env.OTERYN_CODEX_EFFORT??'medium',
       deferredEnvironment:true
     });
     print({threadId,admitted:true,admissionOutcome:result.admissionOutcome});

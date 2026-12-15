@@ -69,8 +69,8 @@ the legacy `codex cloud exec` refuses new tasks). Set
 (`node scripts/codex-cloud.mjs configs` lists them; never commit the id), then
 `check`, `submit --prompt-file F --title T [--branch B]`, `poll`/`status <thread>`,
 `send <thread> --prompt-file F`, `list`. Code writing (packets, work
-sessions, review-finding fixes) uses model `gpt-6.2-sol` at effort `high`
-(owner 2026-12-15); pass `--model gpt-6.2-sol --effort high` explicitly on
+sessions, review-finding fixes) uses model `gpt-6.2-sol` at effort `medium`
+(owner 2026-12-15; sol-high tasks do not start); pass `--model gpt-6.2-sol --effort medium` explicitly on
 every submit and send. Codex Cloud runs light checks only, never heavy tests or
 the PostgreSQL suite. Stagger several submits 30-60 s apart.
 
