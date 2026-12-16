@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DbQueryReadResult",
+  "type": "object",
+  "properties": {
+    "records": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DbQueryCharacter"
+      },
+      "maxItems": 5000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "records"
+  ],
+  "$defs": {
+    "DbQueryCharacter": {
+      "type": "object",
+      "properties": {
+        "character_id": {
+          "type": "string"
+        },
+        "level": {
+          "$ref": "#/$defs/DbQueryLevel"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "character_id",
+        "name",
+        "level"
+      ]
+    },
+    "DbQueryLevel": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  }
+}

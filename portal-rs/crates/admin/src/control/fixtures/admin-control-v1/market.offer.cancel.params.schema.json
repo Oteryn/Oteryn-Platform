@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MarketCancelParams",
+  "type": "object",
+  "properties": {
+    "offer_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "offer_id"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

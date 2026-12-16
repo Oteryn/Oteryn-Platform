@@ -19,7 +19,7 @@
       "$ref": "#/$defs/DecisionRevision"
     },
     "profile": {
-      "$ref": "#/$defs/BanProfile"
+      "$ref": "#/$defs/RevokeProfile"
     },
     "sanction_stream_id": {
       "$ref": "#/$defs/EnforcementId"
@@ -34,13 +34,6 @@
     "prior_decision_revision"
   ],
   "$defs": {
-    "BanProfile": {
-      "type": "string",
-      "enum": [
-        "ban_character",
-        "ban_account"
-      ]
-    },
     "DecisionRevision": {
       "type": "integer",
       "format": "uint64",
@@ -50,6 +43,14 @@
     "EnforcementId": {
       "type": "string",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "RevokeProfile": {
+      "type": "string",
+      "enum": [
+        "ban_character",
+        "ban_account",
+        "namelock"
+      ]
     }
   }
 }

@@ -200,7 +200,10 @@ macro_rules! game_operations {
 }
 
 /// Oteryn-Game `crates/admin/contracts/src/catalog.rs` `Operation::ALL` at
-/// 3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa.
+/// 9f29a9a713b27f00e40d2c274f8c59e8f8e05a74 (`origin/staging`): the rows of
+/// the earlier 3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa pin, unchanged, and the
+/// phase-3 rows. Rows Game added in phases 1, 2 and 4 are not mirrored
+/// (`fixtures/admin-control-v1/SOURCE.md`).
 pub const GAME_OPERATIONS: &[GameOperation] = game_operations! {
     "ops.overview.get", 1, Query, R0, "game.ops.read";
     "world.list", 1, Query, R0, "game.world.read";
@@ -237,6 +240,28 @@ pub const GAME_OPERATIONS: &[GameOperation] = game_operations! {
     "world.restart", 2, Command, R3, "game.world.ops";
     "world.save_now", 2, Command, R2, "game.world.ops";
     "world.state.set", 2, Command, R3, "game.world.config";
+    "bazaar.custody.status.get", 3, Query, R1, "game.bazaar.custody.read";
+    "character.item.compensate", 3, Command, R3, "game.player.item.compensate";
+    "character.item.confiscate", 3, Command, R4, "game.player.item.confiscate";
+    "character.outfit.correct", 3, Command, R2, "game.player.outfit.correct";
+    "character.rename.staff", 3, Command, R3, "game.player.rename.staff";
+    "character.rescue.teleport", 3, Command, R3, "game.player.rescue";
+    "character.session.disconnect", 3, Command, R3, "game.player.session.disconnect";
+    "db.query.read", 3, Query, R1, "game.db.query";
+    "guild.disband", 3, Command, R3, "game.player.manage";
+    "guild.get", 3, Query, R1, "game.player.manage";
+    "guild.member.remove", 3, Command, R3, "game.player.manage";
+    "guild.rename", 3, Command, R3, "game.player.manage";
+    "house.evict", 3, Command, R3, "game.player.manage";
+    "house.get", 3, Query, R1, "game.player.read";
+    "house.reset", 3, Command, R3, "game.player.manage";
+    "house.transfer", 3, Command, R3, "game.player.manage";
+    "market.offer.cancel", 3, Command, R2, "game.economy.moderate";
+    "player.gm.grant", 3, Command, R3, "game.staff.admin";
+    "player.stats.set", 3, Command, R3, "game.player.value.write";
+    "sanction.namelock", 3, Command, R3, "game.sanction.write";
+    "world.broadcast.publish", 3, Command, R3, "game.world.broadcast";
+    "world.maintenance.control", 3, Command, R4, "game.world.maintenance.set";
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -268,6 +293,18 @@ pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
     GAME_OPERATIONS
         .iter()
         .find(|op| op.phase == 2 && op.name == name)
+}
+
+/// The pinned phase-3 schemas carry no `.vN` suffix: wire version 1.
+pub(crate) const PHASE3_VERSION: i32 = 1;
+
+/// A pinned phase-3 operation. Hello and the operation allowlist know these so
+/// that an agent advertising one still registers, but none executes yet:
+/// commands, replay and recovery select phase-2 operations only.
+pub(super) fn phase3_operation(name: &str) -> Option<&'static GameOperation> {
+    GAME_OPERATIONS
+        .iter()
+        .find(|op| op.phase == 3 && op.name == name)
 }
 
 /// Named forms of `analytics.query` from the pinned Game `phase2.rs`.

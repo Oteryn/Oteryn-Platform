@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HouseModerationParams",
+  "type": "object",
+  "properties": {
+    "expected_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "house_key": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^oteryn:content\\.house\\.[a-z0-9_]+$"
+    },
+    "plan_digest": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "plan_expires_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null,
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    },
+    "stage_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EnforcementId"
+      },
+      "maxItems": 21,
+      "minItems": 2
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "house_key",
+    "expected_revision",
+    "plan_expires_at",
+    "stage_ids",
+    "plan_digest"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    }
+  }
+}

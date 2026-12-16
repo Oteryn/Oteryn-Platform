@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MarketCancelResult",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "gold": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 999999999999,
+          "minimum": 1
+        },
+        "outcome": {
+          "type": "string",
+          "const": "gold_returned"
+        },
+        "settlement_id": {
+          "$ref": "#/$defs/EnforcementId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "settlement_id",
+        "gold"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "gold": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 999999999999,
+          "minimum": 1
+        },
+        "outcome": {
+          "type": "string",
+          "const": "gold_held"
+        },
+        "settlement_id": {
+          "$ref": "#/$defs/EnforcementId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "settlement_id",
+        "gold"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "item_units": {
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 64000,
+          "minimum": 1
+        },
+        "outcome": {
+          "type": "string",
+          "const": "items_returned"
+        },
+        "settlement_id": {
+          "$ref": "#/$defs/EnforcementId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "outcome",
+        "settlement_id",
+        "item_units"
+      ]
+    }
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

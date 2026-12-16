@@ -456,6 +456,12 @@ fn advertised(
                 continue;
             };
             Some(entry.kind)
+        } else if catalog::phase3_operation(&op.operation).is_some() {
+            // Known phase-3 operations register only when allowlisted.
+            let Some(entry) = phase2.phase3_operation(&op.operation, op.version) else {
+                continue;
+            };
+            Some(entry.kind)
         } else {
             catalog::advertised_kind(&op.operation, op.version).or_else(|| {
                 (catalog_reads

@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfiscationParams",
+  "type": "object",
+  "properties": {
+    "custody_location": {
+      "$ref": "#/$defs/ConfiscationSource"
+    },
+    "definition_revision": {
+      "type": "string"
+    },
+    "expected_custody_revision": {
+      "type": "string"
+    },
+    "expected_inventory_revision": {
+      "type": "string"
+    },
+    "item_definition_key": {
+      "type": "string"
+    },
+    "item_instance_id": {
+      "type": "string"
+    },
+    "line_id": {
+      "type": "string"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "provenance_ref": {
+      "type": "string"
+    },
+    "quantity": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 100,
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "expected_inventory_revision",
+    "item_definition_key",
+    "definition_revision",
+    "quantity",
+    "provenance_ref",
+    "line_id",
+    "item_instance_id",
+    "custody_location",
+    "expected_custody_revision"
+  ],
+  "$defs": {
+    "ConfiscationSource": {
+      "type": "string",
+      "enum": [
+        "character_backpack"
+      ]
+    }
+  }
+}

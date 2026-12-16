@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ConfiscationResult",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/ConfiscationEffect"
+    },
+    {
+      "$ref": "#/$defs/ConfiscationPreview"
+    }
+  ],
+  "$defs": {
+    "ConfiscationEffect": {
+      "type": "object",
+      "properties": {
+        "custody_revision": {
+          "type": "string"
+        },
+        "inventory_revision": {
+          "type": "string"
+        },
+        "item_instance_id": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "item_instance_id",
+        "quantity",
+        "inventory_revision",
+        "custody_revision"
+      ]
+    },
+    "ConfiscationPreview": {
+      "type": "object",
+      "properties": {
+        "custody_location": {
+          "$ref": "#/$defs/ConfiscationSource"
+        },
+        "custody_revision": {
+          "type": "string"
+        },
+        "definition_revision": {
+          "type": "string"
+        },
+        "inventory_revision": {
+          "type": "string"
+        },
+        "item_definition_key": {
+          "type": "string"
+        },
+        "item_instance_id": {
+          "type": "string"
+        },
+        "line_id": {
+          "type": "string"
+        },
+        "parent_item_instance_id": {
+          "type": "string"
+        },
+        "placement_ordinal": {
+          "type": "string"
+        },
+        "preview": {
+          "$ref": "#/$defs/Preview"
+        },
+        "provenance_ref": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "item_instance_id",
+        "item_definition_key",
+        "definition_revision",
+        "quantity",
+        "provenance_ref",
+        "line_id",
+        "custody_location",
+        "parent_item_instance_id",
+        "placement_ordinal",
+        "inventory_revision",
+        "custody_revision",
+        "preview"
+      ]
+    },
+    "ConfiscationSource": {
+      "type": "string",
+      "enum": [
+        "character_backpack"
+      ]
+    },
+    "Effect": {
+      "type": "object",
+      "properties": {
+        "after_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregate": {
+          "type": "string"
+        },
+        "before_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "aggregate",
+        "id"
+      ]
+    },
+    "Preview": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "type": "string"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "effects",
+        "digest"
+      ]
+    }
+  }
+}

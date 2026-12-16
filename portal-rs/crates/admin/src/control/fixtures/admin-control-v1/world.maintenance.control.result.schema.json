@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MaintenanceResult",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "preview"
+        },
+        "plan": {
+          "$ref": "#/$defs/MaintenancePlan"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "plan"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "admitted"
+        },
+        "maintenance_job_id": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "plan_digest": {
+          "type": "string"
+        },
+        "window": {
+          "$ref": "#/$defs/MaintenanceWindow"
+        },
+        "world_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "maintenance_job_id",
+        "plan_digest",
+        "world_id",
+        "node_id",
+        "window"
+      ]
+    }
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "MaintenanceAction": {
+      "type": "string",
+      "enum": [
+        "ENTER_MAINTENANCE",
+        "EXIT_MAINTENANCE",
+        "DRAIN",
+        "RESTART"
+      ]
+    },
+    "MaintenanceChannel": {
+      "type": "object",
+      "properties": {
+        "active_sessions": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "admission_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "admission_state": {
+          "$ref": "#/$defs/WorldState"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "reconnecting_sessions": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "registration_revision": {
+          "type": "string"
+        },
+        "runtime_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_ownership_generation": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "channel_id",
+        "node_id",
+        "registration_revision",
+        "scope_ownership_generation",
+        "admission_state",
+        "ready",
+        "active_sessions",
+        "reconnecting_sessions"
+      ]
+    },
+    "MaintenancePlan": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/MaintenanceAction"
+        },
+        "build_revision": {
+          "type": "string"
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MaintenanceChannel"
+          }
+        },
+        "node_id": {
+          "type": "string"
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MaintenanceStage"
+          }
+        },
+        "window": {
+          "$ref": "#/$defs/MaintenanceWindow"
+        },
+        "world_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "window",
+        "world_id",
+        "node_id",
+        "build_revision",
+        "channels",
+        "stages"
+      ]
+    },
+    "MaintenanceStage": {
+      "type": "object",
+      "properties": {
+        "deadline_unix_us": {
+          "type": "string"
+        },
+        "permission": {
+          "type": "string"
+        },
+        "stage": {
+          "$ref": "#/$defs/MaintenanceStageKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "permission",
+        "deadline_unix_us"
+      ]
+    },
+    "MaintenanceStageKind": {
+      "type": "string",
+      "enum": [
+        "close_admission",
+        "open_admission",
+        "drain",
+        "save",
+        "restart",
+        "verify_readiness"
+      ]
+    },
+    "MaintenanceWindow": {
+      "type": "object",
+      "properties": {
+        "ends_at_unix_us": {
+          "type": "string"
+        },
+        "starts_at_unix_us": {
+          "type": "string"
+        },
+        "window_id": {
+          "$ref": "#/$defs/EnforcementId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window_id",
+        "starts_at_unix_us",
+        "ends_at_unix_us"
+      ]
+    },
+    "WorldState": {
+      "type": "string",
+      "enum": [
+        "open",
+        "closed",
+        "maintenance"
+      ]
+    }
+  }
+}

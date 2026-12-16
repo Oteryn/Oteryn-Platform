@@ -2654,19 +2654,17 @@ async fn adm3_alert_ack_duplicate_preview_reuses_the_intent(
 }
 
 /// Game's `character.session.disconnect` schemas, pinned in
-/// `fixtures/session-disconnect-v1/SOURCE.md`. Platform does not advertise or
+/// `fixtures/admin-control-v1/SOURCE.md`. Platform does not advertise or
 /// dispatch the operation, so only the schema and the fixture shape are
 /// checked: there is no Platform path for the generation fence or a replay.
 #[test]
 fn character_session_disconnect_schema_and_generation_fence()
 -> Result<(), Box<dyn std::error::Error>> {
     const OPERATION: &str = "character.session.disconnect";
-    const PARAMS: &str = include_str!(
-        "fixtures/session-disconnect-v1/character.session.disconnect.params.schema.json"
-    );
-    const RESULT: &str = include_str!(
-        "fixtures/session-disconnect-v1/character.session.disconnect.result.schema.json"
-    );
+    const PARAMS: &str =
+        include_str!("fixtures/admin-control-v1/character.session.disconnect.params.schema.json");
+    const RESULT: &str =
+        include_str!("fixtures/admin-control-v1/character.session.disconnect.result.schema.json");
     for (bytes, digest) in [
         (
             PARAMS,
@@ -2791,5 +2789,119 @@ fn character_session_disconnect_schema_and_generation_fence()
     bad["session"]["session_generation"] = json!("7");
     bad["session"]["expected_session_revision"] = json!("7");
     assert!(!result.is_valid(&bad));
+    Ok(())
+}
+
+#[tokio::test]
+async fn phase3_operations_stay_unexecutable_when_allowlisted()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let phase_3: Vec<_> = catalog::GAME_OPERATIONS
+        .iter()
+        .filter(|op| op.phase == 3)
+        .collect();
+    assert!(!phase_3.is_empty());
+    for op in phase_3 {
+        let store = Store::new(pool.clone(), Config { enabled: true })
+            .with_phase2_allowlist(Phase2Allowlist::new(vec![op.name.into()])?);
+        assert!(
+            store.phase2().operation(op.name, 1).is_none(),
+            "{}",
+            op.name
+        );
+        assert!(
+            store
+                .phase2()
+                .phase3_operation(op.name, catalog::PHASE3_VERSION)
+                .is_some(),
+            "{}",
+            op.name
+        );
+        let commands = Commands::new(pool.clone(), store, None, true);
+        for commands in [commands.clone(), commands.with_console_admission()] {
+            assert!(matches!(commands.operation(op.name), Err(Error::Disabled)));
+            // The lazy pool has no server: reaching storage would fail differently.
+            assert!(matches!(
+                commands
+                    .preview(
+                        CheckContext {
+                            account: Uuid::now_v7(),
+                            require_staff_mfa: true,
+                            mfa_verified: true,
+                            session_proof: None,
+                        },
+                        op.name,
+                        target(),
+                        "{}",
+                    )
+                    .await,
+                Err(CommandError::Store(Error::Disabled)),
+            ));
+        }
+        assert!(definitions().all(|definition| definition.name != op.name));
+    }
+    for name in [
+        "db.restore",
+        "node.enroll",
+        "player.character.restore",
+        "unknown.operation",
+    ] {
+        assert!(Phase2Allowlist::new(vec![name.into()]).is_err(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sanction_revoke_refuses_namelock_profile() -> Result<(), Box<dyn std::error::Error>> {
+    let op = definitions()
+        .find(|op| op.name == "sanction.revoke")
+        .ok_or(Error::NotFound)?;
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/sanction.revoke-valid.json"
+    ))?;
+    let mut params = vector["request"]["params"].clone();
+    params["profile"] = json!("ban_character");
+    assert!(parse_params(op, &params.to_string()).is_ok());
+    params["profile"] = json!("namelock");
+    assert!(result_schema::valid_phase2_params(op.name, &params));
+    assert!(matches!(
+        parse_params(op, &params.to_string()),
+        Err(Error::Disabled)
+    ));
+    Ok(())
+}
+
+#[test]
+fn unpinned_analytics_forms_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json"
+    ))?;
+    let params = &vector["request"]["params"];
+    let result = &vector["result"];
+    assert!(result_schema::valid_phase2_params(
+        "analytics.query",
+        params
+    ));
+    assert!(result_schema::valid_operation_result(
+        "analytics.query",
+        1,
+        params,
+        result
+    ));
+    // Game added these named forms after the earlier pin; Platform has no schema pair.
+    for form in ["house_occupancy", "kills_by_creature"] {
+        let mut params = params.clone();
+        params["query_id"] = json!(form);
+        let mut result = result.clone();
+        result["query_id"] = json!(form);
+        assert!(
+            !result_schema::valid_phase2_params("analytics.query", &params),
+            "{form}"
+        );
+        assert!(
+            !result_schema::valid_operation_result("analytics.query", 1, &params, &result),
+            "{form}"
+        );
+    }
     Ok(())
 }

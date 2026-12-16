@@ -1,12 +1,30 @@
 # Admin control v1 golden fixtures
 
 Repository: `Oteryn/Oteryn-Game` (read-only).
-Commit: `3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa`.
+Commit: `9f29a9a713b27f00e40d2c274f8c59e8f8e05a74` (`origin/staging`, read 2026-12-16).
 Source root: `docs/contracts/admin-control/v1/`.
-Fixture bytes verified against the pinned commit. Upstream files are available at
-`https://raw.githubusercontent.com/Oteryn/Oteryn-Game/3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa/<path>`.
+Fixture bytes verified against the pinned commit with `git show <commit>:<path>`. Upstream files are available at
+`https://raw.githubusercontent.com/Oteryn/Oteryn-Game/9f29a9a713b27f00e40d2c274f8c59e8f8e05a74/<path>`.
 
-The pin includes the upstream README, 86 schemas, 35 Phase-1 vectors and 52 Phase-2 vectors.
+The pin includes the upstream README, 130 schemas, 35 Phase-1 vectors and 52 Phase-2 vectors.
+The schemas cover every row of `GAME_OPERATIONS` in `../../catalog.rs`: the operations of the
+earlier pin `3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa` and the phase-3 operations of Game
+`crates/admin/contracts/src/catalog.rs` at this commit. Earlier pin files that changed upstream
+were re-copied: `README.md`, `result.schema.json`, `admin.ledger.query.result.schema.json`,
+`analytics.query.params.schema.json`, `analytics.query.result.schema.json`,
+`player.kick.params.schema.json`, `sanction.revoke.params.schema.json` and
+`sanction.revoke.result.schema.json`. The `character.session.disconnect` schemas, formerly
+pinned apart in `../session-disconnect-v1/`, are byte-identical at this commit and now live here.
+
+Not covered by this pin (absent here on purpose; each needs its own Platform change):
+phase-1, phase-2 and phase-4 catalog rows Game added after `3d4ea6ed`
+(`character.deletion.status.get`, `incident.evidence.timeline.list`,
+`character.transfer.placement`, `db.backup.list`, `db.migrations.apply`, `db.restore`,
+`node.enroll`, `node.remove`, `player.character.restore`), the `.v2` schemas
+(`admin.ledger.query`, `player.inventory.get`, `player.kick`), the named analytics forms
+`house_occupancy` and `kills_by_creature`, `revisions/2/`, `node-admin.*`,
+`vectors/player.kick-v2.json`, `vectors/phase-2/*.result.json`, `fixtures/` and the
+`gpo-*`, `adm-g*` and other prose documents.
 
 ## File hashes
 
@@ -14,11 +32,11 @@ Paths below are relative to the source root and this directory.
 
 | Path | SHA-256 | Game Git blob SHA-1 |
 | --- | --- | --- |
-| `README.md` | `906964972fe7a12201d800593235d97913de067372f275edc7e7d62400d68994` | `d16f0bc300cf8a80485f04204a4e8e795c605602` |
+| `README.md` | `a10612f188a4dc50b56488bd8a973e359928a86a136b34c2e4fb0b64199b803c` | `8092be03035c15616acb005bbd7cb23c03b45131` |
 | `admin.agent.list.params.schema.json` | `e2a7031fd2a1954eb9e907701c1abb5f3ea72e8a18f1f4cb34682eaec878f8a2` | `8d1bd4de48d2e570912dfe3b03ef244412a55ec7` |
 | `admin.agent.list.result.schema.json` | `c2696a3da5f45a138a0f36175416bf351beb2f8d94c31f8f9d013aad06804435` | `8424d907899248f4cf968c051d24c3b7556d76f5` |
 | `admin.ledger.query.params.schema.json` | `efaf06f999e689640f71940385d253a8e277d486a26011cfdd3ab9d855a7efec` | `085e2a2efac2c3fb28639273bd3ba458034ff764` |
-| `admin.ledger.query.result.schema.json` | `b9b67aeabb90920db62cb4e5024ed3f68efe227f1358e6d2290219b8da799aed` | `c0ae8ca8afd103d8466aafe2544d5fa61e89d4ea` |
+| `admin.ledger.query.result.schema.json` | `99ef81ee9b94ac99b62dea2c2cc40d6014b8de621a5083e6ea51589abb673763` | `06151024f1c43641485712f19855f9b9b2c3352e` |
 | `admin.policy.get.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
 | `admin.policy.get.result.schema.json` | `221fad7498807d1805feffa372b8695bd3528cd8b9578a6eab1b4b0c99f537f2` | `d267a680c9c6188a9650952fd271ec2625cea353` |
 | `analytics.catalog.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
@@ -35,14 +53,48 @@ Paths below are relative to the source root and this directory.
 | `analytics.query.market_volume.result.schema.json` | `6b6d7dc4877bb694671135cf8b4b72532a6b9a47c863d785726cec25b4041ce5` | `999acb65bf851678fb34bd69903e79e174484f11` |
 | `analytics.query.npc_trade_flow.params.schema.json` | `0e03b6bd79c11df8c5d5f666de45c4feab1206277aef2a0c9fdd221ede690668` | `3707b6d8d093fc5aa814dee3d4bf8a9773d4667d` |
 | `analytics.query.npc_trade_flow.result.schema.json` | `7447b8e128b11d97c79d39a0fb8e9da347c46d5ef5b153d826581c03ef7b8c72` | `ed0242ddce17d69775ed02bc5af01d45bc7d21d4` |
-| `analytics.query.params.schema.json` | `5ccf6364db297aded2bcc5a453433ffcc2b007eecfc307cb6bd1d942b75881a0` | `7035a73af891c9f1d464ea1471edfd9007b20850` |
-| `analytics.query.result.schema.json` | `e149845fefcfe7eaccfc84aacf714750560fa05cf59bab16ba7d169bc401e765` | `eb8e9141ce5ec971c2c960fd8336735207115304` |
+| `analytics.query.params.schema.json` | `a259fe16bd89719b6e9c625ff4fef52f274c0d56c994228e01b5a0cda25e54ca` | `268a8a15848e7e2b84b7f1e48f47d488c81e5946` |
+| `analytics.query.result.schema.json` | `ae9f47ca10d19121e106922eb8675f797417698158ff540302c470f78dd52f5f` | `19b5e3873f07503568714b9d14ad7bf3a3bea4ef` |
 | `analytics.query.top_wealth.params.schema.json` | `993619629f152e80c859ec33af9b1a23e30c13f4040c50b6a1b72b85748b8c95` | `a5b06fd45b2cb0ead5e456f978d97ac882b530d1` |
 | `analytics.query.top_wealth.result.schema.json` | `ac6fc69fa4d345fa87fbdc5a2ce715fd519b4fba03c788ba3d8f947b24a19583` | `5f97cbe1beb11eb89e94e3b62cb76f3b6987b632` |
+| `bazaar.custody.status.get.params.schema.json` | `b9bd8af497d1cdb2f5a6122413c9db1917815f44f1667093a2c7f373ea28aa11` | `730d9ddab9accd150bd5d24eb2d994361d027886` |
+| `bazaar.custody.status.get.result.schema.json` | `388918ae566a2df99b23fe56d0d940df8234c295ed86eb3d100aa1fc7e80e1e8` | `9ec3ff33f745d10d597c5c57c780350f696c378f` |
+| `character.item.compensate.params.schema.json` | `6d41375d600bd3bd77c56a8fb666e8f77d847774cabd03f0e5a2710d5251e143` | `7a504f08e96333b02d975d17a9be879cc22e32aa` |
+| `character.item.compensate.result.schema.json` | `6554702106a5187721c1d71f0f703745f1f81cd74be95b4f0b75fadb78722d89` | `65fdff1046030854af8f9183492bc9308018debe` |
+| `character.item.confiscate.params.schema.json` | `5bec9a970cefeca228d6a1372cf170b04531af5f281fb6a9c37053d37367d976` | `8c5a051745e52c5e8e44c065636bb91559cdd719` |
+| `character.item.confiscate.result.schema.json` | `16bff14ca70d227ec92319e6973c8a53fd4b5916ff9612bb7587a5bf70a7a5ae` | `5543e70e1f138ada3d17112adee7ae5612837c24` |
+| `character.outfit.correct.params.schema.json` | `1d916dc32e9bf848d46d58f8d1f673dcb95b6e8d32c746e041bd02b9595ee436` | `2628e48a7eae436c1e00410d0bf28fd3a9e9478c` |
+| `character.outfit.correct.result.schema.json` | `a974cefd8777b0743a33374bb41a0e692fb52cd2a29e2dcb5d7ca6e4ba0ee65a` | `0c8783d1c37c7615b21de5c9b82b13313b5b5040` |
+| `character.rename.staff.params.schema.json` | `f30a28faa62b25b6db080bb0f3b96033be12a2b93112a228c4323d33230691d7` | `bce3e59306c616fa8ba1458216d94eb69ccd4035` |
+| `character.rename.staff.result.schema.json` | `600f41e7a4e51632c1c12c79ef25c6585174fdc204eb0603431ba0a4d40cd019` | `9ae6188fa05a0291fd0b7067ebfc634850143b1d` |
+| `character.rescue.teleport.params.schema.json` | `bef82db9d50f7e8f9c276aaefd24103f6a0ce75ac2cc2a8cb8466af9296c1644` | `7308d585b242b8a8a6f6d6516c4d20f7f1a37385` |
+| `character.rescue.teleport.result.schema.json` | `813b268f6a5587dff6379df349c712de3397eb3b80b054c2fcd59cc58e3cb141` | `749dac6e525f9de2e96845eb8f692dcc1f384f47` |
+| `character.session.disconnect.params.schema.json` | `ecff991be9f63859268173ef1d5e534f9778ed2114acb998e6857f54d9588e40` | `71722ed01dbeca51fb3bf20b95592d450ddce474` |
+| `character.session.disconnect.result.schema.json` | `cfec284b6fc7c097bd2fd480638eb7ffd2996088a2782553ccacb0771a27470e` | `6208572fbde29e15051c5111d9b4dacb0278e5bb` |
 | `db.migrations.list.params.schema.json` | `e2a7031fd2a1954eb9e907701c1abb5f3ea72e8a18f1f4cb34682eaec878f8a2` | `8d1bd4de48d2e570912dfe3b03ef244412a55ec7` |
 | `db.migrations.list.result.schema.json` | `24a07eed478d5b47da8043a5952323be7100722e885685151df7d3725cd2e92e` | `0bccc971e2312a462a6aefb521e168ce9022c37a` |
+| `db.query.read.params.schema.json` | `9f0aef39d0a8e6c7ef82c60da90133d20be0c4d60db02c7062151876f27099fb` | `cffffa6ccda86c03074b3fbb85dff628136b6f4a` |
+| `db.query.read.result.schema.json` | `b6d6dc84ffd3451f87c632b801414282d72d265dd6f9e53f0cb78712cf380f5a` | `72257cda9b7b9d31382114d297c0c0182f24db09` |
 | `db.status.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
 | `db.status.result.schema.json` | `d5d9fe475150a94bcce45b0ed31e3574505c47cd423060b5aa789080eebee64d` | `23a68605db50d7894b7c5a13e4568f176bfe062f` |
+| `guild.disband.params.schema.json` | `26e31dc5c750f72ef5099c068b69a6d5493f337849db02a50c67157638b707fd` | `b0cf490e6a6feca7ead505b274c96742d2f7cd2b` |
+| `guild.disband.result.schema.json` | `fae1f6eadf6dc38f4953047d36b2bdd30037ab7783ac251d94311dd6e6e6c7cb` | `30aae3b38754b409be0a71293f015ef73508761f` |
+| `guild.get.params.schema.json` | `bdcee636a744baeeefa15d16ce618d9293001a7ddf19b0e2c78b07af58d7bccf` | `147f8ca7bbf59e06552cc6e7128af0eeea8a43d7` |
+| `guild.get.result.schema.json` | `1ba509d927cfb941233c02f57be96e49ddbc8d2bfe50eceea5dfd820546fa3a9` | `63ac44f9ef891357ad83c318de7da7ee27e4c0b1` |
+| `guild.member.remove.params.schema.json` | `864837a7b0e13e3beff238126f4d4e7003de133abf543b02cca676c002a414a0` | `5889940f3c40ab2af158c198df32571b1c99e34a` |
+| `guild.member.remove.result.schema.json` | `eb53f2b125c425a0da9a33c0892b35ec40ee6ffa37a803a50287d75295947965` | `b78bbd5fa18f2946a07bcd0a858afb3172f3d042` |
+| `guild.rename.params.schema.json` | `511e5b4860666a83663c37800760e0d4a2c37f3caabb30257178d601ccb8208e` | `6516192a9e9da3900f46e46a8720ba0736577c04` |
+| `guild.rename.result.schema.json` | `27e15c2e69fd58eecb94ee617bbce931f6039659c00d9e9cb02f4a5332fc251c` | `544dd958da57385eb59607f09313d65557064ac2` |
+| `house.evict.params.schema.json` | `d1dbcb5c01f7e9f24ffd12d42ecbca8d75a6c912fb6f459cd2dc555bcb6b9dd3` | `860e6e20ffa3212997e20d6d3f38dcb3894e01fa` |
+| `house.evict.result.schema.json` | `c24774915d731c528021aa47bdbbee161d9a06a10aea3298699f102d786700b2` | `e7c11b4e3f0f000e6b8d4da0725b9c6c1a549dcf` |
+| `house.get.params.schema.json` | `505236881a28ba8ab8a763e7e788f606fdf7af6d97e201b42730b6e9abe87b55` | `e9f84ad8793bbb6776dd64e358b04b7587901cf8` |
+| `house.get.result.schema.json` | `47b812e1795509c2e3bb7904bbee01e52f469c4c28b855e852015eeb55b12928` | `3185b2d068db6359d38c940fbf6931f8c715f21b` |
+| `house.reset.params.schema.json` | `d1dbcb5c01f7e9f24ffd12d42ecbca8d75a6c912fb6f459cd2dc555bcb6b9dd3` | `860e6e20ffa3212997e20d6d3f38dcb3894e01fa` |
+| `house.reset.result.schema.json` | `c24774915d731c528021aa47bdbbee161d9a06a10aea3298699f102d786700b2` | `e7c11b4e3f0f000e6b8d4da0725b9c6c1a549dcf` |
+| `house.transfer.params.schema.json` | `8dd46126414dc8887ad171682c778d6031a306a8bc39eacbed8938bd9e93c2c7` | `071b6f7c9dc11b10ebb3fcb3d8693f15a58ab04a` |
+| `house.transfer.result.schema.json` | `c24774915d731c528021aa47bdbbee161d9a06a10aea3298699f102d786700b2` | `e7c11b4e3f0f000e6b8d4da0725b9c6c1a549dcf` |
+| `market.offer.cancel.params.schema.json` | `5c7b709d55e5164115c15dbe3bbe08740b96a57ec710fae3ad19426069c64f61` | `438d989f17e10e562a50b93f212bc7feec74981a` |
+| `market.offer.cancel.result.schema.json` | `186e9f3fb8ef13bd47aac74d24f5fdbedf0b10a5719e66578eb9617809f5396a` | `6a72326ea5d6eaf12c624cb676b6011dae360ea8` |
 | `node.drain.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
 | `node.drain.result.schema.json` | `444dae05a11d19e8f1aaeeb12dcfbbd4c0be7e96049ece1d52d5fb6acb5270b9` | `3a644fd4d65fbcd168252a7c4053771bd00f51e0` |
 | `node.get.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
@@ -61,18 +113,22 @@ Paths below are relative to the source root and this directory.
 | `ops.overview.get.result.schema.json` | `a0056d0dca99c532a98c6945c5c7f304d9a4373b64c17b7f58756e550a0192a6` | `c7abca7c1464609d374a43d70966dda4b2e1cc5d` |
 | `player.character.get.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
 | `player.character.get.result.schema.json` | `dc799b739a15614c902531c241c8edab301c7a5332a3105a5a6307092e55ed57` | `90a4bfa380b689ae36fc75a297eb856a842c62a5` |
+| `player.gm.grant.params.schema.json` | `69171aa0a69bc94fa9c65ba450713611ad06443adbdccb12d7cdaa34db29bfcd` | `5930774939190092a67a461fdd5c7a7f104bc16c` |
+| `player.gm.grant.result.schema.json` | `be8ef4b40f1d3f4b7bbd44650463ff9c6044e59d057228534f45f39f7eaf95cc` | `4278a1d20cf00791cb599788f2b344e9ed36ba95` |
 | `player.inventory.get.params.schema.json` | `e2a7031fd2a1954eb9e907701c1abb5f3ea72e8a18f1f4cb34682eaec878f8a2` | `8d1bd4de48d2e570912dfe3b03ef244412a55ec7` |
 | `player.inventory.get.result.schema.json` | `ea84aa0607c516dbf3dc70c9c732f0909f3b4db9884a10a3eadd029b686148e4` | `43e15175f65219603db2be18529673e139428a92` |
-| `player.kick.params.schema.json` | `e319161ab8a25955f69c85b1e52e5db35e5e96fcda0aaa03cbdb8cce86d99833` | `30ee6ae7e25c762a5d7ef6bb927221d9fd0deef2` |
+| `player.kick.params.schema.json` | `184b1eec49853df62db18c92e5eea11020d04db672542f15cc3e97c94ded359d` | `a0e4af96c4e028608721feaed3c2b9a76ba6f360` |
 | `player.kick.result.schema.json` | `1129acfd1e26ff64f7d52e9743be5536346b0abbb59c3f4b6e380474ed274770` | `0f896b6e781cdfc1d7d59974fc45a66283c06fd7` |
 | `player.message.params.schema.json` | `39f67b92c6dd4819cadc12179bfccb27d7687bda8c53ac43e9085517f921a1f7` | `8ce4646bc4f5c20eaf35801efc30ac802cc6eff5` |
 | `player.message.result.schema.json` | `56679440f9e3932d0a99cd3e8f7152c6ef9857bcc789a0fd2123a7fe3036da44` | `895057377e5afe8b1d0e7cc168b823231ee024e0` |
 | `player.search.params.schema.json` | `dafd3a58c6fb530c06b72e7eb96d05f2622a5c6cfb0e2f710607633f5b9b7f74` | `bbd98e5d94897b0e0f2e4b86cd941a27e101fab4` |
 | `player.search.result.schema.json` | `b1a66043e76a9c6b1daf1faf913949c1ede3d5b65c791d1ef6c43061fcdc0097` | `99f10c0ff50b4aa37f6bdfa29e50d36d3ae19bf6` |
+| `player.stats.set.params.schema.json` | `ca8cb5955fe075ddd58310c7be235b40c0c5b1cd55e4cf7763b71334afe8e154` | `19f23ac627bbd88ebf4d74a1f6fc445071536784` |
+| `player.stats.set.result.schema.json` | `3d0f973eb0753351ff454fb937dcd95c05f75dd24dad692449fd97b7a71bae07` | `3689d973e5c7c1b17ed3fd725e62fd2d5b470b48` |
 | `player.teleport.params.schema.json` | `65a516440ad25091177916c86fc9bba2a6893975c75c1b371294952021ce819a` | `772547fc8eb9ec1a6be84d502af473c0b828351d` |
 | `player.teleport.result.schema.json` | `253fa30f73c8664b4c6af6ce26c1811885b5ab9fb36bba8061ae14c654925dc3` | `9a3e2e3fb4ef0cfd8f399a440532dc4bd9185d2b` |
 | `request.schema.json` | `2100361d374acecf58512a2c064fe278c74aa8feccf5a6dd0caad7cf606766ae` | `1c5bec77a9172c31d9c3e97087f97f88e835e171` |
-| `result.schema.json` | `e5d18caabc84ec01836ce2fee706999658a248e3ac4eb03106e9965500d6832d` | `108d020e4bc6638821a0eccd5364bfe10dbf9c2e` |
+| `result.schema.json` | `faaf7d6325b2f5202a70f4d3c8a06fc226e023e08745f34a27197f13f8fac969` | `e82db2f36c9b032a259140447e575c7bd8573d08` |
 | `sanction.ban.account.params.schema.json` | `e92216d75443132f60fbaa5a3ed25a3e97d79c7b0f98bea94d1bbe3172da5ca8` | `1a2d70566e06ac82d8165a3ca4db72265a4a6afd` |
 | `sanction.ban.account.result.schema.json` | `db1ccfd7b14ad506d116c87986f83a1840bb39e8a353ee90bc7729f16e2b8850` | `c2cb83a618928a07852163cc44a8a631f9f45a56` |
 | `sanction.ban.character.params.schema.json` | `e92216d75443132f60fbaa5a3ed25a3e97d79c7b0f98bea94d1bbe3172da5ca8` | `1a2d70566e06ac82d8165a3ca4db72265a4a6afd` |
@@ -81,10 +137,12 @@ Paths below are relative to the source root and this directory.
 | `sanction.list.result.schema.json` | `0c974b9cf16dec3a1116c33bf8cdc7ecb8edac2925c8e9719ce3158311b9850d` | `f3482c267086243406d2a3a676dd873fea25216e` |
 | `sanction.mute.params.schema.json` | `e0ed4695ec221f8e24ab0ec3920c8d212c3ed59c585bb81d078e258470c273f0` | `a9d298c7eff2ca5750e39ec8a98ec52706e2cf3e` |
 | `sanction.mute.result.schema.json` | `5bb132fdd0a5b9e90b16706d4499e6af417af6fcb024b2f47a0d5d7c8b8ec131` | `d00b1981562fff1d7e3f30a72667cc2370b64b04` |
+| `sanction.namelock.params.schema.json` | `799bebed562439de83b5156228116c40f4001d417229b7cd60e3f2ea957b8340` | `15cfa310e71944784f16f059656ae6798840e786` |
+| `sanction.namelock.result.schema.json` | `e8a6ccf610fd4a6a704002a8648b282905f755aa28646505c6d5763f36f92f97` | `d9b36dca4d28aee052ea0e8e1014db5cd32143ae` |
 | `sanction.notation.add.params.schema.json` | `b66d3d209bcf490a63471e60d610b2654bb835d822e1665aab7f9e95a8ef2a97` | `7ec18bfef94f04a246342f192d22678a4d473dac` |
 | `sanction.notation.add.result.schema.json` | `46a85bbf67f08f89138851e49ec9ecfd5f39f50cdfa8a50da2d6c5ebc7d4f95b` | `e3bde547035361e1c7db445cc0fe3c01db8b97fc` |
-| `sanction.revoke.params.schema.json` | `ccb3d43bc8b5db43cba5876be73e4f55b6b9e297e4e27a1e03a97eb2285bf762` | `5298e79550e05f525ab8a6bef49dbf6c8d8c0aa6` |
-| `sanction.revoke.result.schema.json` | `34d8a6fcd4d80ccf8bd6b9fe7a1a45b7300a8ce61fd453c936cc678c7843ca3c` | `62717049d7c2050a56ac6f519d0a951b44a144d7` |
+| `sanction.revoke.params.schema.json` | `ccef20c8920b337ba3af911fcc82eed03d465d8a6a10f2de516d4d511e11ab3c` | `4f2d530aaacc400855491bb70dffcd10b4a13fcf` |
+| `sanction.revoke.result.schema.json` | `36819c84e66dbb912b5c96c88812a6efb45a0324de5d0e847b80872d74edc727` | `89def54f3cb6d7ff47623060ae95dfb4544e1985` |
 | `sanction.unmute.params.schema.json` | `c4cbd0a68ee1692bc64df11f47c122f14c2a6582a6b41164a5e1bf121f45cd43` | `94025950eee3b603b46fba65069052cbf595e26d` |
 | `sanction.unmute.result.schema.json` | `bb4c9a919c2c5423a2ade56db0d3993d413c7a83c4ff07177b7c0c6d918ba9b6` | `62147e5ef3d542058d2e3850348d6f5a50f4c47c` |
 | `vectors/busy.json` | `2cb31cb72ecc3598cf0e9f48985ab4cd05e7bfc0a62ff31ddb39f267e4aece02` | `f7b89c4fa6e4a8bea65a6b09035c33db3cc527ce` |
@@ -175,11 +233,15 @@ Paths below are relative to the source root and this directory.
 | `vectors/valid.json` | `0d24a1eb8e8c0d9b3d6805b64829c8e49eabdac2cb0e70fd8b746f95dac9682e` | `af2deca2f127764b6422c3cdc63999d8ea72ebe3` |
 | `vectors/wrong-key.json` | `3538c7ce19cbe16c401327f544c02ebee585c55be44223412261dda49431b9ce` | `e1478969f9ea85bb0d017762e9852556a1bf088d` |
 | `world.broadcast.params.schema.json` | `39f67b92c6dd4819cadc12179bfccb27d7687bda8c53ac43e9085517f921a1f7` | `8ce4646bc4f5c20eaf35801efc30ac802cc6eff5` |
+| `world.broadcast.publish.params.schema.json` | `367bf0c014a611c8708690bc228b64600a11574c872c8035d19ccdf33cf016a8` | `a3ce5ac0e8908a54d097232bd6c9e639e8ed95f6` |
+| `world.broadcast.publish.result.schema.json` | `119c03a8ba7787bfdb8d263b7f29707e61b9e12285ffd5362bd02d4a0ead8018` | `7c2939d41570b8e00aef496109f4b1478d63a9c9` |
 | `world.broadcast.result.schema.json` | `b5ff60eff475f739ffd763e8d2ebce0ffe333b5c626863fe6da3bb09de8b803c` | `26bc1c0606ecd8e057d8fb70adb6e71f938c5d0b` |
 | `world.get.params.schema.json` | `9d1560bc438b4e29985c3576e8ccf35c6185fea5191ef8d5f589f132046255a4` | `48fe3566476034b6cd95101bc53456201f743db4` |
 | `world.get.result.schema.json` | `8b20cd815813693ee795edfcbc8b58d42499ab9c6da9508525cd14c8b7c33292` | `7cec3bb52c63d1f60201d0d3f7dc6969bf74c5d2` |
 | `world.list.params.schema.json` | `e2a7031fd2a1954eb9e907701c1abb5f3ea72e8a18f1f4cb34682eaec878f8a2` | `8d1bd4de48d2e570912dfe3b03ef244412a55ec7` |
 | `world.list.result.schema.json` | `cf3698eec3e43029112459f056a13861fa4061d52f6e0c3d7a09b5e32914c0f9` | `5264df5b90efe9f3f2fa153d1cd0c2f9d98b6f5d` |
+| `world.maintenance.control.params.schema.json` | `10a418556341fe31cde727ff57968927330346816d596a755d3200e63459785d` | `2606c6702e5a15f71b5f8320700c29d4cf656485` |
+| `world.maintenance.control.result.schema.json` | `e0eaa6f3d0635d77befead6ba6d675e57cca0d53cce29002c84bc2171988fe93` | `5f7719c3191a3841211848257a6fd20372ed49d8` |
 | `world.motd.set.params.schema.json` | `11d330241dde010172f0199a0ae53e825e1fa05342537cbc274e065856c1a8d5` | `3c0b6196298da101ac771b8fd223c83bd1e76675` |
 | `world.motd.set.result.schema.json` | `3fec3efb9303068e110d17d6627b49147766cf7dcccb47859daba18d07b1b989` | `781ec7a55d496c7b5ce025b5ffa1dea2d331e293` |
 | `world.restart.params.schema.json` | `e60c6676be6530b2a5e419705023a549e465bdd4192b5586a6a36c9edc0c81c6` | `359c779e93cb2cdcdcf2eab93043d11bf3cc9490` |

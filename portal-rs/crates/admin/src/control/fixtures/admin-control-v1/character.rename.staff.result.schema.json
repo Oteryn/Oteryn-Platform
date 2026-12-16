@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StaffRenameResult",
+  "type": "object",
+  "properties": {
+    "character_revision": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "previous_name": {
+      "type": "string"
+    },
+    "projection_epoch": {
+      "type": "string"
+    },
+    "projection_revision": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "previous_name",
+    "name",
+    "character_revision",
+    "projection_epoch",
+    "projection_revision"
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HouseGetParams",
+  "type": "object",
+  "properties": {
+    "house_key": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^oteryn:content\\.house\\.[a-z0-9_]+$"
+    },
+    "offer_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "house_key"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}
