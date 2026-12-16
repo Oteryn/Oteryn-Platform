@@ -64,6 +64,7 @@ async fn adm2_integrity_either_flag_off_returns_404()
             pool: pool.clone(),
             console,
             control,
+            flags: true,
         }
         .router();
         for (method, path) in [
@@ -75,6 +76,8 @@ async fn adm2_integrity_either_flag_off_returns_404()
             ("POST", format!("{ROOT}/watchlist")),
             ("POST", format!("{ROOT}/watchlist/{id}")),
             ("GET", format!("{ROOT}/accounts/{id}")),
+            ("GET", format!("{ROOT}/flags")),
+            ("POST", format!("{ROOT}/flags/{id}")),
         ] {
             let response = app
                 .clone()
@@ -303,6 +306,7 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
         pool: pool.clone(),
         console: true,
         control: true,
+        flags: false,
     };
     let access_flags = super::super::access::Flags { console: true };
     let access = Router::new()

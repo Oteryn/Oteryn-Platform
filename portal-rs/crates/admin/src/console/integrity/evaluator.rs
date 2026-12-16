@@ -19,7 +19,7 @@ impl oteryn_db::outbox::Cleanup for IntegrityEvaluation {
             if !Self::enabled() {
                 return Ok(());
             }
-            evaluate(&self.pool)
+            evaluate(&self.pool, super::super::integrity::account_flags_enabled())
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -49,7 +49,12 @@ fn window_start(now: OffsetDateTime, days: i32) -> OffsetDateTime {
         - Duration::nanoseconds(i64::from(now.nanosecond()))
 }
 
-pub(super) async fn evaluate(pool: &PgPool) -> Result<(), sqlx::Error> {
+/// Upper bound on accounts one evaluation names; `hit_count` keeps the full count.
+const FLAG_LIMIT: i64 = 100;
+
+/// `flags` lets active account rules record account flags. A flag only marks the
+/// account: nothing here blocks, suspends, revokes sessions or changes balances.
+pub(super) async fn evaluate(pool: &PgPool, flags: bool) -> Result<(), sqlx::Error> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM admin_integrity_rules WHERE archived_at IS NULL ORDER BY id",
     )
@@ -57,7 +62,7 @@ pub(super) async fn evaluate(pool: &PgPool) -> Result<(), sqlx::Error> {
     .await?;
     let mut first_error = None;
     for id in ids {
-        if let Err(error) = evaluate_rule(pool, id).await {
+        if let Err(error) = evaluate_rule(pool, id, flags).await {
             tracing::warn!(rule_id = %id, %error, "integrity rule evaluation failed");
             first_error.get_or_insert(error);
         }
@@ -65,7 +70,7 @@ pub(super) async fn evaluate(pool: &PgPool) -> Result<(), sqlx::Error> {
     first_error.map_or(Ok(()), Err)
 }
 
-async fn evaluate_rule(pool: &PgPool, id: Uuid) -> Result<(), sqlx::Error> {
+async fn evaluate_rule(pool: &PgPool, id: Uuid, flags: bool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout = '5s'")
         .execute(&mut *tx)
@@ -83,8 +88,11 @@ async fn evaluate_rule(pool: &PgPool, id: Uuid) -> Result<(), sqlx::Error> {
         "shadow"
     };
     let eligible_from = start.max(rule.promoted_at.unwrap_or(rule.created_at));
-    let outcome = observe(&mut tx, &rule.config.0, start, eligible_from, now).await?;
-    record(&mut tx, &rule, start, mode, &outcome).await?;
+    let (outcome, accounts) = observe(&mut tx, &rule.config.0, start, eligible_from, now).await?;
+    let evaluation = record(&mut tx, &rule, start, mode, &outcome).await?;
+    if flags && mode == "active" && !accounts.is_empty() {
+        flag_accounts(&mut tx, &rule, start, evaluation, &accounts).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -95,9 +103,9 @@ async fn record(
     start: OffsetDateTime,
     mode: &str,
     outcome: &Outcome,
-) -> Result<(), sqlx::Error> {
+) -> Result<Uuid, sqlx::Error> {
     let (status, count) = outcome.record();
-    sqlx::query(
+    sqlx::query_scalar(
         "INSERT INTO admin_integrity_evaluations(rule_id,version,window_start,mode,status,hit_count)
          VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (rule_id,version,window_start,mode) DO UPDATE
@@ -107,9 +115,33 @@ async fn record(
              hit_count=CASE WHEN EXCLUDED.mode='shadow'
                         THEN greatest(admin_integrity_evaluations.hit_count, EXCLUDED.hit_count)
                         WHEN admin_integrity_evaluations.status='hit'
-                        THEN admin_integrity_evaluations.hit_count ELSE EXCLUDED.hit_count END")
+                        THEN admin_integrity_evaluations.hit_count ELSE EXCLUDED.hit_count END
+         RETURNING id")
         .bind(rule.rule_id).bind(rule.version).bind(start).bind(mode).bind(status).bind(count)
-        .execute(&mut **tx).await?;
+        .fetch_one(&mut **tx).await
+}
+
+/// One flag per (rule version, account, window); a replayed or repeated
+/// evaluation of the same window keeps the first flag, cleared or not.
+async fn flag_accounts(
+    tx: &mut Tx<'_>,
+    rule: &Rule,
+    start: OffsetDateTime,
+    evaluation: Uuid,
+    accounts: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO admin_integrity_account_flags(account_id,rule_id,version,window_start,evaluation_id)
+         SELECT account, $2, $3, $4, $5 FROM unnest($1::uuid[]) account
+         ON CONFLICT (rule_id,version,account_id,window_start) DO NOTHING",
+    )
+    .bind(accounts)
+    .bind(rule.rule_id)
+    .bind(rule.version)
+    .bind(start)
+    .bind(evaluation)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -119,9 +151,9 @@ async fn observe(
     start: OffsetDateTime,
     eligible_from: OffsetDateTime,
     now: OffsetDateTime,
-) -> Result<Outcome, sqlx::Error> {
+) -> Result<(Outcome, Vec<Uuid>), sqlx::Error> {
     if !config.supported_scope() {
-        return Ok(Outcome::NoData);
+        return Ok((Outcome::NoData, Vec::new()));
     }
     let query_id = match config.kind {
         Kind::ItemSupply => "item_supply_by_type",
@@ -136,9 +168,29 @@ async fn observe(
             .bind(now)
             .fetch_one(&mut **tx)
             .await?;
-            return Ok(Outcome::Observed(i32::from(
-                count as f64 > config.threshold,
-            )));
+            return Ok((
+                Outcome::Observed(i32::from(count as f64 > config.threshold)),
+                Vec::new(),
+            ));
+        }
+        Kind::AccountLogins => {
+            let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+                "SELECT account_id, count(*) OVER () FROM security_events
+                 WHERE kind='login_succeeded' AND created_at >= $1 AND created_at <= $2
+                 GROUP BY account_id HAVING count(*) > $3
+                 ORDER BY count(*) DESC, account_id LIMIT $4",
+            )
+            .bind(eligible_from)
+            .bind(now)
+            .bind(config.threshold)
+            .bind(FLAG_LIMIT)
+            .fetch_all(&mut **tx)
+            .await?;
+            let total = rows.first().map_or(0, |(_, total)| *total);
+            return Ok((
+                Outcome::Observed(i32::try_from(total).unwrap_or(i32::MAX)),
+                rows.into_iter().map(|(account, _)| account).collect(),
+            ));
         }
     };
     // Use the existing immutable receipt store behind the console's analytics reports.
@@ -169,7 +221,7 @@ async fn observe(
                 .then_some(result)
         })
         .collect();
-    Ok(analytics(config, &results, eligible_from, now))
+    Ok((analytics(config, &results, eligible_from, now), Vec::new()))
 }
 
 fn stamp(value: &Value) -> Option<OffsetDateTime> {
@@ -208,7 +260,7 @@ fn analytics(
             Kind::ItemSupply => ("item_type_id", "quantity"),
             Kind::MarketPrice => ("item_type_id", "median_unit_price_gold"),
             Kind::Wealth => ("analytics_actor_id", "gold"),
-            Kind::LoginVolume => return Outcome::NoData,
+            Kind::LoginVolume | Kind::AccountLogins => return Outcome::NoData,
         };
         for row in rows {
             let at = if config.kind == Kind::Wealth {
@@ -280,7 +332,7 @@ fn analytics(
                         })
                 }
                 Kind::MarketPrice => deviation(&values, at, config.window_days, amount),
-                Kind::LoginVolume => None,
+                Kind::LoginVolume | Kind::AccountLogins => None,
             };
             if let Some(score) = score {
                 compared = true;

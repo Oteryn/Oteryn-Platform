@@ -117,21 +117,29 @@ fn adm2_integrity_alert_renders_case_form_for_the_active_hit() -> TestResult {
     assert!(view.render()?.contains("Otwórz sprawę"));
     view.can_open_case = false;
     assert!(!view.render()?.contains(r#"name="alert_id""#));
-    let rules = Rules {
+    let mut rules = Rules {
         lang: "pl",
         rules: Vec::new(),
         history: false,
         create_id: Uuid::now_v7(),
         can_write: true,
         csrf: "fixture".into(),
-        kinds: KINDS,
+        kinds: kinds(false),
+        flags: false,
         now: OffsetDateTime::UNIX_EPOCH,
     };
-    assert!(
-        rules
-            .render()?
-            .contains("Utwórz regułę w trybie obserwacji")
-    );
+    let html = rules.render()?;
+    assert!(html.contains("Utwórz regułę w trybie obserwacji"));
+    assert!(!html.contains(r#"value="account_logins""#));
+    assert!(!html.contains("/console/integrity/flags"));
+    rules.kinds = kinds(true);
+    rules.flags = true;
+    for lang in ["pl", "en"] {
+        rules.lang = lang;
+        let html = rules.render()?;
+        assert!(html.contains(r#"value="account_logins""#));
+        assert!(html.contains(&format!("/console/integrity/flags?lang={lang}")));
+    }
     Ok(())
 }
 
@@ -141,6 +149,7 @@ async fn adm2_integrity_off_routes_return_404() -> TestResult {
     let router = router(Integrity {
         pool,
         enabled: false,
+        flags: false,
     });
     let id = Uuid::now_v7();
     for (method, path) in [
@@ -150,6 +159,7 @@ async fn adm2_integrity_off_routes_return_404() -> TestResult {
         ("POST", format!("{RULES}/{id}")),
         ("POST", format!("{RULES}/{id}/promote")),
         ("POST", format!("{RULES}/{id}/archive")),
+        ("POST", format!("{RULES}/{id}/demote")),
         ("GET", ALERTS.into()),
         ("POST", format!("{ALERTS}/{id}")),
     ] {
@@ -261,6 +271,7 @@ fn app(pool: &PgPool, actor: CheckContext) -> Router {
     router(Integrity {
         pool: pool.clone(),
         enabled: true,
+        flags: false,
     })
     .layer(Extension(actor))
     .layer(from_fn_with_state(
@@ -322,7 +333,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
         .bind(rule).execute(pool).await?;
     sqlx::query("INSERT INTO security_events(account_id,kind) SELECT $1,'login_succeeded' FROM generate_series(1,3)")
         .bind(actor.account).execute(pool).await?;
-    evaluator::evaluate(pool).await?;
+    evaluator::evaluate(pool, false).await?;
     let shadow: Uuid = sqlx::query_scalar("SELECT id FROM admin_integrity_evaluations WHERE rule_id=$1 AND mode='shadow' AND status='hit'")
         .bind(rule).fetch_one(pool).await?;
     let count: i64 = sqlx::query_scalar(
@@ -353,8 +364,8 @@ async fn exercise(pool: &PgPool) -> TestResult {
     );
     sqlx::query("INSERT INTO security_events(account_id,kind) SELECT $1,'login_succeeded' FROM generate_series(1,3)")
         .bind(actor.account).execute(pool).await?;
-    evaluator::evaluate(pool).await?;
-    evaluator::evaluate(pool).await?;
+    evaluator::evaluate(pool, false).await?;
+    evaluator::evaluate(pool, false).await?;
     let active: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM admin_integrity_evaluations WHERE rule_id=$1 AND mode='active' AND status='hit'")
         .bind(rule).fetch_all(pool).await?;
     assert_eq!(active.len(), 1);
@@ -396,6 +407,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
     let viewer_app = router(Integrity {
         pool: pool.clone(),
         enabled: true,
+        flags: false,
     })
     .layer(Extension(viewer))
     .layer(from_fn_with_state(
@@ -441,5 +453,451 @@ async fn postgres_command_list_views_are_audited(pool: &PgPool, actor: CheckCont
     .fetch_one(pool)
     .await?;
     assert_eq!(events, 2);
+    Ok(())
+}
+
+const ACCOUNT_RULE: &str = "name=Account+logins&kind=account_logins&threshold=2&window_days=1&world=&vocation=&min_level=&max_level=&shadow_days=7";
+
+/// Wallet audit adapter for the fixture's own funding adjustment.
+struct FundingAudit;
+
+impl oteryn_wallet::AuditHook for FundingAudit {
+    async fn adjustment(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _: &oteryn_wallet::AdjustmentAudit,
+    ) -> bool {
+        true
+    }
+}
+
+// Owner decision 2026-12-16: an active rule only flags the account.
+#[tokio::test]
+async fn postgres_integrity_active_rule_only_flags_account() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("integrity_flags_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let search_path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    let outcome = exercise_flags(&pool).await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    outcome
+}
+
+fn flag_app(pool: &PgPool, actor: CheckContext, flags: bool) -> Router {
+    router(Integrity {
+        pool: pool.clone(),
+        enabled: true,
+        flags,
+    })
+    .merge(super::super::integrity::flags_test_router(
+        pool.clone(),
+        flags,
+    ))
+    .layer(Extension(actor))
+    .layer(from_fn_with_state(
+        SessionLayer::new(pool.clone()),
+        session::middleware,
+    ))
+}
+
+async fn page_body(app: &Router, token: &str, path: &str) -> TestResult<(StatusCode, String)> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::COOKIE, format!("{}={token}", session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+async fn post_status(
+    app: &Router,
+    token: &str,
+    path: &str,
+    form: &str,
+) -> TestResult<(StatusCode, Option<String>)> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::COOKIE, format!("{}={token}", session::COOKIE_NAME))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={}&{form}", "a".repeat(64))))?,
+        )
+        .await?;
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Ok((response.status(), location))
+}
+
+async fn login_events(pool: &PgPool, account: Uuid, count: i32) -> TestResult {
+    sqlx::query("INSERT INTO security_events(account_id,kind) SELECT $1,'login_succeeded' FROM generate_series(1,$2)")
+        .bind(account).bind(count).execute(pool).await?;
+    Ok(())
+}
+
+async fn flag_count(pool: &PgPool) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM admin_integrity_account_flags")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+type AccountState = (String, i64, bool, Option<OffsetDateTime>, String);
+
+async fn account_state(pool: &PgPool, account: Uuid) -> TestResult<(AccountState, i64)> {
+    let state: AccountState = sqlx::query_as(
+        "SELECT status,native_security_generation,login_mfa_required,email_verified_at,password_hash
+         FROM accounts WHERE id=$1",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+    Ok((state, sessions))
+}
+
+async fn exercise_flags(pool: &PgPool) -> TestResult {
+    oteryn_db::migrate(pool).await?;
+    let token = "c".repeat(64);
+    let actor = staff(pool, &token, &["platform_admin", "game_analyst"]).await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('integrity_flags_test') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+        .bind(role)
+        .bind(super::super::integrity::MANAGE.as_str())
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(actor.account)
+        .bind(role)
+        .execute(pool)
+        .await?;
+    let on = flag_app(pool, actor, true);
+    let off = flag_app(pool, actor, false);
+
+    // A player account with a real password and a live session.
+    let email = format!("{}@example.invalid", Uuid::now_v7());
+    let password = "correct horse battery staple";
+    let hash = oteryn_identity::password::hash(password)?;
+    let player: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES($1,$2,'active',clock_timestamp(),'en') RETURNING id",
+    )
+    .bind(&email)
+    .bind(&hash)
+    .fetch_one(pool)
+    .await?;
+    let player_session: [u8; 32] = Sha256::digest(b"integrity-flag-player").into();
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data,authorization_generation)
+         SELECT $2,id,'integrity-flag-player',repeat('d',64),clock_timestamp()+interval '1 hour',clock_timestamp()+interval '1 hour','{}'::jsonb,native_security_generation FROM accounts WHERE id=$1",
+    ).bind(player).bind(player_session.as_slice()).execute(pool).await?;
+    let before = account_state(pool, player).await?;
+    assert_eq!(before.1, 1);
+
+    // Flag off: the account kind, demotion and the flag pages are not offered.
+    let create = format!("{ACCOUNT_RULE}&create_id={}", Uuid::now_v7());
+    assert_eq!(
+        request(&off, &token, RULES, Some(&create)).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&off, &token, "/console/integrity/flags", None).await?,
+        StatusCode::NOT_FOUND
+    );
+    // Bad input with the flag on: a world scope is not valid for Platform logins.
+    let create = format!("{ACCOUNT_RULE}&create_id={}", Uuid::now_v7());
+    assert_eq!(
+        request(
+            &on,
+            &token,
+            RULES,
+            Some(&create.replace("world=", "world=world-a"))
+        )
+        .await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request(&on, &token, RULES, Some(&create)).await?,
+        StatusCode::SEE_OTHER
+    );
+    let rule: Uuid = sqlx::query_scalar(
+        "SELECT rule_id FROM admin_integrity_rule_versions WHERE config->>'kind'='account_logins'",
+    )
+    .fetch_one(pool)
+    .await?;
+    let detail = format!("{RULES}/{rule}");
+    let promote = format!("{detail}/promote");
+    let demote = format!("{detail}/demote");
+
+    // Shadow mode never flags.
+    login_events(pool, player, 3).await?;
+    login_events(pool, actor.account, 1).await?;
+    evaluator::evaluate(pool, true).await?;
+    let shadow_hits: i32 = sqlx::query_scalar(
+        "SELECT hit_count FROM admin_integrity_evaluations WHERE rule_id=$1 AND mode='shadow' AND status='hit'",
+    )
+    .bind(rule)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(shadow_hits, 1);
+    assert_eq!(flag_count(pool).await?, 0);
+    assert_eq!(
+        request(&on, &token, &demote, Some("version=1")).await?,
+        StatusCode::CONFLICT
+    );
+
+    sqlx::query("UPDATE admin_integrity_rule_versions SET created_at=clock_timestamp()-interval '8 days' WHERE rule_id=$1")
+        .bind(rule).execute(pool).await?;
+    assert_eq!(
+        request(&on, &token, &promote, Some("version=1")).await?,
+        StatusCode::SEE_OTHER
+    );
+    login_events(pool, player, 3).await?;
+    login_events(pool, actor.account, 1).await?;
+    // Active rule with the flag off: the alert is recorded, no account is flagged.
+    evaluator::evaluate(pool, false).await?;
+    assert_eq!(flag_count(pool).await?, 0);
+    // Flag on, evaluated twice: one flag for the player only.
+    evaluator::evaluate(pool, true).await?;
+    evaluator::evaluate(pool, true).await?;
+    let flags: Vec<(Uuid, Uuid, i32, Uuid, OffsetDateTime)> = sqlx::query_as(
+        "SELECT id,account_id,version,evaluation_id,window_start FROM admin_integrity_account_flags",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(flags.len(), 1);
+    let (flag, flagged, version, evidence, window) = flags[0];
+    assert_eq!((flagged, version), (player, 1));
+    let (evaluation, evaluation_window): (Uuid, OffsetDateTime) = sqlx::query_as(
+        "SELECT id,window_start FROM admin_integrity_evaluations WHERE rule_id=$1 AND mode='active' AND status='hit'",
+    )
+    .bind(rule)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((evidence, window), (evaluation, evaluation_window));
+
+    // The flag changes nothing: same account and session rows, login and purchase work.
+    assert_eq!(account_state(pool, player).await?, before);
+    let login = oteryn_identity::login::authenticate(
+        pool,
+        oteryn_identity::login::Credentials {
+            email: email.clone(),
+            password: password.into(),
+        },
+    )
+    .await?;
+    assert_eq!(login, Some(player));
+    let wallet = oteryn_wallet::Ledger::new(
+        pool.clone(),
+        oteryn_wallet::WalletFlags { enabled: true },
+        oteryn_wallet::wire::DatabasePolicy,
+        oteryn_wallet::wire::DatabasePolicy,
+        FundingAudit,
+    );
+    wallet
+        .adjust(
+            Uuid::now_v7(),
+            player,
+            10,
+            actor.account,
+            "Integrity flag fixture",
+        )
+        .await?;
+    let purchase = Uuid::now_v7();
+    wallet.reserve(purchase, player, 7).await?;
+    wallet.capture(Uuid::now_v7(), player, purchase).await?;
+    assert_eq!(wallet.balance(player).await?.available, 3);
+
+    // Staff see the flag on the flags page and the account badge.
+    let (status, html) = page_body(
+        &on,
+        &token,
+        &format!("/console/integrity/flags?account={player}&lang=pl"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(&flag.to_string()) && html.contains(&evaluation.to_string()));
+    assert!(html.contains("Zdejmij oznaczenie"));
+    assert_eq!(
+        super::super::integrity::test_flag_badge(pool, actor, player, true).await,
+        Ok(true)
+    );
+    assert_eq!(
+        super::super::integrity::test_flag_badge(pool, actor, player, false).await,
+        Err(StatusCode::NOT_FOUND)
+    );
+
+    // Clearing: refusal without the permission, bad input, success, replay, repeat.
+    let clear = format!("/console/integrity/flags/{flag}?lang=en");
+    let viewer_token = "9".repeat(64);
+    let viewer = staff(pool, &viewer_token, &["game_viewer"]).await?;
+    let viewer_app = flag_app(pool, viewer, true);
+    let submission = Uuid::now_v7();
+    let form = format!("submission={submission}&reason=Reviewed%2C+legitimate+play");
+    assert_eq!(
+        post_status(&viewer_app, &viewer_token, &clear, &form)
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_status(&viewer_app, &viewer_token, &demote, "version=1")
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        format!("submission={}&reason=+", Uuid::now_v7()),
+        format!("submission={}&reason={}", Uuid::now_v7(), "x".repeat(2001)),
+    ] {
+        assert_eq!(
+            post_status(&on, &token, &clear, &invalid).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        post_status(
+            &on,
+            &token,
+            &clear,
+            &format!("submission={}", Uuid::now_v7())
+        )
+        .await?
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post_status(
+            &on,
+            &token,
+            &format!("/console/integrity/flags/{}", Uuid::now_v7()),
+            &format!("submission={}&reason=Missing", Uuid::now_v7())
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let first = post_status(&on, &token, &clear, &form).await?;
+    assert_eq!(first.0, StatusCode::SEE_OTHER);
+    assert_eq!(first.1.as_deref(), Some("/console/integrity/flags?lang=en"));
+    assert_eq!(post_status(&on, &token, &clear, &form).await?, first);
+    assert_eq!(
+        post_status(
+            &on,
+            &token,
+            &clear,
+            &format!("submission={}&reason=Again", Uuid::now_v7())
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    let cleared: (Option<Uuid>, Option<String>) = sqlx::query_as(
+        "SELECT cleared_by,cleared_reason FROM admin_integrity_account_flags WHERE id=$1",
+    )
+    .bind(flag)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        cleared,
+        (
+            Some(actor.account),
+            Some("Reviewed, legitimate play".into())
+        )
+    );
+    let audited: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT target,after FROM audit_log WHERE actor=$1 AND action='console.integrity.flag.cleared'",
+    )
+    .bind(actor.account)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        audited,
+        [(
+            format!("account:{player}"),
+            json!({"flag_id":flag,"reason":"Reviewed, legitimate play"})
+        )]
+    );
+    assert_eq!(
+        super::super::integrity::test_flag_badge(pool, actor, player, true).await,
+        Ok(false)
+    );
+    // A later evaluation of the same window keeps the cleared flag cleared.
+    evaluator::evaluate(pool, true).await?;
+    assert_eq!(flag_count(pool).await?, 1);
+
+    // Back to shadow and active again: audited, no duplicate flag for the window.
+    assert_eq!(
+        request(&off, &token, &demote, Some("version=1")).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(&on, &token, &demote, Some("version=1")).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        request(&on, &token, &demote, Some("version=1")).await?,
+        StatusCode::CONFLICT
+    );
+    login_events(pool, player, 3).await?;
+    evaluator::evaluate(pool, true).await?;
+    assert_eq!(flag_count(pool).await?, 1);
+    assert_eq!(
+        request(&on, &token, &promote, Some("version=1")).await?,
+        StatusCode::SEE_OTHER
+    );
+    login_events(pool, player, 3).await?;
+    evaluator::evaluate(pool, true).await?;
+    assert_eq!(flag_count(pool).await?, 1);
+    let lifecycle: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE actor=$1 AND target=$2 AND action IN
+         ('console.integrity.rule_promoted','console.integrity.rule_demoted') ORDER BY id",
+    )
+    .bind(actor.account)
+    .bind(rule.to_string())
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        lifecycle,
+        [
+            "console.integrity.rule_promoted",
+            "console.integrity.rule_demoted",
+            "console.integrity.rule_promoted",
+        ]
+    );
+    assert_eq!(account_state(pool, player).await?, before);
     Ok(())
 }

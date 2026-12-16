@@ -151,6 +151,7 @@ struct Page {
     lang: &'static str,
     audit_label: Option<String>,
     watchlisted: Option<String>,
+    integrity_flagged: Option<String>,
     sensitive_history: bool,
     title: String,
     search: String,
@@ -272,6 +273,7 @@ impl Page {
         Self {
             audit_label: None,
             watchlisted: None,
+            integrity_flagged: None,
             sensitive_history: false,
             lang,
             title: text(lang, "title"),
@@ -422,6 +424,8 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         crate::console::integrity::watch_badge(&s.pool, context, &format!("account:{id}"))
             .await
             .label(page.lang);
+    page.integrity_flagged =
+        crate::console::integrity::flag_badge(&s.pool, context, id, page.lang).await;
     page.sensitive_history = crate::console::integrity::sensitive_visible(&s.pool, context).await;
     page.characters_search = s.flags.characters;
     page.edit_fields = s

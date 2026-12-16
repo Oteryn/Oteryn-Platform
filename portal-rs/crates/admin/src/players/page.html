@@ -47,6 +47,7 @@
 <ul>{% for row in accounts %}<li><a href="/admin/players/{{ row.id }}">{{ row.id }}</a></li>{% endfor %}</ul>
 {% if let Some(row) = account %}
 {% if let Some(label) = watchlisted %}<p class="op-badge">{{ label }}</p>{% endif %}
+{% if let Some(label) = integrity_flagged %}<p class="op-badge"><a href="/console/integrity/flags?account={{ row.id }}&amp;lang={{ lang }}">{{ label }}</a></p>{% endif %}
 {% if sensitive_history %}
 <a href="/console/integrity/accounts/{{ row.id }}?lang={{ lang }}">{{ crate::console::text(lang, "integrity-login-history") }}</a>
 {% endif %}

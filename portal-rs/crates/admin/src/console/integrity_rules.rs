@@ -21,12 +21,15 @@ type Http<T> = Result<T, StatusCode>;
 struct Integrity {
     pool: PgPool,
     enabled: bool,
+    /// Account flags from active rules (`OTERYN_ADMIN_INTEGRITY_FLAGS`).
+    flags: bool,
 }
 
 pub(super) fn routes(pool: PgPool, enabled: bool) -> Router {
     router(Integrity {
         pool,
         enabled: enabled && control_enabled(),
+        flags: super::integrity::account_flags_enabled(),
     })
 }
 
@@ -52,6 +55,7 @@ pub(super) fn enabled_test_router(pool: PgPool) -> Router {
     router(Integrity {
         pool,
         enabled: true,
+        flags: false,
     })
 }
 
@@ -173,6 +177,8 @@ enum Kind {
     MarketPrice,
     Wealth,
     LoginVolume,
+    /// Successful Platform logins per account; the only kind that names accounts.
+    AccountLogins,
 }
 
 impl Kind {
@@ -182,6 +188,7 @@ impl Kind {
             Self::MarketPrice => "market_price",
             Self::Wealth => "wealth",
             Self::LoginVolume => "login_volume",
+            Self::AccountLogins => "account_logins",
         }
     }
 
@@ -191,7 +198,13 @@ impl Kind {
             Self::MarketPrice => "integrity-market-price",
             Self::Wealth => "integrity-wealth",
             Self::LoginVolume => "integrity-login-volume",
+            Self::AccountLogins => "integrity-account-logins",
         }
+    }
+
+    /// Platform-login kinds have no world scope.
+    fn platform(self) -> bool {
+        matches!(self, Self::LoginVolume | Self::AccountLogins)
     }
 }
 
@@ -214,12 +227,21 @@ const KINDS: [Kind; 4] = [
     Kind::LoginVolume,
 ];
 
+/// The account kind is offered only while account flags are on.
+fn kinds(flags: bool) -> Vec<Kind> {
+    let mut kinds = KINDS.to_vec();
+    if flags {
+        kinds.push(Kind::AccountLogins);
+    }
+    kinds
+}
+
 impl Config {
     fn supported_scope(&self) -> bool {
         self.vocation.is_empty()
             && self.min_level.is_empty()
             && self.max_level.is_empty()
-            && (self.kind != Kind::LoginVolume || self.world.is_empty())
+            && (!self.kind.platform() || self.world.is_empty())
             && (self.kind != Kind::MarketPrice || self.window_days >= 2)
     }
 
@@ -326,7 +348,8 @@ struct Rules {
     create_id: Uuid,
     can_write: bool,
     csrf: String,
-    kinds: [Kind; 4],
+    kinds: Vec<Kind>,
+    flags: bool,
     now: OffsetDateTime,
 }
 
@@ -409,7 +432,8 @@ async fn render_rules(
         history: id.is_some(),
         create_id: Uuid::now_v7(),
         can_write,
-        kinds: KINDS,
+        kinds: kinds(state.flags),
+        flags: state.flags,
         csrf: session
             .csrf_token()
             .await
@@ -453,6 +477,9 @@ async fn create(
         .filter(|id| id.get_version_num() == 7)
         .ok_or(StatusCode::BAD_REQUEST)?;
     let (config, days) = form.config()?;
+    if !kinds(state.flags).contains(&config.kind) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let inserted =
         sqlx::query("INSERT INTO admin_integrity_rules(id) VALUES($1) ON CONFLICT DO NOTHING")
             .bind(id)
@@ -499,6 +526,8 @@ async fn create(
 #[serde(rename_all = "snake_case")]
 enum Lifecycle {
     Promote,
+    /// Back to shadow mode; offered only while account flags are on.
+    Demote,
     Archive,
 }
 
@@ -549,6 +578,9 @@ async fn edit(
     }
     let expected = form.version.ok_or(StatusCode::BAD_REQUEST)?;
     let (config, days) = form.config()?;
+    if !kinds(state.flags).contains(&config.kind) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let current = current_version(&mut tx, id, expected).await?;
     if current.config.0 == config && current.shadow_days == days {
         return Err(StatusCode::CONFLICT);
@@ -577,6 +609,9 @@ async fn lifecycle(
     Query(selection): Query<Selection>,
     Form(form): Form<Version>,
 ) -> Http<Response> {
+    if matches!(action, Lifecycle::Demote) && !state.flags {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let mut tx = state.begin(context, true).await?;
     let current = current_version(&mut tx, id, form.version).await?;
     let (action, after) = match action {
@@ -593,6 +628,17 @@ async fn lifecycle(
             (
                 "console.integrity.rule_promoted",
                 json!({"version":form.version,"promoted_at":now}),
+            )
+        }
+        Lifecycle::Demote => {
+            if current.promoted_at.is_none() {
+                return Err(StatusCode::CONFLICT);
+            }
+            sqlx::query("UPDATE admin_integrity_rule_versions SET promoted_at=NULL WHERE rule_id=$1 AND version=$2")
+                .bind(id).bind(form.version).execute(&mut *tx).await.map_err(unavailable)?;
+            (
+                "console.integrity.rule_demoted",
+                json!({"version":form.version,"promoted_at":null}),
             )
         }
         Lifecycle::Archive => {
