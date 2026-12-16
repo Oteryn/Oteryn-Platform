@@ -50,6 +50,8 @@ fn window_start(now: OffsetDateTime, days: i32) -> OffsetDateTime {
 }
 
 /// Upper bound on accounts one evaluation names; `hit_count` keeps the full count.
+/// Accounts not yet flagged for the rule version and window come first, so later
+/// evaluations of the window reach the accounts an earlier batch left out.
 const FLAG_LIMIT: i64 = 100;
 
 /// `flags` lets active account rules record account flags. A flag only marks the
@@ -88,7 +90,7 @@ async fn evaluate_rule(pool: &PgPool, id: Uuid, flags: bool) -> Result<(), sqlx:
         "shadow"
     };
     let eligible_from = start.max(rule.promoted_at.unwrap_or(rule.created_at));
-    let (outcome, accounts) = observe(&mut tx, &rule.config.0, start, eligible_from, now).await?;
+    let (outcome, accounts) = observe(&mut tx, &rule, start, eligible_from, now).await?;
     let evaluation = record(&mut tx, &rule, start, mode, &outcome).await?;
     if flags && mode == "active" && !accounts.is_empty() {
         flag_accounts(&mut tx, &rule, start, evaluation, &accounts).await?;
@@ -147,11 +149,12 @@ async fn flag_accounts(
 
 async fn observe(
     tx: &mut Tx<'_>,
-    config: &Config,
+    rule: &Rule,
     start: OffsetDateTime,
     eligible_from: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<(Outcome, Vec<Uuid>), sqlx::Error> {
+    let config = &rule.config.0;
     if !config.supported_scope() {
         return Ok((Outcome::NoData, Vec::new()));
     }
@@ -178,12 +181,18 @@ async fn observe(
                 "SELECT account_id, count(*) OVER () FROM security_events
                  WHERE kind='login_succeeded' AND created_at >= $1 AND created_at <= $2
                  GROUP BY account_id HAVING count(*) > $3
-                 ORDER BY count(*) DESC, account_id LIMIT $4",
+                 ORDER BY EXISTS (SELECT 1 FROM admin_integrity_account_flags f
+                                  WHERE f.rule_id=$5 AND f.version=$6 AND f.window_start=$7
+                                    AND f.account_id=security_events.account_id),
+                          count(*) DESC, account_id LIMIT $4",
             )
             .bind(eligible_from)
             .bind(now)
             .bind(config.threshold)
             .bind(FLAG_LIMIT)
+            .bind(rule.rule_id)
+            .bind(rule.version)
+            .bind(start)
             .fetch_all(&mut **tx)
             .await?;
             let total = rows.first().map_or(0, |(_, total)| *total);

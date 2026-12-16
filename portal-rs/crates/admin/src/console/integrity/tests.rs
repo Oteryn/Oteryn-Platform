@@ -899,5 +899,34 @@ async fn exercise_flags(pool: &PgPool) -> TestResult {
         ]
     );
     assert_eq!(account_state(pool, player).await?, before);
+
+    // More qualifying accounts than one evaluation names: later evaluations of
+    // the same window flag the accounts the first batch left out.
+    let crowd: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale)
+         SELECT 'crowd-'||n||'-'||$1||'@example.invalid',$2,'active','en' FROM generate_series(1,150) n
+         RETURNING id",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&hash)
+    .fetch_all(pool)
+    .await?;
+    for account in &crowd {
+        login_events(pool, *account, 3).await?;
+    }
+    evaluator::evaluate(pool, true).await?;
+    assert_eq!(flag_count(pool).await?, 101);
+    evaluator::evaluate(pool, true).await?;
+    assert_eq!(flag_count(pool).await?, 151);
+    evaluator::evaluate(pool, true).await?;
+    assert_eq!(flag_count(pool).await?, 151);
+    let unflagged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM unnest($1::uuid[]) account WHERE NOT EXISTS
+         (SELECT 1 FROM admin_integrity_account_flags f WHERE f.account_id=account)",
+    )
+    .bind(&crowd)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(unflagged, 0);
     Ok(())
 }
