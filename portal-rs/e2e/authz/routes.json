@@ -528,6 +528,33 @@
     },
     {
       "listener": "gateway",
+      "path": "/",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/gateway/src/lib.rs:1430",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "gateway",
+      "path": "/",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/gateway/src/lib.rs:1430",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "gateway",
       "path": "/health",
       "method": "GET",
       "registrations": [
@@ -609,7 +636,7 @@
           },
           "refusal": {
             "status": 400,
-            "source": "crates/gateway/src/lib.rs:330"
+            "source": "crates/gateway/src/lib.rs:360"
           }
         }
       ]
@@ -626,7 +653,7 @@
           },
           "refusal": {
             "status": 400,
-            "source": "crates/gateway/src/lib.rs:330"
+            "source": "crates/gateway/src/lib.rs:360"
           }
         }
       ]
@@ -742,7 +769,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:266",
+          "source": "crates/admin/src/control/http.rs:263",
           "guard": {
             "kind": "mtls"
           },
@@ -759,7 +786,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:316",
+          "source": "crates/admin/src/control/http.rs:313",
           "guard": {
             "kind": "mtls"
           },
@@ -803,7 +830,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:268",
+          "source": "crates/admin/src/control/http.rs:265",
           "guard": {
             "kind": "mtls"
           },
@@ -820,7 +847,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:265",
+          "source": "crates/admin/src/control/http.rs:262",
           "guard": {
             "kind": "mtls"
           },
@@ -837,7 +864,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:288",
+          "source": "crates/admin/src/control/http.rs:285",
           "guard": {
             "kind": "mtls"
           },
@@ -854,7 +881,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:267",
+          "source": "crates/admin/src/control/http.rs:264",
           "guard": {
             "kind": "mtls"
           },
@@ -871,7 +898,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:278",
+          "source": "crates/admin/src/control/http.rs:275",
           "guard": {
             "kind": "mtls"
           },
@@ -888,7 +915,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:310",
+          "source": "crates/admin/src/control/http.rs:307",
           "guard": {
             "kind": "mtls"
           },
@@ -11284,7 +11311,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:39",
+          "source": "crates/admin/src/console/integrity.rs:56",
           "guard": {
             "kind": "unresolved"
           }
@@ -11297,7 +11324,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:39",
+          "source": "crates/admin/src/console/integrity.rs:56",
           "guard": {
             "kind": "unresolved"
           },
@@ -11311,7 +11338,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:39",
+          "source": "crates/admin/src/console/integrity.rs:56",
           "guard": {
             "kind": "unresolved"
           }
@@ -11324,7 +11351,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:46",
+          "source": "crates/admin/src/console/integrity.rs:63",
           "guard": {
             "kind": "unresolved"
           }
@@ -11337,7 +11364,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:46",
+          "source": "crates/admin/src/console/integrity.rs:63",
           "guard": {
             "kind": "unresolved"
           },
@@ -11351,7 +11378,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:44",
+          "source": "crates/admin/src/console/integrity_rules.rs:47",
           "guard": {
             "kind": "unresolved"
           }
@@ -11364,7 +11391,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:44",
+          "source": "crates/admin/src/console/integrity_rules.rs:47",
           "guard": {
             "kind": "unresolved"
           },
@@ -11378,7 +11405,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:45",
+          "source": "crates/admin/src/console/integrity_rules.rs:48",
           "guard": {
             "kind": "unresolved"
           }
@@ -11391,7 +11418,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:40",
+          "source": "crates/admin/src/console/integrity.rs:57",
           "guard": {
             "kind": "unresolved"
           }
@@ -11404,7 +11431,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:40",
+          "source": "crates/admin/src/console/integrity.rs:57",
           "guard": {
             "kind": "unresolved"
           },
@@ -11418,7 +11445,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:40",
+          "source": "crates/admin/src/console/integrity.rs:57",
           "guard": {
             "kind": "unresolved"
           }
@@ -11467,11 +11494,51 @@
     },
     {
       "listener": "public",
+      "path": "/console/integrity/flags",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:50",
+          "guard": {
+            "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/integrity/flags",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:50",
+          "guard": {
+            "kind": "unresolved"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/integrity/flags/{id}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:51",
+          "guard": {
+            "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
       "path": "/console/integrity/rules",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:38",
+          "source": "crates/admin/src/console/integrity_rules.rs:41",
           "guard": {
             "kind": "unresolved"
           }
@@ -11484,7 +11551,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:38",
+          "source": "crates/admin/src/console/integrity_rules.rs:41",
           "guard": {
             "kind": "unresolved"
           },
@@ -11498,7 +11565,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:38",
+          "source": "crates/admin/src/console/integrity_rules.rs:41",
           "guard": {
             "kind": "unresolved"
           }
@@ -11511,7 +11578,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:39",
+          "source": "crates/admin/src/console/integrity_rules.rs:42",
           "guard": {
             "kind": "unresolved"
           }
@@ -11524,7 +11591,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:39",
+          "source": "crates/admin/src/console/integrity_rules.rs:42",
           "guard": {
             "kind": "unresolved"
           },
@@ -11538,7 +11605,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:39",
+          "source": "crates/admin/src/console/integrity_rules.rs:42",
           "guard": {
             "kind": "unresolved"
           }
@@ -11551,7 +11618,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity_rules.rs:40",
+          "source": "crates/admin/src/console/integrity_rules.rs:43",
           "guard": {
             "kind": "unresolved"
           }
@@ -11564,7 +11631,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:41",
+          "source": "crates/admin/src/console/integrity.rs:58",
           "guard": {
             "kind": "unresolved"
           }
@@ -11577,7 +11644,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:41",
+          "source": "crates/admin/src/console/integrity.rs:58",
           "guard": {
             "kind": "unresolved"
           },
@@ -11591,7 +11658,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:41",
+          "source": "crates/admin/src/console/integrity.rs:58",
           "guard": {
             "kind": "unresolved"
           }
@@ -11604,7 +11671,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/integrity.rs:45",
+          "source": "crates/admin/src/console/integrity.rs:62",
           "guard": {
             "kind": "unresolved"
           }
@@ -12151,7 +12218,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/control/http.rs:293",
+          "source": "crates/admin/src/control/http.rs:290",
           "guard": {
             "kind": "anonymous"
           }
