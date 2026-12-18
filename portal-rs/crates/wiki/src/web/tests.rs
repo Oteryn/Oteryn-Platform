@@ -2017,7 +2017,14 @@ async fn staff_editor_previews_only_saved_translations() {
         assert!(html.contains(&format!(r#"action="{restore}""#)));
         assert!(!html.contains("/preview/"));
         for status in [StatusCode::SEE_OTHER, StatusCode::CONFLICT] {
-            let response = post(app.clone(), &restore, &cookie, &token, "lock_version=2").await;
+            let response = post(
+                app.clone(),
+                &restore,
+                &cookie,
+                &token,
+                "lock_version=2&reason=Review+wiki+change",
+            )
+            .await;
             assert_eq!(response.status(), status);
         }
         let (guide, translations) = db.repo().get(db.context(), id).await.unwrap();
