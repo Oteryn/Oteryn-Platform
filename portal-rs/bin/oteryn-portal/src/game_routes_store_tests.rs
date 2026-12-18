@@ -1395,10 +1395,17 @@ async fn db_binary_refuses_restore_with_committed_store_generation_seven() {
         .await,
         2
     );
+    // The surviving terminal revision stays current; the lost lower revision at
+    // the restored generation keeps the restore event that superseded it.
     assert_eq!(
-        db.count("SELECT count(*) FROM support_enforcement_results WHERE superseded_by_restore_event_id IS NULL")
+        db.count("SELECT count(*) FROM support_enforcement_results WHERE superseded_by_restore_event_id IS NULL AND receipt_revision=2")
             .await,
-        2
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM support_enforcement_results WHERE superseded_by_restore_event_id IS NOT NULL AND receipt_revision=1")
+            .await,
+        1
     );
     assert_eq!(
         db.count("SELECT count(*) FROM support_enforcement_reopens")
