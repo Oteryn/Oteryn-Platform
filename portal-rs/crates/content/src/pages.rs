@@ -124,9 +124,18 @@ impl PublicActions {
         }
     }
 
+    /// Resolve the destination against the viewed page; other origins are not gated.
     fn allows(self, href: &str, signup_available: bool, page_url: Option<&Url>) -> bool {
-        let local = local_path(href_path(href));
-        if is_ticket_destination(href, page_url) {
+        let target = match page_url {
+            Some(page) => match page.join(href) {
+                Ok(target) if target.origin() == page.origin() => Some(target),
+                _ => return true,
+            },
+            None => None,
+        };
+        let path = target.as_ref().map_or_else(|| href_path(href), Url::path);
+        let local = local_path(path);
+        if local == "support/tickets" || local.starts_with("support/tickets/") {
             self.tickets
         } else if local == "worlds" || local.starts_with("worlds/") {
             self.worlds
@@ -404,7 +413,17 @@ async fn show_page(
                         page_url.as_ref(),
                     )
                 }
-                _ => render_markdown_with_tickets(&body, actions.tickets, page_url.as_ref()),
+                // Every published page applies the same action and signup gating.
+                _ => render_public_markdown(
+                    &body,
+                    actions,
+                    lang,
+                    "",
+                    chrome
+                        .as_ref()
+                        .is_some_and(|chrome| chrome.registration_mounted),
+                    page_url.as_ref(),
+                ),
             };
             (
                 StatusCode::OK,

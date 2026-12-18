@@ -122,3 +122,49 @@ fn ticket_filter_keeps_only_an_available_recovery_action_from_omitted_copy() {
     assert_eq!(html.matches(reset).count(), 1);
     assert!(html.contains("Reset password"));
 }
+
+#[test]
+fn signup_link_filter_resolves_paths_and_compares_origins() -> Result<(), url::ParseError> {
+    let base = Url::parse("https://portal.example.test/en/pages/guide")?;
+    let signup_targets = [
+        "/register?source=guide",
+        "/pl/register#new-account",
+        "../register",
+        "https://PORTAL.example.test:443/en/register",
+        "//portal.example.test/pl/register",
+        "/en/pages/../register",
+    ];
+    let other_targets = [
+        "register",
+        "#register",
+        "/en/register/check-inbox",
+        "https://portal.example.test:8443/en/register",
+        "https://portal.example.test.other.test/en/register",
+        "https://other.test/en/register",
+    ];
+    for signup_available in [false, true] {
+        for href in signup_targets {
+            let html = render_public_markdown(
+                &format!("[Join]({href})"),
+                PublicActions::default(),
+                "en",
+                "",
+                signup_available,
+                Some(&base),
+            );
+            assert_eq!(html.contains("href="), signup_available, "{href}");
+        }
+        for href in other_targets {
+            let html = render_public_markdown(
+                &format!("[Keep]({href})"),
+                PublicActions::default(),
+                "en",
+                "",
+                signup_available,
+                Some(&base),
+            );
+            assert!(html.contains(&format!("href=\"{href}\"")), "{href}");
+        }
+    }
+    Ok(())
+}
