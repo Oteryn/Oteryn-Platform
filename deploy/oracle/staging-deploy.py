@@ -1316,6 +1316,13 @@ def progress(directory, sha, phase):
         stream.write(phase + '\n')
 
 
+def build_browser(directory, checkout, sha, crates):
+    """Validate the browser inputs and build the image before the stack is replaced."""
+    build_context(checkout, pg=bool(crates))
+    progress(directory, sha, 'building browser')
+    build(checkout, sha, 'browser')
+
+
 def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
     progress(directory, sha, 'running Playwright')
     with qualification_database(directory):
@@ -1349,9 +1356,7 @@ def deploy(directory, sha, spec, crates, lock):
         progress(directory, sha, 'building runtime')
         build(checkout, sha, 'runtime')
         if spec != DEPLOY_ONLY:
-            build_context(checkout, pg=bool(crates))
-            progress(directory, sha, 'building browser')
-            build(checkout, sha, 'browser')
+            build_browser(directory, checkout, sha, crates)
             progress(directory, sha, 'checking browser provenance')
             browser_preflight(sha)
         progress(directory, sha, 'starting fresh staging stack')

@@ -339,20 +339,22 @@ class StagingDeploy(unittest.TestCase):
                 patch.object(staging, 'qualification_database', return_value=nullcontext()), \
                 patch.object(staging, 'playwright', return_value=(True, [])) as playwright, \
                 patch.object(staging, 'run') as run:
+            # The browser image is built and checked before the stack is replaced.
             with self.assertRaisesRegex(staging.Refusal, 'hunt journal contract is missing'):
-                staging.run_qualification(self.root, checkout, SHA, '', [], '', [], [])
+                staging.build_browser(self.root, checkout, SHA, [])
             contract.symlink_to(original)
             with self.assertRaisesRegex(staging.Refusal, 'must be within the checkout'):
-                staging.run_qualification(self.root, checkout, SHA, '', [], '', [], [])
+                staging.build_browser(self.root, checkout, SHA, [])
             run.assert_not_called()
             playwright.assert_not_called()
             contract.unlink()
             contract.write_bytes(original.read_bytes())
             for spec in ('', 'specs/gap-45.spec.mjs'):
                 with self.subTest(spec=spec):
+                    staging.build_browser(self.root, checkout, SHA, [])
+                    self.assertIn(f'contracts={contracts}', run.call_args.args[0])
                     self.assertTrue(staging.run_qualification(
                         self.root, checkout, SHA, spec, [], '', [], []))
-                    self.assertIn(f'contracts={contracts}', run.call_args.args[0])
                     playwright.assert_called_with(self.root, spec, [])
         browser = (HERE / 'staging.Dockerfile').read_text().split(' AS browser\n')[1]
         self.assertIn(f'COPY --from=contracts {name} /docs/contracts/', browser)
