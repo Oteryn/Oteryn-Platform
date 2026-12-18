@@ -28,7 +28,11 @@ fn signer() -> Unsubscribe {
 fn password_changed_notice_states_revoked_credentials() {
     for (locale, passkeys, recovery) in [
         (Locale::En, "passkeys", "recovery key were revoked"),
-        (Locale::Pl, "klucze dostępu", "klucz odzyskiwania zostały unieważnione"),
+        (
+            Locale::Pl,
+            "klucze dostępu",
+            "klucz odzyskiwania zostały unieważnione",
+        ),
     ] {
         let rendered = EmailTemplate::PasswordChanged.render(locale).unwrap();
         assert!(rendered.text.contains(passkeys), "{}", rendered.text);

@@ -2820,15 +2820,15 @@ async fn configured_mfa_keeps_anonymous_gates_for_wrapped_routes() -> OAuthTestR
         .route("/{lang}/atlas/places", get(private));
     let mut registry = oteryn_ui::Registry::default();
     registry.login = true;
-    let app = configured(inner, db.pool.clone(), None)
-        .await?
-        .layer(axum::middleware::from_fn_with_state(
+    let app = configured(inner, db.pool.clone(), None).await?.layer(
+        axum::middleware::from_fn_with_state(
             oteryn_web::chrome::Shell {
                 registry,
                 sessions: SessionLayer::new(db.pool.clone()),
             },
             oteryn_web::chrome::middleware,
-        ));
+        ),
+    );
     let get_page = |path: &str, header: Option<(&'static str, &'static str)>| {
         let mut request = axum::http::Request::get(path).header(header::ACCEPT, "text/html");
         if let Some((name, value)) = header {
@@ -2870,9 +2870,7 @@ async fn configured_mfa_keeps_anonymous_gates_for_wrapped_routes() -> OAuthTestR
         .await?;
     assert_eq!(places.status(), StatusCode::NO_CONTENT);
     // An unmounted feature is still answered by the router.
-    let unmounted = app
-        .oneshot(get_page("/en/support/tickets", None)?)
-        .await?;
+    let unmounted = app.oneshot(get_page("/en/support/tickets", None)?).await?;
     assert_eq!(unmounted.status(), StatusCode::NOT_FOUND);
     db.close().await?;
     Ok(())
