@@ -252,6 +252,16 @@ impl IngestAvailability {
     }
 }
 
+/// The ingest wire of a container without analytics: every operation answers
+/// as disabled, with no settings read and no maintenance task started.
+pub fn disabled_router(pool: sqlx::PgPool) -> Result<Router, guard::ConfigError> {
+    Ok(router(
+        pool,
+        Config::default(),
+        Arc::new(IdentityMap::new(Vec::new())?),
+    ))
+}
+
 /// The TLS adapter uses the same global IdentityMap as every other internal purpose.
 /// Configuration here supplies only a SAN mapping, never a bearer credential.
 pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::error::Error>> {

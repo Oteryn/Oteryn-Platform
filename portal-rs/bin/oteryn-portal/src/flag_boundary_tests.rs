@@ -1044,7 +1044,10 @@ mod flag_boundary {
         let mut leaks = Vec::new();
         for (method, path) in &targets {
             let response = public_host_exchange(address, method, path).await?;
-            if !response.starts_with("HTTP/1.1 404 ") {
+            // The Game analytics wire answers a container without analytics as disabled.
+            let disabled_wire = path.starts_with("/internal/v1/admin-analytics/")
+                && response.starts_with("HTTP/1.1 503 ");
+            if !response.starts_with("HTTP/1.1 404 ") && !disabled_wire {
                 let status = response.lines().next().unwrap_or_default();
                 leaks.push(format!("{method} {path}: {status}"));
             }

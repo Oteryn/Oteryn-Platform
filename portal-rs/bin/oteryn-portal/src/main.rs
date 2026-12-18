@@ -408,7 +408,8 @@ async fn run_configured(
                         db.clone(),
                     )?)
             } else {
-                app
+                // The Game analytics wire keeps its documented disabled answer.
+                app.merge(oteryn_admin::analytics::disabled_router(db.clone())?)
             };
             let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
             let app = if staff_confirmation.has_routes() {
