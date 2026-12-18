@@ -127,10 +127,6 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
 
     for (request, status) in [
         (
-            importer.approval("", first, 0, "new")?,
-            StatusCode::FORBIDDEN,
-        ),
-        (
             approver.approval("", "bad", 0, "new")?,
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -164,8 +160,8 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 100_000).await?;
         let body = std::str::from_utf8(&body)?;
-        assert_eq!(body.contains(first), staff.id == approver.id);
-        assert_eq!(body.contains(next), staff.id == importer.id);
+        // Importers may request activation of any revision, including their own.
+        assert!(body.contains(first) && body.contains(next));
     }
     assert_eq!(
         sqlx::query_scalar::<_, Option<String>>(CURRENT)
@@ -338,6 +334,7 @@ fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
         next_revision: None,
         activation: false,
         browser_checkout_enabled: false,
+        checkout_unit_kinds: vec!["PREMIUM_TIME".into()],
     };
     assert!(
         page.render()?
@@ -350,6 +347,13 @@ fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
             .contains("<p>Browser Store checkout · Available for purchase</p>")
     );
 
+    page.checkout_unit_kinds = vec!["ITEM".into()];
+    assert!(
+        page.render()?
+            .contains("<p>Browser Store checkout · Unavailable for purchase</p>")
+    );
+
+    page.checkout_unit_kinds = vec!["PREMIUM_TIME".into()];
     page.offers[0].purchasable = false;
     assert!(
         page.render()?

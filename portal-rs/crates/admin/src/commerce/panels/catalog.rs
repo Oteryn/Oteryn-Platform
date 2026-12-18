@@ -18,15 +18,38 @@ use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
-struct BrowserCheckoutEnabled(bool);
+/// Browser checkout availability and the unit kinds it can deliver, as the Store sees them.
+#[derive(Clone)]
+struct BrowserCheckout {
+    enabled: bool,
+    unit_kinds: Vec<String>,
+}
 
 pub fn staging(pool: PgPool, get_config: impl Fn(&str) -> Option<String>) -> Router {
-    let checkout_enabled = get_config("OTERYN_SHOP_ENABLED").as_deref() == Some("true")
-        && oteryn_store::purchase::Settings::from_lookup(get_config).valid();
+    let enabled = |name| get_config(name).as_deref() == Some("true");
+    let settings = oteryn_store::purchase::Settings::from_lookup(&get_config);
+    // The Store only mounts purchases when the LCFA roster authority can check targets.
+    let roster_available = enabled("OTERYN_LCFA_ENABLED")
+        && get_config("OTERYN_LCFA_SOURCE_AUTHORITY").is_some_and(|authority| !authority.is_empty());
+    let premium_enabled = enabled("OTERYN_PREMIUM_ENABLED");
+    // Mirrors the Store's unit-kind gate: items always, Premium Time only with Premium enabled.
+    let unit_kinds = settings
+        .enabled_unit_kinds
+        .iter()
+        .filter(|kind| match kind.as_str() {
+            "ITEM" => true,
+            "PREMIUM_TIME" => premium_enabled,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    let checkout = BrowserCheckout {
+        enabled: enabled("OTERYN_SHOP_ENABLED") && settings.valid() && roster_available,
+        unit_kinds,
+    };
     Router::new()
         .route("/admin/store-catalog", get(offers).post(stage))
-        .route_layer(Extension(BrowserCheckoutEnabled(checkout_enabled)))
+        .route_layer(Extension(checkout))
         .with_state(pool)
 }
 
@@ -54,6 +77,19 @@ struct Page {
     next_revision: Option<String>,
     activation: bool,
     browser_checkout_enabled: bool,
+    checkout_unit_kinds: Vec<String>,
+}
+
+impl Page {
+    fn browser_checkout_allows(&self, offer: &Offer) -> bool {
+        self.browser_checkout_enabled
+            && offer.available()
+            && !offer.units.is_empty()
+            && offer
+                .units
+                .iter()
+                .all(|unit| self.checkout_unit_kinds.contains(&unit.unit_kind))
+    }
 }
 
 struct Comparison {
@@ -84,11 +120,11 @@ async fn offers(
     State(pool): State<PgPool>,
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
-    Extension(BrowserCheckoutEnabled(browser_checkout_enabled)): Extension<BrowserCheckoutEnabled>,
+    Extension(checkout): Extension<BrowserCheckout>,
     Query(query): Query<Language>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match offer_page(&pool, &session, chrome.clone(), browser_checkout_enabled).await {
+    match offer_page(&pool, &session, chrome.clone(), checkout).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -98,7 +134,7 @@ async fn offer_page(
     pool: &PgPool,
     session: &BrowserSession,
     chrome: Chrome,
-    browser_checkout_enabled: bool,
+    checkout: BrowserCheckout,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
     let current: Option<String> = sqlx::query_scalar(CURRENT).fetch_one(pool).await?;
@@ -137,7 +173,8 @@ async fn offer_page(
         revisions: vec![],
         next_revision: None,
         activation: false,
-        browser_checkout_enabled,
+        browser_checkout_enabled: checkout.enabled,
+        checkout_unit_kinds: checkout.unit_kinds,
     })
 }
 
@@ -181,7 +218,7 @@ async fn revision_page(
     .fetch_one(pool)
     .await?;
     // Keep pending approvals first and use the same ordering for the cursor.
-    let mut rows = sqlx::query_as::<_, (String, Vec<u8>, Option<Uuid>, Option<Uuid>)>(
+    let mut rows = sqlx::query_as::<_, (String, Vec<u8>, Uuid, Option<Uuid>, Option<Uuid>)>(
         r#"WITH revisions AS NOT MATERIALIZED (
                SELECT i.catalog_revision,i.canonical_bytes,i.created_at,i.imported_by,r.request_id,r.requested_by,
                       (r.request_id IS NOT NULL) AS pending
@@ -190,9 +227,8 @@ async fn revision_page(
                  ON r.catalog_revision=i.catalog_revision AND r.generation=$2
                  AND r.previous_revision IS NOT DISTINCT FROM $1
            )
-           SELECT catalog_revision,canonical_bytes,request_id,requested_by FROM revisions
+           SELECT catalog_revision,canonical_bytes,imported_by,request_id,requested_by FROM revisions
            WHERE catalog_revision IS DISTINCT FROM $1
-             AND imported_by <> $5
              AND position(convert_to('"schema":"OTERYN_STORE_RUNTIME_CATALOGUE/v1"','UTF8')
                           IN canonical_bytes)>0
              AND ($3::text IS NULL OR (pending,created_at,catalog_revision) < (
@@ -204,7 +240,6 @@ async fn revision_page(
     .bind(generation)
     .bind(cursor)
     .bind((REVISION_PAGE_SIZE + 1) as i64)
-    .bind(actor)
     .fetch_all(pool)
     .await?;
     let has_older = rows.len() > REVISION_PAGE_SIZE;
@@ -228,7 +263,7 @@ async fn revision_page(
         std::collections::BTreeMap::new()
     };
     let mut revisions = Vec::new();
-    for (revision, bytes, request, requester) in rows {
+    for (revision, bytes, imported_by, request, requester) in rows {
         if !Catalog::verified_game_import(&bytes, &revision) {
             continue;
         }
@@ -252,10 +287,11 @@ async fn revision_page(
             before,
             after: String::new(),
         }));
-        let request = if requester == Some(actor) {
-            None
-        } else {
-            Some(request.map_or_else(|| "new".to_owned(), |id| id.to_string()))
+        // The importer may request activation; approval needs a third person.
+        let request = match request {
+            None => Some("new".to_owned()),
+            Some(id) if imported_by != actor && requester != Some(actor) => Some(id.to_string()),
+            Some(_) => None,
         };
         revisions.push(Comparison {
             revision,
@@ -276,6 +312,7 @@ async fn revision_page(
         next_revision,
         activation: true,
         browser_checkout_enabled: false,
+        checkout_unit_kinds: vec![],
     })
 }
 
@@ -536,10 +573,6 @@ async fn apply_activation(
     if !Catalog::verified_game_import(&bytes, &revision) {
         return Err(Error::Invalid);
     }
-    if imported_by == actor {
-        return Err(Error::Forbidden);
-    }
-
     if prior.as_deref() == Some(&revision) && decision == ActivationDecision::Request {
         return Ok(None);
     }
@@ -567,6 +600,9 @@ async fn apply_activation(
             .into()
         }));
     };
+    if imported_by == actor {
+        return Err(Error::Forbidden);
+    }
 
     // The pointer lock serializes request creation and consumption with all activations.
     let requester: Uuid = sqlx::query_scalar(

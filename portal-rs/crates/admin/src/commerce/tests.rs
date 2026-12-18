@@ -1247,6 +1247,130 @@ async fn postgres_catalog_activation_requires_matching_request_and_distinct_appr
 }
 
 #[tokio::test]
+async fn postgres_catalog_importer_requests_but_cannot_approve_activation() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("local PostgreSQL required");
+    let artifact = include_str!("../../../store/tests/fixtures/game-runtime-catalogue.json");
+    let catalog = oteryn_store::catalog::Catalog::parse(artifact.as_bytes()).unwrap();
+    let revision = catalog.revision().to_owned();
+    // A staff member imports the revision and is the first to ask for it.
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(&revision)
+        .bind(catalog.canonical_bytes())
+        .bind(h.actor)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let router = |account| {
+        crate::web::guarded(
+            panels::catalog::activation(h.pool.clone()),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(account, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::ActivateStoreCatalog,
+        )
+        .layer(axum::Extension(oteryn_ui::Registry::default().chrome(
+            "en",
+            "/admin/store-activation",
+            oteryn_ui::Account::Anonymous,
+        )))
+    };
+    let apps = [router(h.actor), router(h.second)];
+    let mut sessions = Vec::new();
+    for account in [h.actor, h.second] {
+        let (proof, cookie) = crate::test_staff::proof_with_cookie(&h.pool, account)
+            .await
+            .unwrap();
+        let token: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        sessions.push((cookie, token));
+    }
+    let base = "/admin/store-activation";
+    let page = |actor: usize| {
+        let apps = &apps;
+        let sessions = &sessions;
+        async move {
+            let response = apps[actor]
+                .clone()
+                .oneshot(
+                    HttpRequest::get(base)
+                        .header("host", "staff.test")
+                        .header("cookie", &sessions[actor].0)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            String::from_utf8(
+                to_bytes(response.into_body(), 200_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        }
+    };
+    let post = |actor: usize, form: &str| {
+        let (cookie, token) = &sessions[actor];
+        apps[actor].clone().oneshot(
+            HttpRequest::post(base)
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={token}&{form}")))
+                .unwrap(),
+        )
+    };
+    let form = format!("current=&revision={revision}&generation=0&reason=game_catalog_verified");
+    assert!(page(0).await.contains("name=\"request\" value=\"new\""));
+    assert_eq!(
+        post(0, &format!("{form}&request=new"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let request: Uuid =
+        sqlx::query_scalar("SELECT request_id FROM store_catalog_browser_activation_requests")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert!(!page(0).await.contains(&request.to_string()));
+    assert!(
+        page(1)
+            .await
+            .contains(&format!("name=\"request\" value=\"{request}\""))
+    );
+    let approve = format!("{form}&request={request}");
+    assert_eq!(
+        post(0, &approve).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(h.count("store_catalog_activations").await, 0);
+    assert_eq!(
+        post(1, &approve).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    let active: (String, Uuid) =
+        sqlx::query_as("SELECT catalog_revision,activated_by FROM store_active_catalog WHERE id=1")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(active, (revision, h.second));
+    h.close().await;
+}
+
+#[tokio::test]
 async fn postgres_catalog_rolls_back_an_older_revision_with_approval_and_generation_fence()
 -> Result<(), Box<dyn std::error::Error>> {
     use oteryn_store::catalog::{Catalog, insert_revision};
@@ -3892,17 +4016,21 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
             .body(Body::empty())
             .unwrap()
     };
-    let app_for = |actor, disabled_setting| {
+    let app_for = |actor, override_setting: Option<(&str, Option<&str>)>| {
         let routes = panels::catalog::staging(h.pool.clone(), |key| {
-            if Some(key) == disabled_setting {
-                return None;
+            if let Some((name, value)) = override_setting
+                && key == name
+            {
+                return value.map(str::to_owned);
             }
             match key {
                 "OTERYN_SHOP_ENABLED"
                 | "OTERYN_PREMIUM_ENABLED"
+                | "OTERYN_LCFA_ENABLED"
                 | "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"
                 | "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some("true".into()),
                 "OTERYN_ENV" => Some("testing".into()),
+                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("roster.game.test".into()),
                 "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS" => {
                     Some(r#"["PREMIUM_TIME"]"#.into())
                 }
@@ -3926,14 +4054,23 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
         )
     };
     let path = "/admin/store-catalog?lang=en";
-    for disabled_setting in [
-        Some("OTERYN_SHOP_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY"),
+    for override_setting in [
+        Some(("OTERYN_SHOP_ENABLED", None)),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED", None)),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", None)),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY", None)),
+        Some(("OTERYN_PREMIUM_ENABLED", Some("false"))),
+        Some((
+            "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+            Some(r#"["ITEM"]"#),
+        )),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS", Some("[]"))),
+        Some(("OTERYN_LCFA_ENABLED", Some("false"))),
+        Some(("OTERYN_LCFA_SOURCE_AUTHORITY", None)),
+        Some(("OTERYN_LCFA_SOURCE_AUTHORITY", Some(""))),
         None,
     ] {
-        let response = app_for(h.actor, disabled_setting)
+        let response = app_for(h.actor, override_setting)
             .oneshot(request(path))
             .await
             .unwrap();
@@ -3946,12 +4083,12 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
         )
         .unwrap();
         assert!(html.contains("<p>Catalog purchase flag · Available for purchase</p>"));
-        let expected = if disabled_setting.is_none() {
+        let expected = if override_setting.is_none() {
             "<p>Browser Store checkout · Available for purchase</p>"
         } else {
             "<p>Browser Store checkout · Unavailable for purchase</p>"
         };
-        assert!(html.contains(expected), "{disabled_setting:?}: {html}");
+        assert!(html.contains(expected), "{override_setting:?}: {html}");
     }
     let mut sessions = Vec::new();
     for account in [h.actor, h.target] {
