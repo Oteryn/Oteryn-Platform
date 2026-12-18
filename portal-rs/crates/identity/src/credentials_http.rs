@@ -479,7 +479,13 @@ fn sudo_target(
         uri.path(),
         "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
     ) {
-        return Ok((SudoReturn::StaffRoles, "", None));
+        // The staff invites page returns to itself after the confirmation.
+        let invites = SudoReturn::StaffInvites.query();
+        return Ok(if uri.query() == invites.strip_prefix('?') {
+            (SudoReturn::StaffInvites, invites, None)
+        } else {
+            (SudoReturn::StaffRoles, "", None)
+        });
     }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
         return Ok((SudoReturn::Export, "?continue=account-export", None));
@@ -662,6 +668,7 @@ async fn sudo(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut path = match (return_to, query) {
             (SudoReturn::StaffRoles, "") => "admin/roles/confirm".into(),
+            (SudoReturn::StaffInvites, query) => format!("admin/roles/confirm{query}"),
             (SudoReturn::StaffEnforcement, _) => GAME_ENFORCEMENT_CONFIRMATION.into(),
             _ => format!("account/sudo{query}"),
         };
