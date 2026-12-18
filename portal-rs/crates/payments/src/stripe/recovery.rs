@@ -7,11 +7,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{StripeProvider, webhook::Service};
-use crate::{
-    Amount, Error,
-    coin::{CoinSettings, REVIEW_CODE},
-    coin_store::CoinPurchases,
-};
+use crate::{Amount, Error, coin::REVIEW_CODE, coin_store::CoinPurchases};
 use oteryn_web::session::BrowserSession;
 
 #[derive(sqlx::FromRow)]
@@ -65,6 +61,9 @@ impl StripeProvider {
         .await?
         .ok_or(Error::NotFound)?;
         if !started {
+            let started_at = crate::order_expiry::payment_admission_time(&mut *tx, order)
+                .await?
+                .ok_or(Error::IllegalTransition)?;
             if !policy.as_deref().is_some_and(|policy| {
                 crate::coin_store::MaturityQuote::matches_stripe(policy, merchant)
             }) {
@@ -89,10 +88,11 @@ impl StripeProvider {
             .execute(&mut *tx)
             .await?;
             sqlx::query(
-                "UPDATE coin_purchase_orders SET stripe_checkout_started_at=clock_timestamp()
+                "UPDATE coin_purchase_orders SET stripe_checkout_started_at=$2
                  WHERE id=$1",
             )
             .bind(order)
+            .bind(started_at)
             .execute(&mut *tx)
             .await?;
         }
@@ -337,10 +337,13 @@ impl Recovery {
     pub const JOB: &str = "stripe.checkout-recovery";
 
     pub fn configured(pool: PgPool) -> Option<Self> {
-        let lookup = |key: &str| std::env::var(key).ok();
-        if CoinSettings::from_lookup(lookup).enabled {
-            return None;
-        }
+        Self::configured_with(pool, |key| std::env::var(key).ok())
+    }
+
+    pub(super) fn configured_with(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
         let (settings, provider) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
         let host = Arc::new(super::settlement::Host(pool.clone()));
         let coins = Arc::new(CoinPurchases::with_stripe(

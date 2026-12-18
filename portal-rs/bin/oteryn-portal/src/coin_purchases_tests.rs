@@ -440,6 +440,349 @@ async fn postgres_round_three_stripe_pause_keeps_native_status_and_reconcile_mou
     db.close().await
 }
 
+#[test]
+fn sandbox_sales_navigation_respects_the_flag_in_pl_and_en() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_SANDBOX_NAVIGATION";
+    const FLAG: &str = "PORTAL_COIN_PURCHASES_ENABLED";
+    if std::env::var_os(CHILD).is_none() {
+        for enabled in ["false", "true"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "coin_purchases::tests::sandbox_sales_navigation_respects_the_flag_in_pl_and_en"])
+                .env(CHILD, enabled)
+                .env(FLAG, enabled)
+                .env("OTERYN_ENV", "preprod")
+                .env("OTERYN_PUBLIC_ORIGIN", ORIGIN)
+                .env("PORTAL_COIN_PACKAGES", packages())
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+        }
+        return Ok(());
+    }
+
+    let enabled = std::env::var(CHILD)? == "true";
+    let mut navigation = oteryn_ui::Registry::default();
+    oteryn_payments::navigation::register(&mut navigation);
+    for locale in ["pl", "en"] {
+        let chrome = navigation.chrome(
+            locale,
+            "/",
+            oteryn_ui::Account::SignedIn {
+                csrf: String::new(),
+                passkeys_eligible: false,
+            },
+        );
+        let url = format!("/{locale}/panel/payments/coin-checkout");
+        assert_eq!(
+            chrome
+                .link("sandbox-coin-checkout")
+                .map(|link| link.url.as_str()),
+            enabled.then_some(url.as_str()),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_sandbox_sales_keep_existing_stripe_webhook_settlement() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = db.account().await?;
+    let payer = db.token(account).await?;
+    let other = db.token(db.account().await?).await?;
+    let dir = tempfile::tempdir()?;
+    let key = dir.path().join("key");
+    let webhook = dir.path().join("webhook");
+    let stripe_secret = "whsec_sandbox_overlap_fixture";
+    std::fs::write(&key, "sk_test_sandbox_overlap_fixture")?;
+    std::fs::write(&webhook, stripe_secret)?;
+    let app = |sandbox: bool, stripe: bool| {
+        let host = Host {
+            pool: db.pool.clone(),
+            oauth: db.config.clone(),
+            projection: lcfa::Projection::new(
+                db.pool.clone(),
+                lcfa::Settings::default(),
+                Arc::new(lcfa::DenyAccounts),
+            ),
+        };
+        configured_router_with(
+            db.pool.clone(),
+            |name| match name {
+                "OTERYN_ENV" => Some("preprod".into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+                "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+                "OTERYN_STRIPE_ENABLED" => Some(stripe.to_string()),
+                "PORTAL_COIN_PURCHASES_ENABLED" => Some(sandbox.to_string()),
+                "PORTAL_COIN_PACKAGES" => Some(packages().replace("EUR", "PLN")),
+                "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED" => Some("true".into()),
+                "PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET" => {
+                    Some(String::from_utf8(KEY.to_vec()).unwrap())
+                }
+                "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_sandbox_overlap".into()),
+                "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+                "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+                _ => None,
+            },
+            Arc::new(host),
+        )
+    };
+    let id = Uuid::now_v7();
+    // The Session was bound before enabling sandbox sales.
+    sqlx::query(
+        "WITH quote AS (
+             INSERT INTO coin_purchase_quotes
+                 (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at)
+             VALUES (uuidv7(),$1,uuidv7(),100,499,'PLN',2,'stripe:preprod',now()+interval '1 minute',now())
+             RETURNING id,package_id
+         ), intent AS (
+             INSERT INTO payment_intents (id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES ($2,$1,'stripe','cs_overlap',499,'PLN','pending')
+         ), purchase AS (
+             INSERT INTO coin_purchase_orders
+                 (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,
+                  exponent,environment,payment_intent_id,state,checkout_url,code,created_at,stripe_checkout_started_at)
+             SELECT $2,$1,$2,id,package_id,100,499,'PLN',2,'stripe:preprod',$2,
+                    'awaiting_payment',$3,'COIN_ORDER_AWAITING_PAYMENT',now()-interval '25 hours',
+                    now()-interval '25 hours' FROM quote
+             RETURNING id
+         ), checkout AS (
+             INSERT INTO stripe_checkouts (order_id,session_id)
+             SELECT id,'cs_overlap' FROM purchase RETURNING order_id
+         )
+         INSERT INTO stripe_checkout_requests
+             (order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+         SELECT order_id,'stripe:preprod','acct_sandbox_overlap',$2,499,'PLN','fixture','bound'
+         FROM checkout",
+    )
+    .bind(account)
+    .bind(id)
+    .bind(format!("{ORIGIN}/native-account/coin-checkout/{id}"))
+    .execute(&db.pool)
+    .await?;
+
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    let body = json!({
+        "id": "evt_overlap", "type": "checkout.session.expired", "livemode": false,
+        "account": "acct_sandbox_overlap", "created": timestamp,
+        "data": {"object": {
+            "id": "cs_overlap", "client_reference_id": id, "metadata": {"purchase_id": id},
+            "amount_total": 499, "currency": "pln", "payment_status": "unpaid"
+        }}
+    })
+    .to_string();
+    let signed = provider_webhook::sign(stripe_secret.as_bytes(), timestamp, body.as_bytes())
+        .ok_or("Stripe signature")?;
+    let signed = format!("t={timestamp},{signed}");
+    let stripe_request = |signature: &str| {
+        Request::post(provider_webhook::PATH)
+            .header("stripe-signature", signature)
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+    let catalogue = format!("{API}/catalogue");
+    let detail = format!("{API}/requests/{id}");
+    let stripe_only = app(false, true);
+    assert_eq!(get(stripe_only, &detail, &payer).await.0, StatusCode::OK);
+    let overlap = app(true, true);
+    let (status, offers) = get(overlap.clone(), &catalogue, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    let offers = json(&offers);
+    let offer = &offers["packages"][0];
+    assert_eq!(offer["id"], PACKAGE);
+    let quote = Uuid::parse_str(offer["quote_id"].as_str().ok_or("sandbox quote")?)?;
+    let environment: String =
+        sqlx::query_scalar("SELECT environment FROM coin_purchase_quotes WHERE id=$1")
+            .bind(quote)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(environment, "preprod");
+    let (status, order) = get(overlap.clone(), &detail, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&order)["state"], "awaiting_payment");
+    assert!(json(&order)["checkout_url"].is_null());
+
+    assert_eq!(
+        overlap
+            .clone()
+            .oneshot(stripe_request("bad"))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        app(true, false)
+            .oneshot(stripe_request(&signed))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        app(false, false)
+            .oneshot(stripe_request(&signed))
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    for locale in ["pl", "en"] {
+        let path = format!("/{locale}/panel/payments/coin-checkout");
+        assert_eq!(
+            app(false, false)
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM stripe_verified_events")
+            .await?,
+        0
+    );
+    let response = overlap.oneshot(stripe_request(&signed)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = to_bytes(response.into_body(), 8192).await?;
+    assert_eq!(json(&result)["outcome"], "applied");
+
+    // A fresh router reuses the settled state and idempotency record.
+    let restarted = app(true, true);
+    let (status, result) = send(restarted.clone(), stripe_request(&signed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&result)["replay"], true);
+    let (status, order) = get(restarted.clone(), &detail, &payer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&order)["state"], "failed");
+    assert_eq!(json(&order)["code"], "COIN_ORDER_CANCELLED");
+    assert!(json(&order)["checkout_url"].is_null());
+    assert_eq!(
+        get(restarted.clone(), &detail, &other).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, offers) = get(restarted.clone(), &catalogue, &payer).await;
+    assert_eq!(
+        json(&offers)["recent_orders"][0]["code"],
+        "COIN_ORDER_CANCELLED"
+    );
+
+    let cookie = oteryn_identity::mfa::random_token()?;
+    let csrf = oteryn_identity::mfa::random_token()?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,authorization_generation,sudo_until)
+         SELECT $1,$2,id,'coin-overlap-test',now()+interval '10 minutes',
+                now()+interval '1 hour',native_security_generation,now()+interval '5 minutes'
+         FROM accounts WHERE id=$3",
+    )
+    .bind(Sha256::digest(cookie.as_bytes()).to_vec())
+    .bind(&csrf)
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let history = oteryn_payments::account::router(
+        db.pool.clone(),
+        oteryn_payments::account::Flags {
+            panel_premium_payments: true,
+        },
+    );
+    let export = crate::account_export_router(
+        db.pool.clone(),
+        oteryn_identity::export::ExportConfig { enabled: true },
+        false,
+    );
+    for (locale, label) in [
+        ("pl", "Anulowano po 24 godzinach bez płatności"),
+        ("en", "Cancelled after 24 hours without payment"),
+    ] {
+        for (router, path) in [
+            (
+                restarted.clone(),
+                format!("/{locale}/panel/payments/coin-checkout"),
+            ),
+            (
+                restarted.clone(),
+                format!("/native-account/coin-checkout/{id}?lang={locale}"),
+            ),
+            (history.clone(), format!("/{locale}/panel/payments")),
+        ] {
+            let response = router
+                .oneshot(
+                    Request::get(path)
+                        .header(header::COOKIE, format!("__Host-oteryn_session={cookie}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(label), "{locale}");
+            assert!(!html.contains("checkout.stripe.com"));
+        }
+        let download = export
+            .clone()
+            .oneshot(
+                Request::post(format!("/{locale}/account/privacy/export"))
+                    .header(header::COOKIE, format!("__Host-oteryn_session={cookie}"))
+                    .header("x-csrf-token", &csrf)
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [192, 0, 2, 1],
+                        1000,
+                    ))))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(download.status(), StatusCode::OK);
+        let data = json(&to_bytes(download.into_body(), 262_144).await?);
+        assert_eq!(
+            data["coin_purchase_orders"][0]["code"],
+            "COIN_ORDER_CANCELLED"
+        );
+        assert_eq!(data["payment_intents"][0]["state"], "failed");
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM stripe_verified_events WHERE outcome='applied'")
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled'")
+            .await?,
+        1
+    );
+
+    let sandbox_body = r#"{"version":1,"event_id":"sandbox_overlap","type":"unhandled"}"#;
+    let sandbox_signature = provider_webhook::sign(KEY, timestamp, sandbox_body.as_bytes())
+        .ok_or("sandbox signature")?;
+    let sandbox_request = || {
+        Request::post(provider_webhook::PATH)
+            .header(provider_webhook::TIMESTAMP_HEADER, timestamp)
+            .header(provider_webhook::SIGNATURE_HEADER, &sandbox_signature)
+    };
+    let forged_stripe = sandbox_request()
+        .header("stripe-signature", "bad")
+        .body(Body::from(sandbox_body))?;
+    assert_eq!(
+        send(restarted.clone(), forged_stripe).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_provider_webhook_events")
+            .await?,
+        0
+    );
+    let (status, result) = send(restarted, sandbox_request().body(Body::from(sandbox_body))?).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&result)["outcome"], "ignored");
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_provider_webhook_events WHERE outcome='ignored'")
+            .await?,
+        1
+    );
+    db.close().await
+}
+
 #[tokio::test]
 async fn catalogue_order_paid_credits_once() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -2947,6 +3290,302 @@ async fn production_lcfa_ownership_refuses_without_purchase_writes() -> TestResu
         started.elapsed()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn restore_and_character_purchases_serialize_through_commit() -> TestResult {
+    use oteryn_characters::{commands, restore};
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let buyer = db.account().await?;
+    let seller = db.account().await?;
+    let character = Uuid::now_v7();
+    let transfer = Uuid::now_v7();
+    let authority = "oteryn:character-authority:primary";
+    let token = db.token(buyer).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'1','12',0,$3)")
+        .bind(buyer).bind(authority).bind(vec![0_u8; 32]).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Synthetic','AVAILABLE')")
+        .bind(buyer).bind(character).bind(Uuid::now_v7()).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,complete_through=extract(epoch FROM statement_timestamp())::bigint,observed_at=extract(epoch FROM statement_timestamp())::bigint")
+        .bind(authority).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,target_account_id,binding_json,intent_json) VALUES($1,$1,'sale','TransferCharacterOwnership',$2,$3,$4,'{}')")
+        .bind(transfer).bind(seller).bind(buyer)
+        .bind(json!({"character_id": character, "expected_from_account_id": seller, "to_account_id": buyer}).to_string())
+        .execute(&db.pool).await?;
+
+    let purchase_app = || {
+        let host = Host {
+            pool: db.pool.clone(),
+            oauth: db.config.clone(),
+            projection: FencedProjection::new(
+                db.pool.clone(),
+                lcfa::Settings {
+                    enabled: true,
+                    environment: oteryn_core::Environment::Testing,
+                    source_authority: authority.into(),
+                    freshness_seconds: 120,
+                    ..lcfa::Settings::default()
+                },
+            ),
+        };
+        db.app(&Arc::new(CoinPurchases::new(
+            db.pool.clone(),
+            CoinSettings {
+                enabled: true,
+                packages: parse_packages(&packages()).unwrap(),
+                origin: ORIGIN.into(),
+                environment: "testing".into(),
+            },
+            provider(),
+            Arc::new(host),
+        )))
+    };
+    let restore_app = restore::router(
+        restore::Restore::new(
+            db.pool.clone(),
+            restore::Settings {
+                enabled: true,
+                source_authority: authority.into(),
+                exchange_available: true,
+                ..restore::Settings::default()
+            },
+        ),
+        commands::Settings {
+            source_authority: authority.into(),
+            ..commands::Settings::default()
+        },
+        Arc::new(IdentityMap::new(vec![
+            Binding {
+                identity: Identity::spki_sha256([1; 32]),
+                group: restore::GROUP.into(),
+            },
+            Binding {
+                identity: Identity::spki_sha256([2; 32]),
+                group: commands::GROUP.into(),
+            },
+        ])?),
+    );
+    let game_request = |path, raw, peer| {
+        let mut request = request("POST", path, None, Body::from(raw));
+        request
+            .extensions_mut()
+            .insert(VerifiedClient::from_verified_tls13_http11(
+                Identity::spki_sha256([peer; 32]),
+            ));
+        request
+    };
+    let receipt = |generation| {
+        let raw =
+            include_str!("../../../crates/characters/src/commands/fixtures/transfer-receipt.json")
+                .replace(
+                    "0192a000-0000-7000-8000-000000000002",
+                    &transfer.to_string(),
+                )
+                .replace(
+                    "01934f10-7c04-7001-805b-3b1122334401",
+                    &character.to_string(),
+                )
+                .replace("0190f2a1-3b4c-7d5e-8f60-718293a4b5c6", &seller.to_string())
+                .replace("0190f2a1-3b4c-7d5e-8f60-718293a4b5c7", &buyer.to_string())
+                .replace(
+                    "\"recovery_generation\":\"3\"",
+                    &format!("\"recovery_generation\":\"{generation}\""),
+                );
+        game_request("/internal/v1/game-auth/character-commands/receipt", raw, 2)
+    };
+    let notice = |event, generation| {
+        let raw = include_str!("../../../crates/characters/src/restore/fixtures/notice.json")
+            .replace("oteryn-game-eu1", authority)
+            .replace("018f2a10-0000-7000-8000-000000000001", &format!("{event}"))
+            .replace(
+                "\"restored_generation\":\"3\"",
+                &format!("\"restored_generation\":\"{generation}\""),
+            )
+            .replace(
+                "\"new_recovery_generation\":\"4\"",
+                &format!("\"new_recovery_generation\":\"{}\"", generation + 1),
+            );
+        game_request(restore::PATH, raw, 1)
+    };
+    let blocked_by = |blocker| {
+        let pool = db.pool.clone();
+        tokio::time::timeout(Duration::from_secs(2), async move {
+            loop {
+                if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                    "SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",
+                )
+                .bind(blocker)
+                .fetch_optional(&pool)
+                .await?
+                {
+                    return Ok::<_, sqlx::Error>(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    let reopened = |event| {
+        sqlx::query_scalar::<_, bool>("SELECT c.state='PENDING' AND c.receipt_json IS NULL AND r.new_receipt_id IS NULL FROM character_commands c JOIN character_restore_reopens r ON r.operation_id=c.id WHERE c.id=$1 AND r.restore_event_id=$2")
+            .bind(transfer).bind(event).fetch_one(&db.pool)
+    };
+    let catalogue = format!("{API}/catalogue?character_id={character}");
+    let app = purchase_app();
+    assert_eq!(
+        restore_app.clone().oneshot(receipt(3)).await?.status(),
+        StatusCode::OK
+    );
+    let (status, body) = get(app.clone(), &catalogue, &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let quote = json(&body)["packages"][0]["quote_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request_id = Uuid::now_v7();
+    let order = order_body(request_id, &quote, Some(character));
+    let quote_state = || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_agg(to_jsonb(q) ORDER BY id) FROM coin_purchase_quotes q",
+        )
+        .fetch_one(&db.pool)
+    };
+    let quotes_before = quote_state().await?;
+    let before = db.count("SELECT count(*) FROM payment_intents").await?;
+
+    // Pause the qualified notice after it takes the restore lock, before its
+    // UPDATE can publish PENDING. The buyer still sees a committed transfer.
+    let mut blocker = db.pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT id FROM character_commands WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(transfer)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let event = Uuid::now_v7();
+    let restoring = tokio::spawn(restore_app.clone().oneshot(notice(event, 3)));
+    blocked_by(blocker_pid).await??;
+    let quote_status = get(app.clone(), &catalogue, &token).await.0;
+    let order_status = post(app.clone(), &token, order.clone()).await.0;
+    blocker.commit().await?;
+    assert_eq!(restoring.await??.status(), StatusCode::OK);
+    assert!(reopened(event).await?);
+    assert_eq!(
+        (quote_status, order_status),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE
+        )
+    );
+    assert_eq!(
+        get(app, &catalogue, &token).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let app = purchase_app();
+    assert_eq!(
+        post(app.clone(), &token, order.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(quote_state().await?, quotes_before);
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        0
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_intents").await?,
+        before
+    );
+    let detail = format!("{API}/requests/{request_id}");
+    assert_eq!(
+        get(app.clone(), &detail, &token).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Stop each purchase at INSERT, after ownership has already passed.
+    sqlx::raw_sql("CREATE FUNCTION pause_purchase_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(42525); RETURN NEW; END $$;
+        CREATE TRIGGER pause_purchase_insert BEFORE INSERT ON coin_purchase_quotes FOR EACH ROW EXECUTE FUNCTION pause_purchase_insert();
+        CREATE TRIGGER pause_purchase_insert BEFORE INSERT ON coin_purchase_orders FOR EACH ROW EXECUTE FUNCTION pause_purchase_insert();")
+        .execute(&db.pool).await?;
+    for generation in [4, 5] {
+        assert_eq!(
+            restore_app
+                .clone()
+                .oneshot(receipt(generation))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        let mut pause = db.pool.begin().await?;
+        let pause_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *pause)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(42525)")
+            .execute(&mut *pause)
+            .await?;
+        let purchase_request = if generation == 4 {
+            request("GET", &catalogue, Some(&token), Body::empty())
+        } else {
+            request(
+                "POST",
+                &format!("{API}/orders"),
+                Some(&token),
+                Body::from(order.clone()),
+            )
+        };
+        let purchasing = tokio::spawn(send(app.clone(), purchase_request));
+        let purchase_pid = blocked_by(pause_pid).await??;
+        let event = Uuid::now_v7();
+        let restoring = tokio::spawn(restore_app.clone().oneshot(notice(event, generation)));
+        blocked_by(purchase_pid).await??;
+        pause.commit().await?;
+        assert_eq!(purchasing.await?.0, StatusCode::OK);
+        assert_eq!(restoring.await??.status(), StatusCode::OK);
+        assert!(reopened(event).await?);
+    }
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes")
+            .await?,
+        2
+    );
+    let (status, replay) = post(app.clone(), &token, order).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an existing order can still be replayed"
+    );
+    assert_eq!(
+        get(app.clone(), &detail, &token).await,
+        (StatusCode::OK, replay.clone())
+    );
+    let (status, catalogue) = get(app, &format!("{API}/catalogue"), &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&catalogue)["recent_orders"][0], json(&replay));
+    assert!(
+        json(&replay)["checkout_url"]
+            .as_str()
+            .unwrap()
+            .starts_with(ORIGIN)
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_quotes WHERE consumed_at IS NOT NULL")
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM coin_purchase_orders")
+            .await?,
+        1
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM payment_intents").await?,
+        before + 1
+    );
+    db.close().await
 }
 
 #[tokio::test]

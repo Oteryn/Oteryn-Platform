@@ -412,20 +412,39 @@ impl StripeProvider {
         }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let (purchase, coins, retryable): (Uuid, i64, bool) = sqlx::query_as(
-            "UPDATE coin_purchase_orders
-             SET stripe_checkout_started_at=COALESCE(stripe_checkout_started_at,clock_timestamp())
-             WHERE payment_intent_id=$1 AND environment=$2 AND state='awaiting_payment'
-               AND minor_units=$3 AND currency=$4 AND exponent=2
-             RETURNING id, coins, stripe_checkout_started_at > clock_timestamp()-interval '23 hours'",
-        )
-        .bind(operation)
-        .bind(&self.environment)
-        .bind(amount.minor_units)
-        .bind(&amount.currency)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::NotFound)?;
+        let (purchase, coins, started_at): (Uuid, i64, Option<time::OffsetDateTime>) =
+            sqlx::query_as(
+                "SELECT id, coins, stripe_checkout_started_at
+                 FROM coin_purchase_orders
+                 WHERE payment_intent_id=$1 AND environment=$2 AND state='awaiting_payment'
+                   AND minor_units=$3 AND currency=$4 AND exponent=2 FOR UPDATE",
+            )
+            .bind(operation)
+            .bind(&self.environment)
+            .bind(amount.minor_units)
+            .bind(&amount.currency)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+        // A first start must fall inside the order's payment window.
+        let retryable = if let Some(started_at) = started_at {
+            sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()-interval '23 hours'")
+                .bind(started_at)
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            let started_at = crate::order_expiry::payment_admission_time(&mut *tx, purchase)
+                .await?
+                .ok_or(Error::IllegalTransition)?;
+            sqlx::query(
+                "UPDATE coin_purchase_orders SET stripe_checkout_started_at=$2 WHERE id=$1",
+            )
+            .bind(purchase)
+            .bind(started_at)
+            .execute(&mut *tx)
+            .await?;
+            true
+        };
         sqlx::query("INSERT INTO stripe_checkouts(order_id) VALUES($1) ON CONFLICT DO NOTHING")
             .bind(purchase)
             .execute(&mut *tx)
@@ -640,6 +659,34 @@ impl StripeProvider {
         tagged: bool,
         no_payout_evidence: Option<&RefundOutcome>,
     ) -> Result<(i64, Option<RefundOutcome>), Error> {
+        self.read_refund_list(capture, refund, tagged, no_payout_evidence, false)
+            .await
+    }
+
+    pub(crate) async fn read_unpaid_refund(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+    ) -> Result<i64, Error> {
+        // Even a legacy untagged payout of the same amount is ambiguous. Any
+        // nonterminal row can still settle, so require a complete terminal list.
+        let (refunded, outcome) = self
+            .read_refund_list(capture, refund, false, None, true)
+            .await?;
+        if outcome.is_some() {
+            return Err(Error::IllegalTransition);
+        }
+        Ok(refunded)
+    }
+
+    async fn read_refund_list(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+        tagged: bool,
+        no_payout_evidence: Option<&RefundOutcome>,
+        require_terminal: bool,
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -687,6 +734,11 @@ impl StripeProvider {
                     return Err(Error::Unavailable);
                 }
                 all_terminal &= matches!(row.status.as_str(), "succeeded" | "failed" | "canceled");
+                if require_terminal
+                    && !matches!(row.status.as_str(), "succeeded" | "failed" | "canceled")
+                {
+                    return Err(Error::IllegalTransition);
+                }
                 if entry.metadata.get("oteryn_refund") == Some(&request) {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);

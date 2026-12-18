@@ -707,6 +707,11 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
             .find(|(key, _)| key == name)
             .map(|(_, raw)| raw.as_str())
     });
+    let analytics_ingest = identity_config::analytics_ingest(|name| {
+        vars.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw.as_str())
+    });
     for (key, raw) in vars {
         if identity_config::shape(key.as_str(), locator_enabled)
             == Some(identity_config::Shape::Map)
@@ -732,8 +737,11 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
         } else if identity_config::shape(key.as_str(), locator_enabled)
             == Some(identity_config::Shape::Single)
         {
+            let Some(identity) = identity_config::single_san(&key, &raw, analytics_ingest)? else {
+                continue;
+            };
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
+                identity,
                 group: key,
             });
         }
@@ -777,5 +785,23 @@ mod tests {
             );
             assert!(super::identities(config("reader.example.invalid")).is_ok());
         }
+    }
+
+    #[test]
+    fn coins_accept_blank_analytics_san_only_with_ingest_off() {
+        let config = |ingest: &str, analytics: &str| {
+            vec![
+                (
+                    "PORTAL_GAME_COINS_IDENTITIES".into(),
+                    r#"{"coins.example.invalid":[]}"#.into(),
+                ),
+                ("OTERYN_ADMIN_ANALYTICS_INGEST".into(), ingest.into()),
+                ("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), analytics.into()),
+            ]
+        };
+        assert!(super::identities(config("false", "")).is_ok());
+        assert!(super::identities(config("true", "")).is_err());
+        assert!(super::identities(config("false", "coins.example.invalid")).is_err());
+        assert!(super::identities(config("false", "analytics.example.invalid")).is_ok());
     }
 }

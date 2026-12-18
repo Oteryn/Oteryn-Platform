@@ -1042,12 +1042,16 @@ async fn apply_credit(
         0
     };
     let after = before.apply(amount - repaid, reserved)?;
-    let incoming = if existing_promise {
-        reserved_incoming_capacity_in(tx, account).await?
-    } else {
-        incoming_capacity_in(tx, account).await?
-    };
-    after.apply(incoming, 0)?;
+    // A return from reserved to available cannot consume headroom, even when
+    // some of the return pays down debt and increases a checkout's net promise.
+    if i128::from(amount) + i128::from(reserved) > 0 {
+        let incoming = if existing_promise {
+            reserved_incoming_capacity_in(tx, account).await?
+        } else {
+            incoming_capacity_in(tx, account).await?
+        };
+        after.apply(incoming, 0)?;
+    }
     Ok(repaid)
 }
 pub(crate) async fn entry(

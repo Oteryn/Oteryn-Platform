@@ -10,6 +10,26 @@ pub const PROTOCOL3_ENABLED: &str = "PORTAL_NATIVE_PROTOCOL3_ENABLED";
 /// Default-off handle issuance and recovery services.
 pub const RECOVERY_ENABLED: &str = "PORTAL_NATIVE_RECOVERY_ENABLED";
 
+pub const ANALYTICS_INGEST_FLAG: &str = "OTERYN_ADMIN_ANALYTICS_INGEST";
+const ANALYTICS_PEER_SAN: &str = "OTERYN_ADMIN_ANALYTICS_PEER_SAN";
+
+pub fn analytics_ingest<T: AsRef<str>>(lookup: impl Fn(&str) -> Option<T>) -> bool {
+    lookup(ANALYTICS_INGEST_FLAG).as_ref().map(AsRef::as_ref) == Some("true")
+}
+
+/// An empty SAN is an unset placeholder only for disabled analytics ingest.
+/// A populated analytics SAN remains reserved for collision checks.
+pub fn single_san(
+    key: &str,
+    raw: &str,
+    analytics_ingest: bool,
+) -> Result<Option<crate::guard::Identity>, crate::guard::ConfigError> {
+    if key == ANALYTICS_PEER_SAN && raw.is_empty() && !analytics_ingest {
+        return Ok(None);
+    }
+    crate::guard::Identity::san(raw).map(Some)
+}
+
 pub fn locator_enabled<T: AsRef<str>>(lookup: impl Fn(&str) -> Option<T>) -> bool {
     matches!(
         lookup("OTERYN_ENV").as_ref().map(AsRef::as_ref),
@@ -46,7 +66,7 @@ const SETTINGS: &[(&str, Shape)] = &[
     (LOCATOR_IDENTITIES, Shape::Map),
     ("GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES", Shape::Map),
     ("GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES", Shape::Map),
-    ("OTERYN_ADMIN_ANALYTICS_PEER_SAN", Shape::Single),
+    (ANALYTICS_PEER_SAN, Shape::Single),
     ("OTERYN_GATEWAY_SAN", Shape::Single),
     ("PORTAL_CHARACTER_COMMAND_IDENTITIES", Shape::Map),
     ("PORTAL_CHARACTER_SERVICES_IDENTITY", Shape::Single),
@@ -89,6 +109,23 @@ const SETTINGS: &[(&str, Shape)] = &[
 ];
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_disabled_analytics_allows_an_empty_single_san() -> Result<(), crate::guard::ConfigError>
+    {
+        use crate::guard::Identity;
+        assert_eq!(single_san(ANALYTICS_PEER_SAN, "", false)?, None);
+        assert!(single_san(ANALYTICS_PEER_SAN, "", true).is_err());
+        assert!(single_san(ANALYTICS_PEER_SAN, "invalid\n", false).is_err());
+        assert!(single_san("PORTAL_SANCTION_EXPORT_IDENTITY", "", false).is_err());
+        for ingest in [false, true] {
+            assert_eq!(
+                single_san(ANALYTICS_PEER_SAN, "game-admin-analytics", ingest)?,
+                Some(Identity::san("game-admin-analytics")?)
+            );
+        }
+        Ok(())
+    }
+
     use super::*;
     #[test]
     fn locator_node_metadata_is_not_an_authentication_purpose() {

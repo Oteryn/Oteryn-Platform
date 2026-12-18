@@ -50,7 +50,50 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<sqlx::Error> for Error {
     fn from(value: sqlx::Error) -> Self {
-        Self::Database(value)
+        if native_catalog_pinned(&value) {
+            Self::Conflict
+        } else {
+            Self::Database(value)
+        }
+    }
+}
+
+/// A running native Store listener refused a change to the active revision.
+pub fn native_catalog_pinned(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|error| {
+        error.code().as_deref() == Some("55006")
+            && error.constraint() == Some("store_native_catalog_pin")
+    })
+}
+
+pub(crate) async fn pin_native_revision(
+    pool: &PgPool,
+    revision: &str,
+) -> Result<Option<PgConnection>, sqlx::Error> {
+    // Detach so returning the connection cannot leak the session lock into the pool.
+    // This lock is tied to the PostgreSQL session and survives ordinary transactions.
+    let mut session = pool.acquire().await?.detach();
+    let pinned: bool = sqlx::query_scalar(
+        "SELECT CASE WHEN catalog_revision=$1 THEN
+             pg_try_advisory_lock_shared(29, 'store_active_catalog'::regclass::oid::integer)
+             ELSE false END FROM store_active_catalog WHERE id=1",
+    )
+    .bind(revision)
+    .fetch_one(&mut session)
+    .await?;
+    if !pinned {
+        return Ok(None);
+    }
+    // The lock statement could see a snapshot from before a concurrent rotation
+    // committed. Recheck the revision while holding the shared lock.
+    let active: Option<String> =
+        sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+            .fetch_one(&mut session)
+            .await?;
+    if active.as_deref() == Some(revision) {
+        Ok(Some(session))
+    } else {
+        Ok(None)
     }
 }
 
@@ -360,17 +403,29 @@ impl CatalogStore {
         let catalog = Catalog::parse(raw)?;
         // Keep historical revisions readable. New imports may only describe
         // Premium units that the account-wide v1 ledger can fulfill.
-        if catalog
-            .offers()
-            .iter()
-            .any(|offer| !offer.has_supported_grants())
-        {
-            return Err(Error::InvalidDocument);
-        }
+        let supported = catalog.offers().iter().all(Offer::has_supported_grants);
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         self.authorize(actor, Action::Import, access, &mut tx)
             .await?;
+        if !supported {
+            // An older tuple is eligible solely for an authorized,
+            // byte-identical replay of an already stored revision.
+            let existing: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT canonical_bytes FROM store_price_list_imports WHERE catalog_revision=$1",
+            )
+            .bind(catalog.revision())
+            .fetch_optional(&mut *tx)
+            .await?;
+            return match existing {
+                Some(bytes) if bytes == catalog.canonical_bytes() => {
+                    tx.commit().await?;
+                    Ok(catalog.revision)
+                }
+                Some(_) => Err(Error::Conflict),
+                None => Err(Error::InvalidDocument),
+            };
+        }
         if insert_revision(&mut tx, &catalog, actor).await? && self.audit_log {
             write_audit(&mut tx, actor, "store.catalog.imported", catalog.revision(),
                 serde_json::json!({"catalog_revision": catalog.revision(), "offers": catalog.offers().len()}),
