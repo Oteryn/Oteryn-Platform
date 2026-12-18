@@ -55,6 +55,10 @@ impl WeeklyEmail {
         {
             return Err(Error::Invalid);
         }
+        // Weekly and operational mail use the same localized unsubscribe routes.
+        if !unsubscribe.operational_ready() {
+            return Err(Error::Invalid);
+        }
         Ok(Self {
             reports,
             sender,
@@ -258,10 +262,13 @@ impl WeeklyEmail {
             ),
         };
         let rendered = template.render(notify_locale).map_err(|_| Error::Invalid)?;
-        let unsubscribe = self
+        let link = self
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
+        let mut unsubscribe = url::Url::parse(&link).map_err(|_| Error::Unavailable)?;
+        unsubscribe.set_path(&format!("/{}/unsubscribe", locale.code()));
+        let unsubscribe = String::from(unsubscribe);
         // Commit the SMTP fence separately while the account and consents remain
         // locked. Close the retry window atomically with the persisted handoff.
         let started: bool = sqlx::query_scalar(

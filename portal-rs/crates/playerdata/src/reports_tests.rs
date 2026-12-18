@@ -1876,14 +1876,14 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     use std::sync::{Mutex, atomic::Ordering};
 
     #[derive(Debug, Default)]
-    struct Sender(Mutex<Vec<(Uuid, String)>>);
+    struct Sender(Mutex<Vec<(Uuid, String, Option<String>)>>);
     impl EmailSender for Sender {
         fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
             Box::pin(async move {
                 self.0
                     .lock()
                     .map_err(|_| "mail capture unavailable")?
-                    .push((email.id, email.text.clone()));
+                    .push((email.id, email.text.clone(), email.unsubscribe.clone()));
                 Ok(())
             })
         }
@@ -1908,6 +1908,22 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .execute(&db.pool)
         .await?;
     let sender = Arc::new(Sender::default());
+    // Unsubscribe bases outside the localized routes cannot be used for weekly mail.
+    for base in [
+        "https://portal.example.invalid/other",
+        "https://user@portal.example.invalid/unsubscribe",
+    ] {
+        let unsubscribe = Unsubscribe::new(vec![7; 32], base.into()).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            weekly::WeeklyEmail::new(
+                service.clone(),
+                sender.clone(),
+                unsubscribe,
+                "https://portal.example.invalid".into(),
+            ),
+            Err(Error::Invalid)
+        ));
+    }
     let worker = weekly::WeeklyEmail::new(
         service,
         sender.clone(),
@@ -1973,6 +1989,11 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     assert_eq!(emails.len(), 1);
     assert_eq!(emails[0].0, job_id);
     assert!(emails[0].1.contains("/pl/account/journal/reports"));
+    let unsubscribe = emails[0].2.as_deref().ok_or("missing unsubscribe link")?;
+    assert!(
+        unsubscribe.starts_with("https://portal.example.invalid/pl/unsubscribe?token="),
+        "{unsubscribe}"
+    );
     let mut job = job.clone();
     job.payload = "{}".into();
     assert_eq!(worker.deliver(&job).await, Err(Error::Invalid));
