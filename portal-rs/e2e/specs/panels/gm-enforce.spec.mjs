@@ -276,8 +276,8 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
       expect((await readOnly.goto(url)).status()).toBe(200);
       await expect(readOnly.locator('[data-action], form[action*="/step-up?"]')).toHaveCount(0);
       // Use the observer's own CSRF token and valid TOTP.
-      await readOnly.goto(`/${lang}/account`);
-      const observerCsrf = await readOnly.locator('input[name=_csrf]').first().inputValue();
+      expect((await readOnly.goto(`/${lang}/account/sudo`)).status()).toBe(200);
+      const observerCsrf = await readOnly.locator('main form input[name=_csrf]').inputValue();
       await refused(await post(readOnly, step.target, {
         ...step.fields, _csrf: observerCsrf, code: observerActor.totp.generate(),
       }), 403, text.denied);
