@@ -18,7 +18,7 @@ const copy = {
     ['New device', 'Device login:'],
   ],
   password: [
-    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione. Zakończono wszystkie inne logowania, a Twoje klucze dostępu i klucz odzyskiwania konta zostały unieważnione. Zaloguj się i utwórz nowy klucz odzyskiwania w ustawieniach bezpieczeństwa. Jeśli ta zmiana nie pochodzi od Ciebie, zresetuj hasło i skontaktuj się z pomocą.'],
+    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione. Zakończono wszystkie inne logowania, a Twoje klucze dostępu i klucz odzyskiwania zostały unieważnione. Zaloguj się i utwórz nowy klucz odzyskiwania w ustawieniach bezpieczeństwa. Jeśli ta zmiana nie pochodzi od Ciebie, zresetuj hasło i skontaktuj się z pomocą.'],
     ['Password changed', 'Your account password has been changed. All other sign-ins were ended, and your passkeys and account recovery key were revoked. Sign in and set up a new recovery key in your security settings. If you did not make this change, reset your password and contact support.'],
   ],
   confirm: [
