@@ -42,7 +42,7 @@ pub fn router(pool: PgPool, flags: Flags) -> Router {
     router_with_refunds(pool, flags, refunds)
 }
 
-fn router_with_refunds(
+pub(super) fn router_with_refunds(
     pool: PgPool,
     flags: Flags,
     refunds: Option<crate::refund_policy::Dispatch>,
@@ -382,6 +382,7 @@ async fn entries(
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
+             WHEN o.code='COIN_ORDER_REFUND_UNPAID' THEN 'coin-refund-unpaid'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
         CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
                   AND o.code=$3 AND EXISTS (SELECT FROM refundable_coin_purchase_lots l WHERE l.order_id=o.id)

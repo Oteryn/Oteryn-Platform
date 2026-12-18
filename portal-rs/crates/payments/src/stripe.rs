@@ -659,6 +659,34 @@ impl StripeProvider {
         tagged: bool,
         no_payout_evidence: Option<&RefundOutcome>,
     ) -> Result<(i64, Option<RefundOutcome>), Error> {
+        self.read_refund_list(capture, refund, tagged, no_payout_evidence, false)
+            .await
+    }
+
+    pub(crate) async fn read_unpaid_refund(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+    ) -> Result<i64, Error> {
+        // Even a legacy untagged payout of the same amount is ambiguous. Any
+        // nonterminal row can still settle, so require a complete terminal list.
+        let (refunded, outcome) = self
+            .read_refund_list(capture, refund, false, None, true)
+            .await?;
+        if outcome.is_some() {
+            return Err(Error::IllegalTransition);
+        }
+        Ok(refunded)
+    }
+
+    async fn read_refund_list(
+        &self,
+        capture: &RefundReadback,
+        refund: &crate::refund_policy::Refund,
+        tagged: bool,
+        no_payout_evidence: Option<&RefundOutcome>,
+        require_terminal: bool,
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -706,6 +734,11 @@ impl StripeProvider {
                     return Err(Error::Unavailable);
                 }
                 all_terminal &= matches!(row.status.as_str(), "succeeded" | "failed" | "canceled");
+                if require_terminal
+                    && !matches!(row.status.as_str(), "succeeded" | "failed" | "canceled")
+                {
+                    return Err(Error::IllegalTransition);
+                }
                 if entry.metadata.get("oteryn_refund") == Some(&request) {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);

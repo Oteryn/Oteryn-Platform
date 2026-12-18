@@ -7828,3 +7828,59 @@ async fn review_across_refund_heartbeat(
     assert_eq!(stored().await.unwrap(), (vec![version, outcome], 2));
     worker.close().await;
 }
+
+#[tokio::test]
+async fn postgres_expired_refund_console_checks_reconciliation_permission() {
+    let h = Harness::new().await.expect("PostgreSQL test configuration");
+    let custody = std::env::temp_dir().join(format!("stripe-policy-{}", Uuid::now_v7()));
+    std::fs::create_dir(&custody).unwrap();
+    let secret = custody.join("api");
+    let webhook = custody.join("webhook");
+    std::fs::write(&secret, "sk_test_fixture_operator_only").unwrap();
+    std::fs::write(&webhook, "whsec_fixture_operator_only").unwrap();
+    let lookup = |name: &str| {
+        Some(match name {
+            "OTERYN_PAYMENTS_ENABLED" | "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED" => {
+                "true".into()
+            }
+            "OTERYN_STRIPE_MERCHANT_ACCOUNT" => "acct_fixture".into(),
+            "OTERYN_ENV" => "testing".into(),
+            "OTERYN_PUBLIC_ORIGIN" => "https://payments.example.test".into(),
+            "OTERYN_STRIPE_SECRET_KEY_FILE" => secret.to_str()?.into(),
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => webhook.to_str()?.into(),
+            _ => return None,
+        })
+    };
+    let job = Uuid::now_v7();
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.second)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'",
+    )
+    .bind(h.target)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    for actor in [h.target, h.second] {
+        assert!(matches!(
+            close_expired_coin_refund(&h.pool, actor, job, "case-fixture", lookup).await,
+            Err(Error::Denied)
+        ));
+    }
+    assert!(matches!(
+        close_expired_coin_refund(&h.pool, h.actor, job, "case-fixture", lookup).await,
+        Err(Error::Conflict)
+    ));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='coin_purchase.expired_refund_closed_unpaid'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 0);
+    std::fs::remove_dir_all(custody).unwrap();
+    h.close().await;
+}
