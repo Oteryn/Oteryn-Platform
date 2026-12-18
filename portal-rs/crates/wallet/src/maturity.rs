@@ -822,6 +822,9 @@ async fn credit_return(
         .await?;
     }
     // Project paid top-ups using the debt that remains after this return.
-    after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
+    // A net release from reserved to available consumes no headroom.
+    if i128::from(gross) + i128::from(reserved_delta) > 0 {
+        after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
+    }
     Ok(surplus - remaining)
 }
