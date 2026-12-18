@@ -499,6 +499,30 @@ async fn show_login(
     .await
 }
 
+/// The challenge keeps the native selection of the tab that started it, so a
+/// second tab's sign-in cannot redirect this tab to the other authorization.
+fn challenge_path(attempt: LoginAttempt) -> String {
+    format!("{CHALLENGE_PATH}{}", attempt.query())
+}
+/// The selected native authorization this challenge completes for `account`.
+/// A selection this browser can no longer prove falls back to the stored return.
+async fn challenge_target(
+    attempt: LoginAttempt,
+    session: &BrowserSession,
+    account: Option<uuid::Uuid>,
+) -> Result<Option<String>, StatusCode> {
+    let native = match attempt.resolve(session).await {
+        Err(StatusCode::BAD_REQUEST) => None,
+        resolved => resolved?,
+    };
+    Ok(native
+        .filter(|native| {
+            native
+                .step_up
+                .is_none_or(|owner| account.is_none_or(|account| owner == account))
+        })
+        .map(|native| native.target))
+}
 fn oauth_step_up_target(
     native: Option<&session::NativeLogin>,
 ) -> Result<Option<uuid::Uuid>, StatusCode> {
@@ -515,7 +539,7 @@ async fn refusal(
     session: &BrowserSession,
     path: &str,
 ) -> Result<Response, StatusCode> {
-    let failed_key = match path {
+    let failed_key = match path.split_once('?').map_or(path, |(path, _)| path) {
         CHALLENGE_PATH => CHALLENGE_FAILED,
         DISABLE_PATH => DISABLE_FAILED,
         _ => FAILED,
@@ -616,16 +640,14 @@ async fn show_challenge(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     staff: Option<Extension<StaffHost>>,
+    OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
+    let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let Some((_, step_up)) = pending(&context, &session).await? else {
-        return Ok(redirect(
-            language,
-            if session.account_id().await.is_some() {
-                "/"
-            } else {
-                "/login"
-            },
-        ));
+        if let Some(account) = session.account_id().await {
+            return signed_in_challenge(language, &session, attempt, account).await;
+        }
+        return Ok(redirect(language, "/login"));
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
@@ -633,11 +655,25 @@ async fn show_challenge(
     render_page(
         Page {
             step_up,
+            native_query: attempt.query(),
             ..Page::new(language, "challenge", staff.is_some())
         },
         &session,
     )
     .await
+}
+/// A tab whose challenge another tab already completed continues to its own
+/// selected authorization; other signed-in challenge requests go home.
+async fn signed_in_challenge(
+    language: Language,
+    session: &BrowserSession,
+    attempt: LoginAttempt,
+    account: uuid::Uuid,
+) -> Result<Response, StatusCode> {
+    match challenge_target(attempt, session, Some(account)).await? {
+        Some(target) => crate::login_http::signed_in_return(language, session, Some(target)).await,
+        None => Ok(redirect(language, "/")),
+    }
 }
 fn legacy_oauth_target(
     uri: &Uri,
@@ -847,7 +883,7 @@ async fn establish(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     challenge: &str,
     auth: Authenticated,
-    staff: bool,
+    (staff, selected): (bool, Option<String>),
 ) -> Result<Response, StatusCode> {
     let (rotation, data) =
         session::finish_mfa_in(session, &mut tx, auth.account, challenge, &auth.grant)
@@ -856,7 +892,12 @@ async fn establish(
     let mut response = if staff {
         staff_host::login_destination(data["identity.staff_return"].as_str())
     } else {
-        let (target, key) = crate::login_http::mfa_return(&data);
+        let chosen = selected.is_some();
+        let (target, key) = match selected {
+            // The tab's own selection wins over slots another tab may have replaced.
+            Some(selected) => (Some(selected), None),
+            None => crate::login_http::mfa_return(&data),
+        };
         if let Some(key) = key {
             rotation
                 .remove_data(&mut tx, key)
@@ -865,7 +906,7 @@ async fn establish(
         }
         if let Some(target) = target
             .as_deref()
-            .filter(|target| data["mfa_native_return"].as_str() == Some(*target))
+            .filter(|target| chosen || data["mfa_native_return"].as_str() == Some(*target))
         {
             for key in [
                 oteryn_identity::login::RETURN_KEY,
@@ -1070,13 +1111,13 @@ async fn login(
                     tx,
                     &challenge.token,
                     auth,
-                    staff.is_some(),
+                    (staff.is_some(), None),
                 )
                 .await;
             }
             tx.commit().await.map_err(unavailable)?;
         }
-        return Ok(redirect(language, CHALLENGE_PATH));
+        return Ok(redirect(language, &challenge_path(attempt)));
     }
     if step_up.is_some() {
         return refusal(language, &session, &retry).await;
@@ -1132,14 +1173,15 @@ async fn challenge(
         Option<Extension<StaffHost>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    headers: HeaderMap,
+    (headers, OriginalUri(uri)): (HeaderMap, OriginalUri),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_some() {
+    let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
+    if let Some(account) = session.account_id().await {
         if session.get(STEP_UP_COMPLETED).await.map_err(unavailable)? == Some(true) {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
-        return Ok(redirect(language, "/"));
+        return signed_in_challenge(language, &session, attempt, account).await;
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -1184,6 +1226,7 @@ async fn challenge(
         return Ok(*r);
     }
     let input = form.map(|v| v.0).unwrap_or_default();
+    let selected = challenge_target(attempt, &session, Some(id)).await?;
     let pool = context.mfa.pool();
     let mut tx = pool.begin().await.map_err(unavailable)?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
@@ -1214,7 +1257,7 @@ async fn challenge(
             tx,
             &token,
             auth,
-            staff.is_some(),
+            (staff.is_some(), selected),
         )
         .await;
     }
@@ -1235,7 +1278,7 @@ async fn challenge(
         }
         return Ok(response);
     }
-    refusal(language, &session, CHALLENGE_PATH).await
+    refusal(language, &session, &challenge_path(attempt)).await
 }
 async fn email(
     State(context): State<Context>,
@@ -1243,10 +1286,11 @@ async fn email(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
+    (headers, OriginalUri(uri), staff): (HeaderMap, OriginalUri, Option<Extension<StaffHost>>),
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_some() {
-        return Ok(redirect(language, "/"));
+    let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
+    if let Some(account) = session.account_id().await {
+        return signed_in_challenge(language, &session, attempt, account).await;
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -1302,7 +1346,7 @@ async fn email(
         .await
         .map_err(unavailable)?
     else {
-        return Ok(redirect(language, CHALLENGE_PATH));
+        return Ok(redirect(language, &challenge_path(attempt)));
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");
@@ -1328,7 +1372,7 @@ async fn email(
         .email_delivered(&token, &code)
         .await
         .map_err(unavailable)?;
-    Ok(redirect(language, CHALLENGE_PATH))
+    Ok(redirect(language, &challenge_path(attempt)))
 }
 
 pub(crate) async fn send_email(
