@@ -580,6 +580,17 @@ fn register_weekly_reports(
             .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
         return Ok(());
     }
+    // Weekly mail shares the localized unsubscribe routes with operational mail.
+    // Without them only the weekly jobs stop; the rest of the worker keeps running.
+    if !unsubscribe.operational_ready() {
+        tracing::warn!(
+            "weekly report email disabled: OTERYN_NOTIFY_UNSUBSCRIBE_URL must be an HTTPS unsubscribe URL"
+        );
+        registry
+            .disabled
+            .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
+        return Ok(());
+    }
     let worker = Arc::new(
         weekly::WeeklyEmail::new(reports, sender, unsubscribe, origin)
             .map_err(|_| "weekly report email origin must be an HTTPS origin")?,
