@@ -1623,17 +1623,22 @@ pub(crate) async fn staff_appeal_state(
             EnforcementProfile::Mute => Profile::Mute,
             EnforcementProfile::Jail => Profile::Jail,
         };
-        if !settings.allows_profile(profile) {
-            GameAppeal::ProfileDisabled
-        } else if head.as_ref().is_some_and(|head| {
-            head.state
-                .as_deref()
-                .is_some_and(|state| state != "ACCEPTED_PENDING")
-                && game_appeal_prior(head.stream_state.as_deref(), head.accepted_revision).is_ok()
-        }) {
-            GameAppeal::Ready
-        } else {
-            GameAppeal::AwaitingResult
+        // Game holding nothing needs no revocation, whatever the profile switch says.
+        let prior = head
+            .as_ref()
+            .filter(|head| {
+                head.state
+                    .as_deref()
+                    .is_some_and(|state| state != "ACCEPTED_PENDING")
+            })
+            .and_then(|head| {
+                game_appeal_prior(head.stream_state.as_deref(), head.accepted_revision).ok()
+            });
+        match prior {
+            Some(None) => GameAppeal::Ready,
+            _ if !settings.allows_profile(profile) => GameAppeal::ProfileDisabled,
+            Some(Some(_)) => GameAppeal::Ready,
+            None => GameAppeal::AwaitingResult,
         }
     });
     let confirmed = head
