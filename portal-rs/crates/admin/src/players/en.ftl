@@ -80,3 +80,5 @@ review-flag = Needs staff review
 save-flag = Save review flag
 save-status = Save account status
 support-reason = Support case
+
+edit-delivery-paused = Verification email is temporarily unavailable. Try this edit again when delivery resumes.

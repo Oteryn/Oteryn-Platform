@@ -4,12 +4,14 @@ use askama::Template;
 use axum::{
     Extension, Form, Json, Router,
     extract::{Path, RawQuery, Request, State},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
+use oteryn_ui::Chrome;
+use oteryn_web::chrome::{AlternateUrl, PasskeySignInAvailable};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -38,29 +40,71 @@ pub fn configured_router(pool: sqlx::PgPool, atlas_viewer_mounted: bool) -> Rout
 pub fn router(store: PlacesStore) -> Router {
     if store.enabled().is_err() {
         return Router::new()
-            .route(
-                "/{lang}/atlas/places",
-                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
-            )
+            .route("/{lang}/atlas/places", get(disabled_page))
             .route(
                 "/{lang}/atlas/places/participation",
-                get(|| async { StatusCode::SERVICE_UNAVAILABLE })
-                    .post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                get(disabled_page).post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
             )
             .layer(middleware::from_fn(private));
     }
+    let session = middleware::from_fn_with_state(
+        SessionLayer::new(store.pool().clone()),
+        oteryn_web::session::middleware,
+    );
     Router::new()
-        .route("/{lang}/atlas/places", get(page))
+        .route(
+            "/{lang}/atlas/places",
+            get(page)
+                .route_layer(session.clone())
+                .route_layer(middleware::from_fn(redirect_guest)),
+        )
         .route(
             "/{lang}/atlas/places/participation",
-            get(preference).post(update),
+            get(preference).post(update).route_layer(session),
         )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(store.pool().clone()),
-            oteryn_web::session::middleware,
-        ))
         .layer(middleware::from_fn(private))
         .with_state(store)
+}
+
+// The disabled page has no translated counterpart, so the language switch
+// goes through the generic language endpoint.
+async fn disabled_page(chrome: Option<Extension<Chrome>>) -> Response {
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if let Some(Extension(chrome)) = chrome {
+        response
+            .extensions_mut()
+            .insert(AlternateUrl(format!("/language/{}", chrome.alternate_lang)));
+    }
+    response
+}
+
+// Only the enabled browser page offers sign-in, through whichever sign-in is
+// mounted. Session middleware still guards the handlers.
+async fn redirect_guest(Path(lang): Path<String>, request: Request, next: Next) -> Response {
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && matches!(lang.as_str(), "pl" | "en")
+        && let Some(chrome) = request
+            .extensions()
+            .get::<Chrome>()
+            .filter(|chrome| !chrome.signed_in())
+    {
+        if chrome.login_mounted {
+            return Redirect::to(&format!("/{lang}/login")).into_response();
+        }
+        if request
+            .extensions()
+            .get::<PasskeySignInAvailable>()
+            .is_some()
+        {
+            return Redirect::to(&format!("/{lang}/account/passkeys")).into_response();
+        }
+        return oteryn_ui::error_with_message(
+            chrome,
+            StatusCode::FORBIDDEN,
+            &chrome.text("error-403-places-sign-in-unavailable"),
+        );
+    }
+    next.run(request).await
 }
 async fn private(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;

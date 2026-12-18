@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_web::{
-    register::SignupAvailable,
+    register::{OnboardingAvailability, SignupAvailable},
     session::{BrowserSession, SessionKey},
 };
 
@@ -88,7 +88,7 @@ impl Page {
             notice: String::new(),
             csrf,
             landing: false,
-            accept_hint: t("accept-hint")?,
+            accept_hint: String::new(),
             accept: t("accept")?,
             retry_code: None,
             retry_label: t("retry-invitation")?,
@@ -161,7 +161,14 @@ type DestinationAvailability = (
     Option<Extension<oteryn_ui::Chrome>>,
 );
 
-fn pause_notice(kind: Kind, (signup, chrome): &DestinationAvailability) -> Option<&'static str> {
+fn pause_notice(
+    kind: Kind,
+    (signup, chrome): &DestinationAvailability,
+    onboarding: OnboardingAvailability,
+) -> Option<&'static str> {
+    if let Err(notice) = continuation(kind, onboarding) {
+        return Some(notice);
+    }
     match kind {
         Kind::New if signup.as_deref().is_some_and(|signup| !signup.0) => Some("signup-paused"),
         Kind::Returning
@@ -232,6 +239,7 @@ struct HistoryQuery {
 async fn page(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
     Path(lang): Path<String>,
     query: Result<Query<HistoryQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
@@ -239,7 +247,10 @@ async fn page(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(actor) = session.account_id().await else {
-        return Redirect::to(&format!("/{lang}/login")).into_response();
+        return sign_in(
+            &lang,
+            OnboardingAvailability::or_available(onboarding).login,
+        );
     };
     let Ok(Query(query)) = query else {
         return message(&lang, StatusCode::BAD_REQUEST, "invalid-history");
@@ -250,6 +261,26 @@ async fn page(
         Err(error) => failure(&lang, error),
     }
 }
+fn sign_in(lang: &str, login: bool) -> Response {
+    if login {
+        Redirect::to(&format!("/{lang}/login")).into_response()
+    } else {
+        message(lang, StatusCode::SERVICE_UNAVAILABLE, "login-paused")
+    }
+}
+
+fn continuation(
+    kind: Kind,
+    onboarding: OnboardingAvailability,
+) -> Result<&'static str, &'static str> {
+    match kind {
+        Kind::Returning if onboarding.login => Ok("login"),
+        Kind::Returning => Err("login-paused"),
+        Kind::New if onboarding.signup() => Ok("register"),
+        Kind::New => Err("signup-paused"),
+    }
+}
+
 async fn account_page(
     campaign: &Campaign,
     session: &BrowserSession,
@@ -380,6 +411,7 @@ struct InvitationForm {
 async fn submit(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
     Path(lang): Path<String>,
     Form(form): Form<InvitationForm>,
 ) -> Response {
@@ -387,7 +419,10 @@ async fn submit(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(actor) = session.account_id().await else {
-        return Redirect::to(&format!("/{lang}/login")).into_response();
+        return sign_in(
+            &lang,
+            OnboardingAvailability::or_available(onboarding).login,
+        );
     };
     let kind = match form.kind.as_str() {
         "link" => {
@@ -419,6 +454,7 @@ async fn submit(
 async fn landing(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
     Path((lang, code)): Path<(String, String)>,
     destinations: DestinationAvailability,
 ) -> Response {
@@ -430,9 +466,9 @@ async fn landing(
         Ok(kind) => kind,
         Err(error) => return failure(&lang, error),
     };
-    if let Some(notice) = pause_notice(kind, &destinations)
-        && session.account_id().await.is_none()
-    {
+    let signed_in = session.account_id().await.is_some();
+    let onboarding = OnboardingAvailability::or_available(onboarding);
+    if !signed_in && let Some(notice) = pause_notice(kind, &destinations, onboarding) {
         return paused_invitation(&lang, code, notice);
     }
     let result = async {
@@ -441,11 +477,19 @@ async fn landing(
             session.csrf_token().await.map_err(|_| Error::Unavailable)?,
         )?;
         page.landing = true;
-        Ok::<_, Error>(page)
+        page.accept_hint = translate(
+            &lang,
+            match (signed_in, kind) {
+                (true, _) => "accept-hint",
+                (false, Kind::Returning) => "accept-hint-returning",
+                (false, Kind::New) => "accept-hint-new",
+            },
+        )?;
+        Ok::<_, Error>(page.response(StatusCode::OK))
     }
     .await;
     match result {
-        Ok(page) => page.response(StatusCode::OK),
+        Ok(response) => response,
         Err(error) => failure(&lang, error),
     }
 }
@@ -458,6 +502,7 @@ struct AcceptForm {
 async fn accept(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
     Path((lang, code)): Path<(String, String)>,
     destinations: DestinationAvailability,
     Form(_form): Form<AcceptForm>,
@@ -479,9 +524,14 @@ async fn accept(
             Err(error) => return failure(&lang, error),
         }
     }
-    if let Some(notice) = pause_notice(kind, &destinations) {
+    let onboarding = OnboardingAvailability::or_available(onboarding);
+    if let Some(notice) = pause_notice(kind, &destinations, onboarding) {
         return paused_invitation(&lang, code, notice);
     }
+    let destination = match continuation(kind, onboarding) {
+        Ok(destination) => destination,
+        Err(notice) => return paused_invitation(&lang, code, notice),
+    };
     if session
         .set(SessionKey::new("referral.code"), &code.to_string())
         .await
@@ -489,11 +539,6 @@ async fn accept(
     {
         return failure(&lang, Error::Unavailable);
     }
-    let destination = if kind == Kind::Returning {
-        "login"
-    } else {
-        "register"
-    };
     Redirect::to(&format!("/{lang}/{destination}")).into_response()
 }
 

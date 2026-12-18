@@ -31,7 +31,9 @@ accept = Przyjmij zaproszenie
 signup-paused = Rejestracja jest tymczasowo wstrzymana. Otwórz ponownie ten link po wznowieniu rejestracji.
 login-paused = Logowanie jest tymczasowo niedostępne. Otwórz ponownie ten link po wznowieniu logowania.
 retry-invitation = Sprawdź ponownie
-accept-hint = Zaproszenie mogą przyjąć tylko uprawnione konta.
+accept-hint = Przyjmij zaproszenie, aby przejść do strony poleceń.
+accept-hint-returning = Zaloguj się, aby przejść do strony poleceń.
+accept-hint-new = Przejdź do rejestracji. Zaproszenie nowego gracza mogą przyjąć tylko uprawnione nowe konta.
 mail-title = Zaproszenie do Oteryn
 mail-body = Gracz zaprosił Cię do Oteryn. Otwórz ten link w przeglądarce, aby kontynuować:
 create-link = Utwórz link polecający
@@ -59,3 +61,6 @@ operations-held = Wstrzymane nagrody w grze
 enabled = Włączono
 disabled = Wyłączono
 ready = Dostępne
+
+login-paused = Logowanie jest chwilowo niedostępne. Spróbuj ponownie później.
+signup-paused = Rejestracja jest chwilowo niedostępna. Spróbuj ponownie później.

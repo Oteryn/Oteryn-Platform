@@ -208,6 +208,31 @@ impl NativeSelection {
 #[derive(Clone, Copy, Debug)]
 pub struct SignupAvailable(pub bool);
 
+/// Startup availability shared by browser onboarding routes and staff account edits.
+#[derive(Clone, Copy, Debug)]
+pub struct OnboardingAvailability {
+    pub login: bool,
+    pub verification_delivery: bool,
+}
+
+impl OnboardingAvailability {
+    /// The portal installs this on every public listener. A router composed
+    /// without it keeps the continuations it always offered.
+    pub fn or_available(installed: Option<Extension<Self>>) -> Self {
+        installed.map_or(
+            Self {
+                login: true,
+                verification_delivery: true,
+            },
+            |Extension(onboarding)| onboarding,
+        )
+    }
+
+    pub const fn signup(self) -> bool {
+        self.login && self.verification_delivery
+    }
+}
+
 async fn show(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
@@ -471,8 +496,9 @@ async fn submit(
 async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    recovery: super::verify::RecoveryActions,
 ) -> Result<Response, StatusCode> {
-    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await)
+    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK, recovery).await)
 }
 
 fn allows_placeholder_editions() -> bool {

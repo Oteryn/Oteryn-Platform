@@ -8,7 +8,10 @@ use axum::{
 };
 use oteryn_admin::web::PanelConfig;
 use oteryn_web::{
-    Language, chrome::Shell, csrf::CsrfConfig, staff_host::canonical_authority_for_scheme,
+    Language,
+    chrome::{PasskeySignInAvailable, Shell},
+    csrf::CsrfConfig,
+    staff_host::canonical_authority_for_scheme,
 };
 use serde::Deserialize;
 
@@ -200,6 +203,12 @@ pub(crate) async fn shell(
     next: Next,
 ) -> Response {
     let Some(staff) = request.extensions().get::<StaffHost>() else {
+        if matches!(*request.method(), Method::GET | Method::HEAD)
+            && !shell.registry.login
+            && crate::passkeys_http::sign_in_available(request.uri(), request.headers())
+        {
+            request.extensions_mut().insert(PasskeySignInAvailable);
+        }
         return oteryn_content::discovery::shell(State(shell), request, next).await;
     };
     let origin = staff.origin.clone();

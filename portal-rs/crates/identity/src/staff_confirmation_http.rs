@@ -1,6 +1,7 @@
 //! Password confirmation on the separately guarded staff panel.
 use super::{Credentials, configured_service, rate_limited, show_sudo, sudo};
-use axum::Router;
+use axum::{Extension, Router};
+use oteryn_identity::login::BrowserLogin;
 use oteryn_web::html::get;
 use sqlx::PgPool;
 
@@ -34,5 +35,5 @@ fn confirmation_routes(pool: PgPool, routes: Router<Credentials>) -> Router {
     let Some(service) = configured_service(pool) else {
         return Router::new();
     };
-    rate_limited(routes, service)
+    rate_limited(routes.layer(Extension(BrowserLogin::configured())), service)
 }

@@ -1197,3 +1197,12 @@ async fn passkey_flag_off_hides_links_and_refuses_routes() {
     }
     db.close().await.unwrap();
 }
+
+#[test]
+fn passkey_changes_return_to_an_available_destination() {
+    assert_eq!(sign_in_path("pl", true), "/pl/login");
+    assert_eq!(sign_in_path("en", true), "/en/login");
+    // Without password sign-in there is no login page; stay on passkeys.
+    assert_eq!(sign_in_path("pl", false), "/pl/account/passkeys");
+    assert_eq!(sign_in_path("en", false), "/en/account/passkeys");
+}

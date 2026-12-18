@@ -1,10 +1,12 @@
 <section class="op-panel op-stack">
-  <h2>{{ chrome.text("onboarding-install") }}</h2>
+  <h2>{% if chrome.login_mounted %}{{ chrome.text("onboarding-install") }}{% else %}{{ chrome.text("onboarding-install-only") }}{% endif %}</h2>
+  {% if !chrome.login_mounted %}<p>{{ chrome.text("onboarding-login-paused") }}</p>{% endif %}
   <ol>
     <li>{% if let Some(link) = chrome.link("downloads") %}<a href="{{ link.url }}">{{ chrome.text("stage-btn-download") }}</a>. {{ chrome.text("onboarding-choose-package") }}{% else %}{{ chrome.text("thais-home-client-unavailable") }}{% endif %}</li>
     <li>{{ chrome.text("onboarding-check-package") }}</li>
     <li>{{ chrome.text("onboarding-open-package") }}</li>
-    <li>{{ chrome.text("onboarding-first-login") }}
+    {% if chrome.login_mounted || chrome.signed_in() %}
+    <li>{% if chrome.login_mounted %}{{ chrome.text("onboarding-first-login") }}{% endif %}
       {% if chrome.signed_in() %}
         {% if let Some(link) = chrome.link("account-overview") %}<a href="{{ link.url }}">{{ chrome.text("stage-my-account") }}</a>{% endif %}
       {% else %}
@@ -12,6 +14,7 @@
         {% if chrome.login_mounted %}<a href="/{{ chrome.lang }}/login">{{ chrome.text("shell-login") }}</a>{% endif %}
       {% endif %}
     </li>
+    {% endif %}
   </ol>
 </section>
 <section class="op-panel op-stack">

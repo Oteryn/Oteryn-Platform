@@ -502,7 +502,7 @@ async fn signup_delivery_controls_localized_links_and_forms() -> Result {
             },
             oteryn_web::chrome::middleware,
         ));
-        let app = crate::registration_delivery::admission(app, delivery, signup);
+        let app = crate::registration_delivery::admission(app, delivery, login);
         for locale in ["en", "pl"] {
             let guide = app
                 .clone()
@@ -618,7 +618,7 @@ async fn signup_challenge_admission_preserves_work_and_budget() -> Result {
         (true, true, prefixes.as_slice()),
     ] {
         let signup = delivery && login;
-        let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
+        let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, login);
         for prefix in aliases {
             let path = format!("{prefix}/register/abuse/challenge");
             let challenge = || request("POST", &path, &browser, "192.0.2.2:1234", "192.0.2.2", "");
@@ -832,7 +832,19 @@ async fn production_credentials_notification() -> Result {
     // Complete, empty breach-cache range for "next password" (SHA-1 prefix E6AC2).
     sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES('E6AC2',ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id()) ON CONFLICT(prefix) DO NOTHING").execute(&db.pool).await?;
     let response=app(db.pool.clone()).oneshot(request("POST","/en/password/change",&browser,"10.0.0.1:1234","192.0.2.1","current_password=old+password&password=next+password&password_confirmation=next+password")?).await?;
-    assert_eq!(response.status(), StatusCode::FOUND);
+    // The fixture runs with password sign-in off: no redirect to a missing login page.
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        !response
+            .headers()
+            .contains_key(axum::http::header::LOCATION)
+    );
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(html.contains("Your password has been changed"));
     let count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM email_outbox WHERE category='security'")
             .fetch_one(&db.pool)
@@ -1295,7 +1307,7 @@ async fn missing_mail_refuses_admission() -> Result {
         .execute(&db.pool)
         .await?;
     let delivery = crate::registration_delivery::ready();
-    let signup = oteryn_identity::login::enabled() && delivery;
+    let login = oteryn_identity::login::enabled();
     // The browser already obtained a proof before delivery was disabled.
     let enabled = crate::registration_delivery::admission(app(db.pool.clone()), true, true);
     let body = registration_body(
@@ -1306,7 +1318,7 @@ async fn missing_mail_refuses_admission() -> Result {
         "192.0.2.90",
     )
     .await?;
-    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
+    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, login);
     assert_eq!(
         app.oneshot(request(
             "POST",
@@ -1413,7 +1425,7 @@ async fn recovery_mail_admission_matches_consumers() -> Result {
     let app = crate::registration_delivery::admission(
         app(db.pool.clone()).merge(crate::reset_http::configured_router(db.pool.clone())),
         crate::registration_delivery::ready(),
-        oteryn_identity::login::enabled() && crate::registration_delivery::ready(),
+        oteryn_identity::login::enabled(),
     );
     let mut outcomes = Vec::new();
     for (path, body) in [

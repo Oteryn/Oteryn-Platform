@@ -13,6 +13,7 @@ use oteryn_identity::{
     accounts::Accounts,
     credentials::{self, Credentials, Outcome, PasswordChange},
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
+    login::{BrowserLogin, recovery_completion},
     mfa,
     native_devices::{self, Device, Revocation},
     navigation::{GAME_ENFORCEMENT_CONFIRMATION, SudoReturn},
@@ -20,7 +21,7 @@ use oteryn_identity::{
 use oteryn_web::{
     Language,
     ratelimit::{Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, SessionKey, SessionLayer},
+    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use sha2::{Digest, Sha256};
 use std::{net::IpAddr, sync::Arc};
@@ -75,7 +76,10 @@ pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> (Router, b
     };
     let credentials_enabled = oteryn_identity::navigation::sudo_enabled();
     service.enabled = credentials_enabled;
-    (router(service, closure_intake), credentials_enabled)
+    (
+        router(service, closure_intake, oteryn_identity::login::enabled()),
+        credentials_enabled,
+    )
 }
 
 fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
@@ -140,7 +144,7 @@ impl ClosureOnly {
     }
 }
 
-pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
+pub(crate) fn router(service: Credentials, closure_intake: bool, login_enabled: bool) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
@@ -189,10 +193,12 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
             .layer(Extension(closure));
     }
     rate_limited(
-        routes.route_layer(axum::middleware::from_fn_with_state(
-            sessions,
-            session::middleware,
-        )),
+        routes
+            .layer(Extension(BrowserLogin(login_enabled)))
+            .route_layer(axum::middleware::from_fn_with_state(
+                sessions,
+                session::middleware,
+            )),
         service,
     )
 }
@@ -279,11 +285,12 @@ async fn page(
     session: BrowserSession,
     security: Option<&Credentials>,
     requires_totp: bool,
+    login_enabled: bool,
     return_to: SudoReturn,
     reference: Option<uuid::Uuid>,
 ) -> Result<Response, StatusCode> {
     let Some(account) = session.account_id().await else {
-        return Ok(redirect("/login"));
+        return signed_out(lang, login_enabled, false);
     };
     let change = security.is_some();
     let security_links = match security {
@@ -407,6 +414,7 @@ async fn security_links(
 }
 
 async fn show_password(
+    Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -416,6 +424,7 @@ async fn show_password(
         session,
         Some(&service),
         false,
+        login.0,
         SudoReturn::default(),
         None,
     )
@@ -448,6 +457,7 @@ impl SudoQuery {
 }
 
 async fn show_sudo(
+    Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -455,12 +465,21 @@ async fn show_sudo(
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
     let Some(account) = session.account_id().await else {
-        return Ok(redirect("/login"));
+        return signed_out(lang, login.0, false);
     };
     let requires_totp = mfa::confirmed(&service.pool, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    page(lang, session, None, requires_totp, return_to, before).await
+    page(
+        lang,
+        session,
+        None,
+        requires_totp,
+        login.0,
+        return_to,
+        before,
+    )
+    .await
 }
 
 fn sudo_target(
@@ -557,7 +576,7 @@ async fn check(
         .map_err(|e| Box::new(e.response(language, false)))
 }
 async fn change(
-    Extension(lang): Extension<Language>,
+    (Extension(login), Extension(lang)): (Extension<BrowserLogin>, Extension<Language>),
     State(service): State<Credentials>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -592,7 +611,16 @@ async fn change(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Outcome::Changed => Ok(redirect("/login")),
+        Outcome::Changed if login.0 => Ok(redirect("/login")),
+        Outcome::Changed => {
+            // No login page to land on: render the outcome and drop the cookie here.
+            // The password change is already committed, so a failed rotation is
+            // logged rather than reported as a failed change.
+            if let Err(error) = session::rotate(&session, PrivilegeChange::Logout).await {
+                tracing::error!(%error, "session rotation failed after password change");
+            }
+            signed_out(lang, false, true)
+        }
         Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
         Outcome::Breached => {
             session
@@ -723,6 +751,21 @@ fn redirect(path: &str) -> Response {
     let mut response = Redirect::to(path).into_response();
     *response.status_mut() = StatusCode::FOUND;
     response
+}
+fn signed_out(lang: Language, login_enabled: bool, changed: bool) -> Result<Response, StatusCode> {
+    if login_enabled {
+        return Ok(redirect("/login"));
+    }
+    let message = text(lang, "sign-in-unavailable");
+    if !changed {
+        let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        response
+            .extensions_mut()
+            .insert(oteryn_ui::RefusalMessage(message));
+        return Ok(response);
+    }
+    let title = text(lang, "password-changed");
+    recovery_completion(lang.code(), &title, &message)
 }
 async fn refuse(
     lang: Language,

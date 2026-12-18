@@ -14,7 +14,7 @@ use oteryn_identity::{
     security_revocations::{RecentRevocation, export_available},
     staff_account::Field,
 };
-use oteryn_web::session::BrowserSession;
+use oteryn_web::{register::OnboardingAvailability, session::BrowserSession};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -221,6 +221,7 @@ struct Page {
     game_revocations: Option<Vec<RecentRevocation>>,
 }
 struct EditField {
+    editable: bool,
     key: &'static str,
     label: String,
     value: String,
@@ -407,6 +408,7 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
+    onboarding: Option<Extension<OnboardingAvailability>>,
     headers: HeaderMap,
     Query(query): Query<ResultQuery>,
 ) -> Result<Response, Error> {
@@ -431,10 +433,11 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     page.sensitive_history = crate::console::integrity::sensitive_visible(&s.pool, context).await;
     page.characters_search = s.flags.characters;
     page.edit_fields = s
-        .editable_fields(context, id)
+        .account_fields(context, id, verification_delivery(onboarding))
         .await?
         .into_iter()
-        .map(|(field, value)| EditField {
+        .map(|(field, value, editable)| EditField {
+            editable,
             key: field.key(),
             label: page.t(field.key()),
             value,
@@ -563,7 +566,7 @@ async fn change<A: AccountStateReader, I: Accounts>(
         Option<Extension<oteryn_web::csrf::Verified>>,
         Option<Extension<oteryn_ui::Chrome>>,
     ),
-    Path(id): Path<Uuid>,
+    (Path(id), onboarding): (Path<Uuid>, Option<Extension<OnboardingAvailability>>),
     headers: HeaderMap,
     form: Result<Form<Action>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, Error> {
@@ -642,17 +645,30 @@ async fn change<A: AccountStateReader, I: Accounts>(
             .find(|field| field.key() == key)
             .ok_or(Error::BadInput)?;
         let value = form.value.as_deref().ok_or(Error::BadInput)?;
-        match s.edit(context, id, field, value, &form.reason).await {
+        match s
+            .edit(
+                context,
+                id,
+                field,
+                value,
+                &form.reason,
+                verification_delivery(onboarding),
+            )
+            .await
+        {
             Ok(changed) => location.push_str(if changed {
                 "?edited=true"
             } else {
                 "?edited=false"
             }),
-            Err(error @ (Error::BadInput | Error::Conflict)) => {
-                let (status, message) = if matches!(error, Error::BadInput) {
-                    (StatusCode::BAD_REQUEST, "edit-invalid")
-                } else {
-                    (StatusCode::CONFLICT, "edit-conflict")
+            Err(
+                error
+                @ (Error::BadInput | Error::Conflict | Error::VerificationDeliveryUnavailable),
+            ) => {
+                let (status, message) = match error {
+                    Error::BadInput => (StatusCode::BAD_REQUEST, "edit-invalid"),
+                    Error::Conflict => (StatusCode::CONFLICT, "edit-conflict"),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, "edit-delivery-paused"),
                 };
                 let mut page = Page::new(language(&headers));
                 page.feedback = page.t(message);
@@ -710,6 +726,10 @@ async fn change<A: AccountStateReader, I: Accounts>(
     }
     Ok(Redirect::to(&location).into_response())
 }
+fn verification_delivery(onboarding: Option<Extension<OnboardingAvailability>>) -> bool {
+    OnboardingAvailability::or_available(onboarding).verification_delivery
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

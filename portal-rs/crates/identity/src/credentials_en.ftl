@@ -38,3 +38,6 @@ security-privacy = Security and privacy
 security-browser-devices = Remembered browsers
 security-password-reset = Reset password after signing out
 security-recovery-codes = Recovery codes
+
+password-changed = Your password has been changed
+sign-in-unavailable = Password sign-in is currently unavailable. Try again later.

@@ -300,6 +300,17 @@ struct Confirmation {
     registration_available: bool,
 }
 impl Confirmation {
+    fn sign_in(&mut self, login: bool, signup: bool) {
+        self.registration_available = signup;
+        self.message = if !login {
+            "invite-login-paused"
+        } else if signup {
+            "invite-sign-in"
+        } else {
+            "invite-sign-in-only"
+        };
+    }
+
     fn label(&self, key: &str) -> String {
         text(self.lang, key)
     }
@@ -359,9 +370,11 @@ async fn confirm(
     source: ClientSource,
     Path(lang): Path<String>,
     Query(link): Query<Link>,
-    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
+    onboarding: Option<Extension<oteryn_web::register::OnboardingAvailability>>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
+    let onboarding = oteryn_web::register::OnboardingAvailability::or_available(onboarding);
+    let login = onboarding.login;
     if link.token.is_empty() {
         return Ok(page.response(StatusCode::OK));
     }
@@ -369,8 +382,7 @@ async fn confirm(
         return Ok(page.response(StatusCode::NOT_FOUND));
     }
     let Some(account) = session.account_id().await else {
-        page.message = "invite-sign-in";
-        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
+        page.sign_in(login, onboarding.signup());
         return Ok(page.response(StatusCode::OK));
     };
     if let Err(denial) = check_link(&limiter, source, &link.token).await {
@@ -378,10 +390,12 @@ async fn confirm(
     }
     let (role, enrolled) = match staff::preview(&pool, account, &link.token).await {
         Ok(preview) => preview,
-        Err(error) => return Ok(accept_error(page, error)),
+        Err(error) => {
+            return Ok(accept_error(page, error, login));
+        }
     };
     if !enrolled {
-        return Ok(accept_error(page, InviteError::Mfa));
+        return Ok(accept_error(page, InviteError::Mfa, login));
     }
     page.token = link.token;
     page.role = role;
@@ -399,15 +413,16 @@ async fn accept(
     Extension(limiter): Extension<RateLimiter>,
     source: ClientSource,
     Path(lang): Path<String>,
-    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
+    onboarding: Option<Extension<oteryn_web::register::OnboardingAvailability>>,
     Form(link): Form<Link>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
+    let onboarding = oteryn_web::register::OnboardingAvailability::or_available(onboarding);
+    let login = onboarding.login;
     let (Some(account), Some(session_hash)) =
         (session.account_id().await, session.identity_hash().await)
     else {
-        page.message = "invite-sign-in";
-        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
+        page.sign_in(login, onboarding.signup());
         return Ok(page.response(StatusCode::UNAUTHORIZED));
     };
     if !staff::valid_token(&link.token) {
@@ -418,18 +433,26 @@ async fn accept(
     }
     match staff::accept(&pool, account, &session_hash, &link.token).await {
         Ok(()) => {
+            if !login {
+                page.message = "invite-accepted-paused";
+                return Ok(page.response(StatusCode::OK));
+            }
             page.message = "invite-accepted";
             page.staff_login = format!("{staff_origin}/{lang}/login");
             Ok(page.response(StatusCode::OK))
         }
-        Err(error) => Ok(accept_error(page, error)),
+        Err(error) => Ok(accept_error(page, error, login)),
     }
 }
 
-fn accept_error(mut page: Confirmation, error: InviteError) -> Response {
+fn accept_error(mut page: Confirmation, error: InviteError, login: bool) -> Response {
     let status = match error {
         InviteError::Mfa => {
-            page.message = "invite-mfa";
+            page.message = if login {
+                "invite-mfa"
+            } else {
+                "invite-mfa-paused"
+            };
             StatusCode::FORBIDDEN
         }
         InviteError::Unavailable => StatusCode::NOT_FOUND,

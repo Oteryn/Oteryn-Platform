@@ -40,6 +40,41 @@ fn valid_return(target: &str) -> bool {
     })
 }
 
+/// Installed by the portal alongside its delivery admission check.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryAvailable(pub bool);
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecoveryActions {
+    delivery: bool,
+    correction: bool,
+    /// Password sign-in, the destination of a native continuation link.
+    login: bool,
+}
+
+impl<S: Sync> axum::extract::FromRequestParts<S> for RecoveryActions {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let delivery = parts
+            .extensions
+            .get::<DeliveryAvailable>()
+            .is_none_or(|value| value.0);
+        // Routers composed without the portal's availability decision keep links on.
+        let login = parts
+            .extensions
+            .get::<login::BrowserLogin>()
+            .is_none_or(|value| value.0);
+        Ok(Self {
+            delivery,
+            correction: delivery && correction_enabled(parts.extensions.get::<FeatureFlags>()),
+            login,
+        })
+    }
+}
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -94,13 +129,29 @@ struct VerifyPage {
     language: Language,
     key: &'static str,
     authenticated: bool,
-    correction_enabled: bool,
+    recovery: RecoveryActions,
     native_query: String,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
         self.language.text(key)
     }
+    fn status_text(&self) -> String {
+        if self.key == "verify-invalid" && !self.recovery.delivery {
+            // The usual text asks for a new e-mail, which cannot be sent now.
+            return self.text("verify-invalid-expired");
+        }
+        self.text(self.key)
+    }
+
+    fn delivery_unavailable(&self) -> String {
+        self.text("verify-delivery-unavailable")
+    }
+
+    fn login_unavailable(&self) -> String {
+        self.text("verify-login-unavailable")
+    }
+
     fn correction_title(&self) -> &'static str {
         correction_title(self.language)
     }
@@ -110,6 +161,7 @@ pub(crate) async fn message(
     session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
+    recovery: RecoveryActions,
 ) -> Response {
     render_message(
         language,
@@ -117,6 +169,7 @@ pub(crate) async fn message(
         status,
         session.account_id().await.is_some(),
         String::new(),
+        recovery,
     )
 }
 
@@ -126,13 +179,14 @@ fn render_message(
     status: StatusCode,
     authenticated: bool,
     native_query: String,
+    recovery: RecoveryActions,
 ) -> Response {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
         authenticated,
-        correction_enabled: correction_enabled(),
+        recovery,
         native_query,
     };
     let mut response = crate::render(&page);
@@ -181,7 +235,11 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     (Extension(language), chrome): (Extension<Language>, Option<Extension<oteryn_ui::Chrome>>),
     Extension(session): Extension<BrowserSession>,
-    (Extension(query), superseded): (Extension<Token>, Option<Extension<SupersededVerification>>),
+    (Extension(query), superseded, recovery): (
+        Extension<Token>,
+        Option<Extension<SupersededVerification>>,
+        RecoveryActions,
+    ),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers, form): (
         axum::http::Method,
@@ -249,6 +307,7 @@ async fn verification(
                 &session,
                 "verify-invalid",
                 StatusCode::UNPROCESSABLE_ENTITY,
+                recovery,
             )
             .await);
         }
@@ -317,6 +376,7 @@ async fn verification(
         StatusCode::OK,
         false,
         native_query,
+        recovery,
     ))
 }
 
@@ -505,20 +565,16 @@ async fn resend(
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
 
-fn correction_enabled() -> bool {
+fn correction_enabled(flags: Option<&FeatureFlags>) -> bool {
     std::env::var("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED").as_deref() == Ok("true")
+        || flags.is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
 }
 
 async fn gate_correction(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if correction_enabled()
-        || request
-            .extensions()
-            .get::<FeatureFlags>()
-            .is_some_and(|flags| flags.contains(CORRECTION_FEATURE))
-    {
+    if correction_enabled(request.extensions().get::<FeatureFlags>()) {
         next.run(request).await
     } else {
         StatusCode::NOT_FOUND.into_response()
@@ -748,7 +804,11 @@ fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error
             language,
             key: "verify-invalid",
             authenticated: false,
-            correction_enabled: false,
+            recovery: RecoveryActions {
+                delivery: true,
+                correction: false,
+                login: true,
+            },
             native_query: String::new(),
         };
         let resend = format!("href=\"/{}/verify-email/resend\"", language.code());
@@ -757,6 +817,48 @@ fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error
         assert!(!html.contains(&format!("href=\"/{}/login\"", language.code())));
         page.key = "verify-success";
         assert!(!page.render()?.contains(&resend));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn verification_page_offers_only_available_continuations() -> Result<(), askama::Error> {
+    for language in [Language::En, Language::Pl] {
+        let lang = language.code();
+        let mut page = VerifyPage {
+            lang,
+            language,
+            key: "verify-invalid",
+            authenticated: false,
+            recovery: RecoveryActions {
+                delivery: false,
+                correction: false,
+                login: false,
+            },
+            native_query: "?native_login=x".into(),
+        };
+        let html = page.render()?;
+        assert!(!html.contains(&format!("href=\"/{lang}/verify-email/resend\"")));
+        assert!(!html.contains(&format!("href=\"/{lang}/verify-email/correct\"")));
+        assert!(!html.contains(&format!("href=\"/{lang}/login")));
+        assert!(html.contains(&page.delivery_unavailable()));
+        assert!(html.contains(&page.login_unavailable()));
+        // The expired-link text must not point at a resend that is not offered.
+        assert!(html.contains(&page.status_text()));
+        assert_ne!(page.status_text(), page.text("verify-invalid"));
+
+        page.recovery = RecoveryActions {
+            delivery: true,
+            correction: true,
+            login: true,
+        };
+        let html = page.render()?;
+        assert!(html.contains(&format!("href=\"/{lang}/verify-email/resend\"")));
+        assert!(html.contains(&format!("href=\"/{lang}/verify-email/correct\"")));
+        assert!(html.contains(&format!("href=\"/{lang}/login?native_login=x\"")));
+        assert!(!html.contains(&page.delivery_unavailable()));
+        assert!(!html.contains(&page.login_unavailable()));
     }
     Ok(())
 }
