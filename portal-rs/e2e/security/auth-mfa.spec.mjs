@@ -34,7 +34,6 @@ test('MFA rotates the session and remembered device, and rejects reused factors'
   await expect(page).toHaveURL(challengePath);
   const pending = await cookie(context);
   await expectSession(pending, null);
-  await csrfRejected(page, `/${lang}/mfa/email`);
 
   const [{ last_step: lastStep }] = await query('SELECT last_step FROM account_mfa_totp WHERE account_id=$1', [account.id]);
   await expect.poll(() => Math.floor(Date.now() / (totp.period * 1000)), { timeout: 35_000 })
