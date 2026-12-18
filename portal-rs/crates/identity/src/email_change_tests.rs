@@ -199,6 +199,65 @@ async fn immediate_change_revert_and_cooldown() -> TestResult {
     db.close().await?;
     Ok(())
 }
+/// A late old-address notice still gives the owner a full cancellation
+/// window, and the change does not expire before that window ends.
+#[tokio::test]
+async fn delayed_change_waits_from_late_notice_delivery() -> TestResult {
+    if !delivery_dispositions_enabled() {
+        return run_with_delivery_dispositions(
+            "email_change::tests::delayed_change_waits_from_late_notice_delivery",
+        );
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((db, s, id)) = setup().await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        s.request(id, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = tokens(&db.pool).await?;
+    assert_eq!(s.confirm(&confirm).await?, Outcome::Confirmed);
+    // SMTP accepts the old-address notice two days after the request.
+    sqlx::query(
+        "UPDATE account_email_changes SET created_at=created_at-interval '2 days',
+            apply_after=apply_after-interval '2 days',expires_at=expires_at-interval '2 days',
+            revert_until=revert_until-interval '2 days'",
+    )
+    .execute(&db.pool)
+    .await?;
+    Worker {
+        service: s.clone(),
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    }
+    .tick()
+    .await?;
+    // A full cancellation window then passes after that delivery.
+    sqlx::query(
+        "UPDATE account_email_changes SET created_at=created_at-interval '168 hours',
+            apply_after=apply_after-interval '168 hours',expires_at=expires_at-interval '168 hours',
+            revert_until=revert_until-interval '168 hours'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let aged = sqlx::query(
+        "UPDATE account_email_change_mail m SET delivered_at=delivered_at-interval '168 hours'
+         FROM account_email_changes c WHERE c.id=m.change_id AND m.recipient=c.old_email
+           AND m.delivered_at IS NOT NULL",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(aged.rows_affected(), 1);
+    assert_eq!(s.apply_due().await?, 1);
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(email, "new@example.invalid");
+    db.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
     if !delivery_dispositions_enabled() {
