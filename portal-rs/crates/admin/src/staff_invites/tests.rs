@@ -1665,7 +1665,19 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
         .bind(closure)
         .fetch_one(pool)
     };
-    worker.clean().await?;
+    // An older schema is processed by the disposal its worker called.
+    let sweep = async || -> TestResult {
+        if previous_version.is_some() {
+            sqlx::query("SELECT platform_dispose_account_with_staff_invites($1,NULL)")
+                .bind(closure)
+                .execute(pool)
+                .await?;
+        } else {
+            worker.clean().await?;
+        }
+        Ok(())
+    };
+    sweep().await?;
     assert_eq!(marker().await?, (None, None));
     assert_eq!(read_invites().await?, before);
 
@@ -1690,7 +1702,7 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
         assert_eq!(read_invites().await?, before);
         locked.rollback().await?;
     }
-    worker.clean().await?;
+    sweep().await?;
     worker.0.close().await;
     let disposed = marker().await?;
     assert!(disposed.0.is_some() && disposed.1.is_some());
