@@ -1082,6 +1082,15 @@ async fn login(
     } else {
         None
     };
+    // Read guest state before MFA waits for the account lock: a concurrent
+    // email verification can retire the guest row during that wait.
+    let guest_return = match (&staff, &native_target) {
+        (None, None) => crate::login_http::pending_return(&session)
+            .await
+            .map_err(unavailable)?,
+        _ => (None, None),
+    };
+    let referral = session.get(REFERRAL).await.map_err(unavailable)?;
     let challenge = context.mfa.begin_login_for(&input, actor.as_ref()).await;
     match &challenge {
         Ok(None) if step_up.is_some() => {
@@ -1114,16 +1123,14 @@ async fn login(
                     data.insert("mfa_native_return".into(), target.clone().into());
                     (Some(target), None)
                 }
-                None => crate::login_http::pending_return(&session)
-                    .await
-                    .map_err(unavailable)?,
+                None => guest_return,
             };
             data.insert(CHALLENGE_RETURN_KEY.into(), target.into());
             if let Some(key) = key {
                 data.insert("mfa_return_source".into(), key.into());
             }
         }
-        if let Some(code) = session.get(REFERRAL).await.map_err(unavailable)? {
+        if let Some(code) = referral {
             data.insert("referral.code".into(), code.into());
         }
         data.insert("mfa_pending".into(), challenge.token.clone().into());
