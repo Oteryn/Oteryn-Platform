@@ -829,3 +829,51 @@ async fn blocked_email_writer(
         .await??,
     )
 }
+
+#[tokio::test]
+async fn configured_email_change_uses_portal_sender_fallback() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_EMAIL_CHANGE_SENDER_MODE";
+    const TEST: &str =
+        "email_change_http::tests::configured_email_change_uses_portal_sender_fallback";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let worker = Worker::configured(pool);
+        if mode == "missing" {
+            assert!(worker.is_err());
+        } else {
+            let worker = worker?.ok_or("email change worker disabled")?;
+            assert!(worker.service.ready());
+        }
+        return Ok(());
+    }
+    // Configure each child process without mutating the test runner's environment.
+    for (mode, smtp_from, mail_from) in [
+        ("portal", None, Some("portal@example.invalid")),
+        ("override", Some("security@example.invalid"), None),
+        ("missing", None, None),
+    ] {
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, mode)
+            .env("OTERYN_ACCOUNT_EMAIL_CHANGE", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_SMTP_HOST", "smtp.example.invalid")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env_remove("OTERYN_SMTP_FROM")
+            .env_remove("OTERYN_MAIL_FROM")
+            .env_remove("OTERYN_SMTP_TLS_MODE")
+            .env_remove("OTERYN_SMTP_PORT");
+        if let Some(from) = smtp_from {
+            command.env("OTERYN_SMTP_FROM", from);
+        }
+        if let Some(from) = mail_from {
+            command.env("OTERYN_MAIL_FROM", from);
+        }
+        let status = command.status()?;
+        assert!(status.success(), "email change sender {mode}: {status}");
+    }
+    Ok(())
+}
