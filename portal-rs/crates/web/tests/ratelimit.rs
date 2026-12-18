@@ -610,6 +610,7 @@ const LEGACY_PORTAL_LIMITS: &[(&str, i64, i64)] = &[
     ("wiki-search", 30, 60),
     ("identity-anonymous-source", 10, 60),
     ("identity-verification-source", 10, 60),
+    ("identity-verification-password", 10, 60),
 ];
 
 #[test]
