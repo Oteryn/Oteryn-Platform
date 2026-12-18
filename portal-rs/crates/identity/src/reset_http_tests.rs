@@ -585,7 +585,9 @@ async fn browser_backup_key_reissue() -> TestResult {
             response.status(),
             match case {
                 "disabled" => StatusCode::NOT_FOUND,
-                "primary" | "removed-before-issue" => StatusCode::UNPROCESSABLE_ENTITY,
+                "primary" | "removed-before-issue" | "confirmed-key" => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
                 _ => StatusCode::OK,
             },
             "{case}"

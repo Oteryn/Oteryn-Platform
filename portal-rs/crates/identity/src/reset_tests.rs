@@ -668,7 +668,8 @@ async fn audit02_password_change_refuses_preexisting_reset_link()
                 crate::credentials::PasswordChange {
                     current_password: "initial password".into(),
                     password: "replacement password".into(),
-                    password_confirmation: "replacement password".into()
+                    password_confirmation: "replacement password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,

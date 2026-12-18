@@ -38,3 +38,5 @@ security-privacy = Bezpieczeństwo i prywatność
 security-browser-devices = Zapamiętane przeglądarki
 security-password-reset = Zresetuj hasło po wylogowaniu
 security-recovery-codes = Kody odzyskiwania
+step-up = Kod z aplikacji, kod odzyskiwania lub klucz odzyskiwania konta
+step-up-help = Wymagane, gdy konto ma potwierdzony klucz odzyskiwania. Kod wysłany e-mailem nie jest akceptowany.

@@ -48,6 +48,7 @@ fn input(current: &str, new: &str) -> PasswordChange {
         current_password: current.into(),
         password: new.into(),
         password_confirmation: new.into(),
+        step_up: String::new(),
     }
 }
 #[test]
@@ -236,11 +237,25 @@ async fn postgres_change_revocation_rollback_and_sudo() -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// The confirmed recovery key seeded for the changing account.
+const STEP_UP_KEY: &str = "OTERYN-STEP-UP0-TEST-KEY0";
+
 async fn integrated_change(
     current: &str,
     new: &str,
     reply: Reply,
     expected: Outcome,
+) -> Result<(), Box<dyn std::error::Error>> {
+    integrated_change_with(current, new, reply, expected, true, STEP_UP_KEY).await
+}
+
+async fn integrated_change_with(
+    current: &str,
+    new: &str,
+    reply: Reply,
+    expected: Outcome,
+    confirmed_key: bool,
+    step_up: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(db) = database::Database::open().await? else {
         return Ok(());
@@ -255,11 +270,18 @@ async fn integrated_change(
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(vec![n;32]).bind(account).bind("a".repeat(64)).execute(&pool).await?;
     }
     for account in [id, other] {
-        independent_credentials::seed(&pool, account, true).await?;
+        independent_credentials::seed(&pool, account, account != id || confirmed_key).await?;
         sqlx::query("INSERT INTO oauth_token_families(id,account_id,client_id,credential_hash) VALUES(uuidv7(),$1,'test',decode(repeat('00',32),'hex'))").bind(account).execute(&pool).await?;
         sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash) VALUES($1,$2,'test','https://example.test/callback','test',$1)").bind(account.as_bytes().repeat(2)).bind(account).execute(&pool).await?;
         sqlx::query("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at) VALUES(uuidv7(),$1,uuidv7(),$2,1,1,9999999999,9999999999)").bind(account).bind(account.to_string()).execute(&pool).await?;
     }
+    sqlx::query("UPDATE account_recovery_keys SET key_hash=$2 WHERE account_id=$1")
+        .bind(id)
+        .bind(password::hash(&crate::recovery_key::normalize(
+            STEP_UP_KEY,
+        ))?)
+        .execute(&pool)
+        .await?;
     let own_handle = crate::native_recovery_test_support::handle(&pool, id).await?;
     let other_handle = crate::native_recovery_test_support::handle(&pool, other).await?;
     let service = Credentials {
@@ -280,7 +302,14 @@ async fn integrated_change(
     let changed = expected == Outcome::Changed;
     assert_eq!(
         service
-            .change_with(&range.checker(&pool), &[1; 32], input(current, new))
+            .change_with(
+                &range.checker(&pool),
+                &[1; 32],
+                PasswordChange {
+                    step_up: step_up.into(),
+                    ..input(current, new)
+                }
+            )
             .await?,
         expected
     );
@@ -337,6 +366,37 @@ async fn postgres_integrated_password_change_revokes_other_authorizations()
 -> Result<(), Box<dyn std::error::Error>> {
     let clean = Reply::Ok(range("new password", false));
     integrated_change("old password", "new password", clean, Outcome::Changed).await
+}
+#[tokio::test]
+async fn password_change_with_confirmed_key_refuses_password_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    for step_up in ["", "OTERYN-WRON-GKEY-0000-0000"] {
+        let clean = Reply::Ok(range("new password", false));
+        integrated_change_with(
+            "old password",
+            "new password",
+            clean,
+            Outcome::Refused,
+            true,
+            step_up,
+        )
+        .await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn password_change_without_confirmed_key_needs_only_the_password()
+-> Result<(), Box<dyn std::error::Error>> {
+    let clean = Reply::Ok(range("new password", false));
+    integrated_change_with(
+        "old password",
+        "new password",
+        clean,
+        Outcome::Changed,
+        false,
+        "",
+    )
+    .await
 }
 #[tokio::test]
 async fn postgres_integrated_password_change_wrong_current_refused()

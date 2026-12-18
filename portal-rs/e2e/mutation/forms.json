@@ -4827,6 +4827,7 @@
         "current_password",
         "password",
         "password_confirmation",
+        "step_up",
         "totp"
       ],
       "submits": [

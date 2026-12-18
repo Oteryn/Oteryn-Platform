@@ -511,7 +511,9 @@ pub async fn issue_key_reissue(
     let id = lock_reset_owner(&mut tx, &email)
         .await?
         .ok_or(Error::Rejected)?;
-    if !live_backup(&mut tx, id, &email, false).await? {
+    // A confirmed key is changed only with the signed-in step-up, so the
+    // backup mailbox is not offered a replacement it could never confirm.
+    if !live_backup(&mut tx, id, &email, false).await? || confirmed_key(&mut tx, id).await? {
         return Err(Error::Rejected);
     }
     let stored: Option<Vec<u8>> = sqlx::query_scalar(
@@ -546,6 +548,17 @@ pub async fn issue_key_reissue(
         grant,
         recovery_key,
     })
+}
+
+/// Whether the account holds a confirmed, live recovery key.
+async fn confirmed_key(conn: &mut sqlx::PgConnection, id: AccountId) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_recovery_keys WHERE account_id=$1
+           AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
 }
 
 pub async fn confirm_key_reissue(
@@ -601,14 +614,7 @@ pub async fn confirm_key_reissue(
     }
     // A reissue grant proves only the backup mailbox. It never replaces a
     // confirmed key; changing that key needs the signed-in step-up.
-    let confirmed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM account_recovery_keys WHERE account_id=$1
-           AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL)",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if confirmed {
+    if confirmed_key(&mut tx, id).await? {
         return Err(Error::Rejected);
     }
     let consumed = sqlx::query(

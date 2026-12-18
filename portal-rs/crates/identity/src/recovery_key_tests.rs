@@ -1792,21 +1792,21 @@ async fn backup_reset_reissue_never_replaces_a_confirmed_key() -> Result {
     .bind(token_hash(&token))
     .execute(&db.pool)
     .await?;
-    let browser = b"test browser";
-    let reissue =
-        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, browser).await?;
+    // The backup mailbox is not offered a replacement for a confirmed key,
+    // and the refusal leaves the reset link unused.
     assert!(matches!(
-        crate::reset::confirm_key_reissue(
-            &db.pool,
-            Enabled(true),
-            &reissue.grant,
-            &reissue.recovery_key,
-            CURRENT,
-            browser,
-        )
-        .await,
+        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, b"test browser")
+            .await,
         Err(Error::Rejected)
     ));
+    let unused: bool = sqlx::query_scalar(
+        "SELECT used_at IS NULL AND key_reissue_grant_hash IS NULL
+         FROM account_password_resets WHERE account_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(unused);
     assert_eq!(stored().await?, before);
     assert_eq!(
         db.keys()

@@ -65,6 +65,9 @@ pub struct PasswordChange {
     pub current_password: String,
     pub password: String,
     pub password_confirmation: String,
+    /// Second proof required while a confirmed recovery key exists: an
+    /// authenticator code, a backup code or the current recovery key.
+    pub step_up: String,
 }
 impl PasswordChange {
     pub fn valid(&self) -> bool {
@@ -104,6 +107,9 @@ impl Credentials {
             Err(crate::breach::BreachError::Breached) => return Ok(Outcome::Breached),
             Err(crate::breach::BreachError::Unavailable) => return Ok(Outcome::Unavailable),
         }
+        // The key comparison is Argon2 work, so it runs before the transaction;
+        // `step_up::verify` rechecks the stored key under the account lock.
+        let prepared = self.prepare_step_up(session_hash, &input.step_up).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let Some((account, hash)) = authenticated(&mut tx, session_hash).await? else {
@@ -111,6 +117,21 @@ impl Credentials {
         };
         let verified = verify(input.current_password, hash).await?;
         if !verified {
+            return Ok(Outcome::Refused);
+        }
+        // The change revokes the recovery key, so while one is confirmed the
+        // password alone (which the mailbox can reset) is not enough.
+        let mfa = mfa::Mfa::configured(self.pool.clone()).ok();
+        if !crate::step_up::verify(
+            &mut tx,
+            mfa.as_ref(),
+            account,
+            crate::step_up::Action::RecoveryKey,
+            &prepared,
+            &input.step_up,
+        )
+        .await?
+        {
             return Ok(Outcome::Refused);
         }
         let hash = tokio::task::spawn_blocking(move || password::hash(&input.password))
@@ -154,6 +175,27 @@ impl Credentials {
         }
         tx.commit().await?;
         Ok(Outcome::Changed)
+    }
+    async fn prepare_step_up(
+        &self,
+        session_hash: &[u8],
+        proof: &str,
+    ) -> Result<crate::step_up::Prepared, sqlx::Error> {
+        let account: Option<AccountId> =
+            sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE id_hash=$1")
+                .bind(session_hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(account) = account else {
+            return Ok(crate::step_up::Prepared::default());
+        };
+        let unavailable = |_| sqlx::Error::Protocol("step-up verification unavailable".into());
+        let argon2 = crate::recovery_key::Argon2Slot::acquire()
+            .await
+            .map_err(unavailable)?;
+        crate::step_up::prepare(&self.pool, &argon2, account, proof)
+            .await
+            .map_err(unavailable)
     }
     /// Returns the authenticated account only for a live, recently confirmed session.
     pub async fn require_sudo(

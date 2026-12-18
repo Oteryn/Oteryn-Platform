@@ -380,6 +380,7 @@ async fn audit02_password_history_includes_reset_and_recovery()
                     current_password: "original test password".into(),
                     password: "changed test password".into(),
                     password_confirmation: "changed test password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,

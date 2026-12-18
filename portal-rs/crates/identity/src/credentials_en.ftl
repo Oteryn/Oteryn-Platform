@@ -38,3 +38,5 @@ security-privacy = Security and privacy
 security-browser-devices = Remembered browsers
 security-password-reset = Reset password after signing out
 security-recovery-codes = Recovery codes
+step-up = Authenticator code, recovery code or account recovery key
+step-up-help = Needed when your account has a confirmed recovery key. A code sent by email is not accepted.
