@@ -505,6 +505,46 @@ async fn postgres_concurrent_requests_and_workers_are_idempotent() -> TestResult
 }
 
 #[tokio::test]
+async fn postgres_closure_cutoff_is_sampled_after_the_role_fence() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account().await?;
+    let boundary = Arc::new(BoundaryFixture {
+        finalization_gate: Some(Default::default()),
+        ..BoundaryFixture::default()
+    });
+    let service = service(&db, boundary.clone())?;
+    let termination = request(&service, account).await?;
+    db.due(termination.id).await?;
+    // Disposal attributes address-only invitations by this cutoff. Pause the
+    // finalizer after it holds the role fence and sample the clock there.
+    let (entered, release) = boundary.finalization_gate.as_ref().ok_or("missing gate")?;
+    let finalize = service.finalize(account);
+    tokio::pin!(finalize);
+    tokio::select! {
+        result = &mut finalize => return Err(format!("finalization ended before the gate: {result:?}").into()),
+        () = entered.notified() => {}
+    }
+    let fenced: sqlx::types::time::OffsetDateTime =
+        sqlx::query_scalar("SELECT clock_timestamp() FROM pg_sleep(0.01)")
+            .fetch_one(&db.pool)
+            .await?;
+    release.notify_one();
+    assert!(finalize.await?);
+    let finalized: sqlx::types::time::OffsetDateTime =
+        sqlx::query_scalar("SELECT finalized_at FROM account_terminations WHERE id=$1")
+            .bind(termination.id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(
+        finalized >= fenced,
+        "the cutoff must not predate the fenced part of finalization"
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_cancel_and_worker_race_has_one_terminal_state() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
