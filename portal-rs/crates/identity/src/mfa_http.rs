@@ -3,7 +3,7 @@ use crate::login_http::{
     AdmittedTurnstileForm, LoginAttempt, LoginSurface, RecoveryLinks, TurnstileForm,
     record_password_submission, submission_source,
 };
-use crate::staff_host::{self, SharedStaffReturn, StaffHost};
+use crate::staff_host::{self, SharedStaffHost, SharedStaffReturn, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -476,7 +476,10 @@ async fn show_login(
     ),
     (Extension(nonce), verifier, rejection): TurnstileForm,
     (staff, signup): LoginSurface,
-    shared: Option<Extension<SharedStaffReturn>>,
+    (shared, shared_host): (
+        Option<Extension<SharedStaffReturn>>,
+        Option<Extension<SharedStaffHost>>,
+    ),
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let native = attempt.resolve(&session).await?;
@@ -514,6 +517,8 @@ async fn show_login(
     if !rejected && staff.is_none() && step_up.is_none() {
         crate::login_http::remember_character_create(language, &session, &uri).await?;
         crate::login_http::remember_weekly_report(&session, &uri).await?;
+        let shared_host = shared_host.is_some() && native.is_none();
+        crate::login_http::remember_staff_return(&session, &uri, shared_host).await?;
     }
     render_page(
         Page {
@@ -1016,7 +1021,7 @@ async fn login(
             (links, flags),
             turnstile,
             (staff, signup),
-            shared,
+            (shared, None),
         )
         .await;
     }

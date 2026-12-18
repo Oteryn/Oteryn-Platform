@@ -18,6 +18,10 @@ pub(crate) struct StaffHost {
     destination: Option<String>,
 }
 
+/// Marks requests to a public host that also serves the staff panel.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedStaffHost;
+
 #[derive(Deserialize)]
 struct LoginQuery {
     next: String,
@@ -98,8 +102,16 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
-    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
+    if !config.admin_panel {
         return app;
+    }
+    if shares_public_host(&config.host, public_origin) {
+        return app.layer(middleware::from_fn(
+            async |mut request: Request, next: Next| {
+                request.extensions_mut().insert(SharedStaffHost);
+                next.run(request).await
+            },
+        ));
     }
     app.layer(middleware::from_fn_with_state(config, boundary))
 }

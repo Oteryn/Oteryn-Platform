@@ -1183,3 +1183,28 @@ async fn closure_sudo_denies_credential_routes_when_only_closure_is_available()
     }
     db.close().await
 }
+
+#[test]
+fn staff_invites_confirmation_returns_to_the_invites_page() -> Result<(), Box<dyn std::error::Error>>
+{
+    let target = |path: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let (target, _, reference) =
+            sudo_target(&path.parse()?).map_err(|status| status.to_string())?;
+        Ok(sudo_destination(target, Language::Pl, reference))
+    };
+    assert_eq!(
+        SudoReturn::StaffInvites.sudo_path("pl"),
+        "/pl/admin/roles/confirm?return_to=staff-invites"
+    );
+    assert_eq!(
+        target("/pl/admin/roles/confirm?return_to=staff-invites")?,
+        "/admin/staff-invites?lang=pl"
+    );
+    for roles in [
+        "/pl/admin/roles/confirm",
+        "/en/admin/roles/confirm?view=active",
+    ] {
+        assert_eq!(target(roles)?, "/admin/roles");
+    }
+    Ok(())
+}
