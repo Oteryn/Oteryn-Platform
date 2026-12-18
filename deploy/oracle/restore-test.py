@@ -235,39 +235,49 @@ def drill_lineage(cluster, root, timeline, archive, remote, inventory, receipts,
     raise backup.BackupError(f'missing verified {cluster} timeline {timeline} history')
 
 
+def drill_cluster(cluster, root, target, inventory, remote, scratch, receipts):
+    archive = {group.name: group for group in backup.wal_groups(cluster, root)}
+    # Discover the tip independently of the candidate base, even when
+    # standalone history or newer WAL has been pruned from the local spool.
+    prefix = f'{cluster}/wal/'
+    timeline = backup.archive_tip(archive.keys() | {
+        identity.removeprefix(prefix) for identity in inventory if identity.startswith(prefix)
+    })
+    lineage, bundled = drill_lineage(cluster, root, timeline, archive, remote, inventory, receipts, scratch)
+    group = newest_base(cluster, root, target, lineage)
+    plain = backup.fingerprint(group)
+    base = receipts.verify(group.identity, plain, inventory, destination='R2')
+    remote.verify(base, scratch)
+    with backup.staged(group, scratch, plain) as source:
+        if not backup.ranges_on_lineage(backup.manifest_ranges(source.directory / 'backup_manifest'), lineage):
+            raise backup.BackupError(f'incompatible staged base backup {group.identity}')
+        if bundled is not None:
+            (source.directory / f'{timeline:08X}.history').write_bytes(bundled)
+        wal = stage_wal(archive, source.directory, start_wal(source))
+        checks, replayed = recover(cluster, source.directory, target, timeline)
+        require_wal_replay(cluster, replayed)
+        for name in replayed:
+            group_wal = wal[name]
+            item = receipts.verify(group_wal.identity, backup.fingerprint(group_wal), inventory,
+                                   destination='R2')
+            remote.verify(item, scratch)
+    return {'base': group.name, 'remote_wal_objects': len(replayed), **checks}
+
+
 def drill(scratch, receipts, result):
     target = dt.datetime.fromisoformat(result['started_at']) - dt.timedelta(minutes=10)
     result['target_time'] = target.isoformat()
     remote = backup.Remote()
-    inventory = remote.inventory()
+    paths = remote.list_paths()
     clusters = result['clusters'] = {}
-    for cluster, root in backup.spools().items():
-        archive = {group.name: group for group in backup.wal_groups(cluster, root)}
-        # Discover the tip independently of the candidate base, even when
-        # standalone history or newer WAL has been pruned from the local spool.
-        prefix = f'{cluster}/wal/'
-        timeline = backup.archive_tip(archive.keys() | {
-            identity.removeprefix(prefix) for identity in inventory if identity.startswith(prefix)
-        })
-        lineage, bundled = drill_lineage(cluster, root, timeline, archive, remote, inventory, receipts, scratch)
-        group = newest_base(cluster, root, target, lineage)
-        plain = backup.fingerprint(group)
-        base = receipts.verify(group.identity, plain, inventory, destination='R2')
-        remote.verify(base, scratch)
-        with backup.staged(group, scratch, plain) as source:
-            if not backup.ranges_on_lineage(backup.manifest_ranges(source.directory / 'backup_manifest'), lineage):
-                raise backup.BackupError(f'incompatible staged base backup {group.identity}')
-            if bundled is not None:
-                (source.directory / f'{timeline:08X}.history').write_bytes(bundled)
-            wal = stage_wal(archive, source.directory, start_wal(source))
-            checks, replayed = recover(cluster, source.directory, target, timeline)
-            require_wal_replay(cluster, replayed)
-            for name in replayed:
-                group_wal = wal[name]
-                item = receipts.verify(group_wal.identity, backup.fingerprint(group_wal), inventory,
-                                       destination='R2')
-                remote.verify(item, scratch)
-        clusters[cluster] = {'base': group.name, 'remote_wal_objects': len(replayed), **checks}
+    failures = {cluster: [] for cluster in backup.CLUSTERS}
+    # Record each cluster's evidence even when the other cluster's drill fails.
+    for cluster in backup.CLUSTERS:
+        with backup.collect_failure(failures[cluster], f'{cluster} restore drill'):
+            inventory = backup.remote_inventory(paths, cluster)
+            root = backup.cluster_spool(cluster)
+            clusters[cluster] = drill_cluster(cluster, root, target, inventory, remote, scratch, receipts)
+    backup.require_cluster_success(result, failures)
 
 
 def require_wal_replay(cluster, replayed):

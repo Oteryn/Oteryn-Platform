@@ -1,4 +1,5 @@
 """Real PostgreSQL 18.6 PITR drills with a stand-in R2 transport."""
+import contextlib
 import datetime as dt
 import importlib
 import importlib.util
@@ -6,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -257,6 +259,28 @@ class RestoreTest(unittest.TestCase):
         self.assertEqual(backup.run_job('restore-test', verify), 1)
         self.assertIn('R2 ciphertext checksum mismatch',
                       (backup.STATE / 'restore-test.json').read_text())
+
+    def test_platform_receipt_failure_still_records_game_recovery(self):
+        with contextlib.closing(sqlite3.connect(backup.STATE / 'receipts.sqlite3')) as db:
+            receipts = backup.Receipts(db)
+            identity = f'platform/base/{self.stamp}'
+            item = receipts.get(identity)
+            self.assertIsNotNone(item)
+            receipts.record(item._replace(cipher='a' * 64))
+            try:
+                def verify(scratch, receipts, status):
+                    status.update(self.result())
+                    restore.drill(scratch, receipts, status)
+
+                self.assertEqual(backup.run_job('restore-test', verify), 1)
+            finally:
+                receipts.record(item)
+        evidence = json.loads((backup.STATE / 'restore-test.json').read_text())
+        self.assertIn('receipt or plaintext checksum mismatch', evidence['cluster_errors']['platform'])
+        self.assertEqual(set(evidence['clusters']), {'game'})
+        game = evidence['clusters']['game']
+        self.assertEqual(game['row_counts'], {'admin_read.characters': 1})
+        self.assertGreater(game['remote_wal_objects'], 0)
 
     def test_missing_wal_cannot_pass_target_and_scratch_is_cleaned(self):
         volumes = set(docker('volume', 'ls', '-q').splitlines())

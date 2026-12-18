@@ -62,6 +62,32 @@ class BackupInterrupted(Exception):
     pass
 
 
+@contextlib.contextmanager
+def collect_failure(errors, label):
+    try:
+        yield
+    except BackupError as error:
+        if errors is None:
+            raise
+        errors.append(str(error))
+    except (OSError, ValueError, OverflowError, KeyError, TypeError, EOFError,
+            tarfile.TarError, sqlite3.Error) as error:
+        if errors is None:
+            raise
+        errors.append(f'{label} failed ({type(error).__name__})')
+
+
+def cluster_errors(failures):
+    return {cluster: '; '.join(errors) for cluster, errors in failures.items() if errors}
+
+
+def require_cluster_success(result, failures):
+    errors = cluster_errors(failures)
+    if errors:
+        result['cluster_errors'] = errors
+        raise BackupError('; '.join(dict.fromkeys(errors.values())))
+
+
 class Group(NamedTuple):
     cluster: str
     kind: str
@@ -126,26 +152,21 @@ def config_value(name, directory=None):
 
 
 class RemoteObjects:
-    def inventory(self):
+    def list_paths(self):
         raw = self.run(f'{self.label} inventory', 'lsjson', '--recursive', '--files-only',
                        '--no-mimetype', '--no-modtime', self.root, stdout=subprocess.PIPE)
+        entries = json.loads(raw)
+        if not isinstance(entries, list) or any(
+                not isinstance(entry, dict) or not isinstance(entry.get('Path'), str)
+                for entry in entries):
+            raise BackupError(f'invalid {self.label} inventory response')
+        return [entry['Path'] for entry in entries]
+
+    def inventory(self, clusters=CLUSTERS):
+        paths = self.list_paths()
         objects = {}
-        for entry in json.loads(raw):
-            path = entry['Path']
-            match = re.fullmatch(
-                rf'(platform|game)/(base|dump|wal)/([^/]+)/({STAMP})/({SHA})-({SHA})\.tar\.age', path)
-            if not match:
-                continue
-            cluster, kind, name, stamp, plain, cipher = match.groups()
-            if not re.fullmatch(WAL if kind == 'wal' else STAMP, name):
-                continue
-            parse_stamp(stamp)
-            if kind == 'dump' and stamp != name:
-                continue
-            identity = '/'.join((cluster, kind, name))
-            if identity in objects:
-                raise BackupError(f'duplicate {self.label} backup identity {identity}')
-            objects[identity] = RemoteObject(identity, stamp, plain, cipher)
+        for cluster in clusters:
+            objects.update(remote_inventory(paths, cluster, self.label))
         return objects
 
     def upload(self, item, path):
@@ -234,6 +255,32 @@ class PlatformRemote(RemoteObjects):
     def run(self, label, *args, stdout=subprocess.DEVNULL):
         return command(['rclone', '--config', str(self.config), *args],
                        label, stdout=stdout, env=self.env)
+
+
+def remote_inventory(paths, cluster, label='R2'):
+    """Parse one cluster's objects so another cluster's keys cannot fail it."""
+    objects = {}
+    for path in paths:
+        match = re.fullmatch(
+            rf'{cluster}/(base|dump|wal)/([^/]+)/({STAMP})/({SHA})-({SHA})\.tar\.age', path)
+        if not match:
+            continue
+        kind, name, stamp, plain, cipher = match.groups()
+        if not re.fullmatch(WAL if kind == 'wal' else STAMP, name):
+            continue
+        identity = '/'.join((cluster, kind, name))
+        try:
+            parse_stamp(stamp)
+            if kind != 'wal':
+                parse_stamp(name)
+        except ValueError:
+            raise BackupError(f'invalid {label} backup timestamp for {identity}') from None
+        if kind == 'dump' and stamp != name:
+            continue
+        if identity in objects:
+            raise BackupError(f'duplicate {label} backup identity {identity}')
+        objects[identity] = RemoteObject(identity, stamp, plain, cipher)
+    return objects
 
 
 def spool(volume):
@@ -655,10 +702,11 @@ def validate_recipient(recipient):
 
 def sync_spools(roots, remote, recipient, scratch, receipts, result,
                 *, verify_local_existing=True, **retention_options):
-    inventory = {key: item for key, item in remote.inventory().items()
-                 if key.split('/', 1)[0] in roots}
+    paths = remote.list_paths()
     now = dt.datetime.now(UTC)
     groups = {}
+    inventories = {}
+    failures = {cluster: [] for cluster in roots}
     missing_checksums = {}
 
     def require_wal_receipt(identity):
@@ -669,69 +717,92 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
         if previous is None:
             raise BackupError(f'missing checksum for {identity} and no R2 receipt')
 
-    inventory_errors = {}
     for cluster, root in roots.items():
-        try:
+        errors = failures[cluster]
+        with collect_failure(errors, f'{cluster} {remote.label} inventory'):
+            inventories[cluster] = remote_inventory(paths, cluster, remote.label)
+        with collect_failure(errors, f'{cluster} spool inventory'):
             if root is None:
                 root = cluster_spool(cluster)
-            groups.update(local_groups(cluster, root, on_missing_checksum=require_wal_receipt))
-        except BackupError as error:
-            inventory_errors[cluster] = str(error)
-        except (OSError, ValueError, OverflowError) as error:
-            inventory_errors[cluster] = f'{cluster} spool inventory failed ({type(error).__name__})'
+            groups[cluster] = local_groups(cluster, root, on_missing_checksum=require_wal_receipt)
+    inventory_errors = cluster_errors(failures)
     if inventory_errors:
         result['inventory_errors'] = inventory_errors
     if missing_checksums:
         result['missing_wal_checksums'] = sorted(missing_checksums)
         for identity in result['missing_wal_checksums']:
             print(f'offsite-backup: missing checksum for {identity}', file=sys.stderr)
+    result['uploaded'] = dict.fromkeys(roots, 0)
+    result['deleted'] = 0
+    inventory = {}
+    for cluster in roots:
+        if cluster not in inventories:
+            continue
+        if cluster in groups:
+            # One cluster's failure must not stop the other cluster's copy.
+            with collect_failure(failures[cluster], f'{cluster} off-site backup'):
+                sync_cluster(cluster, groups[cluster], inventories[cluster], remote, recipient,
+                             scratch, receipts, result, failures[cluster], now=now,
+                             missing_checksums=missing_checksums,
+                             verify_local_existing=verify_local_existing,
+                             retention_options=retention_options)
+        inventory.update(inventories[cluster])
+    require_cluster_success(result, failures)
+    return inventory
+
+
+def sync_cluster(cluster, groups, inventory, remote, recipient, scratch, receipts, result, errors,
+                 *, now, missing_checksums, verify_local_existing, retention_options):
     projected = {
         identity: receipts.get(identity) or RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
     }
     projected.update(inventory)
     expired = {item.identity for item in retention(projected, now, receipts.metadata, **retention_options)}
-    uploads = result['uploaded'] = {}
-    uploads.update(dict.fromkeys(roots, 0))
     for group in groups.values():
         if group.identity in expired:
             continue
-        if group.identity in missing_checksums:
-            # A receipt is recorded before upload, so also check the remote bytes.
-            previous = missing_checksums[group.identity]
-            item = receipts.verify(group.identity, previous.plain, inventory)
-            remote.verify(item, scratch)
-            continue
-        previous = receipts.get(group.identity)
-        # Published spool groups are immutable. Avoid re-reading every base
-        # and dump on every minute's WAL copy. The drill checks recovered bytes.
-        if not verify_local_existing and previous and group.identity in inventory:
-            item = receipts.verify(group.identity, previous.plain, inventory)
-            if not needs_recovery_metadata(group) or receipts.metadata(item) is not None:
-                continue
-        plain = fingerprint(group)
-        if previous and previous.plain != plain:
-            raise BackupError(f'published plaintext changed for {group.identity}')
-        if group.identity in inventory:
-            item = receipts.verify(group.identity, plain, inventory)
-            if needs_recovery_metadata(group) and receipts.metadata(item) is None:
-                with staged(group, scratch, plain) as copy:
-                    receipts.record(item, recovery_metadata(copy))
-        else:
-            inventory[group.identity] = publish(group, plain, receipts, remote, scratch, recipient)
-            uploads[group.cluster] += 1
-    # Keep remote retention fail-closed when any local inventory is incomplete.
-    if inventory_errors:
-        raise BackupError('; '.join(inventory_errors.values()))
+        with collect_failure(errors, f'publication of {group.identity}'):
+            publish_group(group, inventory, remote, recipient, scratch, receipts, result,
+                          missing_checksums, verify_local_existing)
+    # Every deletion in this cluster requires complete inputs and a trusted receipt.
+    if errors:
+        return
     deletions = list(retention(inventory, now, receipts.metadata, **retention_options))
     for item in deletions:
         receipts.verify(item.identity, item.plain, inventory)
-    result['deleted'] = 0
     for item in deletions:
         remote.delete(item)
         result['deleted'] += 1
         del inventory[item.identity]
-    return inventory
+
+
+def publish_group(group, inventory, remote, recipient, scratch, receipts, result,
+                  missing_checksums, verify_local_existing):
+    if group.identity in missing_checksums:
+        # A receipt is recorded before upload, so also check the remote bytes.
+        previous = missing_checksums[group.identity]
+        item = receipts.verify(group.identity, previous.plain, inventory)
+        remote.verify(item, scratch)
+        return
+    previous = receipts.get(group.identity)
+    # Published spool groups are immutable. Avoid re-reading every base
+    # and dump on every minute's WAL copy. The drill checks recovered bytes.
+    if not verify_local_existing and previous and group.identity in inventory:
+        item = receipts.verify(group.identity, previous.plain, inventory)
+        if not needs_recovery_metadata(group) or receipts.metadata(item) is not None:
+            return
+    plain = fingerprint(group)
+    if previous and previous.plain != plain:
+        raise BackupError(f'published plaintext changed for {group.identity}')
+    if group.identity in inventory:
+        item = receipts.verify(group.identity, plain, inventory)
+        if needs_recovery_metadata(group) and receipts.metadata(item) is None:
+            with staged(group, scratch, plain) as copy:
+                receipts.record(item, recovery_metadata(copy))
+    else:
+        inventory[group.identity] = publish(group, plain, receipts, remote, scratch, recipient)
+        result['uploaded'][group.cluster] += 1
 
 
 def interrupted(_signal, _frame):

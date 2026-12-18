@@ -53,8 +53,13 @@ remote = root / args[-1].split('/oteryn-pg-v1', 1)[1].lstrip('/')
 if (home / 'fail').exists():
     print(config, file=sys.stderr)
     sys.exit(1)
+failure = home / (args[0] + '-fail')
+if failure.exists() and remote.relative_to(root).as_posix().startswith(failure.read_text()):
+    sys.exit(1)
 if args[0] == 'lsjson':
-    print(json.dumps([{'Path': str(p.relative_to(root))} for p in root.rglob('*') if p.is_file()]))
+    override = home / 'inventory-json'
+    print(override.read_text() if override.exists() else json.dumps([
+        {'Path': str(p.relative_to(root))} for p in root.rglob('*') if p.is_file()]))
 elif args[0] == 'copyto':
     assert '--immutable' in args
     assert not remote.exists()
@@ -378,7 +383,10 @@ class OffsiteBackup(unittest.TestCase):
 
     def test_restart_recovers_receipt_metadata_after_lost_base_upload_reply(self):
         (self.bin / 'lost-base-put-reply').touch()
-        self.assertIn('R2 upload platform/base/', self.run_sync(1)['error'])
+        status = self.run_sync(1)
+        self.assertIn('R2 upload platform/base/', status['error'])
+        # The other artifacts are still published around the lost reply.
+        self.assertEqual(status['uploaded'], {'platform': 2, 'game': 3})
         bucket = self.bin / 'bucket' / 'platform'
         base, = (bucket / 'base').rglob('*.age')
         with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db:
@@ -387,19 +395,98 @@ class OffsiteBackup(unittest.TestCase):
             row, = db.execute('SELECT data FROM recovery_metadata WHERE identity = ?',
                               (f'platform/base/{self.stamp}',)).fetchone()
             self.assertEqual(json.loads(row), [[1, 0x1000000, 0x2000000]])
-        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 1, 'game': 3})
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 0})
         self.assertEqual(list((bucket / 'base').rglob('*.age')), [base])
 
     def test_refuses_corrupt_wal_and_incomplete_platform_manifest(self):
         root = self.roots['platform']
         wal = root / 'wal' / '000000010000000000000007.gz'
+        base = root / 'base' / self.stamp
         wal.write_bytes(b'corrupt WAL')
-        self.assertIn('checksum mismatch', self.run_sync(1)['error'])
-        self.assertFalse(list((self.bin / 'bucket').rglob('*.tar.age')))
+        (base / 'SHA256SUMS').write_text('a' * 64 + '  base.tar.gz\n')
+        status = self.run_sync(1)
+        self.assertIn('checksum mismatch', status['error'])
+        self.assertIn('incomplete checksum manifest', status['error'])
+        self.assertIn('platform', status['cluster_errors'])
+        self.assertNotIn('game', status['cluster_errors'])
+        self.assertFalse((self.bin / 'bucket' / 'platform' / 'wal').exists())
+        self.assertFalse((self.bin / 'bucket' / 'platform' / 'base').exists())
+        self.assertEqual(len(list((self.bin / 'bucket' / 'game').rglob('*.tar.age'))), 3)
         sums(wal.parent, wal.name + '.sha256', (wal.name,))
-        (root / 'base' / self.stamp / 'SHA256SUMS').write_text('a' * 64 + '  base.tar.gz\n')
         self.assertIn('incomplete checksum manifest', self.run_sync(1)['error'])
         self.assertFalse(list((self.bin / 'bucket' / 'platform' / 'base').rglob('*.tar.age')))
+        sums(base, 'SHA256SUMS', backup.PHYSICAL)
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 1, 'game': 0})
+
+    def put_remote(self, item, *, trusted=False):
+        path = self.bin / 'bucket' / item.key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        if trusted:
+            self.state.mkdir(exist_ok=True)
+            with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db:
+                backup.Receipts(db).record(item)
+        return path
+
+    def test_failed_upload_keeps_receipt_and_other_cluster_retention(self):
+        marker = self.bin / 'copyto-fail'
+        marker.write_text('platform/wal/')
+        old = '20000101T000000Z'
+        expired = backup.RemoteObject(f'platform/dump/{old}', old, 'a' * 64, 'b' * 64)
+        platform = self.put_remote(expired, trusted=True)
+        game = self.put_remote(expired._replace(identity=f'game/dump/{old}'), trusted=True)
+        status = self.run_sync(1)
+        self.assertIn('R2 upload platform/wal/', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 2, 'game': 3})
+        self.assertEqual(set(status['cluster_errors']), {'platform'})
+        self.assertFalse((self.bin / 'bucket' / 'platform' / 'wal').exists())
+        self.assertEqual(status['deleted'], 1)
+        self.assertTrue(platform.exists())
+        self.assertFalse(game.exists())
+        identity = 'platform/wal/000000010000000000000007.gz'
+        with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db:
+            self.assertIsNotNone(backup.Receipts(db).get(identity))
+        marker.unlink()
+        status = self.run_sync(0)
+        self.assertEqual(status['uploaded'], {'platform': 1, 'game': 0})
+        self.assertEqual(status['deleted'], 1)
+        self.assertFalse(platform.exists())
+
+    def test_bad_game_remote_inventory_refuses_game_and_allows_platform_uploads(self):
+        item = backup.RemoteObject(f'game/dump/{self.stamp}', self.stamp, 'a' * 64, 'b' * 64)
+        first = self.put_remote(item)
+        duplicate = self.put_remote(item._replace(cipher='c' * 64))
+        status = self.run_sync(1)
+        self.assertIn('duplicate R2 backup identity', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 3, 'game': 0})
+        self.assertEqual(set((self.bin / 'bucket' / 'game').rglob('*.age')), {first, duplicate})
+        first.unlink()
+        duplicate.unlink()
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 3})
+
+    def test_malformed_shared_r2_response_allows_no_mutations(self):
+        override = self.bin / 'inventory-json'
+        override.write_text('{}')
+        self.assertEqual(self.run_sync(1)['error'], 'invalid R2 inventory response')
+        self.assertFalse(list((self.bin / 'bucket').rglob('*.age')))
+        override.unlink()
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 3, 'game': 3})
+
+    def test_locked_platform_retention_does_not_block_game_deletion(self):
+        old = '20000101T000000Z'
+        paths = {cluster: self.put_remote(
+            backup.RemoteObject(f'{cluster}/dump/{old}', old, 'a' * 64, 'b' * 64), trusted=True)
+            for cluster in backup.CLUSTERS}
+        marker = self.bin / 'deletefile-fail'
+        marker.write_text('platform/')
+        status = self.run_sync(1)
+        self.assertIn('R2 retention delete platform/', status['error'])
+        self.assertEqual(status['deleted'], 1)
+        self.assertTrue(paths['platform'].exists())
+        self.assertFalse(paths['game'].exists())
+        marker.unlink()
+        self.assertEqual(self.run_sync(0)['deleted'], 1)
+        self.assertFalse(paths['platform'].exists())
 
     def test_rclone_failure_does_not_expose_credentials(self):
         (self.bin / 'fail').touch()
