@@ -106,7 +106,7 @@ impl Issuance {
 /// The issuer's signing boundary. Implementations hold the private key; the
 /// returned token is never persisted (contract §6.1).
 pub trait GrantSigner: Send + Sync + fmt::Debug {
-    /// Qualify the active signing key for release readiness without issuing a grant.
+    /// Qualify the active signing key and durable custody without issuing a grant.
     fn release_ready(&self) -> Future<'_, ()> {
         Box::pin(async { Err(Error::Unavailable) })
     }

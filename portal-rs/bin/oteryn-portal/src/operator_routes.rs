@@ -8,6 +8,7 @@ use oteryn_admin::{
 };
 use oteryn_minigames::puzzles::{self, Publication, PublicationAuthority, PublicationDirectories};
 use sqlx::{PgPool, Postgres, Transaction};
+use std::ffi::OsString;
 use uuid::Uuid;
 
 type StaffRoutes = (Router, Permission);
@@ -75,11 +76,12 @@ impl PublicationAuthority for PuzzlePublisher {
 pub(crate) fn mount_configured(
     app: Router,
     pool: PgPool,
-    lookup: &dyn Fn(&str) -> Option<String>,
+    lookup_os: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
+    let lookup = &|key: &str| lookup_os(key).and_then(|value| value.into_string().ok());
     let enabled = |key| lookup(key).as_deref() == Some("true");
     let directory = |key| {
-        lookup(key)
+        lookup_os(key)
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
@@ -164,8 +166,8 @@ mod tests {
             let app = mount_configured(Router::new(), pool.clone(), &|key| match key {
                 "OTERYN_ADMIN_PANEL" | "OTERYN_DAILY_PUZZLES_ENABLED" => Some("true".into()),
                 "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
-                "OTERYN_WORLD_ENABLED" => primary.map(str::to_owned),
-                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                "OTERYN_WORLD_ENABLED" => primary.map(Into::into),
+                "PORTAL_WORLD_ENABLED" => legacy.map(Into::into),
                 _ => None,
             })?;
             let response = app

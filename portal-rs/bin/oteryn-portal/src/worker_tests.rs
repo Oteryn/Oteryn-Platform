@@ -4307,3 +4307,337 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
     }
     Ok(())
 }
+
+#[test]
+fn staff_invite_recovery_survives_disabled_worker_and_restart() -> TestResult {
+    staff_invite_recovery_handoff(false)
+}
+
+#[test]
+fn staff_invite_recovery_survives_predecessor_killing_current_slot() -> TestResult {
+    staff_invite_recovery_handoff(true)
+}
+
+fn staff_invite_recovery_handoff(predecessor: bool) -> TestResult {
+    use oteryn_admin::staff_invites::{self, DeliveryDecision, MAIL_KIND};
+    use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
+
+    const PHASE: &str = "PORTAL_TEST_STAFF_INVITE_RECOVERY_PHASE";
+    const SCHEMA: &str = "PORTAL_TEST_STAFF_INVITE_RECOVERY_SCHEMA";
+    const RECOVERY: &str = "cleanup.staff-invite-rollback";
+    let test_name = if predecessor {
+        "worker::tests::staff_invite_recovery_survives_predecessor_killing_current_slot"
+    } else {
+        "worker::tests::staff_invite_recovery_survives_disabled_worker_and_restart"
+    };
+    let key_text = "ab".repeat(32);
+    let runtime = tokio::runtime::Runtime::new()?;
+    if let Ok(phase) = std::env::var(PHASE) {
+        return runtime.block_on(async {
+            let options: sqlx::postgres::PgConnectOptions =
+                std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+            let pool = outbox::PgPoolOptions::new()
+                .connect_with(options.options([("search_path", std::env::var(SCHEMA)?)]))
+                .await?;
+            let mut registry = configured(pool.clone()).await?;
+            let enabled = !matches!(phase.as_str(), "off" | "predecessor");
+            assert_eq!(registry.handlers.contains_key(RECOVERY), enabled);
+            assert_eq!(registry.staff_invite_recovery.is_some(), enabled);
+            assert!(!registry.schedules.contains_key(RECOVERY));
+            if phase == "off" {
+                use axum::{
+                    body::Body,
+                    http::{Request, StatusCode},
+                };
+                use tower::ServiceExt;
+
+                assert!(registry.handlers.contains_key("email.verify"));
+                assert!(registry.handlers.contains_key("email.account_exists"));
+                let app = oteryn_admin::staff_invites::router(
+                    pool.clone(),
+                    crate::registration_delivery::staff_invite_key(&pool),
+                )?
+                .merge(oteryn_admin::console::configured_router(pool.clone())?);
+                for path in [
+                    "/admin",
+                    "/admin/staff-invites",
+                    "/pl/staff-invite",
+                    "/en/staff-invite",
+                ] {
+                    let request = Request::builder().uri(path).body(Body::empty())?;
+                    assert_eq!(
+                        app.clone().oneshot(request).await?.status(),
+                        StatusCode::NOT_FOUND
+                    );
+                }
+            }
+            if phase == "predecessor" {
+                // The previous binary's disabled list omitted this kind. Let
+                // the actual worker claim it and take its unknown-kind path.
+                registry.disabled.retain(|kind| kind != RECOVERY);
+                return registry.batch(&pool).await.map(|_| ());
+            }
+            if phase == "restart" {
+                // Observe the committed recovery before handing the mail off to
+                // SMTP. Exercise the worker loop with its real configuration.
+                registry.disabled.push(MAIL_KIND.into());
+                registry.schedules.clear();
+                let (stop, shutdown) = tokio::sync::oneshot::channel();
+                let worker = run_until(
+                    pool.clone(),
+                    registry,
+                    async {
+                        let _ = shutdown.await;
+                    },
+                    Duration::from_secs(15),
+                    || {},
+                );
+                let observe = async {
+                    tokio::time::timeout(Duration::from_secs(8), async {
+                        loop {
+                            let restored: i64 = query_scalar(
+                                "SELECT count(*) FROM outbox WHERE kind=$1 AND state='pending'",
+                            )
+                            .bind(MAIL_KIND)
+                            .fetch_one(&pool)
+                            .await?;
+                            if restored == 2 {
+                                return Ok::<(), sqlx::Error>(());
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| "enabled worker did not restore mail despite the dead schedule slot")??;
+                    let _ = stop.send(());
+                    Ok(())
+                };
+                return tokio::try_join!(worker, observe).map(|_| ());
+            }
+            if phase == "schedule" {
+                // Use the historical scheduler to put a legacy slot on disk.
+                outbox::schedule(&pool, RECOVERY, 60).await?;
+            } else {
+                registry.batch(&pool).await?;
+            }
+            Ok(())
+        });
+    }
+
+    runtime.block_on(async {
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let key = DeliveryKey::parse(&key_text).ok_or("test delivery key")?;
+        let mut tx = db.pool.begin().await?;
+        let issuer: Uuid = query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES ('manager@example.test','unused','en','active',now()) RETURNING id",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        query(
+            "INSERT INTO account_roles(account_id,role_id)
+             SELECT $1,id FROM roles WHERE key IN ('platform_admin','support')",
+        )
+        .bind(issuer)
+        .execute(&mut *tx)
+        .await?;
+        let mut mail = Vec::new();
+        for (locale, matches, live) in [
+            ("pl", true, true),
+            ("en", true, true),
+            ("en", false, true),
+            ("pl", true, false),
+        ] {
+            let invite = Uuid::now_v7();
+            let email = format!("{invite}@example.test");
+            let token = oteryn_identity::verify::new_token()?;
+            query(
+                "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+                 SELECT $1,$2,ARRAY[id],$3,$4,$5,now()-interval '1 minute',
+                        now()+make_interval(secs => $6)
+                 FROM roles WHERE key='support'",
+            )
+            .bind(invite)
+            .bind(email)
+            .bind(issuer)
+            .bind(token_hash(&token))
+            .bind(locale)
+            .bind(match (live, predecessor) {
+                (true, true) => 30.0,
+                (true, false) => 300.0,
+                (false, _) => -1.0,
+            })
+            .execute(&mut *tx)
+            .await?;
+            let ciphertext = key.seal(if matches { &token } else { "different token" })?;
+            let payload = serde_json::json!({"invite": invite, "ciphertext": ciphertext}).to_string();
+            let id = outbox::enqueue(
+                &mut tx, MAIL_KIND, &payload, &invite.to_string(), OffsetDateTime::now_utc(), 5,
+            )
+            .await?;
+            mail.push((id, locale, token, matches && live));
+        }
+        tx.commit().await?;
+        // Recreate what a worker predating staff invites did to these rows.
+        let discarded = outbox::claim(&db.pool, 16, 60).await?;
+        assert_eq!(discarded.len(), mail.len());
+        for job in &discarded {
+            assert!(
+                outbox::finish(&db.pool, job, Some("unknown job kind: email.staff-invite"), true)
+                    .await?
+            );
+        }
+        let unknown = db.enqueue("unknown.staff-invite-test", "unknown", 1).await?;
+
+        let run_phase = |phase| -> TestResult {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .env_clear()
+                .args(["--exact", test_name])
+                .env(PHASE, phase)
+                .env(SCHEMA, &db.schema)
+                .env("PORTAL_TEST_DATABASE_URL", std::env::var("PORTAL_TEST_DATABASE_URL")?)
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_ADMIN_CONSOLE", "true")
+                .env(
+                    "OTERYN_ADMIN_PANEL",
+                    if matches!(phase, "off" | "predecessor") { "false" } else { "true" },
+                )
+                .env("OTERYN_SMTP_HOST", "localhost")
+                .env("OTERYN_SMTP_USERNAME", "test-sender")
+                .env("OTERYN_SMTP_PASSWORD", "test-password")
+                .env("OTERYN_SMTP_FROM", "security@example.test")
+                .env("OTERYN_MAIL_FROM", "portal@example.test")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_RESET_DELIVERY_KEY", &key_text)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{phase}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        run_phase("schedule")?;
+        let slot: Uuid =
+            query_scalar("SELECT id FROM outbox WHERE kind=$1 AND schedule_slot IS NOT NULL")
+                .bind(RECOVERY)
+                .fetch_one(&db.pool)
+                .await?;
+        run_phase("off")?;
+        let row: (String, i32, Option<String>) =
+            outbox::query_as("SELECT state,attempts,last_error FROM outbox WHERE id=$1")
+                .bind(slot)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(row, ("pending".into(), 0, None));
+        let refused: String =
+            query_scalar("SELECT last_error FROM outbox WHERE id=$1 AND state='dead'")
+                .bind(unknown)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(refused, "unknown job kind: unknown.staff-invite-test");
+
+        if predecessor {
+            // Also poison the next minute key so a clock boundary during this
+            // test cannot accidentally give the restart a fresh slot.
+            query(
+                "INSERT INTO outbox(kind,payload,idempotency_key,schedule_slot)
+                 SELECT kind,payload,'schedule:'||(schedule_slot+1),schedule_slot+1
+                 FROM outbox WHERE id=$1",
+            )
+            .bind(slot)
+            .execute(&db.pool)
+            .await?;
+            run_phase("predecessor")?;
+            let poisoned: i64 = query_scalar(
+                "SELECT count(*) FROM outbox WHERE kind=$1 AND state='dead'
+                   AND last_error='unknown job kind: '||kind",
+            )
+            .bind(RECOVERY)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(poisoned, 2);
+
+            // Roll back the first recovery update. A sequence survives the
+            // rollback and lets the same worker's next pass succeed.
+            sqlx::raw_sql(
+                "CREATE SEQUENCE invite_recovery_attempts;
+                 CREATE FUNCTION fail_first_invite_recovery() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF nextval('invite_recovery_attempts') = 1 THEN
+                         RAISE EXCEPTION 'simulated transient recovery error';
+                     END IF;
+                     RETURN NEW;
+                 END;
+                 $$;
+                 CREATE TRIGGER fail_first_invite_recovery BEFORE UPDATE ON outbox
+                 FOR EACH ROW WHEN (
+                     OLD.kind='email.staff-invite' AND OLD.state='dead' AND NEW.state='pending'
+                 ) EXECUTE FUNCTION fail_first_invite_recovery()",
+            )
+            .execute(&db.pool)
+            .await?;
+            run_phase("restart")?;
+            run_phase("restart")?;
+            let update_attempts: i64 =
+                query_scalar("SELECT last_value FROM invite_recovery_attempts")
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(update_attempts, 3);
+            let terminal_slots: Vec<String> = query_scalar(
+                "SELECT state FROM outbox WHERE kind=$1 ORDER BY schedule_slot",
+            )
+            .bind(RECOVERY)
+            .fetch_all(&db.pool)
+            .await?;
+            assert_eq!(terminal_slots, ["dead", "dead"]);
+        } else {
+            // Leave an expired lease as if an enabled worker stopped after claiming.
+            let interrupted = outbox::claim(&db.pool, 16, 60).await?;
+            assert_eq!(interrupted.len(), 1);
+            assert_eq!(interrupted[0].id, slot);
+            query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+                .bind(slot)
+                .execute(&db.pool)
+                .await?;
+            run_phase("resume")?;
+            assert!(!outbox::finish(&db.pool, &interrupted[0], None, false).await?);
+            let row: (String, i32) =
+                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(slot)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(row, ("done".into(), 2));
+        }
+
+        for (id, locale, token, matches) in mail {
+            let (state, attempts, payload, due): (String, i32, String, bool) = outbox::query_as(
+                "SELECT state,attempts,payload::text,run_after<=now() FROM outbox WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(attempts, 1);
+            if matches {
+                assert_eq!(state, "pending");
+                assert!(due);
+                let DeliveryDecision::Send { locale: actual, token: recovered, .. } =
+                    staff_invites::delivery(&db.pool, &key, &payload).await?
+                else {
+                    return Err("recovered mail should be deliverable".into());
+                };
+                assert_eq!(actual, locale);
+                assert!(recovered == token);
+            } else {
+                assert_eq!(state, "dead");
+                assert!(matches!(
+                    staff_invites::delivery(&db.pool, &key, &payload).await?,
+                    DeliveryDecision::Closed
+                ));
+            }
+        }
+        db.close().await
+    })
+}
+

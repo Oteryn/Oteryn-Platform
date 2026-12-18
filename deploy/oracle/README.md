@@ -99,8 +99,16 @@ systemctl enable --now oteryn-game-db-certificate.timer
 The daily timer renews a 30-day leaf when it is within seven days of expiry.
 It signs for `game-postgres` with the retained CA and server key, verifies the
 chain and name, replaces the mounted certificate atomically, then sends
-PostgreSQL SIGHUP. A failed signal is retried on the next run. This timer is
+PostgreSQL SIGHUP. The reload marker remains until a fresh TLS connection
+inside the PostgreSQL container verifies the retained CA, hostname and exact
+published leaf. Failed signals and failed verification are retried on the next
+run. If the container is stopped, the marker stays pending until a run can
+verify the listener. With a fresh disk leaf and no marker, the timer still
+checks the listener and retries the reload if they differ. This timer is
 separate from the public Game TLS timer.
+
+Run `python3 deploy/oracle/game_db_certificate_pg_tests.py -v` to exercise
+renewal against a disposable container using the pinned PostgreSQL image.
 
 For an existing 30-day CA, first run
 `python3 /opt/oteryn-oracle/prepare-game-db.py extend-ca` as root. It extends the
@@ -505,12 +513,16 @@ Object keys encode the cluster, artifact name, timestamps, and hashes.
 Bucket access remains private.
 
 Retention keeps every base backup and WAL in the last 35 days, one earlier base
-and the WAL needed to bridge into that window, and the newest base per UTC
-calendar month across the current and preceding eleven months. It keeps
-timeline history and retains logical dumps for 35 days. Older monthly bases
+on the archived timeline and the WAL needed to bridge into that window, and
+the newest base per UTC calendar month across the current and preceding eleven
+months. It keeps timeline history and retains logical dumps for 35 days. Older monthly bases
 include their streamed WAL and can be restored to the end of the base backup.
 The first run can seed only the history still available locally. Remote
-retention is independent of local spool pruning.
+retention is independent of local spool pruning. The publisher records the
+verified manifest WAL ranges and timeline history alongside the upload receipts.
+It backfills this information for legacy objects whose local files still match
+their receipts. If it cannot establish a compatible base before the window,
+it keeps the cluster's physical bases and WAL until a bridge can be established.
 
 Enable Cloudflare **Bucket Locks** for the backup prefix where available. Set
 minimum lock periods that support the retention policy. R2 measures
@@ -523,9 +535,11 @@ The weekly job runs Sunday at 04:10 UTC. It restores both databases to ten
 minutes before the run started in isolated PostgreSQL 18.6 containers using
 scratch volumes. It downloads and hashes the encrypted base and every archived
 WAL object used, comparing them with root-owned upload receipts and with
-checksums of the local artifacts used for recovery. It runs `pg_verifybackup`,
-requires promotion at the configured target, and records the table counts and
-latest migration versions before removing the scratch resources. Recovery
+checksums of the local artifacts used for recovery. If the local standalone
+timeline history has been pruned, the drill can use history from the streamed
+WAL of a base whose upload receipt and encrypted bytes it verifies. It runs
+`pg_verifybackup`, requires promotion at the configured target, and records the
+table counts and latest migration versions before removing the scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
 archiving or upload is delayed, the job can fail until sufficient WAL arrives
 and is copied. The Platform probe connects to `portal` as `oteryn_portal`.
@@ -542,28 +556,50 @@ uploaded ciphertext hashes and contain no R2 credentials or restore key.
 
 ### Recovery from R2
 
-Use an isolated operator machine with the offline age identity and separately
-configured bucket access. List `oteryn-pg-v1/` with rclone. For each database,
-choose the latest base completed before the incident target, then download its
-object and the required WAL objects and timeline history. Compare each
-download's SHA-256 with the second hash in its object filename, preferably
-against the preserved receipts. For each download, decrypt and extract into a
-private scratch directory.
+Use an isolated operator machine with the offline age identity, separately
+configured bucket access, and a reviewed copy of `offsite-backup.py`. For each
+cluster, record the target UTC timestamp and the intended PostgreSQL timeline
+from incident and rollback records before selecting a base. Use the target
+timeline's archived history to follow its ancestry. The highest timeline in the
+bucket can be different from the timeline intended for the incident.
+
+List `oteryn-pg-v1/` with rclone. Consider bases whose **completion timestamp**
+(the key component after the base name) is strictly before the target. Work
+from newest completion to oldest. Download each candidate into a separate
+private directory. Download the intended timeline's WAL history and the WAL
+segments along its ancestry. Compare each download's SHA-256 with the second
+hash in its object key and check it against the preserved receipts when available.
+Decrypt and extract each object in private scratch space.
 
 ```bash
 age --decrypt -i /secure/operator/oteryn-restore.agekey -o payload.tar download.tar.age
-tar -xf payload.tar -C /private/recovery/spool
+tar -xf payload.tar -C /private/recovery/candidate
 ```
 
-Extract base objects into separate directories and WAL objects into a common
-WAL directory for that database. Verify the archived WAL SHA-256 pairs and
-Platform `SHA256SUMS`. Unpack `base.tar.gz`, unpack `pg_wal.tar.gz` into
-`pg_wal/`, copy in `backup_manifest`, and run PostgreSQL 18.6
+Verify the archived WAL SHA-256 pairs and Platform `SHA256SUMS`. For timeline
+2, decompress the verified `00000002.history.gz` and check every WAL range in
+the candidate's manifest before accepting the base.
+
+```bash
+gzip -dc /private/recovery/wal/00000002.history.gz > /private/recovery/00000002.history
+python3 offsite-backup.py check-base --timeline 2 --history /private/recovery/00000002.history /private/recovery/candidate
+```
+
+Use the intended timeline number and corresponding history file. For timeline
+1, pass `--timeline 1` and omit `--history`. An incompatible candidate (exit 1)
+requires checking the next older candidate. An invalid manifest or history
+(exit 2) requires rechecking the evidence. Stop if no candidate is compatible
+or the necessary WAL is unavailable.
+
+Unpack the selected `base.tar.gz` and `pg_wal.tar.gz` (the latter into
+`pg_wal/`), copy in `backup_manifest`, and run PostgreSQL 18.6
 `pg_verifybackup`. Configure a network-isolated scratch instance with
-`recovery.signal`, a checksum-validating `restore_command`, and the intended
-recovery target. For a monthly base outside the WAL window, use
-`recovery_target = 'immediate'` to reach the end of that base. Confirm promotion,
-counts, and migration version before using the recovered data.
+`recovery.signal`, a checksum-validating `restore_command`,
+`recovery_target_timeline` set to the explicitly checked timeline, and the
+incident recovery target. For a monthly base outside the WAL window, use
+`recovery_target = 'immediate'` on the base's own timeline to reach the end of
+that base. Confirm promotion, counts, and migration version before using the
+recovered data.
 
 
 Oracle releases use root-private component candidate/current JSON journals in
@@ -581,12 +617,15 @@ Platform readiness includes the Rust worker as well as web/gateway/databases.
 
 
 Operator prerequisites for Actions deployment: host Git, curl, Python3, Docker
-and Compose must be installed. Runner tools do not install host packages.
+and Compose v2 with YAML `!reset` support must be installed. Runner tools do not
+install host packages.
 The adapter gives only public Git child processes umask022, so copied source is
 readable by the non-root Rust image USER; private operator writes retain077.
 Before stopping writers it runs the Rust `check-image` command in an isolated
-candidate container inheriting its real USER and WORKDIR. An unreadable image fails before
-backup, writer stop or migration. Preserve failed deployment records and reconcile
+candidate container inheriting its real USER and WORKDIR, then repeats it with
+the retained web service's effective Compose configuration and networking
+disabled. Missing or unreadable required stylesheets or browser scripts fail
+before backup, writer stop or migration. Preserve failed deployment records and reconcile
 against the predeployment backup/schema and actual runtime before retry; a failed
 image preflight is not evidence that a schema migration committed.
 
@@ -596,7 +635,12 @@ For an incident, use the [Platform incident and recovery runbook](../../docs/ope
 for status, isolation, release-journal reconciliation, and the off-host
 handover. Before relying on the [R2 restore procedure](#recovery-from-r2),
 verify the Platform spool and WAL receipts against the live `portal-pg`
-cluster. The runner takes a separate verified physical restore point before each release.
+cluster. Before migrating, the runner preserves its verified physical restore
+point in both the private deploy state and the configured Platform off-site
+spool. Install `offsite-backup.py` alongside the deployment helper. The hourly
+publisher uploads this base and the archived WAL through its usual receipt and
+ciphertext checks. After a rollback, check that the publisher has copied the
+restore point and new timeline WAL before relying on off-host recovery.
 
 The `platform` branch of `actions-deploy.py` deploys the live portal layout on
 oteryn-vps. It operates on the installed layout and migrates its database during the
@@ -724,6 +768,7 @@ edge uses these routes and that its loopback Caddy admin API is available.
 ```sh
 install -o root -g root -m 0755 deploy/oracle/actions-deploy.py /opt/oteryn-oracle/
 install -o root -g root -m 0644 deploy/oracle/maintenance.py /opt/oteryn-oracle/
+install -o root -g root -m 0644 deploy/oracle/portal_assets.py /opt/oteryn-oracle/
 install -o root -g root -m 0644 deploy/oracle/maintenance.service /etc/systemd/system/oteryn-portal-maintenance.service
 install -o root -g root -m 0644 deploy/oracle/maintenance.timer /etc/systemd/system/oteryn-portal-maintenance.timer
 systemctl daemon-reload
@@ -766,7 +811,8 @@ restore on representative data. Verify these host prerequisites.
   role must be able to switch WAL and inspect archive status files.
   Use a local HBA rule for this purpose with peer authentication and an
   ident map if the names differ. Allow space for a second database directory
-  under the volume and the private archive under `state/actions`.
+  under the volume, the private archive under `state/actions` and the
+  compressed deploy base in the Platform off-site spool.
 - The Portal and database containers need a restart policy that honors an
   explicit stop across Docker daemon restarts, such as `unless-stopped`.
   Suspend maintenance-time access through direct internal ingress and any
@@ -784,7 +830,9 @@ Backup and migration each have a five-minute execution budget. The migration
 runs without Compose dependencies under the reserved container name
 `oteryn-portal-maintenance-migrate`. The host uses `curl` for private HTTP
 probes. Candidate serve must pass container checks, the Portal schema and core
-relation probe, private `/readyz`, and both signup locales. Gateway must pass
+relation probe, private `/readyz`, both signup locales, and HTTP GETs for the
+required stylesheets and browser scripts. Receipt retries repeat these probes
+against the running release. Gateway must pass
 private HTTP `/health` and the configured issuer dependency check when native
 Gateway login is enabled.
 These checks run before the worker starts. The final gate repeats them and
@@ -801,9 +849,9 @@ On a migration, start or readiness failure, the runner removes any remaining
 migration container and stops application roles again. It stops PostgreSQL,
 extracts and verifies the archive, swaps in the verified data directory and
 waits for the restored primary. Only then does it restore the saved Compose
-files and start the predecessor. Rollback verifies its retained image and
-private `/readyz` under the same deadline, compatible with releases that predate
-the readiness CLI. An earlier failure before
+files and start the predecessor. Rollback verifies its retained image,
+private `/readyz`, and the required static URLs under the same deadline using
+HTTP probes that work with releases that predate the readiness CLI. An earlier failure before
 migration can restart the predecessor using its existing database. A restore
 or predecessor readiness failure leaves the edge in maintenance. Keep the
 archive and the displaced directory (`.portal-displaced.*` beside `PGDATA`)
@@ -956,8 +1004,11 @@ schema-owner URL. Mount certificate/key files, `gateway-token` and its hexadecim
 `gateway-token.sha256` in the
 read-only `platform-secrets` directory, readable by image UID 65532. These files
 remain host-private; `prepare-platform.sh <reviewed-checkout>` validates their
-presence and runs the Rust migration role. Before stopping services, it checks
-the candidate image against the application database and signup configuration.
+presence and runs the Rust migration role. Before stopping services, it runs
+`check-image` with the candidate web service's effective Compose user,
+environment and mounts. The one-off check disables networking so the serving
+container can keep its fixed address. It then checks the application database
+and signup configuration.
 An existing schema requires approved editions in both locales as described
 above. An empty schema can proceed with first-time provisioning. Existing game/money flags remain off
 unless the operator explicitly enables them.
@@ -1043,13 +1094,14 @@ Privacy for disposition.
 
 Oracle staging runs from a root shell on the host. It accepts the current
 full SHA of a `codex/*` or `staging/*` branch in
-`Oteryn/Oteryn-Platform`. Install all three files from the same reviewed
+`Oteryn/Oteryn-Platform`. Install these files from the same reviewed
 revision once, then use the installed copies for every branch build.
 
 ```sh
 install -d -m 0700 /opt/oteryn-staging
 install -m 0755 deploy/oracle/staging-deploy.py /opt/oteryn-staging/
 install -m 0644 deploy/oracle/staging.Dockerfile deploy/oracle/staging.compose.yml /opt/oteryn-staging/
+install -m 0644 deploy/oracle/portal_assets.py /opt/oteryn-staging/
 ```
 
 The host needs Python 3.11+, Git, OpenSSL, Docker Engine 28+ with BuildKit and
@@ -1073,7 +1125,10 @@ python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
 ```
 
 A bare `deploy <full-sha>` or `--full-suite` runs the full `pl-1440` Playwright
-project. Use `--deploy-only` to deploy without tests. `--pg-tests` requires
+project. Use `--deploy-only` to deploy without test suites. It still qualifies
+static files with both web services' Compose configuration before replacing the
+stack and probes the served assets before starting the optional tunnel.
+`--pg-tests` requires
 full-suite or single-spec qualification and runs the requested crates after
 Playwright.
 
@@ -1206,6 +1261,12 @@ The sample feed refreshes short-lived read-model watermarks while staging is up.
 World registry status remains unknown without a Game server.
 
 Deploy-only runs build the serving image and finish once staging is ready.
+For qualification, the installed launcher builds the browser image and checks
+that its Playwright config reports clean ledger provenance for the selected SHA
+before it replaces the serving stack. A candidate that only reads Git metadata
+cannot qualify in this image, which ships no Git checkout. Deploy-only can still
+serve that candidate. Candidates with the compiled revision command can also
+qualify with earlier installed Dockerfiles that lack the ledger revision file.
 Qualification releases the deployment lock after readiness and uses its own
 lock and Compose project so another branch can reach staging while tests run.
 The qualification summary stays in the run directory for its SHA.

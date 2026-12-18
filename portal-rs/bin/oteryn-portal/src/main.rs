@@ -39,6 +39,25 @@ fn parse_role(arg: Option<&str>) -> Option<Role> {
     }
 }
 
+fn image_build_revision(revision: Option<&str>) -> Option<&str> {
+    revision.filter(|sha| {
+        sha.len() == 40
+            && sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[test]
+fn image_build_revision_requires_full_lowercase_sha() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(image_build_revision(Some(sha)), Some(sha));
+    for invalid in [None, Some(&sha[..39]), Some(""), Some(&"G".repeat(40))] {
+        assert_eq!(image_build_revision(invalid), None);
+    }
+    assert_eq!(image_build_revision(Some(&sha.to_uppercase())), None);
+}
+
 #[cfg(test)]
 #[test]
 fn legal_install_requires_an_explicit_disposable_profile() {
@@ -50,25 +69,33 @@ fn legal_install_requires_an_explicit_disposable_profile() {
     }
 }
 
+const REQUIRED_STATIC_ASSETS: &[&str] = &[
+    "css/tokens.css",
+    "css/components.css",
+    "css/home.css",
+    "thais/shell.css",
+    "thais/interior.css",
+    "thais/home.css",
+    "account/game-login.js",
+    "atlas/viewer.js",
+    "js/admin-downloads.js",
+    "js/journal-reminders.js",
+    "passkeys.js",
+    "thais/home.js",
+];
+
+fn static_directory() -> String {
+    std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "static".to_owned())
+}
+
 fn check_image(directory: &Path) -> ExitCode {
     if !directory.is_dir() {
-        eprintln!(
-            "image check failed: {} is not a static directory",
-            directory.display()
-        );
         return ExitCode::FAILURE;
     }
 
-    // The shared chrome and portal home use these packaged stylesheets.
-    for stylesheet in [
-        "css/tokens.css",
-        "css/components.css",
-        "css/home.css",
-        "thais/shell.css",
-        "thais/interior.css",
-        "thais/home.css",
-    ] {
-        let path = directory.join(stylesheet);
+    // Qualify browser assets even when features using them are disabled.
+    for asset in REQUIRED_STATIC_ASSETS {
+        let path = directory.join(asset);
         let result = fs::metadata(&path).and_then(|metadata| {
             if !metadata.is_file() {
                 return Err(io::Error::new(
@@ -94,6 +121,18 @@ fn check_image(directory: &Path) -> ExitCode {
 #[tokio::main]
 async fn main() -> ExitCode {
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("build-revision") {
+        return match image_build_revision(option_env!("OTERYN_BUILD_COMMIT")) {
+            Some(sha) => {
+                println!("{sha}");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("No valid build revision was compiled into this portal.");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if arg.as_deref() == Some("check-readiness") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         return match readiness::command(&args).await {
@@ -105,8 +144,7 @@ async fn main() -> ExitCode {
         };
     }
     if arg.as_deref() == Some("check-image") {
-        let directory = std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "/app/static".into());
-        return check_image(Path::new(&directory));
+        return check_image(Path::new(&static_directory()));
     }
     // Seed commands print one JSON object on stdout, so they run before logging starts.
     if std::env::args().nth(1).as_deref() == Some("seed") {
@@ -359,8 +397,7 @@ async fn run_configured(
                 bazaar.as_ref(),
             )?;
             let admission_listener = game_login::start_admission_listener(db.clone()).await?;
-            let static_dir =
-                std::env::var("OTERYN_STATIC_DIR").unwrap_or_else(|_| "static".to_owned());
+            let static_dir = static_directory();
             let app = oteryn_web::router_with_portal_entry_points(
                 AppState { db: db.clone() },
                 &static_dir,
@@ -647,7 +684,7 @@ async fn run_configured(
                 db.clone(),
             ));
             let app =
-                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
+                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var_os(key))?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(
@@ -1383,7 +1420,9 @@ mod browser_configuration_tests {
         let (serve, _) = serve
             .split_once("\ntype ListenerCompletion")
             .ok_or("missing listener boundary")?;
-        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        assert!(serve.contains(
+            "operator_routes::mount_configured(app, db.clone(), &|key| std::env::var_os(key))"
+        ));
         let routes = include_str!("operator_routes.rs");
         assert!(routes.contains("mount(app, pool, puzzles, fixed_sets, lookup)"));
         for (factory, permission) in [

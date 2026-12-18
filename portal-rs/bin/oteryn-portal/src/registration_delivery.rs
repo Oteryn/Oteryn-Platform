@@ -172,7 +172,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
             key,
         });
         registry.register(staff_invites::MAIL_KIND, invite_mailer.clone())?;
-        registry.cleanup("cleanup.staff-invite-rollback", 60, invite_mailer)?;
+        registry.enable_staff_invite_recovery(invite_mailer)?;
     }
     registry.register("email.verify", mailer.clone())?;
     if mailer.invitation_key.is_some() {
