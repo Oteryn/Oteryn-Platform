@@ -2098,6 +2098,61 @@ impl CharacterFixture<'_> {
         .await
     }
 
+    /// Restore dispositions take the restore fence before account locks. A
+    /// published appeal correction waits on that fence before locking accounts.
+    async fn post_during_restore(
+        &self,
+        router: Router,
+        id: Uuid,
+        form: &str,
+    ) -> TestResult<StatusCode> {
+        use sqlx::Connection;
+        // The fixture pool has one connection, which the request needs.
+        let path: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+            .fetch_one(self.pool)
+            .await?;
+        let mut restore =
+            sqlx::PgConnection::connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+        sqlx::query("SELECT set_config('search_path',$1,false)")
+            .bind(path)
+            .execute(&mut restore)
+            .await?;
+        sqlx::query("BEGIN").execute(&mut restore).await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .execute(&mut restore)
+            .await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut restore)
+            .await?;
+        let call = self.post(router, id, form);
+        tokio::pin!(call);
+        let mut waited = false;
+        for _ in 0..400 {
+            tokio::select! {
+                _ = &mut call => return Err("appeal finished without waiting for restore".into()),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&mut restore)
+            .await?;
+            if waited {
+                break;
+            }
+        }
+        assert!(waited, "appeal did not wait for the restore fence");
+        sqlx::query("SELECT id FROM accounts WHERE id IN ($1,$2) ORDER BY id FOR SHARE NOWAIT")
+            .bind(self.owner)
+            .bind(self.actor)
+            .execute(&mut restore)
+            .await?;
+        sqlx::query("COMMIT").execute(&mut restore).await?;
+        call.await
+    }
+
     async fn assert_lift(&self, id: Uuid, typed: bool, lifted: bool) -> TestResult {
         let version = if lifted { 2_i64 } else { 1 };
         let export = sqlx::query_as::<_, (i64, bool)>("SELECT decision_revision,revoked FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1").bind(id).fetch_one(self.pool).await?;
@@ -2168,10 +2223,12 @@ impl CharacterFixture<'_> {
                         notices
                     );
                 }
-                assert_eq!(
-                    self.post(enabled.clone(), id, form).await?,
-                    StatusCode::SEE_OTHER
-                );
+                let status = if typed && has_appeal {
+                    self.post_during_restore(enabled.clone(), id, form).await?
+                } else {
+                    self.post(enabled.clone(), id, form).await?
+                };
+                assert_eq!(status, StatusCode::SEE_OTHER);
                 self.assert_lift(id, typed, true).await?;
             }
             return Ok(());

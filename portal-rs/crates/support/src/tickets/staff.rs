@@ -381,6 +381,26 @@ impl Backend for StaffSupport {
         } else {
             None
         };
+        // Restore dispositions take the restore fence before account and RBAC
+        // locks. An accepted appeal can correct a published command under that
+        // fence, so it takes the fence before locking accounts here.
+        if let Command::Appeal { appeal_status, .. } = command
+            && appeal_status == "accepted"
+        {
+            let published: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM support_enforcement_decisions
+                 WHERE id=$1 AND command_revision IS NOT NULL)",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+            if published {
+                crate::sanctions::enforcement::lock_restore(tx, false)
+                    .await
+                    .map_err(|_| StaffError::Unavailable)?;
+            }
+        }
         oteryn_admin::rbac::authorize_mutation_with_resources(
             tx,
             &accounts,
