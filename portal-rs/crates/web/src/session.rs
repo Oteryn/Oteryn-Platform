@@ -711,16 +711,42 @@ pub async fn rotate_for_mfa(
     .bind(hash(&record.id))
     .bind(hash(&id))
     .bind(&csrf)
-    .bind(sqlx::types::Json(data))
+    .bind(sqlx::types::Json(&data))
     .bind(previous_account)
     .execute(&mut *tx)
     .await?;
-    if changed.rows_affected() != 1 {
+    let session_id = if changed.rows_affected() == 1 {
+        record.session_id
+    } else if previous_account.is_none() {
+        // Email verification can retire the guest row while this login waits
+        // for the account. Start a fresh guest only when that row is gone, not
+        // when another request rotated it or it expired.
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             SELECT $1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),
+                    now()+make_interval(secs=>$6),
+                    jsonb_strip_nulls(jsonb_build_object('oauth_return',$7::jsonb->>'mfa_native_return')) || $7
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$8)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(sqlx::types::Json(data))
+        .bind(record.session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?
+    } else {
         return Err(sqlx::Error::RowNotFound);
-    }
+    };
     tx.commit().await?;
     inner.record = Some(Record {
-        session_id: record.session_id,
+        session_id,
         id: id.clone(),
         csrf,
         account_id: None,
