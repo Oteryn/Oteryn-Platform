@@ -62,6 +62,20 @@ enum QueryAdmission {
     Retry(Uuid),
     Explicit,
 }
+/// The identity of a dossier query: who asked for which operation and input.
+struct Intent<'a> {
+    actor: Uuid,
+    operation: &'a str,
+    target: &'a control::Target,
+    params: Option<&'a Value>,
+}
+
+enum RequestLookup {
+    Latest,
+    LatestForRetry,
+    Exact(Uuid),
+}
+
 impl StoredChannel {
     pub(super) fn commands(&self, enabled: bool) -> control::commands::Commands {
         control::commands::Commands::new(
@@ -405,20 +419,16 @@ impl StoredChannel {
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
         if let QueryAdmission::Retry(retry) = admission {
-            let latest: Option<control::Request> = sqlx::query_as(
-                "SELECT r.* FROM admin_control_requests r
-                 JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
-                     AND a.action='console.query.admitted'
-                 WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
-                   AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
-                 ORDER BY r.issued_at DESC,r.created_at DESC,r.request_id DESC LIMIT 1 FOR UPDATE OF r",
-            )
-            .bind(actor.account)
-            .bind(operation)
-            .bind(sqlx::types::Json(&target))
-            .bind(&params)
-            .fetch_optional(&mut *tx)
-            .await?;
+            // Recheck the request the dossier offered, under the admission locks.
+            let intent = Intent {
+                actor: actor.account,
+                operation,
+                target: &target,
+                params: Some(&params),
+            };
+            let latest = self
+                .admitted_request_in(&mut *tx, agent, intent, RequestLookup::LatestForRetry)
+                .await?;
             let latest = latest
                 .filter(|request| request.request_id == retry)
                 .ok_or(Error::RetryConflict)?;
@@ -591,11 +601,42 @@ impl StoredChannel {
         params: Option<&Value>,
         request_id: Option<Uuid>,
     ) -> Result<Option<control::Request>, Error> {
+        let mut connection = self.pool.acquire().await?;
+        let intent = Intent {
+            actor,
+            operation,
+            target,
+            params,
+        };
+        let lookup = request_id.map_or(RequestLookup::Latest, RequestLookup::Exact);
+        self.admitted_request_in(&mut connection, agent, intent, lookup)
+            .await
+    }
+
+    /// The latest admitted request the dossier offers for this intent. A retry
+    /// admission locks the same row it was offered.
+    async fn admitted_request_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        agent: &control::Agent,
+        intent: Intent<'_>,
+        lookup: RequestLookup,
+    ) -> Result<Option<control::Request>, Error> {
+        let Intent {
+            actor,
+            operation,
+            target,
+            params,
+        } = intent;
+        let (request_id, for_retry) = match lookup {
+            RequestLookup::Latest => (None, false),
+            RequestLookup::LatestForRetry => (None, true),
+            RequestLookup::Exact(id) => (Some(id), false),
+        };
         let mut lookup = target.clone();
         if lookup.node_id.is_some() && control::dispatch::enabled() {
-            let mut connection = self.pool.acquire().await?;
             match control::dispatch::bind_node_world(
-                &mut connection,
+                &mut *connection,
                 lookup.node_id.as_deref(),
                 &mut lookup.world_id,
             )
@@ -609,13 +650,15 @@ impl StoredChannel {
         }
         let legacy_target = (lookup != *target).then_some(sqlx::types::Json(target));
         let owns: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM admin_control_agents WHERE agent_id<>$1 AND owner_epoch>=$2 AND ($3::text=ANY(served_worlds) OR $4::text=ANY(served_nodes)))")
-            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&lookup.world_id).bind(&lookup.node_id).fetch_one(&self.pool).await?;
+            .bind(&agent.agent_id).bind(agent.owner_epoch).bind(&lookup.world_id).bind(&lookup.node_id).fetch_one(&mut *connection).await?;
         if !owns {
             return Err(Error::Unavailable);
         }
         // Admission follows the intent across owners. A receipt also proves its own delivery below.
         // Signed issuance timestamps have whole-second precision.
-        let request = sqlx::query_as(
+        // The only SQL interpolation is the static row-lock clause for retry admission.
+        let row_lock = if for_retry { " FOR UPDATE OF r" } else { "" };
+        let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT r.* FROM admin_control_requests r
              JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
                  AND a.action='console.query.admitted'
@@ -627,6 +670,7 @@ impl StoredChannel {
              WHERE r.actor=$1 AND r.operation=$2 AND r.target IN ($3,$9)
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
+                 AND (NOT $10 OR (r.kind='query' AND r.operation_version=1 AND NOT r.dry_run))
                  AND (r.operation NOT IN ('player.search','ops.alerts.list','admin.agent.list','analytics.catalog')
                       OR r.target->>'node_id' IS NOT NULL OR r.target->>'world_id' IS NOT NULL
                       OR (a.target=g.agent_id AND a.after->>'owner_epoch'=g.owner_epoch::text))
@@ -644,8 +688,8 @@ impl StoredChannel {
                           AND t.after->>'status'=r.status LIMIT 1),
                      CASE WHEN a.target=g.agent_id THEN a.after->>'owner_epoch'
                           ELSE g.owner_epoch::text END) = g.owner_epoch::text))
-             ORDER BY r.issued_at DESC, r.created_at DESC, r.request_id DESC LIMIT 1",
-        )
+             ORDER BY r.issued_at DESC, r.created_at DESC, r.request_id DESC LIMIT 1{row_lock}",
+        )))
         .bind(actor)
         .bind(operation)
         .bind(sqlx::types::Json(&lookup))
@@ -655,7 +699,8 @@ impl StoredChannel {
         .bind(agent.owner_epoch)
         .bind(self.phase2_enabled(operation) || control::catalog::AGENT_CATALOG_READS.contains(&operation))
         .bind(legacy_target)
-        .fetch_optional(&self.pool)
+        .bind(for_retry)
+        .fetch_optional(&mut *connection)
         .await?;
         Ok(request)
     }

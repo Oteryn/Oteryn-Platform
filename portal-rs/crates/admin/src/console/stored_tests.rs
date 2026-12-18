@@ -1684,12 +1684,58 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     assert_ne!(fresh.request_id, old.request_id);
     assert_eq!(fresh.target.world_id.as_deref(), Some("world-a"));
     assert_eq!(fresh.target.character_id.as_deref(), Some("epoch-target"));
-    answer(&internal, &agent_key, fresh, dossier).await?;
+    let epoch_two = fresh.request_id;
+    answer(&internal, &agent_key, fresh, dossier.clone()).await?;
     assert!(
         browser_get(&reads, &cookie, redirect)
             .await?
             .contains("Fresh Epoch Knight")
     );
+    // Finish the other dossier sections before the worker restarts again.
+    for request in poll_epoch(&internal, 2).await? {
+        let result = match request.operation.as_str() {
+            "player.inventory.get" => json!({"items":[],"stash_balances":[],"next_cursor":null}),
+            "sanction.list" => json!({"sanctions":[],"next_cursor":null}),
+            _ => return Err(missing().into()),
+        };
+        answer(&internal, &agent_key, request, result).await?;
+    }
+
+    // At the next epoch the dossier offers the original request again. Retry
+    // admission must accept exactly the request the dossier offers.
+    let response = internal.clone().oneshot(agent_request("hello", json!({
+        "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+        "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":3,
+        "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+    }))?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = browser_get(&reads, &cookie, path).await?;
+    assert!(!html.contains("Fresh Epoch Knight"));
+    assert!(html.contains("Query delivery was superseded"));
+    assert!(html.contains(&format!("name=\"request\" value=\"{}\"", old.request_id)));
+    let retry_request = |request: Uuid| {
+        Request::post("/admin/console/players/retry")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&lang=en&operation=player.character.get&character=epoch-target&request={request}&world=world-a",
+            )))
+    };
+    assert_eq!(
+        reads.clone().oneshot(retry_request(epoch_two)?).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert!(poll_epoch(&internal, 3).await?.is_empty());
+    let response = reads.clone().oneshot(retry_request(old.request_id)?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let mut requests = poll_epoch(&internal, 3).await?;
+    assert_eq!(requests.len(), 1);
+    let fresh = requests.pop().ok_or_else(missing)?;
+    assert_ne!(fresh.request_id, old.request_id);
+    assert_ne!(fresh.request_id, epoch_two);
+    assert_eq!(fresh.operation, "player.character.get");
 
     let admissions: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM admin_control_requests
@@ -1698,7 +1744,7 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
     .bind(actor)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(admissions, 2);
+    assert_eq!(admissions, 3);
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
