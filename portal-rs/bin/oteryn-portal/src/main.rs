@@ -395,7 +395,21 @@ async fn run_configured(
             let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
                 .unwrap_or_else(|_| "http://localhost:3000".to_owned());
             let production = std::env::var("OTERYN_ENV").is_ok_and(|value| value == "production");
-            let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
+            // A public container of a split deployment (panel off) mounts no
+            // staff-only router, starts none of their tasks and needs none of
+            // their settings.
+            let staff_panel = oteryn_admin::web::PanelConfig::configured()?.admin_panel;
+            let app = if staff_panel {
+                app.merge(oteryn_admin::console::configured_router(db.clone())?)
+                    .merge(oteryn_admin::analytics::configured_router(db.clone())?)
+                    .merge(oteryn_admin::control_http::configured_router(db.clone())?)
+                    .merge(oteryn_admin::operations::configured_router(db.clone())?)
+                    .merge(oteryn_admin::console::access::configured_router(
+                        db.clone(),
+                    )?)
+            } else {
+                app
+            };
             let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
             let app = if staff_confirmation.has_routes() {
                 app.merge(oteryn_admin::web::configured_guard(
@@ -412,11 +426,6 @@ async fn run_configured(
             )?);
             let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
             let app = app.merge(oteryn_downloads::admin::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::analytics::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::operations::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::console::access::configured_router(
-                db.clone(),
-            )?);
             let app = if character_enforcement_available {
                 let enforcement = oteryn_support::sanctions::enforcement::configured_browser(
                     db.clone(),
@@ -708,7 +717,6 @@ async fn run_configured(
             let app =
                 operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
-            let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(
                 db.clone(),
                 oteryn_wiki::places::sample_catalog_enabled(),

@@ -27,6 +27,16 @@ mod flag_boundary {
     const CHILD: &str = "FLAG_BOUNDARY_CHILD";
     const ROUTE_PROFILE: &str = "FLAG_BOUNDARY_ROUTE_PROFILE";
     const ROUTE_PROFILES: &str = "FLAG_BOUNDARY_ROUTE_PROFILES";
+    const PUBLIC_CONTAINER: &str = "public-container";
+    const PUBLIC_CONTAINER_ABSENT: &[&str] = &[
+        "OTERYN_ADMIN_HOST",
+        "OTERYN_ADMIN_ANALYTICS_AUTHORITY",
+        "OTERYN_ADMIN_ANALYTICS_PRIVACY",
+        "OTERYN_ADMIN_ANALYTICS_PEER_SAN",
+        "PORTAL_ADMIN_CONTROL_AGENTS_JSON",
+        "PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON",
+        "PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON",
+    ];
     const RETIRED_BINDS: &[&str] = &[
         "OTERYN_BAZAAR_INTERNAL_BIND",
         "OTERYN_LEAGUE_BIND",
@@ -368,6 +378,11 @@ mod flag_boundary {
         run_case("staff_invite_returns_503_when_delivery_key_is_malformed", false)
     }
 
+    #[test]
+    fn public_container_hides_staff_routes() -> TestResult {
+        run_case("public_container_hides_staff_routes", false)
+    }
+
     fn run_case(test: &str, referrals_enabled: bool) -> TestResult {
         if std::env::var_os(CHILD).is_some() {
             return tokio::runtime::Builder::new_current_thread()
@@ -381,6 +396,9 @@ mod flag_boundary {
         let route_profiles = tempfile::tempdir()?;
         if test == "game_staff_browser_permissions" {
             return launch_case(test, false, route_profiles.path(), "game-staff");
+        }
+        if test == "public_container_hides_staff_routes" {
+            return launch_case(test, false, route_profiles.path(), PUBLIC_CONTAINER);
         }
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             launch_case(test, false, route_profiles.path(), "enabled")?;
@@ -490,6 +508,20 @@ mod flag_boundary {
         if test == "game_staff_browser_permissions" {
             enable_route_profile(&mut command, tls.path())?;
             command.env(ROUTE_PROFILE, route_profile);
+        }
+        if route_profile == PUBLIC_CONTAINER {
+            // Every feature flag on, but this container serves no staff panel.
+            enable_route_profile(&mut command, tls.path())?;
+            let dir = route_profiles.join(route_profile);
+            fs::create_dir_all(&dir)?;
+            command.env("OTERYN_ADMIN_PANEL", "false");
+            // Settings only the staff container needs are absent here.
+            for staff_only in PUBLIC_CONTAINER_ABSENT {
+                command.env_remove(staff_only);
+            }
+            command
+                .env("FLAG_BOUNDARY_ROUTE_DIR", dir)
+                .env(ROUTE_PROFILE, route_profile);
         }
         if matches!(
             test,
@@ -730,6 +762,9 @@ mod flag_boundary {
             if profile == "game-staff" {
                 return exercise_game_staff_routes(pool).await;
             }
+            if profile == PUBLIC_CONTAINER {
+                return exercise_public_container(pool).await;
+            }
             if profile == "enabled" {
                 game_purposes_share_the_internal_mtls_address().await?;
             }
@@ -938,6 +973,88 @@ mod flag_boundary {
             let _ = serve.await;
         }
         result
+    }
+
+    /// Whether a public-listener route belongs to the staff side of the portal.
+    fn staff_only(pattern: &str) -> bool {
+        // A seller's own bazaar listing controls are a player page.
+        !pattern.contains("/account/bazaar/") && pattern.split('/').any(|segment| {
+            let segment = segment.to_ascii_lowercase();
+            ["admin", "console", "staff", "operator", "control", "analytics"]
+                .iter()
+                .any(|word| segment.contains(word))
+        })
+    }
+
+    /// A request to the public host carrying a platform administrator's session.
+    async fn public_host_exchange(address: SocketAddr, method: &str, path: &str) -> TestResult<String> {
+        let body = if method == "GET" {
+            String::new()
+        } else {
+            format!("_csrf={CSRF}")
+        };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\nCookie: __Host-oteryn_session={STAFF_SESSION}\r\nX-CSRF-Token: {CSRF}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = tokio::net::TcpStream::connect(address).await?;
+            stream.write_all(request.as_bytes()).await?;
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).await?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .await?
+    }
+
+    /// The public container of a split deployment mounts no reachable staff route.
+    async fn exercise_public_container(pool: &PgPool) -> TestResult {
+        seed_browser_accounts(pool).await?;
+        let address: SocketAddr = std::env::var("OTERYN_BIND")?.parse()?;
+        let dir = std::env::var_os("FLAG_BOUNDARY_ROUTE_DIR").ok_or("route capture")?;
+        let mut targets = BTreeSet::new();
+        for (listener, method, pattern) in route_snapshot(Path::new(&dir))? {
+            if listener != Listener::Public || !staff_only(&pattern) {
+                continue;
+            }
+            let method = match method {
+                'G' | 'S' => "GET",
+                'P' => "POST",
+                'U' => "PUT",
+                'D' => "DELETE",
+                'A' => "PATCH",
+                _ => continue,
+            };
+            let path = pattern
+                .split('/')
+                .map(|part| match part {
+                    "{lang}" | "{language}" | "{locale}" => "en",
+                    part if part.starts_with("{*") => "x",
+                    part if part.starts_with('{') => "019ad000-0000-7000-8000-000000000001",
+                    part => part,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            targets.insert((method, path));
+        }
+        assert!(targets.len() > 50, "too few staff routes captured: {targets:?}");
+        for path in ["/admin", "/en/admin", "/pl/admin", "/console", "/en/admin/roles/confirm"] {
+            targets.insert(("GET", path.to_owned()));
+        }
+        let mut leaks = Vec::new();
+        for (method, path) in &targets {
+            let response = public_host_exchange(address, method, path).await?;
+            if !response.starts_with("HTTP/1.1 404 ") {
+                let status = response.lines().next().unwrap_or_default();
+                leaks.push(format!("{method} {path}: {status}"));
+            }
+        }
+        eprintln!("public container probed {} staff routes", targets.len());
+        if leaks.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("staff routes reachable on the public container:\n{}", leaks.join("\n")).into())
+        }
     }
 
     async fn exercise_game_staff_routes(pool: &PgPool) -> TestResult {
