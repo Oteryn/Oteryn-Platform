@@ -6,7 +6,10 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
-use oteryn_web::session::{BrowserSession, SessionKey};
+use oteryn_web::{
+    register::SignupAvailable,
+    session::{BrowserSession, SessionKey},
+};
 
 pub fn translate(lang: &str, key: &str) -> Result<String, Error> {
     let source = match lang {
@@ -48,6 +51,8 @@ struct Page {
     landing: bool,
     accept_hint: String,
     accept: String,
+    retry_code: Option<Uuid>,
+    retry_label: String,
     link_label: String,
     create_link: String,
     link: String,
@@ -85,6 +90,8 @@ impl Page {
             landing: false,
             accept_hint: t("accept-hint")?,
             accept: t("accept")?,
+            retry_code: None,
+            retry_label: t("retry-invitation")?,
             link_label: t("link")?,
             create_link: t("create-link")?,
             link: String::new(),
@@ -129,14 +136,47 @@ fn failure(lang: &str, error: Error) -> Response {
     message(lang, status, key)
 }
 fn message(lang: &str, status: StatusCode, key: &str) -> Response {
+    landing_message(lang, status, key, None)
+}
+
+fn landing_message(
+    lang: &str,
+    status: StatusCode,
+    key: &str,
+    retry_code: Option<Uuid>,
+) -> Response {
     match Page::new(lang, String::new()) {
         Ok(mut page) => {
             page.landing = true;
             page.notice = translate(lang, key).unwrap_or_default();
+            page.retry_code = retry_code;
             page.response(status)
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+type DestinationAvailability = (
+    Option<Extension<SignupAvailable>>,
+    Option<Extension<oteryn_ui::Chrome>>,
+);
+
+fn pause_notice(kind: Kind, (signup, chrome): &DestinationAvailability) -> Option<&'static str> {
+    match kind {
+        Kind::New if signup.as_deref().is_some_and(|signup| !signup.0) => Some("signup-paused"),
+        Kind::Returning
+            if chrome
+                .as_deref()
+                .is_some_and(|chrome| !chrome.login_mounted) =>
+        {
+            Some("login-paused")
+        }
+        _ => None,
+    }
+}
+
+fn paused_invitation(lang: &str, code: Uuid, notice: &str) -> Response {
+    landing_message(lang, StatusCode::SERVICE_UNAVAILABLE, notice, Some(code))
 }
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let worker = Worker::configured(pool)?;
@@ -380,13 +420,22 @@ async fn landing(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, code)): Path<(String, String)>,
+    destinations: DestinationAvailability,
 ) -> Response {
     let code = match invitation_code(&lang, &code) {
         Ok(code) => code,
         Err(error) => return code_failure(&lang, error),
     };
+    let kind = match campaign.invitation_kind(code).await {
+        Ok(kind) => kind,
+        Err(error) => return failure(&lang, error),
+    };
+    if let Some(notice) = pause_notice(kind, &destinations)
+        && session.account_id().await.is_none()
+    {
+        return paused_invitation(&lang, code, notice);
+    }
     let result = async {
-        campaign.invitation_kind(code).await?;
         let mut page = Page::new(
             &lang,
             session.csrf_token().await.map_err(|_| Error::Unavailable)?,
@@ -410,6 +459,7 @@ async fn accept(
     State(campaign): State<Campaign>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, code)): Path<(String, String)>,
+    destinations: DestinationAvailability,
     Form(_form): Form<AcceptForm>,
 ) -> Response {
     let code = match invitation_code(&lang, &code) {
@@ -428,6 +478,9 @@ async fn accept(
             Ok(()) => return Redirect::to(&format!("/{lang}/account/referrals")).into_response(),
             Err(error) => return failure(&lang, error),
         }
+    }
+    if let Some(notice) = pause_notice(kind, &destinations) {
+        return paused_invitation(&lang, code, notice);
     }
     if session
         .set(SessionKey::new("referral.code"), &code.to_string())
