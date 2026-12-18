@@ -235,6 +235,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         (route, limit): staff_quotas::RollingQuota,
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
         let denied_window =
             oteryn_db::ingest_budget::admit_in(&mut tx, actor.as_bytes(), route, limit).await?;
         if let Some(window_start) = denied_window {

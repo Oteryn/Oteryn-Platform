@@ -462,6 +462,13 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     .execute(pool)
     .await
     .unwrap();
+    let foreign_invites = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM staff_invitations WHERE email='foreign@example.invalid'",
+        )
+        .fetch_one(pool)
+    };
+    let foreign_before = foreign_invites().await.unwrap();
     assert!(matches!(
         staff::create(
             pool,
@@ -483,13 +490,8 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     .await
     .unwrap();
     assert_eq!(denials, [(51, Some(50), true)]);
-    let foreign_invites: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM staff_invitations WHERE email='foreign@example.invalid'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(foreign_invites, 0);
+    // The denied request leaves no invitation behind.
+    assert_eq!(foreign_invites().await.unwrap(), foreign_before);
 
     let (first, second) = tokio::join!(
         staff::accept(pool, recipient, &proof.session_hash, &token),
