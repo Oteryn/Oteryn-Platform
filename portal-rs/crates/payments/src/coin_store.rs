@@ -2265,9 +2265,24 @@ impl CoinPurchases {
                 .bind(order.order.order_id)
                 .fetch_one(&mut **tx)
                 .await?;
-            sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1 AND state NOT IN ($2,'chargeback')")
+            let advanced = sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1 AND state NOT IN ($2,'chargeback')")
                 .bind(event.intent_id).bind(event.state.as_str())
-                .execute(&mut **tx).await?;
+                .execute(&mut **tx).await?.rows_affected() > 0;
+            if advanced
+                && reversal.is_some()
+                && event.state == EventState::Chargeback
+                && order.order.state == OrderState::Refunded
+            {
+                // A chargeback also closes a held capture that a refund already closed.
+                sqlx::query(
+                    "UPDATE coin_purchase_orders SET state='chargeback', revision=revision+1,
+                        code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT', updated_at=now()
+                     WHERE id=$1 AND state='refunded'",
+                )
+                .bind(order.order.order_id)
+                .execute(&mut **tx)
+                .await?;
+            }
             if reversal.is_none() {
                 self.record_reversal(tx, key, event, order, kind, ("fenced", 0))
                     .await?;

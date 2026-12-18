@@ -9509,6 +9509,7 @@ async fn postgres_pending_earlier_dispute_holds_webhook_credit_through_worker_re
         .fetch_one(&h.pool)
         .await?;
     assert_eq!(revisions, 0);
+    assert_eq!(revisions, 0);
     // Simulate a leased event retained across a worker restart, past the inbox's
     // age threshold. Its evidence must be effective throughout the lease.
     sqlx::query(
@@ -10253,5 +10254,105 @@ async fn postgres_exhausted_native_refund_is_visible_to_the_browser_payer() -> T
     assert_eq!(codes(h.coins.browser_orders(h.payer).await?), [exhausted]);
     // The native client contract keeps its frozen code set.
     assert_eq!(codes(h.coins.native_orders(h.payer).await?), [queued]);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_chargeback_after_closed_held_capture_moves_the_order() -> TestResult {
+    for live in [true, false] {
+        let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote {
+            sandbox: !live,
+            ..QualifiedRemote::default()
+        }))
+        .await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, live).await?;
+        let timestamp = webhook::now()?;
+        let mut refund = partial_reversal(&order, "closed_hold_refund", false, timestamp, live);
+        refund["data"]["object"]["amount_refunded"] = json!(499);
+        h.deliver(&refund, StatusCode::ACCEPTED).await?;
+        let mut capture = charge_capture(
+            &order,
+            "closed_hold_capture",
+            timestamp,
+            authenticated_card(),
+        );
+        capture["livemode"] = json!(live);
+        h.deliver(&capture, StatusCode::OK).await?;
+        h.run_recovery(&provider).await?;
+        let closed = h.coins.order(h.payer, order.request_id).await?;
+        assert_eq!(closed.code, "COIN_ORDER_REFUNDED_BEFORE_CREDIT");
+
+        let mut lost = qualified_dispute(&order, "closed_hold_loss", "lost", timestamp);
+        lost["data"]["object"]["amount"] = json!(499);
+        lost["livemode"] = json!(live);
+        lost["data"]["object"]["balance_transactions"] = json!([{
+            "id":"txn_closed_hold","currency":"pln","reporting_category":"dispute",
+            "amount":-499,"fee":0,"net":-499
+        }]);
+        h.deliver(&lost, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        assert_eq!(h.journal_status("evt_closed_hold_loss").await?, "applied");
+        let charged = h.coins.order(h.payer, order.request_id).await?;
+        assert_eq!(charged.state, OrderState::Chargeback);
+        assert_eq!(charged.code, "COIN_ORDER_CHARGEBACK_BEFORE_CREDIT");
+        assert_eq!(charged.revision, closed.revision + 1);
+        assert_eq!(charged.receipt_id, None);
+        let intent: String = sqlx::query_scalar(
+            "SELECT i.state FROM payment_intents i
+             JOIN coin_purchase_orders o ON o.payment_intent_id=i.id WHERE o.id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(intent, "chargeback");
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reviewed_dispute_event_still_blocks_refund() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let now = webhook::now()?;
+    // The dispute arrives before its checkout is bound and expires into review.
+    let mut open = qualified_dispute(&order, "reviewed_open", "needs_response", now - 20);
+    open["data"]["object"]["amount"] = json!(125);
+    h.deliver(&open, StatusCode::ACCEPTED).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET outcome='review' WHERE event_id='evt_reviewed_open'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(&order, "reviewed_capture", now - 30, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    let revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM stripe_dispute_revisions")
+        .fetch_one(&h.pool)
+        .await?;
+    assert_eq!(revisions, 0);
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let dispatch = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider.clone()),
+    );
+    let mut tx = h.pool.begin().await?;
+    let preview = dispatch.preview_in(&mut tx, intent, None).await;
+    assert!(matches!(
+        preview,
+        Err(crate::refund_policy::Refusal::UnavailablePurchase)
+    ));
+    tx.rollback().await?;
     h.close().await
 }
