@@ -931,11 +931,14 @@ async fn passkey_finish_survives_concurrent_email_verification() {
                 .unwrap();
             request
         };
+        // Verification needs the pending account's password with the link.
+        let password = "verification race password";
         let pending: Uuid = sqlx::query_scalar(
             "INSERT INTO accounts(email,password_hash,locale)
-             VALUES('verify-passkey@example.test','unused',$1) RETURNING id",
+             VALUES('verify-passkey@example.test',$2,$1) RETURNING id",
         )
         .bind(lang)
+        .bind(oteryn_identity::password::hash(password).unwrap())
         .fetch_one(&db.pool)
         .await
         .unwrap();
@@ -989,11 +992,16 @@ async fn passkey_finish_survives_concurrent_email_verification() {
             },
             "static",
         );
-        let mut verify = request("", "", CSRF, true);
+        let form = serde_urlencoded::to_string([("_csrf", CSRF), ("password", password)]).unwrap();
+        let mut verify = request("", &form, CSRF, true);
         *verify.uri_mut() = format!("/{lang}/verify-email?token={verification_token}")
             .parse()
             .unwrap();
         verify.headers_mut().remove(header::ORIGIN);
+        verify.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
         let verified = verification.oneshot(verify).await.unwrap();
         blocker.rollback().await.unwrap();
         assert_eq!(verified.status(), StatusCode::OK);
