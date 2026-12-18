@@ -362,7 +362,19 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
+        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment,
+         CASE WHEN checkout_url IS NOT NULL AND environment LIKE 'stripe:%' THEN (
+             SELECT q.maturity_policy->>'stripe_merchant'
+             FROM coin_purchase_quotes q
+             WHERE q.id=coin_purchase_orders.quote_id AND (
+                 coin_purchase_orders.stripe_checkout_started_at IS NULL OR EXISTS (
+                     SELECT 1 FROM stripe_checkout_requests r
+                     WHERE r.order_id=coin_purchase_orders.id
+                       AND r.environment=coin_purchase_orders.environment
+                       AND r.merchant=q.maturity_policy->>'stripe_merchant'
+                 )
+             )
+         ) END AS checkout_merchant"
     };
 }
 
@@ -373,6 +385,7 @@ struct OrderRow {
     intent: Uuid,
     sandbox_expired: bool,
     environment: String,
+    checkout_merchant: Option<String>,
 }
 
 pub(crate) struct CheckoutStatus {
@@ -413,6 +426,7 @@ fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
         payer: row.try_get("payer_account_id")?,
         intent: row.try_get("payment_intent_id")?,
         sandbox_expired: row.try_get("sandbox_expired")?,
+        checkout_merchant: row.try_get("checkout_merchant")?,
         order: CoinOrder {
             version: VERSION,
             order_id: row.try_get("id")?,
@@ -1057,7 +1071,13 @@ impl CoinPurchases {
     }
 
     fn public_order(&self, mut row: OrderRow) -> CoinOrder {
-        if !self.checkout_available(&row) {
+        // A fresh Stripe checkout uses the quote's merchant. Once started, it
+        // also needs a durable checkout request for that same merchant.
+        let merchant_matches = self
+            .provider
+            .merchant()
+            .is_none_or(|merchant| row.checkout_merchant.as_deref() == Some(merchant));
+        if !self.checkout_available(&row) || !merchant_matches {
             row.order.checkout_url = None;
         }
         row.order
@@ -1217,7 +1237,7 @@ impl CoinPurchases {
                 return Err(CoinError::Unauthorized);
             }
         }
-        Ok(row.order)
+        Ok(self.public_order(row))
     }
 
     async fn insert_order(
@@ -2084,8 +2104,9 @@ impl CoinPurchases {
     /// - Credited order: unwind cancellable holds, debit available coins up to
     ///   the original credit and hold the payer for any shortfall. A chargeback
     ///   after a refund advances the state without a new money effect.
-    /// - Not yet credited: the reversal is recorded, the order is held in
-    ///   `processing` for review and a later settlement is fenced.
+    /// - Not yet credited: a full Stripe refund closes a held capture when
+    ///   there is no local refund booking. Other reversals stay in review.
+    ///   The reversal record fences later settlement in both cases.
     async fn reverse(
         &self,
         tx: &mut Transaction<'static, Postgres>,
@@ -2114,15 +2135,40 @@ impl CoinPurchases {
             {
                 return Err(Error::IllegalTransition);
             }
+            let closes_held_capture = reversal.is_none()
+                && event.state == EventState::Refunded
+                && self.provider.merchant().is_some()
+                && current == "succeeded"
+                && order.order.state == OrderState::Processing
+                && order.order.review_required
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM stripe_pre_credit_refunds
+                     WHERE order_id=$1 AND outcome IS DISTINCT FROM 'refused')",
+                )
+                .bind(order.order.order_id)
+                .fetch_one(&mut **tx)
+                .await?;
             sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1 AND state NOT IN ($2,'chargeback')")
                 .bind(event.intent_id).bind(event.state.as_str())
                 .execute(&mut **tx).await?;
             if reversal.is_none() {
                 self.record_reversal(tx, key, event, order, kind, ("fenced", 0))
                     .await?;
-                sqlx::query("UPDATE coin_purchase_orders SET state='processing', revision=revision+1, checkout_url=NULL, code=$2, review_required=true, updated_at=now() WHERE id=$1")
-                    .bind(order.order.order_id).bind(REVERSAL_REVIEW_CODE)
-                    .execute(&mut **tx).await?;
+                let (state, code) = if closes_held_capture {
+                    (OrderState::Refunded, "COIN_ORDER_REFUNDED_BEFORE_CREDIT")
+                } else {
+                    (OrderState::Processing, REVERSAL_REVIEW_CODE)
+                };
+                sqlx::query(
+                    "UPDATE coin_purchase_orders SET state=$2, revision=revision+1,
+                        checkout_url=NULL, code=$3, review_required=$4, updated_at=now() WHERE id=$1",
+                )
+                .bind(order.order.order_id)
+                .bind(state.as_str())
+                .bind(code)
+                .bind(!closes_held_capture)
+                .execute(&mut **tx)
+                .await?;
             }
             return Ok(());
         }
