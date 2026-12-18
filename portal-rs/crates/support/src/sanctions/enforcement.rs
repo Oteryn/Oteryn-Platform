@@ -1134,7 +1134,7 @@ pub fn configured_browser(
         pool,
         BrowserJournal {
             profiles,
-            exchange_available: profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail),
+            policy_revision: configured_policy_revision(&|key| std::env::var(key).ok()),
             authority,
         },
     )
@@ -1147,8 +1147,15 @@ use oteryn_admin::console::enforcement::{
 
 struct BrowserJournal {
     profiles: Profiles,
-    exchange_available: bool,
+    policy_revision: Option<i64>,
     authority: Option<String>,
+}
+
+fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
+    lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
+        .parse::<i64>()
+        .ok()
+        .filter(|revision| *revision > 0)
 }
 
 #[derive(Debug, Clone)]
@@ -1166,10 +1173,7 @@ impl StaffIssuer {
         notifications: Arc<oteryn_notify::Notifications>,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Self> {
-        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
-            .parse::<i64>()
-            .ok()
-            .filter(|revision| *revision > 0)?;
+        let policy_revision = configured_policy_revision(lookup)?;
         Some(Self {
             pool,
             profiles,
@@ -1842,7 +1846,7 @@ impl Backend for BrowserJournal {
         let mut restrictions = Vec::new();
         for profile in BrowserProfile::ALL {
             let mut actions: &'static [Action] = &[];
-            if self.exchange_available && self.profiles.enabled(profile.into()) {
+            if self.policy_revision.is_some() && self.profiles.enabled(profile.into()) {
                 actions = &[Action::Apply];
             }
             let mut row = Restriction {
@@ -1894,7 +1898,8 @@ impl Backend for BrowserJournal {
         use serde_json::json;
 
         let profile = input.profile.into();
-        if !self.exchange_available || !self.profiles.enabled(profile) {
+        let configured_revision = self.policy_revision.ok_or(BrowserError::Unavailable)?;
+        if !self.profiles.enabled(profile) {
             return Err(BrowserError::Unavailable);
         }
         // The shared issuance path takes N009 before the command counter.
@@ -1970,18 +1975,11 @@ impl Backend for BrowserJournal {
             })?;
             (revision, expires, None)
         } else {
-            let policy_revision = match intent {
-                Intent::Apply => 1,
-                _ => {
-                    let head = previous.as_ref().ok_or(BrowserError::Conflict)?;
-                    sqlx::query_scalar(
-                        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
-                         FROM support_enforcement_commands WHERE operation_id=$1",
-                    )
-                    .bind(head.operation_id)
-                    .fetch_one(&mut **tx)
-                    .await?
-                }
+            // A correction keeps the policy of the decision Game accepted.
+            let policy_revision = match (intent, prior) {
+                (Intent::Apply, _) => configured_revision,
+                (_, Some(revision)) => decision_policy(tx, stream, revision).await?,
+                (_, None) => return Err(BrowserError::Conflict),
             };
             let now_ms = database_now(tx).await?;
             let expires = input
@@ -2046,6 +2044,25 @@ impl Backend for BrowserJournal {
             _ => Err(BrowserError::Unavailable),
         }
     }
+}
+
+/// Read the policy of the decision Game accepted, even if a newer
+/// operation was refused or the stream head is an expiry attempt.
+pub(super) async fn decision_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+    revision: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+         FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND decision_revision=$2 AND intent IN ('APPLY','REPLACE')
+         ORDER BY position DESC LIMIT 1",
+    )
+    .bind(stream)
+    .bind(revision)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 pub(super) async fn lock_publication(

@@ -953,6 +953,125 @@ async fn postgres_expiry_keeps_originating_policy_revision() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_console_apply_uses_configured_policy_revision() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let target = Target {
+        account: apply().account_id,
+        character: apply().character_id,
+        name: "Fixture".into(),
+    };
+    let decision = |operation| Decision {
+        actor: id(1),
+        profile: BrowserProfile::Mute,
+        action: Action::Apply,
+        operation,
+        version: 0,
+        minutes: Some(15),
+        reason: oteryn_admin::console::enforcement::Reason::RuleViolation,
+    };
+    let journal = |profiles, policy_revision| BrowserJournal {
+        profiles,
+        policy_revision,
+        authority: None,
+    };
+    let stored = async {
+        oteryn_db::migrate(&db.pool).await?;
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                    ($2,'staff@example.invalid','fixture','active','en')",
+        )
+        .bind(target.account)
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+        // Without a configured policy revision the console offers and accepts nothing.
+        for unavailable in [journal(mute(), None), journal(Profiles::default(), Some(9))] {
+            let mut tx = db.pool.begin().await?;
+            let rows = unavailable
+                .restrictions(&mut tx, &target)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(rows.iter().all(|row| row.actions.is_empty()));
+            assert!(matches!(
+                unavailable
+                    .submit(&mut tx, &target, decision(id(0x900)))
+                    .await,
+                Err(BrowserError::Unavailable)
+            ));
+            tx.rollback().await?;
+        }
+        let active = journal(mute(), Some(9));
+        let mut tx = db.pool.begin().await?;
+        active
+            .submit(&mut tx, &target, decision(id(0x901)))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        tx.commit().await?;
+        // A correction keeps the policy Game accepted, not the current setting.
+        let (stream, position): (Uuid, i64) = sqlx::query_as(
+            "SELECT sanction_stream_id,position FROM support_enforcement_commands
+             WHERE operation_id=$1",
+        )
+        .bind(id(0x901))
+        .fetch_one(&db.pool)
+        .await?;
+        super::correction_tests::store_active_receipt(&db.pool, stream, 1, 1, "APPLIED", "OK")
+            .await?;
+        let mut tx = db.pool.begin().await?;
+        journal(mute(), Some(23))
+            .submit(
+                &mut tx,
+                &target,
+                Decision {
+                    action: Action::Replace,
+                    version: position,
+                    minutes: Some(30),
+                    ..decision(id(0x902))
+                },
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        tx.commit().await?;
+        let commands: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT command FROM support_enforcement_commands WHERE account_id=$1
+             ORDER BY position",
+        )
+        .bind(target.account)
+        .fetch_all(&db.pool)
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(commands)
+    }
+    .await;
+    db.cleanup().await?;
+
+    let stored = stored?
+        .iter()
+        .map(|command| serde_json::from_slice::<serde_json::Value>(command))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stored: Vec<_> = stored
+        .iter()
+        .map(|command| {
+            (
+                command["intent"].clone(),
+                command["policy_revision"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (serde_json::json!("APPLY"), serde_json::json!(9)),
+            (serde_json::json!("REPLACE"), serde_json::json!(9)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn refused_expiry_blocks_replacement_in_dossier_on_postgres() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::isolated(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
@@ -992,7 +1111,7 @@ async fn refused_expiry_dossier(db: &Database) -> TestResult {
 
     let browser = BrowserJournal {
         profiles: mute(),
-        exchange_available: true,
+        policy_revision: Some(1),
         authority: None,
     };
     let dossier = async |browser: &BrowserJournal| -> TestResult<Restriction> {
@@ -1078,7 +1197,7 @@ async fn refused_expiry_dossier(db: &Database) -> TestResult {
     ));
     tx.rollback().await?;
     let disabled = BrowserJournal {
-        exchange_available: false,
+        policy_revision: None,
         profiles: mute(),
         authority: None,
     };

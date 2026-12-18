@@ -1131,9 +1131,8 @@ impl Service {
             .await
             .map_err(|_| StaffError::Unavailable)?;
         let before = StaffCharacterSanction::latest(tx, id, owner).await?;
-        let head: (i64, Option<String>, Option<i64>) = sqlx::query_as(
-            "SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint,
-                    convert_from(r.result,'UTF8')::jsonb->>'stream_state',
+        let head: (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT convert_from(r.result,'UTF8')::jsonb->>'stream_state',
                     (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
              FROM support_enforcement_commands c
              LEFT JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id AND r.terminal
@@ -1144,7 +1143,7 @@ impl Service {
         .await
         .map_err(|_| StaffError::Unavailable)?
         .ok_or(StaffError::Conflict)?;
-        let prior = match (head.1.as_deref(), head.2) {
+        let prior = match (head.0.as_deref(), head.1) {
             (Some("ACTIVE"), Some(prior)) => Some(prior),
             (Some("REVOKED" | "EXPIRED" | "NONE"), _) => None,
             _ => return Err(StaffError::Conflict),
@@ -1155,7 +1154,11 @@ impl Service {
             return Err(StaffError::Unavailable);
         }
         if let Some(prior) = prior {
-            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, head.0), true)
+            // The head may be a refused correction: keep the accepted decision's policy.
+            let policy = enforcement::decision_policy(tx, id, prior)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, policy), true)
                 .await?;
         }
         Ok(())

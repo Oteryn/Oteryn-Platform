@@ -58,7 +58,7 @@ async fn expire_step_up_during_publication(pool: &PgPool) -> TestResult {
         pool.clone(),
         BrowserJournal {
             profiles: Profiles::parse(Some(r#"["MUTE"]"#))?,
-            exchange_available: true,
+            policy_revision: Some(1),
             authority: Some("game".into()),
         },
         &|key| match key {
@@ -284,7 +284,7 @@ async fn revoke_staff_sanction(pool: &PgPool) -> TestResult {
 
     let browser = BrowserJournal {
         profiles,
-        exchange_available: true,
+        policy_revision: Some(1),
         authority: Some("game".into()),
     };
     let revoke = Uuid::now_v7();
@@ -360,7 +360,7 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
 
     let browser = BrowserJournal {
         profiles,
-        exchange_available: true,
+        policy_revision: Some(1),
         authority: Some("game".into()),
     };
     let profile = BrowserProfile::Mute;
@@ -452,7 +452,7 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
     .await?;
     let disabled = BrowserJournal {
         profiles: Profiles::default(),
-        exchange_available: true,
+        policy_revision: Some(1),
         authority: browser.authority.clone(),
     };
     let mut tx = pool.begin().await?;
@@ -666,7 +666,7 @@ async fn exercise_appeal(
     let path = format!("/admin/moderation/enforcement/{stream}");
     let browser = BrowserJournal {
         profiles,
-        exchange_available: true,
+        policy_revision: Some(1),
         authority: Some("game".into()),
     };
     let staff = |key: &str| match key {
@@ -939,7 +939,7 @@ async fn submit(
     Ok(())
 }
 
-async fn store_active_receipt(
+pub(super) async fn store_active_receipt(
     pool: &PgPool,
     stream: Uuid,
     revision: i64,
