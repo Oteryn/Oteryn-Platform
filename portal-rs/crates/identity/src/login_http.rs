@@ -1,5 +1,5 @@
 //! Binary composition adapter: keeps identity independent of the web crate.
-use crate::staff_host::{self, StaffHost};
+use crate::staff_host::{self, SharedStaffHost, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -213,7 +213,7 @@ pub(crate) type RecoverySurface = (
 async fn show(
     (Extension(language), Extension(session)): LoginBrowser,
     uri: Uri,
-    headers: HeaderMap,
+    (headers, shared): (HeaderMap, Option<Extension<SharedStaffHost>>),
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
     (links, flags): RecoverySurface,
@@ -232,6 +232,7 @@ async fn show(
     }
     if staff.is_none() && target.is_none() {
         remember_weekly_report(&session, &uri).await?;
+        remember_staff_return(&session, &uri, shared.is_some()).await?;
     }
     session
         .csrf_token()
@@ -580,6 +581,7 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
 }
 fn accepted_return(target: &str) -> bool {
     login::authorize_return(target)
+        || oteryn_admin::web::admin_return_path(target).is_some()
         || oteryn_payments::coin::is_checkout_return(target)
         || create_return(target)
         || login::weekly_report_return(target)
@@ -601,6 +603,31 @@ pub(crate) async fn remember_weekly_report(
     {
         session
             .set(RETURN, &Some(query.report))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+/// A public host that also serves the staff panel keeps a validated admin
+/// destination across sign-in; other values fall back to the default page.
+pub(crate) async fn remember_staff_return(
+    session: &BrowserSession,
+    uri: &Uri,
+    shared: bool,
+) -> Result<(), StatusCode> {
+    #[derive(serde::Deserialize)]
+    struct StaffReturn {
+        next: String,
+    }
+
+    if shared
+        && let Some(Ok(query)) = uri.query().map(serde_urlencoded::from_str::<StaffReturn>)
+        && let Some(target) = oteryn_admin::web::admin_return_path(&query.next)
+        && session.account_id().await.is_none()
+    {
+        session
+            .set(RETURN, &Some(target.to_owned()))
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }

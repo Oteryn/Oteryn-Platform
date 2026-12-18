@@ -297,6 +297,112 @@ async fn finish_mfa(
     Ok(authenticated_cookie)
 }
 
+/// The portal browser stack, configured from the process environment.
+async fn browser_app(pool: &PgPool, host: &str) -> TestResult<Router> {
+    let identity = PortalIdentity::configured(pool.clone());
+    let app = public_routes(pool.clone())
+        .merge(oteryn_content::news::configured_router(pool.clone())?)
+        .merge(oteryn_forum::router(
+            pool.clone(),
+            &mut oteryn_ui::Registry::default(),
+        )?)
+        .merge(oteryn_admin::web::router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel: true,
+                host: host.to_owned(),
+            },
+            identity.clone(),
+            identity,
+        ))
+        .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
+        .merge(oteryn_admin::web::configured_guard(
+            crate::credentials_http::staff_confirmation_routes(pool.clone()),
+            pool.clone(),
+            oteryn_admin::rbac::Permission::GrantRoles,
+        )?)
+        .merge(
+            oteryn_admin::web::configured_enforcement_confirmation_guard(
+                crate::credentials_http::enforcement_confirmation_routes(pool.clone()),
+                pool.clone(),
+            )?,
+        )
+        .merge(oteryn_admin::console::access::configured_router(
+            pool.clone(),
+        )?);
+    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool.clone()),
+        },
+        shell,
+    ));
+    let app = crate::registration_delivery::admission(app, true, true);
+    let app = configured(oteryn_web::register::configured(app))?;
+    Ok(app)
+}
+
+#[tokio::test]
+async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestResult {
+    const CHILD: &str = "SHARED_HOST_BROWSER_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_shared_host_sign_in_returns_to_admin_destinations",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", PUBLIC)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+            .env("OTERYN_ADMIN_CONSOLE", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_ENV", "testing")
+            .env("APP_ENV", "testing")
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "shared-operator@example.test";
+    let (_, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let mut codes = codes.iter();
+    let app = browser_app(pool, PUBLIC).await?;
+
+    let path = "/admin/roles?view=active";
+    let response = app
+        .clone()
+        .oneshot(browser_request(path, PUBLIC).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str()?;
+    let query = location.strip_prefix("/login?").ok_or("admin sign-in")?;
+    let sign_in = format!("/en/login?{query}");
+    let code = codes.next().ok_or("code")?;
+    finish_mfa(&app, PUBLIC, &sign_in, email, code, path).await?;
+
+    for rejected in [
+        "/en/forum",
+        "//outside.example.test/admin",
+        "https://outside.example.test/admin",
+        "/admin/../en/forum",
+    ] {
+        let query = serde_urlencoded::to_string([("next", rejected)])?;
+        let sign_in = format!("/en/login?{query}");
+        let code = codes.next().ok_or("code")?;
+        finish_mfa(&app, PUBLIC, &sign_in, email, code, "/en/").await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
     const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
@@ -332,45 +438,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let email = "operator@example.test";
     let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
 
-    let identity = PortalIdentity::configured(pool.clone());
-    let app = public_routes(pool.clone())
-        .merge(oteryn_content::news::configured_router(pool.clone())?)
-        .merge(oteryn_forum::router(
-            pool.clone(),
-            &mut oteryn_ui::Registry::default(),
-        )?)
-        .merge(oteryn_admin::web::router(
-            pool.clone(),
-            panel(true),
-            identity.clone(),
-            identity,
-        ))
-        .merge(crate::login_http::configured_router(pool.clone()))
-        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
-        .merge(oteryn_admin::web::configured_guard(
-            crate::credentials_http::staff_confirmation_routes(pool.clone()),
-            pool.clone(),
-            oteryn_admin::rbac::Permission::GrantRoles,
-        )?)
-        .merge(
-            oteryn_admin::web::configured_enforcement_confirmation_guard(
-                crate::credentials_http::enforcement_confirmation_routes(pool.clone()),
-                pool.clone(),
-            )?,
-        )
-        .merge(oteryn_admin::console::access::configured_router(
-            pool.clone(),
-        )?);
-    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
-    let app = app.layer(middleware::from_fn_with_state(
-        Shell {
-            registry: oteryn_ui::Registry::default(),
-            sessions: SessionLayer::new(pool.clone()),
-        },
-        shell,
-    ));
-    let app = crate::registration_delivery::admission(app, true, true);
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = browser_app(pool, STAFF).await?;
 
     let response = app
         .clone()

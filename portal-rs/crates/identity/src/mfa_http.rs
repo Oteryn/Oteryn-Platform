@@ -3,7 +3,7 @@ use crate::login_http::{
     AdmittedTurnstileForm, LoginAttempt, LoginSurface, RecoveryLinks, TurnstileForm,
     record_password_submission, submission_source,
 };
-use crate::staff_host::{self, StaffHost};
+use crate::staff_host::{self, SharedStaffHost, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -419,7 +419,7 @@ async fn show_login(
         Option<Extension<RecoveryLinks>>,
         Option<Extension<FeatureFlags>>,
     ),
-    headers: HeaderMap,
+    (headers, shared): (HeaderMap, Option<Extension<SharedStaffHost>>),
     (Extension(nonce), verifier, rejection): TurnstileForm,
     (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
@@ -458,6 +458,8 @@ async fn show_login(
     if !rejected && staff.is_none() && step_up.is_none() {
         crate::login_http::remember_character_create(language, &session, &uri).await?;
         crate::login_http::remember_weekly_report(&session, &uri).await?;
+        let shared = shared.is_some() && native.is_none();
+        crate::login_http::remember_staff_return(&session, &uri, shared).await?;
     }
     render_page(
         Page {
@@ -911,7 +913,7 @@ async fn login(
             Extension(session),
             uri,
             (links, flags),
-            headers,
+            (headers, None),
             turnstile,
             (staff, signup),
         )
