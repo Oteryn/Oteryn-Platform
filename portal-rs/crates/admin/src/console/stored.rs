@@ -427,7 +427,7 @@ impl StoredChannel {
                 params: Some(&params),
             };
             let latest = self
-                .admitted_request_in(&mut *tx, agent, intent, RequestLookup::LatestForRetry)
+                .admitted_request_in(&mut tx, agent, intent, RequestLookup::LatestForRetry)
                 .await?;
             let latest = latest
                 .filter(|request| request.request_id == retry)
