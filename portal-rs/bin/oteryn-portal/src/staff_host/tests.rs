@@ -225,12 +225,12 @@ async fn postgres_public_password_login_accepts_default_port_origins() -> TestRe
         .rsplit_once(':')
         .ok_or("missing default port")?;
     let (scheme, host) = origin.split_once("://").ok_or("missing scheme")?;
-    let build_app = || {
+    let build_app = || async {
         let mut registry = oteryn_ui::Registry::default();
         registry.login = enabled;
         let app =
             public_routes(pool.clone()).merge(crate::login_http::configured_router(pool.clone()));
-        let app = crate::mfa_http::configured(app, pool.clone(), None)?;
+        let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
         let app = app.layer(middleware::from_fn_with_state(
             Shell {
                 registry,
@@ -241,7 +241,7 @@ async fn postgres_public_password_login_accepts_default_port_origins() -> TestRe
         let app = oteryn_web::register::configured(app);
         configured(oteryn_web::secure_public(app))
     };
-    let app = build_app()?;
+    let app = build_app().await?;
 
     for (lang, title) in [("pl", "Zaloguj się"), ("en", "Sign in")] {
         let home_path = format!("/{lang}/");
@@ -321,7 +321,7 @@ async fn postgres_public_password_login_accepts_default_port_origins() -> TestRe
         let authenticated = session_cookie(&response)?;
         assert_ne!(authenticated, guest);
 
-        let rebuilt = build_app()?;
+        let rebuilt = build_app().await?;
         let response = rebuilt.clone().oneshot(post(origin, &token)?).await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         let response = rebuilt
