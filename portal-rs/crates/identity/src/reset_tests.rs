@@ -1042,3 +1042,84 @@ async fn forgot_password_replaces_cancelled_never_claimed_link()
     );
     db.close().await
 }
+
+#[test]
+fn reissue_grant_is_stable_and_scoped_to_link_and_browser() {
+    let token = "a".repeat(64);
+    let browser = &[1; 32];
+    let grant = reissue_grant(&token, browser);
+    assert!(valid_token(&grant));
+    assert_ne!(grant, token);
+    assert_eq!(grant, reissue_grant(&token, browser));
+    assert_ne!(grant, reissue_grant(&token, &[2; 32]));
+    assert_ne!(grant, reissue_grant(&"b".repeat(64), browser));
+}
+
+#[tokio::test]
+async fn backup_reissue_restarts_in_the_same_browser_until_confirmed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let current = "original account password";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(password::hash(current)?)
+        .execute(&db.pool)
+        .await?;
+    let backup = "backup@example.test";
+    let browser = b"owner browser";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    let deadline = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT key_reissue_expires_at::text FROM account_password_resets WHERE account_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+    };
+    // The first response is lost; the same browser restarts with the same link.
+    let lost = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
+    let first_deadline = deadline().await?;
+    assert!(first_deadline.is_some());
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &raw, b"other browser").await,
+        Err(Error::Rejected)
+    ));
+    let restarted = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
+    assert_eq!(deadline().await?, first_deadline);
+    assert_ne!(lost.recovery_key, restarted.recovery_key);
+    // The link stays spent for password reset.
+    assert_eq!(
+        complete(&db.pool, input(backup, &raw)).await?,
+        Completion::Refused
+    );
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &lost.grant,
+            &lost.recovery_key,
+            current,
+            browser
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    confirm_key_reissue(
+        &db.pool,
+        Enabled(true),
+        &restarted.grant,
+        &restarted.recovery_key,
+        current,
+        browser,
+    )
+    .await?;
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await,
+        Err(Error::Rejected)
+    ));
+    db.close().await
+}

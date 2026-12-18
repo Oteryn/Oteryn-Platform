@@ -369,9 +369,10 @@ async fn browser_flow(
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let response = app.clone().oneshot(request(&login_path, csrf)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
+    // A native sign-in keeps its selection on the challenge.
     assert_eq!(
         response.headers().get(header::LOCATION).ok_or("location")?,
-        "/en/mfa/challenge"
+        login_path.replacen("/login", "/mfa/challenge", 1).as_str()
     );
     assert_eq!(
         sqlx::query_scalar::<_, uuid::Uuid>("SELECT session_id FROM web_sessions")
@@ -1861,7 +1862,10 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         .await?;
     reader.commit().await?;
     let challenge = rotation.await?;
-    assert_eq!(challenge.headers()[header::LOCATION], "/en/mfa/challenge");
+    assert_eq!(
+        challenge.headers()[header::LOCATION],
+        login.replacen("/login", "/mfa/challenge", 1).as_str()
+    );
     let staged: (Option<uuid::Uuid>, String, String) =
         sqlx::query_as("SELECT account_id, csrf_token, data->>'oauth_return' FROM web_sessions")
             .fetch_one(&db.pool)
@@ -2285,7 +2289,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
         .await?;
     assert!(staged.status().is_redirection());
     let action = staged.headers()[header::LOCATION].to_str()?.to_owned();
-    assert_eq!(action, "/en/mfa/challenge");
+    assert_eq!(action, location.replacen("/login", "/mfa/challenge", 1));
     let challenge_cookie = oauth_cookie(&staged)?.to_owned();
     let (_, csrf) = oauth_form(
         app.clone()
@@ -2496,6 +2500,315 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
     let callback = approved.headers()[header::LOCATION].to_str()?;
     assert!(callback.starts_with(&format!("{OAUTH_CALLBACK}?code=")));
     assert!(callback.ends_with("&state=state-from-legacy-mfa"));
+    db.close().await?;
+    Ok(())
+}
+
+/// Browser cookie jar for multi-tab flows: later Set-Cookie values replace
+/// earlier ones and `Max-Age=0` removes the cookie.
+#[derive(Default)]
+struct OAuthJar(Vec<(String, String)>);
+
+impl OAuthJar {
+    fn apply(&mut self, response: &Response) {
+        for value in response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+        {
+            let Some((name, rest)) = value.split_once('=') else {
+                continue;
+            };
+            let raw = rest.split(';').next().unwrap_or_default();
+            self.0.retain(|(existing, _)| existing != name);
+            if !value.contains("Max-Age=0") {
+                self.0.push((name.to_owned(), raw.to_owned()));
+            }
+        }
+    }
+
+    fn header(&self) -> String {
+        self.0
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+#[tokio::test]
+async fn oauth_first_use_tabs_complete_mfa_to_their_own_attempt() -> OAuthTestResult {
+    let name = "oauth_first_use_tabs_complete_mfa_to_their_own_attempt";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = oauth_account(&db).await?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa
+        .enroll(account, OAUTH_PASSWORD)
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
+    let codes = mfa
+        .confirm(
+            account,
+            OAUTH_PASSWORD,
+            &totp.generate_current().to_string(),
+        )
+        .await?
+        .ok_or("confirmation")?;
+    let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
+    let states = ["state-from-first-new-tab", "state-from-second-new-tab"];
+    let targets = [
+        format!("/oauth/authorize?{}", oauth_query_for(states[0])?),
+        format!("/oauth/authorize?{}", oauth_query_for(states[1])?),
+    ];
+    // Both tabs open before the browser holds any session cookie.
+    let (first, second) = tokio::try_join!(
+        app.clone()
+            .oneshot(oauth_request("GET", &targets[0], "", String::new())?),
+        app.clone()
+            .oneshot(oauth_request("GET", &targets[1], "", String::new())?),
+    )?;
+    let mut jar = OAuthJar::default();
+    let mut logins = Vec::new();
+    for response in [first, second] {
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        jar.apply(&response);
+        logins.push(response.headers()[header::LOCATION].to_str()?.to_owned());
+    }
+    // Each tab submits its password before either completes MFA.
+    let mut challenges = Vec::new();
+    for login in &logins {
+        let (action, csrf) = oauth_form(
+            app.clone()
+                .oneshot(oauth_request("GET", login, &jar.header(), String::new())?)
+                .await?,
+        )
+        .await?;
+        assert_eq!(&action, login);
+        let staged = app
+            .clone()
+            .oneshot(oauth_request(
+                "POST",
+                &action,
+                &jar.header(),
+                format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(staged.status(), StatusCode::FOUND);
+        jar.apply(&staged);
+        challenges.push(staged.headers()[header::LOCATION].to_str()?.to_owned());
+    }
+    for (index, challenge) in challenges.iter().enumerate() {
+        assert_eq!(
+            challenge,
+            &logins[index].replacen("/login", "/mfa/challenge", 1)
+        );
+    }
+    let malformed = "/en/mfa/challenge?native_login=invalid";
+    assert_eq!(
+        app.clone()
+            .oneshot(oauth_request(
+                "GET",
+                malformed,
+                &jar.header(),
+                String::new()
+            )?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // The first tab completes the shared browser challenge for its own attempt.
+    let (action, csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request(
+                "GET",
+                &challenges[0],
+                &jar.header(),
+                String::new(),
+            )?)
+            .await?,
+    )
+    .await?;
+    assert_eq!(action, challenges[0]);
+    let refused = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &jar.header(),
+            format!("_csrf={csrf}&code=bad"),
+        )?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FOUND);
+    assert_eq!(refused.headers()[header::LOCATION], challenges[0].as_str());
+    let complete = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &jar.header(),
+            format!("_csrf={csrf}&code={}", codes[0]),
+        )?)
+        .await?;
+    assert_eq!(complete.status(), StatusCode::FOUND);
+    assert_eq!(complete.headers()[header::LOCATION], targets[0]);
+    jar.apply(&complete);
+    // The second tab continues to its own attempt on the signed-in browser.
+    let resumed = app
+        .clone()
+        .oneshot(oauth_request(
+            "GET",
+            &challenges[1],
+            &jar.header(),
+            String::new(),
+        )?)
+        .await?;
+    assert_eq!(resumed.status(), StatusCode::FOUND);
+    assert_eq!(resumed.headers()[header::LOCATION], targets[1]);
+    let home = app
+        .clone()
+        .oneshot(oauth_request(
+            "GET",
+            "/en/mfa/challenge",
+            &jar.header(),
+            String::new(),
+        )?)
+        .await?;
+    assert_eq!(home.status(), StatusCode::FOUND);
+    assert_eq!(home.headers()[header::LOCATION], "/en/");
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    for (index, target) in targets.iter().enumerate() {
+        let consent = app
+            .clone()
+            .oneshot(oauth_request("GET", target, &jar.header(), String::new())?)
+            .await?;
+        assert_eq!(consent.status(), StatusCode::OK, "tab {index}");
+        let fields = target.split_once('?').ok_or("query")?.1;
+        let approved = app
+            .clone()
+            .oneshot(oauth_request(
+                "POST",
+                "/oauth/authorize",
+                &jar.header(),
+                format!("{fields}&decision=approve&_csrf={csrf}"),
+            )?)
+            .await?;
+        assert_eq!(approved.status(), StatusCode::FOUND, "tab {index}");
+        let callback = approved.headers()[header::LOCATION].to_str()?;
+        assert!(callback.ends_with(&format!("&state={}", states[index])));
+    }
+    db.close().await?;
+    Ok(())
+}
+
+/// A configured public origin written with a trailing slash or default port
+/// still matches the Origin header browsers send on MFA forms.
+#[test]
+fn postgres_configured_mfa_accepts_browser_serialized_origin()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_MFA_ORIGIN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(());
+    }
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        eprintln!("SKIPPED MFA origin PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    }
+    for configured in [
+        "https://portal.example.test/",
+        "https://PORTAL.example.test:443/",
+    ] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mfa_http::tests::configured_mfa_origin_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", configured)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{configured}\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn configured_mfa_origin_child() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("PORTAL_MFA_ORIGIN_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured(
+        crate::login_http::configured_router(db.pool.clone()),
+        db.pool.clone(),
+        None,
+    )
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/login")
+                .header(header::HOST, "portal.example.test")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = body
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("csrf")?
+        .to_owned();
+    let challenge = |origin: &'static str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(axum::http::Request::builder()
+            .method("POST")
+            .uri("/en/mfa/challenge")
+            .header(header::HOST, "portal.example.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+            .body(axum::body::Body::from(format!("_csrf={csrf}&code=000000")))?)
+    };
+    let foreign = app
+        .clone()
+        .oneshot(challenge("https://other.example.test")?)
+        .await?;
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let same = app
+        .oneshot(challenge("https://portal.example.test")?)
+        .await?;
+    assert_ne!(same.status(), StatusCode::FORBIDDEN);
     db.close().await?;
     Ok(())
 }

@@ -44,7 +44,8 @@ pub fn configured_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     Ok(pool.options().clone().connect_lazy_with(options))
 }
 
-/// Durations in seconds; absolute lifetime is never extended by activity or rotation.
+/// Durations in seconds. Activity never extends the absolute lifetime; session creation,
+/// authorized sign-in and the MFA challenge and its completion start a new one.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionConfig {
     pub idle_seconds: i32,
@@ -704,7 +705,9 @@ pub async fn rotate_for_mfa(
                  'oauth_return', COALESCE(data->>'oauth_return', $4::jsonb->>'mfa_native_return'),
                  'native_oauth_return', data->'native_oauth_return')) || $4,
              account_id=NULL, authorization_generation=NULL, sudo_until=NULL,
-             updated_at=clock_timestamp()
+             updated_at=clock_timestamp(),
+             idle_expires_at=clock_timestamp()+make_interval(secs=>$6),
+             absolute_expires_at=clock_timestamp()+make_interval(secs=>$7)
          WHERE id_hash=$1 AND account_id IS NOT DISTINCT FROM $5
            AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
     )
@@ -713,6 +716,13 @@ pub async fn rotate_for_mfa(
     .bind(&csrf)
     .bind(sqlx::types::Json(data))
     .bind(previous_account)
+    .bind(f64::from(
+        session
+            .config
+            .idle_seconds
+            .min(session.config.absolute_seconds),
+    ))
+    .bind(f64::from(session.config.absolute_seconds))
     .execute(&mut *tx)
     .await?;
     if changed.rows_affected() != 1 {
@@ -730,7 +740,8 @@ pub async fn rotate_for_mfa(
 }
 
 /// Every authentication boundary uses this single function. Logout deletes the row;
-/// login and sudo replace the identifier and CSRF token atomically without extending lifetime.
+/// sudo and reissue replace the identifier and CSRF token atomically without extending
+/// lifetime; an authorized sign-in, an MFA challenge and its completion start a new one.
 #[derive(Debug, Clone, Copy)]
 pub enum PrivilegeChange {
     Login(Uuid),
@@ -801,7 +812,9 @@ pub async fn finish_mfa_in(
                  || jsonb_build_object('mfa_grant',$6::text)
                  || CASE WHEN previous.data->>'mfa_step_up_pending'=$2
                          THEN jsonb_build_object('mfa_step_up_completed',true) ELSE '{}'::jsonb END,
-             updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8
+             updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8,
+             idle_expires_at=clock_timestamp()+make_interval(secs=>$9),
+             absolute_expires_at=clock_timestamp()+make_interval(secs=>$10)
          FROM previous WHERE id_hash=$1 RETURNING previous.data",
     )
     .bind(hash(&record.id))
@@ -812,6 +825,8 @@ pub async fn finish_mfa_in(
     .bind(grant)
     .bind(session.ip.map(|ip| ip.to_string()))
     .bind(&session.agent)
+    .bind(f64::from(session.config.idle_seconds.min(session.config.absolute_seconds)))
+    .bind(f64::from(session.config.absolute_seconds))
     .fetch_one(connection)
     .await?;
     Ok((
@@ -1101,8 +1116,43 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let id = random_token()?;
     let csrf = random_token()?;
     let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
-        sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp(),ip=$7::text::inet,user_agent_summary=$8 WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-            .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).bind(session.ip.map(|ip| ip.to_string())).bind(&session.agent).execute(&mut *tx).await?
+        // Lock the old token before sampling the clock. A session that expired
+        // while waiting for the lock must not acquire a fresh lifetime.
+        sqlx::query(
+            "WITH locked AS MATERIALIZED (
+                 SELECT id_hash, idle_expires_at, absolute_expires_at
+                 FROM web_sessions WHERE id_hash=$1 FOR UPDATE
+             ), rotation AS MATERIALIZED (
+                 SELECT id_hash, idle_expires_at, absolute_expires_at,
+                        clock_timestamp() AS rotated_at FROM locked
+             )
+             UPDATE web_sessions AS s
+             SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5,
+                 authorization_generation=$6, updated_at=rotation.rotated_at,
+                 ip=$7::text::inet, user_agent_summary=$8,
+                 idle_expires_at=rotation.rotated_at+make_interval(secs=>$9),
+                 absolute_expires_at=rotation.rotated_at+make_interval(secs=>$10)
+             FROM rotation WHERE s.id_hash=rotation.id_hash
+               AND rotation.idle_expires_at>rotation.rotated_at
+               AND rotation.absolute_expires_at>rotation.rotated_at",
+        )
+        .bind(hash(&previous_id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(account)
+        .bind(sudo)
+        .bind(generation)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(
+            session
+                .config
+                .idle_seconds
+                .min(session.config.absolute_seconds),
+        ))
+        .bind(f64::from(session.config.absolute_seconds))
+        .execute(&mut *tx)
+        .await?
     } else if matches!(change, PrivilegeChange::ResetAnonymous) {
         sqlx::query(
             "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
