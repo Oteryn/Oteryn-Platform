@@ -39,7 +39,7 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
     Ok(layer(app, config, public.as_deref()))
 }
 
-/// Role confirmation requested by this login on a host shared with the public site.
+/// Admin destination requested by this login on a host shared with the public site.
 #[derive(Clone)]
 pub(crate) struct SharedStaffReturn(Option<String>);
 
@@ -56,11 +56,9 @@ impl SharedStaffReturn {
     }
 }
 
-/// The shared host keeps public sign-in; only role confirmation returns survive it.
+/// The shared host keeps public sign-in; validated admin destinations survive it.
 pub(crate) fn shared_return_path(target: &str) -> Option<&str> {
-    let target = oteryn_admin::web::admin_return_path(target)?;
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
-    matches!(path, "/en/admin/roles/confirm" | "/pl/admin/roles/confirm").then_some(target)
+    oteryn_admin::web::admin_return_path(target)
 }
 
 async fn shared_boundary(

@@ -1803,12 +1803,12 @@ async fn check_native_device_controls(
 }
 
 #[tokio::test]
-async fn postgres_shared_host_mfa_returns_only_to_role_confirmation() -> TestResult {
+async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> TestResult {
     const CHILD: &str = "SHARED_STAFF_HOST_BROWSER_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe()?)
             .args([
-                "postgres_shared_host_mfa_returns_only_to_role_confirmation",
+                "postgres_shared_host_mfa_returns_to_validated_admin_destinations",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1898,15 +1898,21 @@ async fn postgres_shared_host_mfa_returns_only_to_role_confirmation() -> TestRes
         assert_eq!(page.status(), StatusCode::OK);
     }
 
-    // Other staff destinations stay on the public sign-in return.
-    finish_mfa(
-        &app,
-        PUBLIC,
-        "/en/login?next=%2Fadmin%2Fsystem",
-        email,
-        codes.next().ok_or("code")?,
-        "/en/",
-    )
-    .await?;
+    // Other validated admin destinations also survive; rejected ones fall
+    // back to the public sign-in return.
+    for (sign_in, destination) in [
+        ("/en/login?next=%2Fadmin%2Fsystem", "/admin/system"),
+        ("/en/login?next=%2Fen%2Fforum", "/en/"),
+    ] {
+        finish_mfa(
+            &app,
+            PUBLIC,
+            sign_in,
+            email,
+            codes.next().ok_or("code")?,
+            destination,
+        )
+        .await?;
+    }
     Ok(())
 }
