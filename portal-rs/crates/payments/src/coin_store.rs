@@ -392,7 +392,12 @@ pub(crate) struct CheckoutStatus {
     pub(crate) order: CoinOrder,
     pub(crate) bound: bool,
     pub(crate) sandbox_actions: bool,
+    pub(crate) payment_open: bool,
     pub(crate) retry_credit: bool,
+}
+
+pub(super) struct SandboxDecision {
+    record_capture: bool,
 }
 
 fn stripe_environment(environment: &str) -> bool {
@@ -712,12 +717,34 @@ impl CoinPurchases {
     ) -> Result<bool, CoinError> {
         let (restriction, has_policy) = self.payment_eligibility(payer, order).await?;
         match restriction {
-            None => Ok(has_policy),
+            None => {
+                self.require_payment_window(payer, order, stage, session)
+                    .await?;
+                Ok(has_policy)
+            }
             Some(reason) => {
                 self.refused(payer, order, stage, &reason, session).await?;
                 Err(CoinError::Conflict)
             }
         }
+    }
+
+    async fn require_payment_window(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        stage: &str,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), CoinError> {
+        if crate::order_expiry::payment_admission_time(&self.pool, order)
+            .await?
+            .is_none()
+        {
+            self.refused(payer, order, stage, "unpaid_24h", session)
+                .await?;
+            return Err(CoinError::Conflict);
+        }
+        Ok(())
     }
 
     /// An identical replay returns the current order; any changed binding is
@@ -1439,8 +1466,12 @@ impl CoinPurchases {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
         let bound = self.checkout_binding(&row).await?;
-        let sandbox_actions =
-            bound && self.sandbox_enabled() && row.order.state == OrderState::AwaitingPayment;
+        let payment_open = bound
+            && row.order.state == OrderState::AwaitingPayment
+            && crate::order_expiry::payment_admission_time(&self.pool, order)
+                .await?
+                .is_some();
+        let sandbox_actions = payment_open && self.sandbox_enabled();
         if sandbox_actions {
             self.payable(payer, order, "checkout", Some(session))
                 .await?;
@@ -1463,6 +1494,7 @@ impl CoinPurchases {
             order: row.order,
             bound,
             sandbox_actions,
+            payment_open,
             retry_credit,
         })
     }
@@ -1526,9 +1558,13 @@ impl CoinPurchases {
             }
             self.issuance_enabled()?;
             self.payable(payer, order, "checkout", session).await?;
-            self.ensure_intent_with_session(&row, session)
-                .await
-                .map_err(CoinError::from_payment_session)?;
+            if let Err(error) = self.ensure_intent_with_session(&row, session).await {
+                if matches!(error, Error::IllegalTransition) {
+                    self.require_payment_window(payer, order, "checkout", session)
+                        .await?;
+                }
+                return Err(CoinError::from_payment_session(error));
+            }
             if let CoinProvider::Stripe(provider) = &self.provider {
                 row = self.find_order(payer, order).await?;
                 if row.order.state == OrderState::AwaitingPayment {
@@ -1599,13 +1635,26 @@ impl CoinPurchases {
             .sign(&body)
             .map_err(|_| CoinError::Unavailable)?;
         let outcome = self
-            .webhook_with_sandbox_capture(&body, &signature, paid && has_policy, session)
+            .webhook_with_sandbox_decision(
+                &body,
+                &signature,
+                Some(SandboxDecision {
+                    record_capture: paid && has_policy,
+                }),
+                session,
+            )
             .await;
         let row = self.find_order(payer, order).await?;
         if matches!(outcome, Err(Error::SessionExpired)) {
             return Err(CoinError::Unauthorized);
         }
-        if outcome.is_err() && row.order.state == OrderState::AwaitingPayment {
+        if let Err(error) = outcome
+            && row.order.state == OrderState::AwaitingPayment
+        {
+            if matches!(error, Error::IllegalTransition) {
+                self.require_payment_window(payer, order, "sandbox_payment", session)
+                    .await?;
+            }
             return Err(CoinError::Unavailable);
         }
         Ok(row.order)
@@ -1630,29 +1679,20 @@ impl CoinPurchases {
     /// `chargeback` reverse that credit once. A refused delivery whose payload
     /// differs from its event ID's record or from the order's binding is audited.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
-        self.webhook_with_sandbox_capture(body, signature, false, None)
+        self.webhook_with_sandbox_decision(body, signature, None, None)
             .await
     }
 
-    async fn webhook_with_sandbox_capture(
+    async fn webhook_with_sandbox_decision(
         &self,
         body: &[u8],
         signature: &[u8],
-        sandbox_capture: bool,
+        sandbox_decision: Option<SandboxDecision>,
         session: Option<&BrowserSession>,
     ) -> Result<WebhookOutcome, Error> {
         let event = self.verified(body, signature)?;
         let mut tx = self.pool.begin().await?;
-        let captured_at = if sandbox_capture {
-            Some(
-                sqlx::query_scalar("SELECT clock_timestamp()")
-                    .fetch_one(&mut *tx)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let outcome = self.apply_in(&mut tx, &event, captured_at).await;
+        let outcome = self.apply_in(&mut tx, &event, sandbox_decision).await;
         if matches!(outcome, Ok(_) | Err(Error::InvalidInput)) {
             if let Some(session) = session
                 && !session.live_in(&mut tx).await?
@@ -1694,12 +1734,12 @@ impl CoinPurchases {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         event: &CoinEvent,
-        captured_at: Option<OffsetDateTime>,
+        sandbox_decision: Option<SandboxDecision>,
     ) -> Result<WebhookOutcome, Error> {
         sqlx::query("SAVEPOINT coin_purchase_event")
             .execute(&mut **tx)
             .await?;
-        let outcome = self.apply(tx, event, captured_at).await;
+        let outcome = self.apply(tx, event, sandbox_decision).await;
         let end = if outcome.is_ok() {
             "RELEASE SAVEPOINT coin_purchase_event"
         } else {
@@ -1769,7 +1809,7 @@ impl CoinPurchases {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         event: &CoinEvent,
-        captured_at: Option<OffsetDateTime>,
+        sandbox_decision: Option<SandboxDecision>,
     ) -> Result<WebhookOutcome, Error> {
         let provider = self.provider.name();
         let prepared_account =
@@ -1850,6 +1890,19 @@ impl CoinPurchases {
                 .await?;
             }
             EventState::Succeeded | EventState::Failed => {
+                // A payer decision is admitted only inside the payment window,
+                // sampled under the order lock.
+                let captured_at = if let Some(decision) = sandbox_decision {
+                    let admitted_at = crate::order_expiry::payment_admission_time(
+                        &mut **tx,
+                        order.order.order_id,
+                    )
+                    .await?
+                    .ok_or(Error::IllegalTransition)?;
+                    decision.record_capture.then_some(admitted_at)
+                } else {
+                    None
+                };
                 if let Some(captured_at) = captured_at {
                     sqlx::query(
                         "UPDATE coin_purchase_orders SET sandbox_captured_at=$2
