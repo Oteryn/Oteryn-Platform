@@ -3822,7 +3822,7 @@ for (const prefix of ['locale', 'unprefixed']) {
       const link = await mailLink(page, email, /https:\/\/localhost:\d+\/(?:pl|en)\/verify-email\?token=(?:3D)?[a-f0-9]{64}/, 120_000);
       await budget('identity-verification-source', 3);
       expect((await page.goto(link)).status()).toBe(200);
-      const verification = await prepare(page, formSelector);
+      const verification = await prepare(page, formSelector, { password: secret });
       const target = new URL(`${alias}/verify-email`, verification.url);
       target.search = new URL(verification.url).search;
       const pendingState = [pending];
@@ -3837,7 +3837,7 @@ for (const prefix of ['locale', 'unprefixed']) {
           : 'This link is invalid or has expired.');
         expect(await state()).toEqual(pendingState);
       }
-      await useFormMethod(page, verification.url, 'POST', () => submit(page, formSelector), target.href);
+      await useFormMethod(page, verification.url, 'POST', () => submit(page, formSelector, { password: secret }), target.href);
       await expect(page.locator('main')).toContainText(lang === 'pl'
         ? 'Twój adres e-mail został zweryfikowany.'
         : 'Your e-mail has been verified.');
