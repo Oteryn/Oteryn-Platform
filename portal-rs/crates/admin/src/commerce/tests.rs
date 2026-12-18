@@ -756,6 +756,65 @@ async fn payment_review_html(response: axum::response::Response) -> String {
 }
 
 #[tokio::test]
+async fn postgres_staff_refund_final_lease_expiry_needs_review_until_dispatched() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (operation, payment) = queued_refund(&h).await;
+    let app = payment_review_app(&h);
+    let queue_query = format!("id={payment}&queue=true");
+    let set_job = async |sql: &'static str| {
+        let updated = sqlx::query(sql)
+            .bind(payment.to_string())
+            .execute(&h.pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(updated, 1);
+    };
+    // The final attempt is still leased: the worker may yet finish it.
+    set_job(
+        "UPDATE outbox SET state='running',attempts=max_attempts,
+         leased_until=now()+interval '1 hour' WHERE kind='commerce.refund' AND idempotency_key=$1",
+    )
+    .await;
+    assert_eq!(
+        payment_review_get(&app, &queue_query).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    // No worker reclaims an expired final lease, so it needs a review.
+    set_job(
+        "UPDATE outbox SET leased_until=now()-interval '1 second'
+         WHERE kind='commerce.refund' AND idempotency_key=$1",
+    )
+    .await;
+    let expired = payment_review_html(payment_review_get(&app, &queue_query).await).await;
+    assert!(expired.contains("Provider delivery attempts exhausted"));
+    // A committed dispatch keeps both the expired and the dead job out of the queue.
+    sqlx::query(
+        "UPDATE commerce_refunds SET state='done',provider_reference='provider-ref'
+         WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        payment_review_get(&app, &queue_query).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    set_job(
+        "UPDATE outbox SET state='dead',leased_until=NULL
+         WHERE kind='commerce.refund' AND idempotency_key=$1",
+    )
+    .await;
+    assert_eq!(
+        payment_review_get(&app, &queue_query).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    h.close().await;
+}
+
+#[tokio::test]
 async fn postgres_native_refund_review_rejects_stale_disposition_evidence() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL required");

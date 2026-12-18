@@ -253,7 +253,8 @@ fn review_path(uri: &OriginalUri) -> &'static str {
 // digest covers the displayed facts and the generations of mutable records.
 // The first native recovery can appear in both reversal tables, so union the
 // IDs before aggregating the payer's debt.
-// Native delivery can lose its lease after committing the wallet-linked payout.
+// Either delivery can lose its final lease after committing a disposition. An
+// expired legacy lease changes the digest only while its refund is unresolved.
 // Only a review of that digest supplies a timestamp and clears the queue item.
 pub(in crate::commerce) const PAYMENTS: &str = "
     WITH candidates AS MATERIALIZED (
@@ -269,7 +270,9 @@ pub(in crate::commerce) const PAYMENTS: &str = "
           ON f.intent_id=CASE WHEN pg_input_is_valid(job.idempotency_key,'uuid')
                              THEN job.idempotency_key::uuid END
          AND job.idempotency_key=f.intent_id::text AND job.payload->>'operation'=f.operation_id::text
-        WHERE $3 AND job.kind='commerce.refund' AND job.state='dead'
+        WHERE $3 AND job.kind='commerce.refund'
+          AND (job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
+                                   AND job.leased_until<=statement_timestamp()))
         UNION
         SELECT o.payment_intent_id
         FROM outbox job JOIN coin_purchase_orders o
@@ -292,7 +295,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         extract(epoch FROM p.updated_at)::text AS intent_updated_at,
         version.observed AS review_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
-        (native.exhausted OR job.state IS NOT DISTINCT FROM 'dead') AS refund_exhausted,
+        (native.exhausted OR legacy.exhausted) AS refund_exhausted,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
         topup_job.state AS topup_delivery,topup_job.attempts AS topup_attempts,
         evidence.refund_requested,evidence.credited,
@@ -397,6 +400,12 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             EXISTS(SELECT 1 FROM wallet_operations WHERE id=p.id AND kind='top_up') AS credited
     ) evidence
     CROSS JOIN LATERAL (
+        SELECT COALESCE(job.state='dead' OR (job.state='running' AND job.attempts>=job.max_attempts
+                AND job.leased_until<=statement_timestamp()),false)
+            AND f.provider_reference IS NULL
+            AND NOT evidence.refund_settled AND NOT evidence.refund_refused AS exhausted
+    ) legacy
+    CROSS JOIN LATERAL (
         SELECT encode(sha256(convert_to((jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
@@ -415,7 +424,9 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             jsonb_build_array(topup_job.id,topup_job.state,topup_job.attempts,extract(epoch FROM topup_job.updated_at))
             ELSE '[]'::jsonb END || CASE WHEN o.id IS NULL THEN '[]'::jsonb ELSE jsonb_build_array(
             native_approvals.history,lot.remaining,coin_job.idempotency_key,coin_job.payload
-        ) END)::text,'UTF8')),'hex') AS observed
+        ) END || CASE WHEN legacy.exhausted AND job.state='running'
+            THEN jsonb_build_array('expired_commerce_refund_lease') ELSE '[]'::jsonb END
+        )::text,'UTF8')),'hex') AS observed
     ) version
     LEFT JOIN LATERAL (
         SELECT updated_at FROM commerce_operations
@@ -424,7 +435,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
     CROSS JOIN LATERAL (
-        SELECT (COALESCE(o.review_required,false) OR job.state IS NOT DISTINCT FROM 'dead'
+        SELECT (COALESCE(o.review_required,false) OR legacy.exhausted
             OR native.exhausted
             OR (topup_job.state IS NOT DISTINCT FROM 'dead' AND p.state='succeeded' AND NOT evidence.credited))
             AND review.updated_at IS NULL AS pending
