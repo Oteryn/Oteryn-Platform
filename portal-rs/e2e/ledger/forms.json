@@ -843,7 +843,8 @@
     "fields": [
       "_csrf",
       "action",
-      "body"
+      "body",
+      "submission"
     ],
     "buttons": [
       {
@@ -854,7 +855,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 116,
+    "line": 117,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -873,7 +874,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 129,
+    "line": 130,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -893,7 +894,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 130,
+    "line": 131,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -912,7 +913,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 140,
+    "line": 141,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -932,7 +933,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 143,
+    "line": 144,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -951,7 +952,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 144,
+    "line": 145,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -971,7 +972,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 145,
+    "line": 146,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -991,7 +992,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 147,
+    "line": 148,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -3335,6 +3336,7 @@
     "fields": [
       "_csrf",
       "action",
+      "permission_revisions",
       "permissions",
       "role"
     ],

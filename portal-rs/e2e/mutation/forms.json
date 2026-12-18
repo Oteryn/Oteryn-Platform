@@ -1429,6 +1429,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "permission_revisions",
         "role",
         "permissions",
         "action"
@@ -4048,6 +4049,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "body",
         "action"
       ],
@@ -4059,7 +4061,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:116",
+      "source": "crates/admin/src/players/page.html:117",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4076,7 +4078,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:129",
+      "source": "crates/admin/src/players/page.html:130",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4094,7 +4096,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:130",
+      "source": "crates/admin/src/players/page.html:131",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4111,7 +4113,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:140",
+      "source": "crates/admin/src/players/page.html:141",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4129,7 +4131,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:143",
+      "source": "crates/admin/src/players/page.html:144",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4146,7 +4148,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:144",
+      "source": "crates/admin/src/players/page.html:145",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4164,7 +4166,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:145",
+      "source": "crates/admin/src/players/page.html:146",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4182,7 +4184,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:147",
+      "source": "crates/admin/src/players/page.html:148",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
