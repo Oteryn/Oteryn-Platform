@@ -3,7 +3,7 @@ use crate::login_http::{
     AdmittedTurnstileForm, LoginAttempt, LoginSurface, RecoveryLinks, TurnstileForm,
     record_password_submission, submission_source,
 };
-use crate::staff_host::{self, StaffHost};
+use crate::staff_host::{self, SharedStaffReturn, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -301,6 +301,7 @@ struct Page {
     failed: bool,
     recovery_notice: String,
     native_query: String,
+    login_query: String,
     oauth_query: String,
     step_up: bool,
     passkeys_enabled: bool,
@@ -325,6 +326,7 @@ impl Page {
             failed: false,
             recovery_notice: String::new(),
             native_query: String::new(),
+            login_query: String::new(),
             oauth_query: String::new(),
             step_up: false,
             passkeys_enabled: false,
@@ -411,6 +413,20 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
     }
     Ok(response)
 }
+/// The native selection or the staff destination this sign-in form submits with.
+fn login_query(
+    attempt: LoginAttempt,
+    staff: Option<&StaffHost>,
+    shared: Option<&SharedStaffReturn>,
+) -> String {
+    let query = crate::login_http::form_query(attempt, staff);
+    if query.is_empty()
+        && let Some(shared) = shared.and_then(SharedStaffReturn::login_query)
+    {
+        return shared;
+    }
+    query
+}
 async fn show_login(
     (State(context), Extension(language)): (State<Context>, Extension<Language>),
     Extension(session): Extension<BrowserSession>,
@@ -422,6 +438,7 @@ async fn show_login(
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
     (staff, signup): LoginSurface,
+    shared: Option<Extension<SharedStaffReturn>>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let native = attempt.resolve(&session).await?;
@@ -462,6 +479,7 @@ async fn show_login(
     render_page(
         Page {
             native_query: crate::login_http::form_query(attempt, staff.as_deref()),
+            login_query: login_query(attempt, staff.as_deref(), shared.as_deref()),
             registration_available: signup.is_some_and(|Extension(signup)| signup.0),
             step_up: step_up.is_some(),
             passkeys_enabled: staff.is_none()
@@ -861,7 +879,12 @@ async fn establish(
                 }
             }
         }
-        crate::login_http::login_destination(language, target)
+        // Only the shared staff host stores a staff return for a public sign-in.
+        let shared = data["identity.staff_return"]
+            .as_str()
+            .and_then(staff_host::shared_return_path)
+            .map(str::to_owned);
+        crate::login_http::login_destination(language, shared.or(target))
     };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
@@ -903,6 +926,7 @@ async fn login(
     (supplied, peer, headers, uri, (links, flags)): LoginRequest,
     (turnstile, admitted): AdmittedTurnstileForm,
     (staff, signup): LoginSurface,
+    shared: Option<Extension<SharedStaffReturn>>,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
@@ -914,13 +938,14 @@ async fn login(
             headers,
             turnstile,
             (staff, signup),
+            shared,
         )
         .await;
     }
     let attempt = LoginAttempt::parse(&uri.0, staff.is_some())?;
     let retry = format!(
         "/login{}",
-        crate::login_http::form_query(attempt, staff.as_deref())
+        login_query(attempt, staff.as_deref(), shared.as_deref())
     );
     let limiter = supplied
         .map(|v| v.0)
@@ -996,6 +1021,11 @@ async fn login(
                 data.insert("identity.staff_return".into(), target.into());
             }
         } else {
+            if native_target.is_none()
+                && let Some(target) = shared.as_deref().and_then(SharedStaffReturn::destination)
+            {
+                data.insert("identity.staff_return".into(), target.into());
+            }
             let (target, key) = match native_target {
                 Some(target) => {
                     data.insert("mfa_native_return".into(), target.clone().into());
