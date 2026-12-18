@@ -1183,16 +1183,33 @@ async fn generic_role_revocation_requires_a_nonterminating_survivor() -> TestRes
         .bind(pending)
         .execute(&db.pool)
         .await?;
+    // A survivor enrollment held by a pending reset is waited for, never counted:
+    // the bounded wait ends in a retryable lock timeout instead of a decision.
     let mut reset = db.pool.begin().await?;
     sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
         .bind(pending)
         .execute(&mut *reset)
         .await?;
-    assert!(matches!(revoke().await, Err(super::Error::Denied)));
+    assert!(matches!(
+        revoke().await,
+        Err(super::Error::Storage(ref e))
+            if matches!(e.as_database_error().and_then(|e| e.code()).as_deref(), Some("55P03" | "57014"))
+    ));
     reset.commit().await?;
     assert!(matches!(revoke().await, Err(super::Error::Denied)));
     insert_totp(&db, pending, true).await?;
+    // A survivor whose enrollment is briefly locked by its own sign-in still counts.
+    let mut busy = db.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM account_mfa_totp WHERE account_id=$1 FOR UPDATE")
+        .bind(pending)
+        .execute(&mut *busy)
+        .await?;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        busy.commit().await
+    });
     assert_eq!(revoke().await?, Some(role));
+    release.await??;
     db.close().await
 }
 

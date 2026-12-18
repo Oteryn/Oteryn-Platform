@@ -424,13 +424,16 @@ pub mod ingest_budget;
 
 /// The caller holds the RBAC writer fence after locking the affected accounts.
 /// Every protected membership being removed needs a survivor with confirmed
-/// staff TOTP. Hold that enrollment through commit. Skip an enrollment locked
-/// by a concurrent update so a reset cannot be counted and the check never waits for it.
+/// staff TOTP. Hold that enrollment through commit. A concurrently locked
+/// enrollment is waited for within the mutation budget and rechecked after the
+/// wait, so a reset is never counted and a busy survivor is never treated as
+/// missing; a budget timeout surfaces as a retryable storage error.
 pub async fn protected_role_survives(
     connection: &mut PgConnection,
     account: sqlx::types::Uuid,
     role: Option<sqlx::types::Uuid>,
 ) -> Result<bool, sqlx::Error> {
+    mutation_budget(&mut *connection).await?;
     sqlx::query_scalar(
         "SELECT NOT EXISTS (
             SELECT 1 FROM account_roles mine JOIN roles r ON r.id=mine.role_id
@@ -446,7 +449,7 @@ pub async fn protected_role_survives(
                     SELECT 1 FROM account_terminations t
                     WHERE t.account_id=a.id AND t.cancelled_at IS NULL AND t.finalized_at IS NULL
                   )
-                FOR SHARE OF m SKIP LOCKED
+                FOR SHARE OF m
               )
         )",
     )
