@@ -435,6 +435,16 @@ pub struct KeyReissue {
     pub recovery_key: String,
 }
 
+// Derive the grant from the secret reset token and browser identity so the
+// same browser can restart without storing either credential in plaintext.
+fn reissue_grant(token: &str, browser: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"oteryn:backup-key-reissue-start:");
+    hash.update(browser);
+    hash.update(token);
+    hex::encode(hash.finalize())
+}
+
 fn reissue_grant_hash(grant: &str, browser: &[u8]) -> Vec<u8> {
     let mut hash = Sha256::new();
     hash.update(b"oteryn:backup-key-reissue:");
@@ -490,14 +500,21 @@ pub async fn issue_key_reissue(
         return Err(Error::InvalidInput);
     }
     let email = normalize_email(email);
+    let grant = reissue_grant(token, browser);
+    let grant_hash = reissue_grant_hash(&grant, browser);
     let token = token_hash(token);
+    // The browser that started a replacement can restart it with the same link
+    // until that start expires, for example after losing the response.
     let has_candidate: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM account_password_resets
          WHERE recovery_email=$1 AND token_hash=$2 AND backup_verified_at IS NOT NULL
-           AND used_at IS NULL AND expires_at>clock_timestamp())",
+           AND expires_at>clock_timestamp()
+           AND (used_at IS NULL OR
+                (key_reissue_grant_hash=$3 AND key_reissue_expires_at>clock_timestamp())))",
     )
     .bind(&email)
     .bind(&token)
+    .bind(&grant_hash)
     .fetch_one(pool)
     .await?;
     if !has_candidate {
@@ -513,26 +530,30 @@ pub async fn issue_key_reissue(
     if !live_backup(&mut tx, id, &email, false).await? {
         return Err(Error::Rejected);
     }
-    let stored: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT token_hash FROM account_password_resets
-         WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp()",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT token_hash FROM account_password_resets WHERE account_id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token))) {
         return Err(Error::Rejected);
     }
-    let grant = new_token()?;
+    // A restart replaces only the candidate. The grant stays browser-bound and
+    // keeps its first deadline, and the link stays spent for password reset.
     let consumed = sqlx::query(
-        "UPDATE account_password_resets SET used_at=clock_timestamp(),updated_at=clock_timestamp(),
+        "UPDATE account_password_resets SET used_at=coalesce(used_at,clock_timestamp()),
+            updated_at=clock_timestamp(),
             key_reissue_grant_hash=$2,key_reissue_key_hash=$3,
             key_reissue_email=recovery_email,key_reissue_backup_verified_at=backup_verified_at,
-            key_reissue_expires_at=LEAST(expires_at,clock_timestamp()+interval '10 minutes')
-         WHERE account_id=$1 AND used_at IS NULL AND expires_at>clock_timestamp()",
+            key_reissue_expires_at=CASE WHEN used_at IS NULL
+                THEN LEAST(expires_at,clock_timestamp()+interval '10 minutes')
+                ELSE key_reissue_expires_at END
+         WHERE account_id=$1 AND expires_at>clock_timestamp()
+           AND (used_at IS NULL OR
+                (key_reissue_grant_hash=$2 AND key_reissue_expires_at>clock_timestamp()))",
     )
     .bind(id)
-    .bind(reissue_grant_hash(&grant, browser))
+    .bind(&grant_hash)
     .bind(digest)
     .execute(&mut *tx)
     .await?;

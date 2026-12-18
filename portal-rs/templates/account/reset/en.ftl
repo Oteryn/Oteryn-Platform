@@ -20,6 +20,7 @@ reset-reissue-password = Current password
 reset-reissue-save = Save this key somewhere safe. Enter it below to replace your previous key.
 reset-reissue-key = Recovery key
 reset-reissue-confirm = Confirm new key
+reset-reissue-restart = To start over, reopen the original link in this browser within ten minutes of your first attempt and choose Replace recovery key again.
 reset-reissue-new-link = Request a new link
 
 reset-completed = Your password has been reset.
