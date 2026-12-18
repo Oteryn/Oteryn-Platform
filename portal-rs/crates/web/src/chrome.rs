@@ -186,7 +186,13 @@ pub async fn with_chrome(
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
+    // Let the router answer unmounted paths, including disabled features.
+    let matched = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some();
     if matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+        && matched
         && matches!(account, oteryn_ui::Account::Anonymous)
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
@@ -214,6 +220,22 @@ pub async fn with_chrome(
                 [(header::CACHE_CONTROL, "private, no-store")],
             )
                 .into_response();
+        }
+        let anonymous_required = !shell.registry.login;
+        if anonymous_required {
+            // Without a mounted sign-in page there is nowhere to redirect.
+            let status = axum::http::StatusCode::UNAUTHORIZED;
+            let mut response = if explicitly_accepts_browser_html(&request) {
+                let mut chrome = shell
+                    .registry
+                    .chrome(lang, &path, oteryn_ui::Account::Anonymous);
+                customize(&mut chrome);
+                oteryn_ui::error(&chrome, status)
+            } else {
+                status.into_response()
+            };
+            ensure_no_store(response.headers_mut());
+            return response;
         }
         let mut login = format!("/{lang}/login");
         if let Some(target) = request.uri().path_and_query()
@@ -808,6 +830,68 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn protected_gets_require_authentication_without_disabled_login_redirects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let protected = [
+            "account",
+            "account/privacy",
+            "panel/items/world/character",
+            "support/tickets",
+            "support/tickets/42",
+            "support/reports",
+            "atlas/places",
+        ];
+        for login in [false, true] {
+            let mut registry = Registry::default();
+            registry.login = login;
+            let mut app = Router::new();
+            for path in protected {
+                app = app.route(
+                    &format!("/{{lang}}/{path}"),
+                    get(|| async { StatusCode::OK }),
+                );
+            }
+            let app = app.layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry,
+                    sessions: SessionLayer::new(pool.clone()),
+                },
+                middleware,
+            ));
+            for lang in ["pl", "en"] {
+                for path in protected {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
+                        .await?;
+                    if login {
+                        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{lang}/{path}");
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/login")
+                        );
+                    } else {
+                        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{lang}/{path}");
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                        assert!(!response.headers().contains_key(header::SET_COOKIE));
+                    }
+                }
+                // An unmounted protected page stays a plain not-found answer.
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(format!("/{lang}/pass")).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert!(!response.headers().contains_key(header::LOCATION));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
         const PAGE: &str = "<html><body><main>Feature</main></body></html>";
@@ -1096,6 +1180,8 @@ mod response_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let pool =
             sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let mut registry = Registry::default();
+        registry.login = true;
         let app = Router::new()
             .route(
                 "/{lang}/cold",
@@ -1145,7 +1231,7 @@ mod response_tests {
             .route("/{lang}/account/passkeys", get(|| async { StatusCode::OK }))
             .layer(axum::middleware::from_fn_with_state(
                 Shell {
-                    registry: Registry::default(),
+                    registry,
                     sessions: SessionLayer::new(pool),
                 },
                 middleware,

@@ -268,6 +268,7 @@ async fn load(
     }
     let more = rows.len() > PAGE_SIZE;
     rows.truncate(PAGE_SIZE);
+    let selected_subjects: Vec<_> = rows.iter().map(|(subject, _, _)| subject.clone()).collect();
     let mut identities = vec![];
     let mut result = vec![];
     for (subject, payload, _) in rows {
@@ -393,6 +394,39 @@ async fn load(
     for (family, subject, payload) in identities {
         let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public_snapshots WHERE family=$4 AND NOT public_projection_conflicted($4) AND subject=$1 AND NOT is_watermark AND epoch=$2::numeric AND epoch=(SELECT highest_epoch FROM public_projection_state WHERE id=1) AND payload=$3)").bind(subject).bind(&epoch).bind(payload).bind(family).fetch_one(&mut *fence).await.map_err(|_| Unavailable::Database)?;
         if !current {
+            return Err(Unavailable::Evidence);
+        }
+    }
+    // A publisher can introduce a competing subject without changing the epoch
+    // or any selected payload. Recheck those names while publication is fenced.
+    // Only unscoped details also require exact names to be unique across worlds.
+    if !selected_subjects.is_empty() {
+        let ambiguous: bool = sqlx::query_scalar(
+            r#"WITH guilds AS NOT MATERIALIZED (
+                 SELECT subject, payload->'guild'->0->>'world_id' AS world_id,
+                        payload->'guild'->0->>'name' AS name
+                 FROM public_snapshots
+                 WHERE family='guild' AND NOT is_watermark AND epoch=$1::numeric
+             )
+             SELECT EXISTS (
+                 SELECT 1 FROM guilds selected
+                 JOIN guilds candidate ON candidate.subject <> selected.subject
+                 WHERE selected.subject=ANY($2::text[])
+                   AND candidate.world_id=ANY($3::text[])
+                   AND ((candidate.world_id=selected.world_id
+                         AND lower(candidate.name COLLATE pg_unicode_fast) =
+                             lower(selected.name COLLATE pg_unicode_fast))
+                        OR ($4 AND candidate.name=selected.name))
+             )"#,
+        )
+        .bind(&epoch)
+        .bind(&selected_subjects)
+        .bind(&world_ids)
+        .bind(name.is_some() && picker.selected().is_none())
+        .fetch_one(&mut *fence)
+        .await
+        .map_err(|_| Unavailable::Database)?;
+        if ambiguous {
             return Err(Unavailable::Evidence);
         }
     }

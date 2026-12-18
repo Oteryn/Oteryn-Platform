@@ -6,14 +6,39 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+pub(super) const WRITE_LOCK_TIMEOUT: &str = "100ms";
+
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    begin_with_lock_timeout(pool, "100ms").await
+    begin_with_lock_timeout(pool, WRITE_LOCK_TIMEOUT).await
 }
 
 pub(super) async fn begin_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
     // Serving reads can wait briefly for the publisher to commit its projection.
     begin_with_lock_timeout(pool, "300ms").await
+}
+
+/// Take the exclusive League publication fence. The longer wait keeps the
+/// exclusive request queued while brief shared serving reads drain; later
+/// statements return to the ordinary write lock wait.
+pub(super) async fn begin_publication(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
+    let mut tx = begin_with_lock_timeout(pool, "500ms").await?;
+    sqlx::query("SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)")
+        .execute(&mut *tx)
+        .await?;
+    set_lock_timeout(&mut tx, WRITE_LOCK_TIMEOUT).await?;
+    Ok(tx)
+}
+
+pub(super) async fn set_lock_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    timeout: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(timeout)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn begin_with_lock_timeout(
@@ -128,13 +153,8 @@ impl<A: Authority> League<A> {
         h.update(Sha256::digest(d.payload));
         h.update(Sha256::digest(d.wire));
         let fingerprint = schema::hash(&h.finalize());
-        let mut tx = begin(&self.pool).await?;
         // One lock order for all league writes, receipt identities and final controls.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = begin_publication(&self.pool).await?;
         let fence = self.authority.admission_fence(&mut tx, now).await?;
         if fence.epoch == 0
             || fence.recovery_generation == 0
@@ -303,10 +323,7 @@ impl<A: Authority> League<A> {
     ) -> Result<(Fence, [u64; 2], u64)> {
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
-            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-                .bind(timeout)
-                .execute(&mut **tx)
-                .await?;
+            set_lock_timeout(tx, timeout).await?;
         }
         sqlx::query(
             "SELECT pg_advisory_xact_lock_shared('league_subjects'::regclass::oid::int, 94000003)",
@@ -320,10 +337,40 @@ impl<A: Authority> League<A> {
             return Err(Error::Unavailable);
         }
         // Check feed-wide completeness independently of the serving bound.
-        let incomplete: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM league_subjects s WHERE (s.finalized_at IS NULL OR s.finalized_at>$1) AND NOT EXISTS(SELECT 1 FROM league_feed_withdrawals w WHERE w.authority=s.authority AND w.family=s.family AND w.world_id=s.world_id AND w.subject_id=s.subject_id AND w.withdrawn) AND (s.quarantined OR s.epoch<>$2::numeric OR s.recovery_generation<>$3::numeric OR (convert_from(s.wire,'UTF8')::jsonb->>'source_observed_at')::numeric>CASE s.family WHEN 'world_event_outcome' THEN $4::numeric WHEN 'guild_season' THEN $5::numeric ELSE 0 END OR NOT EXISTS(SELECT 1 FROM league_audit a WHERE a.authority=s.authority AND a.family=s.family AND a.world_id=s.world_id AND a.subject_id=s.subject_id AND a.epoch=s.epoch AND a.revision=s.revision AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms/1000>$1)))")
-            .bind(i64::try_from(now.saturating_sub(90*86400)).map_err(|_| Error::Invalid)?)
-            .bind(fence.epoch.to_string()).bind(fence.recovery_generation.to_string())
-            .bind(events.to_string()).bind(seasons.to_string()).fetch_one(&mut **tx).await?;
+        // Staging previews have their own read path and no Game audit evidence.
+        let incomplete: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM league_subjects s
+                WHERE ($6::text IS NULL OR s.authority=$6)
+                  AND s.authority<>'staging-sample'
+                  AND (s.finalized_at IS NULL OR s.finalized_at>$1)
+                  AND NOT EXISTS(
+                      SELECT 1 FROM league_feed_withdrawals w
+                      WHERE w.authority=s.authority AND w.family=s.family AND w.world_id=s.world_id
+                        AND w.subject_id=s.subject_id AND w.withdrawn
+                  )
+                  AND (
+                      s.quarantined OR s.epoch<>$2::numeric OR s.recovery_generation<>$3::numeric
+                      OR (convert_from(s.wire,'UTF8')::jsonb->>'source_observed_at')::numeric >
+                          CASE s.family WHEN 'world_event_outcome' THEN $4::numeric
+                                        WHEN 'guild_season' THEN $5::numeric ELSE 0 END
+                      OR NOT EXISTS(
+                          SELECT 1 FROM league_audit a
+                          WHERE a.authority=s.authority AND a.family=s.family AND a.world_id=s.world_id
+                            AND a.subject_id=s.subject_id AND a.epoch=s.epoch AND a.revision=s.revision
+                            AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms/1000>$1
+                      )
+                  )
+            )",
+        )
+        .bind(i64::try_from(now.saturating_sub(90 * 86400)).map_err(|_| Error::Invalid)?)
+        .bind(fence.epoch.to_string())
+        .bind(fence.recovery_generation.to_string())
+        .bind(events.to_string())
+        .bind(seasons.to_string())
+        .bind(self.authority.serving_authority()?)
+        .fetch_one(&mut **tx)
+        .await?;
         if incomplete {
             return Err(Error::Unavailable);
         }
@@ -337,8 +384,30 @@ impl<A: Authority> League<A> {
         [events, seasons]: [u64; 2],
         now: u64,
     ) -> Result<Vec<Snapshot>> {
-        let rows = sqlx::query("SELECT family,wire,quarantined,epoch::text,recovery_generation::text,content_hash,record_hash,EXISTS(SELECT 1 FROM league_audit a WHERE a.authority=league_subjects.authority AND a.family=league_subjects.family AND a.world_id=league_subjects.world_id AND a.subject_id=league_subjects.subject_id AND a.epoch=league_subjects.epoch AND a.revision=league_subjects.revision AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms / 1000 > $1) AS audit_available FROM league_subjects WHERE (finalized_at IS NULL OR finalized_at > $1) AND NOT EXISTS(SELECT 1 FROM league_feed_withdrawals w WHERE w.authority=league_subjects.authority AND w.family=league_subjects.family AND w.world_id=league_subjects.world_id AND w.subject_id=league_subjects.subject_id AND w.withdrawn) ORDER BY authority,family,world_id,subject_id LIMIT $2")
-            .bind(i64::try_from(now.saturating_sub(90*86400)).map_err(|_| Error::Invalid)?).bind(SERVING_LIMIT as i64).fetch_all(&mut **tx).await?;
+        let rows = sqlx::query(
+            "SELECT s.family,s.wire,s.quarantined,s.epoch::text,s.recovery_generation::text,
+                    s.content_hash,s.record_hash,EXISTS(
+                        SELECT 1 FROM league_audit a
+                        WHERE a.authority=s.authority AND a.family=s.family AND a.world_id=s.world_id
+                          AND a.subject_id=s.subject_id AND a.epoch=s.epoch AND a.revision=s.revision
+                          AND octet_length(a.signature)>0 AND a.occurred_at_unix_ms/1000>$1
+                    ) AS audit_available
+             FROM league_subjects s
+             WHERE ($3::text IS NULL OR s.authority=$3)
+               AND s.authority<>'staging-sample'
+               AND (s.finalized_at IS NULL OR s.finalized_at>$1)
+               AND NOT EXISTS(
+                   SELECT 1 FROM league_feed_withdrawals w
+                   WHERE w.authority=s.authority AND w.family=s.family AND w.world_id=s.world_id
+                     AND w.subject_id=s.subject_id AND w.withdrawn
+               )
+             ORDER BY s.authority,s.family,s.world_id,s.subject_id LIMIT $2",
+        )
+        .bind(i64::try_from(now.saturating_sub(90 * 86400)).map_err(|_| Error::Invalid)?)
+        .bind(SERVING_LIMIT as i64)
+        .bind(self.authority.serving_authority()?)
+        .fetch_all(&mut **tx)
+        .await?;
         let mut out = vec![];
         for row in rows {
             if !row.try_get::<bool, _>("audit_available")?
@@ -386,12 +455,7 @@ impl<A: Authority> League<A> {
             return Err(Error::Unavailable);
         }
         let cutoff = i64::try_from(now.saturating_sub(90 * 86400)).map_err(|_| Error::Invalid)?;
-        let mut tx = begin(&self.pool).await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = begin_publication(&self.pool).await?;
         sqlx::query("DELETE FROM league_audit WHERE ctid IN (SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 ORDER BY occurred_at_unix_ms / 1000 LIMIT 256)")
             .bind(cutoff)
             .execute(&mut *tx)

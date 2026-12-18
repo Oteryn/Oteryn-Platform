@@ -111,7 +111,9 @@ fn filters(q: &str) -> Filters {
     }
 }
 async fn get(app: Router, path: &str) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
-    let mut request = Request::get(path).body(Body::empty())?;
+    let mut request = Request::get(path)
+        .header(header::ACCEPT, "text/html")
+        .body(Body::empty())?;
     request.extensions_mut().insert(ConnectInfo(
         "127.0.0.1:42148".parse::<std::net::SocketAddr>()?,
     ));
@@ -254,6 +256,18 @@ async fn postgres_search_offers_only_configured_providers() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    let version: sqlx::types::Uuid = sqlx::query_scalar(
+        "INSERT INTO world_versions (id,source_commit,status) VALUES (uuidv7(),repeat('a',40),'ready') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Item','dragon','{}',true)")
+        .bind(version)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO world_visibility (kind,key,allowed) VALUES ('Item','dragon',true)")
+        .execute(&db.pool)
+        .await?;
     let provider = |kind: &'static str, path: &'static str| -> Provider {
         Arc::new(move |lang, query, _| {
             Box::pin(async move {
@@ -268,7 +282,10 @@ async fn postgres_search_offers_only_configured_providers() -> TestResult {
     for (world, characters) in [(false, false), (true, false), (false, true), (true, true)] {
         let app = routes(SearchState {
             pool: db.pool.clone(),
-            world: world.then(|| provider("world", "wiki/items/dragon")),
+            world: world.then(|| WorldProvider {
+                selection: Arc::new(move || Box::pin(async move { Ok(Some(version.to_string())) })),
+                reader: Arc::new(|_, _, key| Box::pin(async move { Ok(Some(key)) })),
+            }),
             characters: characters.then(|| provider("characters", "characters/dragon")),
         });
         for (lang, world_label, character_label) in [
@@ -312,6 +329,262 @@ async fn postgres_search_offers_only_configured_providers() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_disabled_search_requires_explicit_scope_change() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,
+                          translation_published_at,translation_source_updated_at)
+         VALUES ('dragon','Dragon news','body',now(),'Dragon wiadomości','body',now(),now())",
+    )
+    .execute(&db.pool)
+    .await?;
+    let app = routes(SearchState {
+        pool: db.pool.clone(),
+        world: None,
+        characters: None,
+    })
+    .layer(axum::middleware::from_fn_with_state(
+        crate::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: crate::session::SessionLayer::new(db.pool.clone()),
+        },
+        crate::chrome::middleware,
+    ));
+    for (path, lang, world, characters, disabled) in [
+        (
+            "/en/search",
+            "en",
+            "World entities",
+            "Characters",
+            "unavailable",
+        ),
+        (
+            "/pl/search",
+            "pl",
+            "Encje świata",
+            "Postacie",
+            "niedostępne",
+        ),
+        ("/search", "pl", "Encje świata", "Postacie", "niedostępne"),
+    ] {
+        for (kind, q, label) in [("world", "dragon", world), ("characters", "x", characters)] {
+            let url = format!("{path}?q={q}&kind={kind}");
+            for request in [&url, &format!("{path}?kind={kind}")] {
+                let (status, html) = get(app.clone(), request).await?;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(
+                    html.contains("id=\"kind\" name=\"kind\" required>"),
+                    "{html}"
+                );
+                assert!(html.contains(&format!(
+                    "<option value=\"\" disabled selected>{label} ({disabled})</option>"
+                )));
+                assert!(html.contains("<option value=\"editorial\">"));
+                assert!(html.contains(&format!("action=\"/{lang}/search\"")));
+                assert!(!html.contains(&format!("<option value=\"{kind}\"")));
+                assert!(!html.contains(&format!("/{lang}/news/dragon")));
+            }
+            let (status, html) = get(app.clone(), &url).await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(html.contains(&format!("value=\"{q}\"")));
+        }
+        let (status, html) = get(
+            app.clone(),
+            &format!("/{lang}/search?q=dragon&kind=editorial"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!("/{lang}/news/dragon")));
+        assert_eq!(
+            get(app.clone(), &format!("/{lang}/search?q=x&kind=editorial"))
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut request = Request::get("/en/search?q=dragon&kind=world")
+        .header(header::ACCEPT, "application/json")
+        .body(Body::empty())?;
+    request.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:42148".parse::<std::net::SocketAddr>()?,
+    ));
+    let response = app.oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+    assert_eq!(payload["status"], 503);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_unavailable_configured_search_keeps_retry_scope() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let unavailable: Provider =
+        Arc::new(|_, _, _| Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) }));
+    let app = routes(SearchState {
+        pool: db.pool.clone(),
+        world: Some(WorldProvider {
+            selection: Arc::new(|| Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })),
+            reader: Arc::new(|_, _, _| Box::pin(async { Ok(None) })),
+        }),
+        characters: Some(unavailable),
+    });
+    for (lang, retry) in [
+        ("en", "Try again later."),
+        ("pl", "Spróbuj ponownie później."),
+    ] {
+        for (kind, q) in [("world", "dragon"), ("characters", "x")] {
+            let url = format!("/{lang}/search?q={q}&kind={kind}");
+            for _ in 0..2 {
+                let (status, html) = get(app.clone(), &url).await?;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(html.contains(&format!("<option value=\"{kind}\" selected>")));
+                assert!(html.contains(&format!("value=\"{q}\"")));
+                assert!(html.contains(retry));
+            }
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_world_search_matches_and_renders_public_presentation() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::raw_sql(
+        "INSERT INTO world_versions(id,source_commit,status)
+         VALUES ('00000000-0000-0000-0000-000000000050',repeat('a',40),'ready');
+         UPDATE world_active_version SET version_id='00000000-0000-0000-0000-000000000050'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let data = serde_json::json!({
+        "definition": {
+            "semantics": {"presentation": {"state": "KNOWN", "value": {
+                "name": {"state": "KNOWN", "value": "Szafirowy Talizman"}
+            }}}
+        }
+    });
+    let mut unknown = data.clone();
+    unknown["definition"]["semantics"]["presentation"]["value"]["name"]["state"] = "UNKNOWN".into();
+    let mut malformed = data.clone();
+    malformed["definition"]["semantics"]["presentation"]["value"]["name"]["value"] =
+        "Szafirowy\u{0085}Talizman".into();
+    let mut localized = data.clone();
+    localized["definition"]["names"] = serde_json::json!({"en":"Ivory Token","pl":""});
+    localized["definition"]["display_name"] = "Shadowed Name".into();
+    let legacy = serde_json::json!({
+        "authoring": {"profile": {"details": {"display_name": ""}}},
+        "names": {"pl": 42},
+        "display_name": "",
+        "name": "Bronze Emblem"
+    });
+    for (key, data, allowed) in [
+        ("native-01", data.clone(), true),
+        ("native-02", unknown, true),
+        ("native-03", data, false),
+        ("native-04", malformed, true),
+        ("legacy-01", localized, true),
+        ("legacy-02", legacy, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO world_entities(version_id,kind,key,data,publishable)
+             SELECT version_id,'Item',$1,$2,true FROM world_active_version",
+        )
+        .bind(key)
+        .bind(data)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES ('Item',$1,$2)")
+            .bind(key)
+            .bind(allowed)
+            .execute(&db.pool)
+            .await?;
+    }
+    let selection_pool = db.pool.clone();
+    let read_pool = db.pool.clone();
+    let world = WorldProvider {
+        selection: Arc::new(move || {
+            let pool = selection_pool.clone();
+            Box::pin(async move {
+                sqlx::query_scalar("SELECT version_id::text FROM world_active_version")
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                    .map(Option::flatten)
+            })
+        }),
+        reader: Arc::new(move |lang, kind, key| {
+            let pool = read_pool.clone();
+            Box::pin(async move {
+                let entity: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT e.data FROM world_entities e
+                     JOIN world_active_version a USING(version_id)
+                     JOIN world_visibility v USING(kind,key)
+                     WHERE e.kind=$1 AND e.key=$2 AND e.publishable AND v.allowed",
+                )
+                .bind(kind)
+                .bind(&key)
+                .fetch_optional(&pool)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                Ok(entity.map(|data| world_title(&data, &key, &lang)))
+            })
+        }),
+    };
+    let app = routes(SearchState {
+        pool: db.pool.clone(),
+        world: Some(world),
+        characters: None,
+    });
+    for lang in ["en", "pl"] {
+        let (status, html) = get(
+            app.clone(),
+            &format!("/{lang}/search?kind=world&q=talizman"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let result = |key, title| format!("href=\"/{lang}/wiki/items/{key}\">{title}</a>");
+        assert!(
+            html.contains(&result("native-01", "Szafirowy Talizman")),
+            "{html}"
+        );
+        assert_eq!(
+            html.contains(&result("legacy-01", "Szafirowy Talizman")),
+            lang == "pl"
+        );
+        for key in ["native-02", "native-03", "native-04"] {
+            assert!(!html.contains(key));
+        }
+        let (_, html) = get(
+            app.clone(),
+            &format!("/{lang}/search?kind=world&q=native-01"),
+        )
+        .await?;
+        assert!(html.contains(&result("native-01", "Szafirowy Talizman")));
+        let (_, html) = get(
+            app.clone(),
+            &format!("/{lang}/search?kind=world&q=shadowed"),
+        )
+        .await?;
+        assert!(!html.contains("legacy-01"));
+        let (status, html) =
+            get(app.clone(), &format!("/{lang}/search?kind=world&q=emblem")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&result("legacy-02", "Bronze Emblem")));
+    }
+    let (_, html) = get(app, "/en/search?kind=world&q=ivory").await?;
+    assert!(html.contains("href=\"/en/wiki/items/legacy-01\">Ivory Token</a>"));
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_http_success_refusal_bad_input_and_escaping() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -332,7 +605,12 @@ async fn postgres_http_success_refusal_bad_input_and_escaping() -> TestResult {
     assert!(!html.contains(r#"<option value="world""#));
     let world = routes(SearchState {
         pool: db.pool.clone(),
-        world: Some(Arc::new(|_, _, _| Box::pin(async { Ok(Vec::new()) }))),
+        world: Some(WorldProvider {
+            selection: Arc::new(|| {
+                Box::pin(async { Ok(Some("00000000-0000-0000-0000-000000000000".into())) })
+            }),
+            reader: Arc::new(|_, _, _| Box::pin(async { Ok(None) })),
+        }),
         characters: None,
     });
     let (status, html) = get(world, "/pl/search?q=smok&kind=world").await?;
