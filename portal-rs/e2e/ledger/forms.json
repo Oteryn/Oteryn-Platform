@@ -3259,7 +3259,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 82,
+    "line": 83,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3288,7 +3288,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 100,
+    "line": 101,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3308,7 +3308,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 111,
+    "line": 112,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3328,7 +3328,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 121,
+    "line": 122,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",

@@ -73,6 +73,7 @@
 {% for grant in grants %}
 <div class="op-panel op-stack">
 {% if grant.revocation %}<strong>{% if lang == "pl" %}Odebranie roli{% else %}Role revocation{% endif %}</strong>{% endif %}
+<p>{% if lang == "pl" %}Identyfikator wniosku{% else %}Request ID{% endif %} <code>{{ grant.id }}</code></p>
 <p>{{ role_label }} <code>{{ grant.role_key }}</code></p>
 <p>{{ account_label }} <code>{{ grant.target }}</code></p>
 <p>{% if lang == "pl" %}Wnioskodawca{% else %}Requested by{% endif %} <code>{{ grant.requester }}</code></p>
