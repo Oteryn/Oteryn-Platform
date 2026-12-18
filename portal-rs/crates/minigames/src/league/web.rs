@@ -402,12 +402,15 @@ async fn page<A: Authority>(
             Ok(_) | Err(Error::MissingGameData | Error::Unavailable)
         )
         && let Ok(now) = u64::try_from((state.clock)())
-        && let Ok(Ok(samples)) =
-            tokio::time::timeout_at(deadline, read_samples(&state.league.pool, now)).await
     {
-        match &mut overview {
-            Ok(overview) => overview.decisions.extend(samples),
-            Err(Error::MissingGameData | Error::Unavailable) if !samples.is_empty() => {
+        let samples = tokio::time::timeout_at(deadline, read_samples(&state.league.pool, now))
+            .await
+            .unwrap_or(Err(Error::Unavailable));
+        match (&mut overview, samples) {
+            (Ok(overview), Ok(samples)) => overview.decisions.extend(samples),
+            (Err(Error::MissingGameData | Error::Unavailable), Ok(samples))
+                if !samples.is_empty() =>
+            {
                 overview = Ok(Overview {
                     decisions: samples,
                     active: Vec::new(),
@@ -417,7 +420,9 @@ async fn page<A: Authority>(
                     generation: 0,
                 });
             }
-            Err(_) => {}
+            // A failed sample lookup cannot confirm that the Game feed is missing.
+            (Err(Error::MissingGameData), Err(_)) => overview = Err(Error::Unavailable),
+            _ => {}
         }
     }
     match overview {
@@ -472,11 +477,13 @@ async fn submit<A: Authority>(
 // Sample results do not attest to a live Game feed. They cannot use its
 // recovery witness or verified audit path.
 async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::Snapshot>> {
+    // Retention clears the payload and leaves the subject row in place.
     let rows: Vec<Vec<u8>> = tokio::time::timeout(
         Duration::from_secs(2),
         sqlx::query_scalar(
             "SELECT wire FROM league_subjects WHERE authority='staging-sample'
          AND family='guild_season' AND final_state AND NOT quarantined
+         AND octet_length(wire)>0
          ORDER BY world_id, subject_id LIMIT 16",
         )
         .fetch_all(pool),
