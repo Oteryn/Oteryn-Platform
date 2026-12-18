@@ -1,10 +1,12 @@
-use oteryn_db::outbox::{self, PgPool, Uuid};
+use oteryn_db::outbox::{self, Postgres, Transaction, Uuid};
 
 /// Recheck current delivery consent, account state, and the batch's visible replies.
-pub(super) async fn deliverable(pool: &PgPool, email: Uuid) -> Result<bool, outbox::Error> {
-    outbox::query_scalar(
-        "SELECT EXISTS(
-             SELECT 1 FROM forum_mail_batches m
+pub(super) async fn deliverable(
+    tx: &mut Transaction<'_, Postgres>,
+    email: Uuid,
+) -> Result<bool, outbox::Error> {
+    let eligible: Option<bool> = outbox::query_scalar(
+        "SELECT true FROM forum_mail_batches m
              JOIN forum_subscriptions s USING(thread_id,account_id)
              JOIN account_notification_prefs n ON n.account_id=m.account_id
                  AND n.category='forum' AND n.email_enabled
@@ -21,6 +23,10 @@ pub(super) async fn deliverable(pool: &PgPool, email: Uuid) -> Result<bool, outb
                  FROM account_roles ar JOIN role_permissions rp USING(role_id)
                  WHERE ar.account_id=m.account_id AND rp.permission IN ('admin.access','forum.moderate')
                ))
-         )",
-    ).bind(email).fetch_one(pool).await
+         FOR SHARE OF n,s",
+    )
+    .bind(email)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(eligible == Some(true))
 }
