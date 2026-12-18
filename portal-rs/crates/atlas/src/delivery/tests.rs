@@ -781,7 +781,9 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     let directory = tempfile::tempdir().unwrap();
     let commit = "a".repeat(40);
     let target = directory.path().join(&commit).join("7");
-    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(target.join("0/0")).unwrap();
+    let tile = target.join("0/0/0.webp");
+    std::fs::write(&tile, b"RIFF-delivery-tile").unwrap();
     let manifest = crate::tiles::Manifest {
         format_version: 1,
         world_version: commit,
@@ -800,7 +802,12 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             columns: 1,
             rows: 1,
         }],
-        tiles: vec![],
+        tiles: vec![crate::tiles::Tile {
+            path: "0/0/0.webp".into(),
+            sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                std::fs::read(&tile).unwrap(),
+            )),
+        }],
     };
     std::fs::write(
         target.join("manifest.json"),
@@ -921,6 +928,28 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         assert!(body.contains("P95:"));
         assert!(body.contains(&format!("lang=\"{lang}\"")));
     }
+    // A tile that no longer matches its manifest digest must not be linked.
+    std::fs::write(&tile, b"tampered").unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/en/atlas/delivery?item=item%3Aore&count=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 1_000_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<li>(10, 20, 7)</li>"));
+    assert!(!body.contains("href=\"/en/atlas?"));
+    assert!(!body.contains("class=\"delivery-map\""));
     cleanup(pool, schema).await;
     eprintln!(
         "postgres_http_delivery_map_link_reaches_viewer duration: {:?}",
