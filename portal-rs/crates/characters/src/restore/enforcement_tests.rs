@@ -369,7 +369,7 @@ async fn notice_replays_wait_for_replacement_enforcement_evidence() -> TestResul
          WHERE new_generation=4",
     )
     .bind(result.as_bytes())
-    .bind(format!("{:x}", Sha256::digest(result.as_bytes())))
+    .bind(hex::encode(Sha256::digest(result.as_bytes())))
     .execute(&mut *replacement)
     .await?;
     replacement.commit().await?;
