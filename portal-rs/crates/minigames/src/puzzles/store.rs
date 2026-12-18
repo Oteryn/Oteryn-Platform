@@ -222,9 +222,7 @@ impl Puzzles {
         let (mut tx, day) = self.read_day().await?;
         let rows = Self::today_rows(&mut *tx, account, day).await?;
         tx.commit().await?;
-        self.daily_cards(rows, None)
-            .await?
-            .ok_or(Error::Unavailable)
+        self.daily_cards(rows, None).await
     }
     pub(super) async fn landing(
         &self,
@@ -248,8 +246,7 @@ impl Puzzles {
                 .await?;
                 let day = Self::lock_read_day(tx).await?;
                 let rows = Self::today_rows(&mut **tx, account, day).await?;
-                // Saved progress stays visible when every scheduled card is hidden.
-                let daily = self.daily_cards(rows, Some(tx)).await?.unwrap_or_default();
+                let daily = self.daily_cards(rows, Some(tx)).await?;
                 oteryn_db::check_deadline(deadline)?;
                 let progress = Self::progress_in(&mut **tx, account).await?;
                 Ok((daily, progress))
@@ -270,7 +267,7 @@ impl Puzzles {
         &self,
         rows: Vec<PgRow>,
         mut connection: Option<&mut PgConnection>,
-    ) -> Result<Option<Vec<Daily>>, Error> {
+    ) -> Result<Vec<Daily>, Error> {
         let has_scheduled_puzzles = !rows.is_empty();
         let mut daily = Vec::new();
         for row in rows {
@@ -305,11 +302,10 @@ impl Puzzles {
                     .transpose()?,
             });
         }
-        // `None` means puzzles were scheduled but every card is hidden.
         if has_scheduled_puzzles && daily.is_empty() {
-            return Ok(None);
+            return Err(Error::Unavailable);
         }
-        Ok(Some(daily))
+        Ok(daily)
     }
     pub async fn image(&self, account: Uuid, id: Uuid) -> Result<Vec<u8>, Error> {
         self.eligible(account).await?;
