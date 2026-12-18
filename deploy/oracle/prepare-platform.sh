@@ -18,6 +18,13 @@ bash "$SOURCE/deploy/oracle/prepare-platform-witness.sh"
 docker network inspect oteryn-oracle_private >/dev/null
 compose=(docker compose --env-file "$ROOT/platform.env" -f "$SOURCE/deploy/oracle/public-platform.compose.yml")
 "${compose[@]}" config --quiet
+# Use the web service's files and runtime user without claiming its fixed IP.
+"${compose[@]}" -f - run --rm -T --no-deps platform check-image <<'COMPOSE'
+services:
+  platform:
+    networks: !reset []
+    network_mode: none
+COMPOSE
 # The worker uses the application environment and a dynamic IP.
 installed=$("${compose[@]}" ps --all --quiet platform)
 preflight=check-signup-legal-upgrade

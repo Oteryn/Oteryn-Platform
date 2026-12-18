@@ -22,6 +22,8 @@ import time
 import tomllib
 import urllib.request
 
+from portal_assets import STATIC_PATHS
+
 ROOT = Path('/opt/oteryn-staging')
 # The only production path this CLI may observe, and only via production_idle().
 PRODUCTION_STATE = Path('/opt/oteryn-oracle/state/actions')
@@ -896,9 +898,14 @@ def character_profile(directory):
 def ready(directory):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
-        connection.request('GET', '/readyz')
-        if connection.getresponse().status != 200:
-            return False
+        for path in ('/readyz', *STATIC_PATHS):
+            connection.request('GET', path)
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            # The origin opened the file before returning 200. Bound the
+            # host's probe to response headers and close before the next GET.
+            connection.close()
     except (OSError, http.client.HTTPException):
         return False
     finally:
@@ -961,6 +968,9 @@ def seed(directory, entity, args, *, output=False):
 
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     tunnel = tunnel_environment()
+    for service in ('portal', 'portal-public'):
+        compose(directory, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
+                env=tunnel or None, timeout=120)
     if tunnel:
         compose(directory, 'pull', 'cloudflared', env=tunnel)
     # Tear down optional services even when their host configuration was removed.
@@ -989,8 +999,6 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
     profiles = tunnel.copy()
-    if tunnel:
-        services.append('cloudflared')
     listeners = [name for name in ('character-services', 'staging-gateway')
                  if name in profile.get('services', {})]
     if listeners:
@@ -1004,6 +1012,9 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     else:
         compose(directory, 'up', '-d', *services)
     wait_ready(directory)
+    # Publish the tunnel only after the origin serves its static assets.
+    if tunnel:
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'cloudflared', env=profiles)
     write(receipt, '')
 
 
