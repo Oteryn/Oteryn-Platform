@@ -308,7 +308,7 @@ async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn 
            date_trunc('minute',statement_timestamp()) + interval '1 minute', interval '1 minute') AS window_start",
     )
     .bind(requester)
-    .bind(web::WRITES_PER_MINUTE)
+    .bind(crate::staff_quotas::CHARACTER_CASE_WRITE.1)
     .execute(&pool)
     .await?;
     assert!(matches!(

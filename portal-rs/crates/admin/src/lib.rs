@@ -20,6 +20,7 @@ pub mod entitlements;
 mod mail_ops;
 mod native_login;
 mod operational_mail;
+mod staff_quotas;
 mod world_operations;
 pub use control::controls;
 pub mod players;

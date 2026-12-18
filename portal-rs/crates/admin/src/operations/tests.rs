@@ -291,6 +291,22 @@ async fn reads_success_and_bad_input() -> TestResult {
                 .to_vec()
         )
     );
+    // Legacy counters carry no threshold. The policy never allowed more than
+    // five charges, so a sixth one proves a denial whatever the current limit.
+    sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) VALUES
+        ('identity-registration-challenge',decode(repeat('06',32),'hex'),now()-interval '2 minutes',6),
+        ('identity-registration-challenge',decode(repeat('07',32),'hex'),now()-interval '2 minutes',5)")
+        .execute(&pool).await?;
+    let registration_rows = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    assert!(
+        registration_rows.contains(
+            &["identity-registration-challenge", "3", "120", "1"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
+    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name='identity-registration-challenge' AND count>3")
+        .execute(&pool).await?;
     sqlx::query(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
          SELECT name, sha256(uuid_send(uuidv7())),
@@ -327,6 +343,46 @@ async fn reads_success_and_bad_input() -> TestResult {
         .fetch_all(&pool)
         .await?;
     assert_eq!(states, ["pending"]);
+    // Every staff minute quota reports a key that its handler charge denied.
+    let staff_actor = uuid::Uuid::now_v7();
+    let staff_quotas = [
+        crate::staff_quotas::INCIDENT_READ,
+        crate::staff_quotas::INCIDENT_CHANGE,
+        crate::staff_quotas::CHARACTER_CASE_WRITE,
+        crate::staff_quotas::MAIL_OUTBOX_READ,
+        crate::staff_quotas::MAIL_OUTBOX_CHANGE,
+        crate::staff_quotas::MAIL_OUTBOX_BATCH,
+        crate::staff_quotas::OPERATIONAL_MAIL_PREVIEW,
+        crate::staff_quotas::OPERATIONAL_MAIL_REVIEW,
+    ];
+    for policy in staff_quotas {
+        for _ in 0..policy.1 {
+            assert_eq!(
+                crate::web::charge_staff_quota(&pool, staff_actor, policy).await?,
+                None
+            );
+        }
+        assert!(
+            crate::web::charge_staff_quota(&pool, staff_actor, policy)
+                .await?
+                .is_some()
+        );
+    }
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+         VALUES('world-incident-change',sha256(uuid_send($1)),date_trunc('minute',statement_timestamp()),31)",
+    )
+    .bind(staff_actor)
+    .execute(&pool)
+    .await?;
+    let inventory = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    for (name, limit) in staff_quotas
+        .into_iter()
+        .chain([("world-incident-change", 30)])
+    {
+        let row = [name.to_owned(), limit.to_string(), "60".into(), "1".into()];
+        assert!(inventory.contains(&row.to_vec()), "{name}");
+    }
     let app = Router::new()
         .route(ROUTES[0].0, get(statistics))
         .route(ROUTES[1].0, get(rate_limits))

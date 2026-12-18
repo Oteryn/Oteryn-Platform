@@ -1,6 +1,6 @@
 use crate::{
     analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA,
-    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, web,
+    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, staff_quotas, web,
 };
 use askama::Template;
 use axum::{
@@ -323,6 +323,8 @@ async fn statistics(
 async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
     const REGISTRATION_ATTEMPT: &str = "identity-registration-attempt";
     const REGISTRATION_CHALLENGE: &str = "identity-registration-challenge";
+    // The registration policy has never allowed more than five charges.
+    const LEGACY_REGISTRATION_MAX_LIMIT: i64 = 5;
     let registration = bounded(pool, |connection| {
         Box::pin(async {
             Ok(oteryn_identity::abuse::policy::read(connection)
@@ -344,23 +346,36 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
             i64::from(registration.rate_window_seconds),
         ),
     ];
-    let admin =
-        [PUBLICATION_MINUTE_QUOTA, EXPORT_MINUTE_QUOTA].map(|(name, limit)| (name, limit, 60));
+    let staff = [
+        PUBLICATION_MINUTE_QUOTA,
+        EXPORT_MINUTE_QUOTA,
+        staff_quotas::INCIDENT_READ,
+        staff_quotas::INCIDENT_CHANGE,
+        staff_quotas::CHARACTER_CASE_WRITE,
+        staff_quotas::MAIL_OUTBOX_READ,
+        staff_quotas::MAIL_OUTBOX_CHANGE,
+        staff_quotas::MAIL_OUTBOX_BATCH,
+        staff_quotas::OPERATIONAL_MAIL_PREVIEW,
+        staff_quotas::OPERATIONAL_MAIL_REVIEW,
+        // Enforced by community's worlds::uptime module.
+        ("world-incident-change", 30),
+    ]
+    .map(|(name, limit)| (name, limit, 60));
     let mut policies: Vec<_> = NamedPolicy::ALL
         .iter()
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
-        .chain(admin)
+        .chain(staff)
         .collect();
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
     // Legacy registration counters have no recorded threshold and the policy can
-    // change. Only fixed limits can classify those counters by their count.
+    // change. A legacy count above the historical maximum still proves a denial.
     let legacy_thresholds: Vec<_> = policies
         .iter()
         .map(|(name, limit, _)| match *name {
-            REGISTRATION_ATTEMPT | REGISTRATION_CHALLENGE => None,
-            _ => Some(*limit),
+            REGISTRATION_ATTEMPT | REGISTRATION_CHALLENGE => LEGACY_REGISTRATION_MAX_LIMIT,
+            _ => *limit,
         })
         .collect();
     // The counter saturates at limit + 1. Each saturated window proves at least
