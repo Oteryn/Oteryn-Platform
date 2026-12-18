@@ -340,7 +340,8 @@ def generate():
                          route_pattern=route["route"], crate=route["crate"],
                          fields=sorted(row["fields"]), buttons=[None])
             operations = [submit for submit in row["submits"] if submit.get("name") == "action"]
-            if filename == "crates/admin/src/support_web.rs":
+            # The appeal step-up form verifies a code and carries no action.
+            if filename == "crates/admin/src/support_web.rs" and not route["route"].endswith("/step-up"):
                 [entry["operation"]] = operations
             forms.append(entry)
     locations = {(form["template"], form["line"]) for form in forms if form["method"] == "POST"}
