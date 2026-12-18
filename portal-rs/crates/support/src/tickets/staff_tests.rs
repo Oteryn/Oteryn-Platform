@@ -157,6 +157,15 @@ async fn postgres_legacy_character_revoke_form_has_a_writer() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_flag_off_settled_appeal_accepts_after_step_up() -> TestResult {
+    configured_staff_fixture(
+        "postgres_flag_off_settled_appeal_accepts_after_step_up",
+        Some("settled_appeal"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_published_character_lifts_require_dispatch() -> TestResult {
     configured_staff_fixture(
         "postgres_published_character_lifts_require_dispatch",
@@ -505,7 +514,9 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
-    if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch")) = scenario {
+    if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch" | "settled_appeal")) =
+        scenario
+    {
         let fixture = CharacterFixture {
             pool: &pool,
             actor: staff,
@@ -2098,6 +2109,104 @@ impl CharacterFixture<'_> {
         .await
     }
 
+    /// With the Game flag off, an appeal whose Game result is settled needs no
+    /// command, so staff can still accept it after a step-up.
+    async fn settled_appeal(&self, flag_off: Router) -> TestResult {
+        let id = self.issue(false, true).await?;
+        let (operation, digest, character): (Uuid, String, Uuid) = sqlx::query_as(
+            "SELECT operation_id,command_digest,character_id FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+        )
+        .bind(id)
+        .fetch_one(self.pool)
+        .await?;
+        // A GM-issued sanction is managed by the enforcement console.
+        sqlx::query(
+            "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                                   created_by,enforcement_profile,enforcement_character_id)
+             VALUES($1,$2,'restriction','active','Retained penalty',to_timestamp(1794000000),
+                    to_timestamp(1894000000),$3,'MUTE',$4)",
+        )
+        .bind(id)
+        .bind(self.owner)
+        .bind(self.actor)
+        .bind(character)
+        .execute(self.pool)
+        .await?;
+        let now: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM now()))::bigint")
+            .fetch_one(self.pool)
+            .await?;
+        let body = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+                r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"runtime_effect":"NONE","#,
+                r#""capability_revision":"fixture-1","recovery_generation":1,"decided_at_ms":{}}}"#
+            ),
+            operation,
+            id,
+            digest,
+            now * 1000
+        );
+        let receipt = oteryn_internal_api::canonical::decode(body.as_bytes(), 1024, 4)?;
+        crate::sanctions::enforcement::ingest(
+            self.pool,
+            &crate::sanctions::enforcement::Receipt::decode(&receipt)?,
+            body.as_bytes(),
+        )
+        .await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(self.actor)
+            .execute(self.pool)
+            .await?;
+        let page = || async {
+            let response = flag_off
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/{}/{id}", Self::AREA))
+                        .header("host", self.host)
+                        .header("cookie", self.cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(
+                to_bytes(response.into_body(), 128 * 1024).await?.to_vec(),
+            )?)
+        };
+        let html = page().await?;
+        assert!(html.contains(&format!("/admin/{}/{id}/step-up", Self::AREA)));
+        assert!(!html.contains("value=\"accepted\""));
+        sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_set(data,'{admin_control_step_up}',
+                jsonb_build_object('account',account_id,'step_up_at',
+                    floor(extract(epoch FROM clock_timestamp()))::bigint))
+             WHERE account_id=$1",
+        )
+        .bind(self.actor)
+        .execute(self.pool)
+        .await?;
+        let html = page().await?;
+        assert!(html.contains("value=\"accepted\""));
+        assert_eq!(
+            self.post(flag_off, id, Self::ACCEPT).await?,
+            StatusCode::SEE_OTHER
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM support_appeal_workflows WHERE sanction_id=$1")
+                .bind(id)
+                .fetch_one(self.pool)
+                .await?;
+        assert_eq!(status, "accepted");
+        let commands: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+        )
+        .bind(id)
+        .fetch_one(self.pool)
+        .await?;
+        assert_eq!(commands, 1, "a settled stream needs no revocation command");
+        Ok(())
+    }
+
     /// Restore dispositions take the restore fence before account locks. A
     /// published appeal correction waits on that fence before locking accounts.
     async fn post_during_restore(
@@ -2232,6 +2341,9 @@ impl CharacterFixture<'_> {
                 self.assert_lift(id, typed, true).await?;
             }
             return Ok(());
+        }
+        if scenario == "settled_appeal" {
+            return self.settled_appeal(router(false, true)?).await;
         }
         let typed = scenario == "typed_revoke";
         let id = self.issue(typed, typed).await?;

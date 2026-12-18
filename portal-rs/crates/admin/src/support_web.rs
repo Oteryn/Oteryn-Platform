@@ -99,7 +99,6 @@ async fn appeal_acceptance<A: AccountStateReader + Clone, B: Backend>(
     match game {
         None => return Ok(AppealAcceptance::Ready),
         Some(GameAppeal::ProfileDisabled) => return Ok(AppealAcceptance::ProfileDisabled),
-        Some(_) if !panel.game_enforcement => return Ok(AppealAcceptance::ProfileDisabled),
         Some(GameAppeal::AwaitingResult) => return Ok(AppealAcceptance::AwaitingResult),
         Some(GameAppeal::Ready) => {}
     }
@@ -177,9 +176,9 @@ pub fn configured_router_from<B: Backend>(
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut routes = Router::new();
     let game_enforcement = lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true");
-    let appeal_mfa = game_enforcement
-        .then(|| Mfa::configured_from(pool.clone(), lookup).ok())
-        .flatten();
+    // A settled Game result needs no command, so acceptance stays available
+    // with the Game flag off; the backend decides whether a command is needed.
+    let appeal_mfa = Mfa::configured_from(pool.clone(), lookup).ok();
     let character_enabled = lookup(CHARACTER_ENFORCEMENT_FLAG).as_deref() == Some("true");
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         // Fence disabled surfaces before staff authorization and form extraction.
