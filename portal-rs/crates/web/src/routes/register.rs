@@ -217,16 +217,22 @@ async fn show(
     (nonce, verifier): (Option<Extension<CspNonce>>, Option<Extension<Verifier>>),
     signup: Option<Extension<SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
-    if signup.is_some_and(|Extension(signup)| !signup.0) {
-        return Ok(paused(language));
-    }
     let turnstile = Widget::new(
         verifier.as_deref(),
         nonce.as_deref().map(|nonce| nonce.0.as_str()),
         false,
         language.code(),
     );
-    show_form(state, language, session, config, turnstile, native).await
+    let paused = signup.is_some_and(|Extension(signup)| !signup.0);
+    show_form(
+        state,
+        language,
+        session,
+        config,
+        turnstile,
+        (native, paused),
+    )
+    .await
 }
 
 async fn show_form(
@@ -235,12 +241,17 @@ async fn show_form(
     session: BrowserSession,
     (value, settings, overview): RegisterSettings,
     turnstile: Widget,
-    native: NativeSelection,
+    (native, signup_paused): (NativeSelection, bool),
 ) -> Result<Response, StatusCode> {
-    native.target(&session).await?;
+    // A signed-in visitor goes to its destination even when signup is paused
+    // or the selected authorization request is no longer available.
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
         return Ok(signed_in_destination(language, overview));
     }
+    if signup_paused {
+        return Ok(paused(language));
+    }
+    native.target(&session).await?;
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
         .check_publication(&state.db, language.code())
@@ -319,7 +330,7 @@ async fn submit(
         language.code(),
     );
     if rejected {
-        return show_form(state, language, session, config, turnstile, native).await;
+        return show_form(state, language, session, config, turnstile, (native, false)).await;
     }
     let (value, settings, overview) = config;
     // Registration starts an identity; it must never replace an authenticated
