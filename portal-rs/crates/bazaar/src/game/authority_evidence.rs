@@ -36,6 +36,11 @@ enum DeliveryEvidence {
     Drift(&'static str),
 }
 
+pub(super) struct CustodyProof {
+    record: (Value, PreparedIntent, Receipt),
+    pub(super) signed_snapshot: Option<Value>,
+}
+
 impl Authority {
     /// Called by the restore coordinator after complete enumeration and receipt
     /// replay. Every retained listing (including terminal) and policy world must
@@ -1087,16 +1092,20 @@ impl Authority {
         listing: &Listing,
         state: &str,
     ) -> Result<Option<(Value, PreparedIntent, Receipt)>, Error> {
-        self.custody_with_snapshot(db, listing, state, true).await
+        Ok(self
+            .custody_with_snapshot(db, listing, state, true)
+            .await?
+            .map(|proof| proof.record))
     }
 
     // Closing an existing auction needs current custody proof. The retained
-    // Lock snapshot may have been signed before the projection was rebuilt.
-    pub(super) async fn settlement_escrow_ready(
+    // Lock snapshot may predate the rebuild. Its signer must still be trusted
+    // before the worker creates a new sale.
+    pub(super) async fn settlement_escrow(
         &self,
         db: &mut PgConnection,
         listing: &Listing,
-    ) -> Result<bool, crate::Error> {
+    ) -> Result<Option<CustodyProof>, crate::Error> {
         let state = if listing.kind == Kind::Item {
             "ESCROWED"
         } else {
@@ -1104,8 +1113,30 @@ impl Authority {
         };
         self.custody_with_snapshot(db, listing, state, false)
             .await
-            .map(|proof| proof.is_some())
             .map_err(domain)
+    }
+
+    pub(super) async fn snapshot_signer_trusted(
+        &self,
+        db: &mut PgConnection,
+        kid: &str,
+    ) -> Result<bool, Error> {
+        if !self
+            .config
+            .snapshot_keys
+            .iter()
+            .any(|(name, _)| name == kid)
+        {
+            return Ok(false);
+        }
+        // The close transaction holds the issuer lock used by startup when
+        // updating the durable key registry.
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM bazaar_authority_snapshot_keys WHERE kid=$1 AND revoked)",
+        )
+        .bind(kid)
+        .fetch_one(db)
+        .await?)
     }
 
     async fn custody_with_snapshot(
@@ -1114,7 +1145,7 @@ impl Authority {
         listing: &Listing,
         state: &str,
         require_current_snapshot: bool,
-    ) -> Result<Option<(Value, PreparedIntent, Receipt)>, Error> {
+    ) -> Result<Option<CustodyProof>, Error> {
         if !self.fresh(db).await? {
             return Ok(None);
         }
@@ -1166,7 +1197,10 @@ impl Authority {
             {
                 return Ok(None);
             }
-            return Ok(Some((s, intent, receipt)));
+            return Ok(Some(CustodyProof {
+                record: (s, intent, receipt),
+                signed_snapshot: Some(signed),
+            }));
         }
         let record = if state == "ESCROWED" && s.get("last_operation_id") == Some(&Value::Null) {
             super::runtime::gold::record(self, db, listing.id, Command::Escrow).await?
@@ -1232,7 +1266,10 @@ impl Authority {
             // substituted by a v2 binding or snapshot. Keep pending meanwhile.
             Kind::Character => return Ok(None),
         }
-        Ok(Some((s, i, r)))
+        Ok(Some(CustodyProof {
+            record: (s, i, r),
+            signed_snapshot: None,
+        }))
     }
     async fn tradeable(
         &self,
