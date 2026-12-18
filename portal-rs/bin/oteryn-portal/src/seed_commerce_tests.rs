@@ -69,6 +69,40 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
     assert_eq!(db.count("SELECT count(*) FROM account_roles").await?, 0);
     // A Game runtime catalogue activates under the revision Game quotes.
     let runtime = json!({"file": game_runtime_catalogue().to_string_lossy()});
+    // Simulate a separate listener session holding the active revision while
+    // running the seed command through its actual dispatcher.
+    let mut listener = db.pool.acquire().await?.detach();
+    sqlx::query(
+        "SELECT pg_advisory_lock_shared(29, 'store_active_catalog'::regclass::oid::integer)",
+    )
+    .execute(&mut listener)
+    .await?;
+    for _ in 0..2 {
+        assert!(matches!(
+            db.seed("store-catalog", runtime.clone()).await,
+            Err(SeedError::Conflict(reason))
+                if reason == "native Store listeners still select the active revision"
+        ));
+    }
+    let still_active: String =
+        sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(still_active, revision);
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_catalog_activations")
+            .await?,
+        1
+    );
+    // Import is audited once even if the separately committed activation refuses.
+    assert_eq!(db.count("SELECT count(*) FROM audit_log").await?, 3);
+    let unlocked: bool = sqlx::query_scalar(
+        "SELECT pg_advisory_unlock_shared(29, 'store_active_catalog'::regclass::oid::integer)",
+    )
+    .fetch_one(&mut listener)
+    .await?;
+    assert!(unlocked);
+    drop(listener);
     let out = db.twice("store-catalog", runtime).await?;
     assert_eq!(
         out,

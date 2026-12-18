@@ -112,6 +112,13 @@ Ownership comes from the character projection and a receipt chain: the committed
 
 Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` to import a catalog and print its revision. Run `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>` to request activation and print its request ID. A different active operator runs `oteryn-portal catalog approve <request-id> --actor <account-uuid>` to activate the exact requested revision and print the revision. Both operators need `store.catalog.activate`, and import requires `store.catalog.import`. A request expires when the active generation changes. Requesting the current revision prints that revision without creating a request.
 
+A native Store v2 listener whose configured capability selects the active revision holds a
+PostgreSQL session lock on it. The staff approval panel and the CLI report a conflict
+if a listener still holds that lock. To rotate, drain the native listeners for the
+current revision, activate the new import, and serve the new revision with its
+matching Platform and Game capability. Exact committed decisions remain replayable
+under their original capability header after rotation.
+
 Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. Set optional `channelKey` to the exact Registry key before enabling protocol 3 in testing or preprod. Republish an identical legacy route with its existing version and the Registry key to qualify it. Omission preserves a stored key. Replacing a published key directly is a conflict. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
 
 Publish the Registry key before enabling protocol 3. Add `"channelKey":"antica"` to the publication JSON. Keys are unique per world and match `[a-z0-9][a-z0-9-]{0,63}`. To publish a channel in the ticket-enabled client directory, add `"directory":{"name":"Antica","pvpType":"OPEN_PVP","region":"EU"}`. The alternative PvP type is `OPTIONAL_PVP`. The directory name and region accept 1–96 and 1–32 UTF-8 bytes respectively, without control characters.
