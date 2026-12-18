@@ -1,0 +1,43 @@
+low codex/e2e-double-submit — test(portal-rs): tighten browser resubmission checks
+low codex/r4fix-137 — fix(portal-rs): verify newsletter unsubscribe before dispatch
+low codex/r4fix-148 — fix(portal-rs): route expired ticket links to available sign-in
+low codex/r4fix-160 — fix(portal-rs): return 503 for disabled Places pages
+low codex/r4fix-199 — fix(portal-rs): preserve signed-in registration redirects
+low codex/r4fix-2 — fix(portal-rs): preserve native passkey selector on authentication start
+low codex/r4fix-203 — fix(portal-rs): guard onboarding and verification continuations
+low codex/r4fix-269 — fix(portal-rs): assert checkout continuation is single-use
+low codex/r4fix-270 — fix(portal-rs): preserve native sign-in continuations across rollback
+low codex/r4fix-41 — fix(portal-rs): resume role confirmation after shared-host MFA
+low codex/r4fix-5 — fix(portal-rs): preserve checkout during native sign-in
+low codex/r4fix-60 — fix(portal-rs): retain checkout for export denial evidence
+low codex/r4fix-hv11 — fix(portal-rs): gate signup challenge issuance on signup availability
+low codex/r4fix-hv116 — fix(portal-rs): preserve weekly report links through sign-in
+low codex/r4fix-hv12 — fix(portal-rs): respect account destination availability
+low codex/r4fix-hv134 — fix(portal-rs): preserve staff browser destinations
+low codex/r4fix-hv3 — fix(portal-rs): restart browsers after lost session rotations
+low codex/r4fix-hv7 — fix(portal-rs): allow backup key reissue to restart
+low codex/r4fix-hv71 — fix(portal-rs): reconcile delayed enforcement evidence
+low codex/r4int-integration-19-r3-01 — fix(portal-rs): recover settled sandbox refunds after final lease expiry
+low codex/r5fix-1 — fix(portal-rs): discard unbound native signup returns
+low codex/r5fix-107 — fix(portal-rs): preserve staff confirmation continuations
+low codex/r5fix-108 — fix(portal-rs): preserve staff confirmation after lost login responses
+low codex/r5fix-16 — fix(portal-rs): record finalization cutoff after the RBAC fence
+low codex/r5fix-2 — fix(portal-rs): preserve native signup session for proof
+low codex/r5fix-26 — fix(portal-rs): preserve shared HTTP origins for identity forms
+low codex/r5fix-27 — fix(portal-rs): preserve shared-host admin sign-in destinations
+low codex/r5fix-4 — fix(portal-rs): offer restart after lost MFA or passkey cookies
+low codex/r5fix-6 — fix(portal-rs): preserve return destinations on sign-in restart
+low codex/r5fix-86 — fix(portal-rs): preserve post-login target during verification
+low codex/r5fix-98 — fix(portal-rs): preserve shared-host staff returns through MFA
+med codex/r4fix-4 — fix(portal-rs): isolate first-use native MFA challenges
+med codex/r4fix-9 — fix(portal-rs): renew session lifetime for MFA challenges
+med codex/r4fix-hv85 — fix(portal-rs): preserve native OAuth authorization boundaries
+med codex/r4fix-hv99 — fix(portal-rs): reject stale account settings forms
+med codex/r5fix-10 — fix(portal-rs): bind OAuth consent to the completed MFA session
+med codex/r5fix-109 — fix(portal-rs): bind staff returns to sign-in attempts
+med codex/r5fix-121 — fix(portal-rs): renew sessions after authorized sign-in
+med codex/r5fix-155 — fix(portal-rs): preserve browser sessions across delayed responses
+med codex/r5fix-156 — fix(portal-rs): recover lost browser MFA completions
+med codex/r5fix-159 — fix(portal-rs): require a rollback-compatible worker sender
+med codex/r5fix-5 — fix(portal-rs): recover native OAuth sign-in after session rotation
+med codex/r5fix-89 — fix(portal-rs): complete passkey sign-in atomically

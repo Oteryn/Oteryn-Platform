@@ -1,0 +1,28 @@
+low codex/r4fix-100 — fix(portal-rs): require native TLS for remembered-device ticket scope
+low codex/r4fix-101 — fix(portal-rs): refuse ambiguous remembered-device rosters
+low codex/r4fix-197 — fix(portal-rs): return contracted internal peer refusals
+low codex/r4fix-205 — fix(portal-rs): resume interrupted Oracle first installs
+low codex/r4fix-209 — fix(portal-rs): qualify static assets throughout deployment
+low codex/r4fix-212 — fix(portal-rs): preserve staging attempt results across retries
+low codex/r4fix-213 — fix(portal-rs): wait for occupied Oracle staging slots in preflight
+low codex/r4fix-216 — fix(portal-rs): support staff character reads with older staging helpers
+low codex/r4fix-221 — fix(portal-rs): bind staging qualification to its deployment attempt
+low codex/r4fix-222 — fix(portal-rs): fence Oracle release cutovers with fresh authorization
+low codex/r4fix-224 — fix(portal-rs): verify Game PostgreSQL serves the renewed certificate
+low codex/r4fix-247 — fix(portal-rs): share weekly email delivery gates across staging services
+low codex/r4fix-259 — fix(portal-rs): observe current evidence after readiness lock waits
+low codex/r4fix-65 — fix(portal-rs): preserve native puzzle asset directory paths
+low codex/r4fix-73 — fix(portal-rs): carry verified revision into staging ledger capture
+low codex/r5fix-134 — fix(portal-rs): keep staff invite recovery running across worker handoffs
+low codex/r5fix-3 — fix(portal-rs): cover native passkey OAuth login quota
+low codex/r5fix-76 — fix(portal-rs): qualify staging provenance across host versions
+med codex/r4fix-135 — fix(portal-rs): serialize optional mail dispatch with consent withdrawal
+med codex/r4fix-218 — fix(portal-rs): fence Game replacement during supervisor shutdown
+med codex/r4fix-225 — fix(portal-rs): preserve PostgreSQL recovery across timeline forks
+med codex/r4fix-229 — fix(portal-rs): isolate WAL inventory errors without R2 receipts
+med codex/r4fix-249 — fix(portal-rs): restore standalone sanction expiry
+med codex/r4fix-258 — fix(portal-rs): require native snapshots and writable signing custody
+med codex/r4fix-266 — fix(portal-rs): isolate off-site backup failures by cluster
+med codex/r4fix-91 — fix(portal-rs): keep restore worker running with partial mTLS
+med codex/r5fix-122 — fix(portal-rs): isolate and expire browser OAuth attempts
+med codex/r5fix-123 — fix(portal-rs): resume native OAuth browser authorization

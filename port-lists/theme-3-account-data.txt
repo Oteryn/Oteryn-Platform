@@ -1,0 +1,38 @@
+low codex/r4fix-131 — fix(portal-rs): recover quarantined staff email notices
+low codex/r4fix-191 — fix(portal-rs): keep password reset usable without SMTP or login
+low codex/r4fix-192 — fix(portal-rs): recover legacy password reset issuance
+low codex/r4fix-204 — fix(portal-rs): validate staff invitation mail setup
+low codex/r4fix-237 — fix(portal-rs): recover expired legacy email proposals
+low codex/r4fix-274 — fix(portal-rs): recover pending signups with unsupported email
+low codex/r4fix-35 — fix(portal-rs): repair legacy staff invite disposal
+low codex/r4fix-37 — fix(portal-rs): detach staff invite approvers during disposal
+low codex/r4fix-hv10 — fix(portal-rs): use shared SMTP sender for email changes
+low codex/r4fix-hv8 — fix(portal-rs): preserve reset delivery uncertainty across resends
+low codex/r4fix-hv82 — fix(portal-rs): gate recovery requests on mail readiness
+low codex/r4fix-hv84 — fix(portal-rs): show available account recovery on login
+low codex/r5fix-15 — fix(portal-rs): request fresh closure snapshots after restore
+low codex/r5fix-157 — fix(portal-rs): align email-change and weekly mail sender configuration
+low codex/r5fix-25 — fix(portal-rs): canonicalize email change origins
+low codex/r5fix-36 — fix(portal-rs): allow suspended owners to cancel or revert email changes
+low codex/r5fix-39 — fix(portal-rs): coordinate email change readiness across roles
+low codex/r5fix-45 — fix(portal-rs): erase staff invites left by older disposals
+low codex/r5fix-46 — fix(portal-rs): record closure cutoff after RBAC fence
+low codex/r5fix-47 — fix(portal-rs): dispose staff invites by recipient account
+low codex/r6fix-152 — fix(portal-rs): dispose verified legacy invite recipients on time
+low codex/r6fix-153 — fix(portal-rs): redact legacy staff invitation recipients
+med codex/r4fix-260 — fix(portal-rs): qualify historical closure receipts after restore
+med codex/r4fix-hv1 — fix(portal-rs): require password proof for email verification
+med codex/r4fix-hv2 — fix(portal-rs): revoke independent credentials on password replacement
+med codex/r4fix-hv5 — fix(portal-rs): preserve confirmed recovery keys during replacement
+med codex/r4fix-hv6 — fix(portal-rs): allow enrolled owners to replace recovery codes
+med codex/r4fix-hv81 — fix(portal-rs): preserve sign-in and account recovery across retries
+med codex/r4fix-hv96 — fix(portal-rs): preserve invitation history across mailbox reuse
+med codex/r4fix-hv98 — fix(portal-rs): keep identity recovery and closure work progressing
+med codex/r5fix-188 — fix(portal-rs): preserve closure recovery after restore
+med codex/r5fix-30 — fix(portal-rs): make recovery-code sign-in retryable
+med codex/r5fix-35 — fix(portal-rs): wait for the old-address cancellation notice
+med codex/r5fix-8 — fix(portal-rs): keep native browser proof through email MFA
+med codex/r5fix-87 — fix(portal-rs): recover password login after verification
+med codex/r5fix-90 — fix(portal-rs): require a live browser session for MFA email
+med codex/r6fix-151 — fix(portal-rs): preserve staff invitation ownership and retries
+med codex/r6fix-181 — fix(portal-rs): order closure locks after restore

@@ -1,0 +1,48 @@
+low codex/pr2097-pd — fix(portal-rs): anchor item erasure fixtures to database time
+low codex/r4fix-118 — fix(portal-rs): defer weekly email when the journal read stalls
+low codex/r4fix-125 — fix(portal-rs): require a ready worker for weekly report opt-ins
+low codex/r4fix-128 — fix(portal-rs): localize weekly report unsubscribe links
+low codex/r4fix-140 — fix(portal-rs): order editorial revisions by saved time
+low codex/r4fix-141 — fix(portal-rs): reuse the public news origin for reply CSRF
+low codex/r4fix-143 — fix(portal-rs): bind review links to the original article
+low codex/r4fix-144 — fix(portal-rs): make article reply submission idempotent
+low codex/r4fix-145 — fix(portal-rs): restore legacy news classification and tags
+low codex/r4fix-146 — fix(portal-rs): capture revisions after bulk media replacement
+low codex/r4fix-149 — fix(portal-rs): gate ticket links on published pages
+low codex/r4fix-150 — fix(portal-rs): keep password recovery when ticket copy is hidden
+low codex/r4fix-153 — fix(portal-rs): preserve entity facts for ambiguous wiki bindings
+low codex/r4fix-154 — fix(portal-rs): preserve Wiki language switch filters
+low codex/r4fix-156 — fix(portal-rs): keep Game Evidence navigation on the staff Wiki
+low codex/r4fix-157 — fix(portal-rs): show wiki previews only for saved translations
+low codex/r4fix-159 — fix(portal-rs): recheck legacy Delivery creature link visibility
+low codex/r4fix-161 — fix(portal-rs): require matching Wiki publications for Atlas links
+low codex/r4fix-163 — fix(portal-rs): gate Atlas waypoints on available floor manifests
+low codex/r4fix-165 — fix(portal-rs): gate Places cross-links on their destinations
+low codex/r4fix-169 — fix(portal-rs): verify Delivery map tiles before linking
+low codex/r4fix-170 — fix(portal-rs): fence Delivery map outputs by publication
+low codex/r4fix-175 — fix(portal-rs): check puzzle sources in one snapshot
+low codex/r4fix-178 — fix(portal-rs): gate battle controls on pinned catalogue
+low codex/r4fix-179 — fix(portal-rs): expire rotated tournaments after organizer closure
+low codex/r4fix-185 — fix(portal-rs): distinguish League sample failures from missing feeds
+low codex/r4fix-196 — fix(portal-rs): preserve fenced achievement removal replays
+low codex/r4fix-202 — fix(portal-rs): apply signup gating to published editorial links
+low codex/r4fix-251 — fix(portal-rs): preserve browser verification and localized view state
+low codex/r4fix-252 — fix(portal-rs): resolve wiki article aliases across editions
+low codex/r4fix-253 — fix(portal-rs): preserve event identity and locale navigation
+low codex/r4fix-257 — fix(portal-rs): preserve journal selection when switching language
+low codex/r4fix-262 — fix(portal-rs): gate character discovery on privacy configuration
+low codex/r4fix-hv113 — fix(portal-rs): fence journal erasure, consent, and weekly delivery
+low codex/r4fix-hv118 — fix(portal-rs): prevent duplicate published Wiki entity bindings
+low codex/r4fix-hv145 — fix(portal-rs): fence weekly report email handoff
+low codex/r4fix-hv148 — fix(portal-rs): preserve Wiki entity details and Atlas links
+low codex/r4fix-hv149 — fix(portal-rs): preserve localized report and wiki navigation
+low codex/r4fix-hv72 — fix(portal-rs): scope enforcement restore availability checks
+low codex/r4fix-hv74 — fix(portal-rs): fence journal edits and login ownership periods
+low codex/r5fix-148 — fix(portal-rs): align Collection World flag resolution
+low codex/r5fix-21 — fix(portal-rs): reject malformed weekly email endpoints
+low codex/r5fix-81 — fix(portal-rs): assert restore reads against the correct create fixtures
+med codex/r4fix-hv143 — fix(portal-rs): fence journal writes, erasure and report coverage
+med codex/r4fix-hv66 — fix(portal-rs): publish scheduled events at their start
+med codex/r4fix-hv73 — fix(portal-rs): guard weekly journal coverage and delivery
+med codex/r4fix-hv76 — fix(portal-rs): make Atlas submissions and links publication-safe
+med codex/r6fix-180 — fix(portal-rs): take the restore fence before journal account locks

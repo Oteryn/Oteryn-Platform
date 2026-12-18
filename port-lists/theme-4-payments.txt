@@ -1,0 +1,47 @@
+low codex/portal-rs-pt — test(payments): isolate property fixtures from shared locks
+low codex/r4fix-102 — fix(portal-rs): hide unavailable sandbox order checkout links
+low codex/r4fix-105 — fix(portal-rs): recover captures missed by the clock skew backfill
+low codex/r4fix-194 — fix(portal-rs): gate browser checkout on Store delivery readiness
+low codex/r4fix-243 — fix(portal-rs): preserve historical catalog import retries
+low codex/r4fix-245 — fix(portal-rs): allow empty analytics SAN when ingest is disabled
+low codex/r4fix-25 — fix(portal-rs): fence character coin purchases against restores
+low codex/r4fix-26 — fix(portal-rs): gate signed sandbox payment success
+low codex/r4fix-27 — fix(portal-rs): preserve checkout status during payment pauses
+low codex/r4fix-52 — fix(portal-rs): keep held sandbox checkout status readable
+low codex/r4fix-hv125 — fix(portal-rs): fence catalog activation against native Store listeners
+low codex/r4fix-hv42 — fix(portal-rs): reject changed staff refund quotes
+low codex/r4fix-hv44 — fix(portal-rs): gate commerce intent review on its adapter
+low codex/r5fix-111 — fix(portal-rs): preserve payment review compatibility and retries
+low codex/r5fix-125 — fix(portal-rs): gate saved checkout returns on availability
+low codex/r5fix-171 — fix(portal-rs): preserve refund checkout access and sign-in destinations
+low codex/r5fix-174 — fix(portal-rs): gate refund offers on durable provider evidence
+low codex/r5fix-23 — fix(portal-rs): gate sandbox checkout on Shop top-ups
+low codex/r5fix-51 — fix(portal-rs): recover acknowledged staff refund jobs
+low codex/r5fix-56 — fix(portal-rs): show exhausted native refunds to payers
+low codex/r5fix-60 — fix(portal-rs): retry expired unsold character returns
+low codex/r5fix-62 — fix(portal-rs): keep ineligible Stripe checkout readable
+low codex/r5fix-63 — fix(portal-rs): keep restricted test checkout status readable
+low codex/r5fix-65 — fix(portal-rs): expose native coin order history at quote cap
+low codex/r6fix-162 — fix(portal-rs): surface expired final staff refund leases
+low codex/r6fix-166 — fix(portal-rs): gate staff refund controls by provider availability
+med codex/r4fix-103 — fix(portal-rs): hide checkout links for previous Stripe merchants
+med codex/r4fix-111 — fix(portal-rs): require trusted snapshots for legacy auction close
+med codex/r4fix-12 — fix(portal-rs): recover paid top-ups beyond 100 attempts
+med codex/r4fix-123 — fix(portal-rs): block refunds after a pre-credit booking
+med codex/r4fix-124 — fix(portal-rs): bind refund evidence to its purchase
+med codex/r4fix-242 — fix(portal-rs): fence browser purchases against roster changes
+med codex/r4fix-hv122 — fix(portal-rs): qualify and recover Stripe coin checkout
+med codex/r4fix-hv128 — fix(portal-rs): preserve payment reversal evidence and reconciliation coverage
+med codex/r4fix-hv18 — fix(portal-rs): close held captures after full Stripe refunds
+med codex/r4fix-hv23 — fix(portal-rs): allow pre-credit refunds after resolved disputes
+med codex/r4fix-hv25 — fix(portal-rs): keep Stripe settlement active during sandbox sales
+med codex/r4fix-hv30 — fix(portal-rs): enable hosted Stripe credit retry
+med codex/r4fix-hv95 — fix(portal-rs): account for pending Stripe disputes in wallet trust
+med codex/r5fix-112 — fix(portal-rs): preserve payment reviews across refund heartbeats
+med codex/r5fix-127 — fix(portal-rs): honor reserved Bazaar sale payouts
+med codex/r5fix-146 — fix(portal-rs): bind sandbox top-up settlement and retry wallet reversals
+med codex/r5fix-147 — fix(portal-rs): preserve wallet capacity for settled top-ups
+med codex/r5fix-170 — fix(portal-rs): settle expired Stripe refunds from operator evidence
+med codex/r5fix-184 — fix(portal-rs): preserve commerce cancellation and refund replay
+med codex/r5fix-66 — fix(portal-rs): enforce the coin checkout payment deadline
+med codex/r6fix-164 — fix(portal-rs): preserve coin order replay and gate Stripe issuance

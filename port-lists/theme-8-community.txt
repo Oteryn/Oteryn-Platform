@@ -1,0 +1,20 @@
+low codex/r4fix-107 — fix(portal-rs): configure Premium snapshot availability in referral tests
+low codex/r4fix-166 — fix(portal-rs): honor login flag in protected page guard
+low codex/r4fix-167 — fix(portal-rs): recheck guild name ambiguity under the projection lock
+low codex/r4fix-174 — fix(portal-rs): show puzzle progress after source withdrawal
+low codex/r4fix-176 — fix(portal-rs): reject joins after tournament catalogue rotation
+low codex/r4fix-180 — fix(portal-rs): recover tournament cancellation after entrant retention
+low codex/r4fix-181 — fix(portal-rs): recover tournaments after pinned decks lose qualification
+low codex/r4fix-182 — fix(portal-rs): wait for the League prediction publication fence
+low codex/r4fix-183 — fix(portal-rs): let League publication wait for active readers
+low codex/r4fix-184 — fix(portal-rs): qualify unpublished League feeds
+low codex/r4fix-186 — fix(portal-rs): scope league reads to the Game authority
+low codex/r4fix-187 — fix(portal-rs): keep League readiness tied to the live feed
+low codex/r4fix-200 — fix(portal-rs): keep referrals resumable when signup or sign-in pauses
+low codex/r4fix-231 — fix(portal-rs): mark unpublished League watermarks
+low codex/r4fix-246 — fix(portal-rs): preserve scheduled puzzles across world switches
+low codex/r4fix-256 — fix(portal-rs): preserve house world across language switches
+low codex/r4fix-261 — fix(portal-rs): preserve search scope and native display names
+low codex/r4fix-263 — fix(portal-rs): offer World search only for a selected publication
+low codex/r4fix-271 — fix(portal-rs): recheck UTC day after puzzle publication lock waits
+low codex/r5fix-96 — fix(portal-rs): normalize configured CSRF origins

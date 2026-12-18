@@ -1,0 +1,11 @@
+low codex/e2e-a11y-perf — fix(portal-rs): preload the registration heading font
+low codex/r4fix-198 — fix(portal-rs): wire signup admission into staff-host tests
+low codex/r4fix-235 — fix(portal-rs): expect unreviewed payment evidence in browser qualification
+low codex/r4fix-267 — fix(portal-rs): supply staging browser fixture inputs
+low codex/r4fix-268 — fix(portal-rs): send shutdown test signals directly
+low codex/r4fix-51 — fix(portal-rs): inventory the close-report notes checkbox
+low codex/r4fix-54 — fix(portal-rs): configure the GM browser sanction revision
+low codex/r4fix-70 — fix(portal-rs): settle closed staff readiness probes
+low codex/r4fix-72 — fix(portal-rs): credit operation-specific form submissions
+low codex/r4fix-hv52 — fix(portal-rs): exercise server refund refusal after browser validation
+low codex/r5fix-14 — fix(portal-rs): require explicit standalone journal email delivery mode

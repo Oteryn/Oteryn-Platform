@@ -1,0 +1,47 @@
+high codex/r4fix-hv55 — fix(portal-rs): require MFA for protected role survivors
+low codex/r4fix-206 — fix(portal-rs): bootstrap the first legal publisher
+low codex/r4fix-248 — fix(portal-rs): let catalog importers request activation
+low codex/r4fix-273 — fix(portal-rs): canonicalize shared staff host authority
+low codex/r4fix-29 — fix(portal-rs): honor the public origin scheme at the staff boundary
+low codex/r4fix-58 — fix(portal-rs): align dossier retries with visible requests
+low codex/r4fix-59 — fix(portal-rs): count provable legacy registration denials
+low codex/r4fix-61 — fix(portal-rs): include all staff quotas in rate-limit inventory
+low codex/r4fix-86 — fix(portal-rs): reflect checkout policy in staff catalog
+low codex/r4fix-hv104 — fix(portal-rs): preserve staff mail and Game audit results
+low codex/r4fix-hv13 — fix(portal-rs): allow staff reauthentication with stale sessions
+low codex/r4fix-hv133 — fix(portal-rs): link localized staff invitations
+low codex/r4fix-hv135 — fix(portal-rs): make staff creates idempotent
+low codex/r4fix-hv137 — fix(portal-rs): restrict character service status to staff host
+low codex/r4fix-hv58 — fix(portal-rs): preserve console deep links through staff sign-in
+low codex/r4fix-hv59 — fix(portal-rs): canonicalize staff invitation CSRF origin
+low codex/r4fix-hv61 — fix(portal-rs): paginate filtered Game audit results
+low codex/r4fix-hv64 — fix(portal-rs): fence stale legacy world publication forms
+low codex/r4fix-hv65 — fix(portal-rs): reject stale world visibility and name forms
+low codex/r5fix-102 — fix(portal-rs): admit season pass operators on the staff host
+low codex/r5fix-113 — fix(portal-rs): snapshot all held order reversal debt
+low codex/r5fix-135 — fix(portal-rs): preserve staff invite mail across worker recovery
+low codex/r5fix-24 — fix(portal-rs): reuse public CSRF policy for staff invitations
+low codex/r5fix-28 — fix(portal-rs): admit staff confirmation and device revocation
+low codex/r5fix-32 — fix(portal-rs): gate player email changes on worker origin
+low codex/r5fix-44 — fix(portal-rs): persist legacy invitation submission outcomes
+low codex/r5fix-52 — fix(portal-rs): show native refund amounts at the stored exponent
+low codex/r5fix-53 — fix(portal-rs): show exact-lot refund eligibility in payment review
+low codex/r5fix-54 — fix(portal-rs): show booked native refunds in staff qualification
+low codex/r5fix-68 — fix(portal-rs): include staff TOTP step-up in rate-limit inventory
+low codex/r5fix-69 — fix(portal-rs): report rolling player quota denials
+low codex/r5fix-70 — fix(portal-rs): report platform status publication quota
+low codex/r5fix-72 — fix(portal-rs): report staff invitation issuance quota
+low codex/r5fix-73 — fix(portal-rs): report editorial media upload quota denials
+low codex/r5fix-74 — fix(portal-rs): include player browser quotas in rate-limit inventory
+low codex/r5fix-99 — fix(portal-rs): match canonical staff request authorities
+med codex/r4fix-34 — fix(portal-rs): preserve staff invite request keys after disposal
+med codex/r4fix-63 — fix(portal-rs): recheck puzzle publication MFA after audit
+med codex/r4fix-92 — fix(portal-rs): enforce role-grant authority for independent approval
+med codex/r4fix-93 — fix(portal-rs): expire pending requests when role grants are revoked
+med codex/r4fix-hv53 — fix(portal-rs): invalidate staff invitations on role revocation
+med codex/r4fix-hv54 — fix(portal-rs): bootstrap a second role manager with operator approval
+med codex/r4fix-hv62 — fix(portal-rs): preserve audit log when Game ledger is unavailable
+med codex/r4fix-hv63 — fix(portal-rs): reject stale role permission replacements
+med codex/r5fix-17 — fix(portal-rs): redact expired staff invite recipients
+med codex/r5fix-175 — fix(portal-rs): model the original debit in wallet reconciliation coverage
+med codex/r5fix-38 — fix(portal-rs): preserve cancelled staff email submissions on replay

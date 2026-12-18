@@ -1,0 +1,17 @@
+low codex/r4fix-114 — fix(portal-rs): acknowledge committed issuance with a stale character feed
+low codex/r4fix-151 — fix(portal-rs): gate character case ticket links
+low codex/r4fix-68 — fix(portal-rs): explain staff ticket conflicts
+low codex/r4fix-69 — fix(portal-rs): qualify localized ticket reply conflicts
+low codex/r4fix-87 — fix(portal-rs): preserve report links to stored Platform sanctions
+low codex/r4fix-hv111 — fix(portal-rs): gate editorial ticket actions
+low codex/r5fix-118 — fix(portal-rs): recover overdue enforcement alarms on upgrade
+low codex/r5fix-129 — fix(portal-rs): preserve sanction policy revisions
+low codex/r5fix-137 — fix(portal-rs): include typed and registered appeals in staff inbox
+low codex/r5fix-140 — fix(portal-rs): verify native appeal notices and decision races
+med codex/r4fix-53 — fix(portal-rs): use valid GM browser test fixtures
+med codex/r4fix-90 — fix(portal-rs): revoke confirmed Game revision on appeal acceptance
+med codex/r4fix-hv109 — fix(portal-rs): preserve support and enforcement transitions
+med codex/r4fix-hv129 — fix(portal-rs): guard staff payment settlement and review retries
+med codex/r4fix-hv140 — fix(portal-rs): keep game sanctions appealable and preserve policy revisions
+med codex/r5fix-136 — fix(portal-rs): link and appeal persisted sanctions
+med codex/r5fix-192 — fix(portal-rs): align staff appeal queue and Game acceptance
