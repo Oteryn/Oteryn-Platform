@@ -82,6 +82,7 @@ async fn composed_modules_share_one_postgres_connection_budget()
         .env("OTERYN_ENV", "testing")
         .env("APP_ENV", "testing")
         .env("OTERYN_PUBLIC_ORIGIN", "https://localhost")
+        .env("OTERYN_LCFA_SOURCE_AUTHORITY", "local-test")
         .env("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY", "local-test")
         .env("PORTAL_PUBLIC_PROJECTIONS_SAN", "local-test")
         .stdout(Stdio::null())
@@ -91,6 +92,8 @@ async fn composed_modules_share_one_postgres_connection_budget()
         "PORTAL_ONLINE_ENABLED",
         "PORTAL_PUBLIC_RANKINGS_ENABLED",
         "PORTAL_PUBLIC_PROFILES_ENABLED",
+        "OTERYN_CHARACTER_PROFILES_ENABLED",
+        "OTERYN_LCFA_ENABLED",
         "PORTAL_GUILDS_ENABLED",
         "PORTAL_HOUSES_SERVING_ENABLED",
         "PORTAL_DEATHS_ENABLED",
