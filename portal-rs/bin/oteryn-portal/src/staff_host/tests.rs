@@ -108,6 +108,29 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
 }
 
 #[tokio::test]
+async fn staff_host_admits_the_season_pass_operator_page() -> TestResult {
+    let routes = Router::new().route(
+        "/{lang}/pass/operator",
+        axum::routing::get(|| async { StatusCode::OK }),
+    );
+    let app = layer(routes, panel(true), None);
+    for (path, status) in [
+        ("/en/pass/operator", StatusCode::OK),
+        ("/pl/pass/operator", StatusCode::OK),
+        ("/pass/operator", StatusCode::NOT_FOUND),
+        ("/en/pass/operator/extra", StatusCode::NOT_FOUND),
+        ("/en/pass", StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), status, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
@@ -125,6 +148,23 @@ async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
         ),
         (
             "https://staff.example.test:443/#fragment",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        ("http://staff.example.test:80", "/en/", StatusCode::OK),
+        ("http://staff.example.test", "/en/", StatusCode::OK),
+        (
+            "http://staff.example.test:443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "http://user@staff.example.test:80",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "ftp://staff.example.test",
             "/admin",
             StatusCode::NOT_FOUND,
         ),
@@ -836,6 +876,124 @@ async fn postgres_staff_sanction_confirmation(
         }
     }
     Ok(cookie)
+}
+
+#[tokio::test]
+async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
+    const CHILD: &str = "STAFF_HOST_REAUTH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "staff_host::tests::postgres_staff_host_reauth_replaces_a_stale_proof",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "operator@example.test";
+    let (account, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let identity = PortalIdentity::configured(pool.clone());
+    let app = public_routes(pool.clone())
+        .merge(oteryn_admin::web::router(
+            pool.clone(),
+            panel(true),
+            identity.clone(),
+            identity,
+        ))
+        .merge(crate::login_http::configured_router(pool.clone()));
+    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool.clone()),
+        },
+        shell,
+    ));
+    let app = crate::registration_delivery::admission(app, true, true);
+    let app = configured(oteryn_web::register::configured(app))?;
+    let sign_in = "/en/login?next=%2Fadmin%2Froles";
+    let cookie = finish_mfa(&app, STAFF, sign_in, email, &codes[0], "/admin/roles").await?;
+    let get = |path: &str, cookie: &str| -> TestResult<Request<Body>> {
+        Ok(browser_request(path, STAFF)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())?)
+    };
+    let response = app.clone().oneshot(get(sign_in, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin/roles");
+
+    // The browser session stays live while its staff MFA grant expires.
+    let expired = sqlx::query(
+        "UPDATE account_mfa_tokens SET expires_at=clock_timestamp() WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert!(expired.rows_affected() > 0);
+    let refused = app.clone().oneshot(get("/admin/roles", &cookie)?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    let response = app.clone().oneshot(get(sign_in, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert_staff_layout(&html, "Admin panel sign-in");
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf_token(&html)?),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request(sign_in, STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, format!("https://{STAFF}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let pending = session_cookie(&response)?;
+    assert_ne!(pending, cookie);
+    let response = app.clone().oneshot(get("/en/mfa/challenge", &pending)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let data = serde_urlencoded::to_string([("_csrf", csrf_token(&html)?), ("code", &codes[1])])?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request("/en/mfa/challenge", STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &pending)
+                .header(header::ORIGIN, format!("https://{STAFF}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(data))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin/roles");
+    let fresh = session_cookie(&response)?;
+    let panel = app.clone().oneshot(get("/admin/roles", &fresh)?).await?;
+    assert_eq!(panel.status(), StatusCode::OK);
+    let stale = app.clone().oneshot(get("/admin/roles", &cookie)?).await?;
+    assert_ne!(stale.status(), StatusCode::OK);
+    db.close().await?;
+    Ok(())
 }
 
 async fn enrolled_staff_operator(
