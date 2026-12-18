@@ -66,6 +66,43 @@ impl Retention {
             .bind(limit)
             .execute(&self.0)
             .await?;
+        sqlx::query("SELECT platform_redact_expired_legacy_staff_invitation_recipients($1)")
+            .bind(limit)
+            .execute(&self.0)
+            .await?;
+        // Older disposals consumed the address digests. Match only the account
+        // IDs on the invite and keep the original disposal marker and audit.
+        // Issuance ownership counts for unaccepted invites issued before the
+        // closure, as in the disposal function.
+        // The producer creates the invite and its delivery job together.
+        // Lock invites first, then recheck leases under the outbox row lock.
+        sqlx::query(
+            "WITH disposed AS (
+                 SELECT account_id, finalized_at FROM account_terminations
+                 WHERE disposed_at IS NOT NULL
+             ), candidates AS (
+                 SELECT i.id, o.id AS job_id FROM staff_invites i
+                 LEFT JOIN outbox o ON o.kind='email.staff-invite' AND o.idempotency_key=i.id::text
+                 WHERE (i.invited_by IN (SELECT account_id FROM disposed)
+                        OR i.accepted_by IN (SELECT account_id FROM disposed)
+                        OR (i.accepted_by IS NULL AND EXISTS (
+                            SELECT FROM disposed d WHERE d.account_id=i.recipient_at_issuance
+                              AND i.created_at<=d.finalized_at)))
+                   AND (o.id IS NULL OR o.state<>'running' OR o.leased_until<=statement_timestamp())
+                 ORDER BY i.id LIMIT $1 FOR UPDATE OF i SKIP LOCKED
+             ), jobs AS (
+                 SELECT o.id FROM outbox o JOIN candidates c ON c.job_id=o.id
+                 WHERE o.state<>'running' OR o.leased_until<=statement_timestamp()
+                 ORDER BY o.id FOR UPDATE OF o SKIP LOCKED
+             ), erased_jobs AS (
+                 DELETE FROM outbox o USING jobs WHERE o.id=jobs.id RETURNING o.id
+             )
+             DELETE FROM staff_invites i USING candidates c
+             WHERE i.id=c.id AND (c.job_id IS NULL OR c.job_id IN (SELECT id FROM erased_jobs))",
+        )
+        .bind(limit)
+        .execute(&self.0)
+        .await?;
         failure.map_or(Ok(()), |error| Err(error.into()))
     }
     async fn dispose(&self, closure: Uuid) -> sqlx::Result<()> {
