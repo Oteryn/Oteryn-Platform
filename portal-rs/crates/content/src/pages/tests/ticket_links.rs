@@ -58,7 +58,7 @@ fn unavailable_ticket_links_are_stripped_in_every_spelling() -> Result<(), url::
         };
         for html in [
             render_markdown_with_tickets(&markdown, tickets, Some(&page)),
-            render_public_markdown(&markdown, actions, fallback, false, Some(&page)),
+            render_public_markdown(&markdown, actions, "en", fallback, false, Some(&page)),
         ] {
             for link in ticket_links {
                 assert_eq!(
@@ -73,4 +73,52 @@ fn unavailable_ticket_links_are_stripped_in_every_spelling() -> Result<(), url::
         }
     }
     Ok(())
+}
+
+#[test]
+fn ticket_filter_keeps_only_an_available_recovery_action_from_omitted_copy() {
+    let actions = PublicActions {
+        password_reset: true,
+        ..PublicActions::default()
+    };
+    let fallback = "Tickets are unavailable.";
+    let ticket = "- [File a ticket](/en/support/tickets/create)";
+    let reset = "href=\"/en/forgot-password\"";
+    for (link, expected) in [
+        (
+            r#"<a href='/en/forgot-password?from=help'>Recover</a>"#,
+            true,
+        ),
+        (r#"<a href='javascript:forgot-password'>Recover</a>"#, false),
+        (
+            r#"<script><a href='/en/forgot-password'>Recover</a></script>"#,
+            false,
+        ),
+        (r#"`<a href='/en/forgot-password'>Recover</a>`"#, false),
+    ] {
+        let html = render_public_markdown(
+            &format!("{ticket} or {link}"),
+            actions,
+            "en",
+            fallback,
+            false,
+            None,
+        );
+        assert_eq!(html.contains(reset), expected, "{link}");
+        assert!(!html.contains("File a ticket"));
+        assert!(html.contains(fallback));
+    }
+
+    let html = render_public_markdown(
+        &format!(
+            "{ticket} or [Recover](/en/forgot-password)\n\n[Reset password](/en/forgot-password)"
+        ),
+        actions,
+        "en",
+        fallback,
+        false,
+        None,
+    );
+    assert_eq!(html.matches(reset).count(), 1);
+    assert!(html.contains("Reset password"));
 }
