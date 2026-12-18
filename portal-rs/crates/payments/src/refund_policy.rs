@@ -470,11 +470,6 @@ impl Dispatch {
         if coins <= 0 {
             return Err(Refusal::InvalidAmount);
         }
-        // A pre-credit booking owns the order's job and the intent's Stripe
-        // refund key even if the provider refused it and the payer reconciled.
-        if pre_credit_request.is_some() {
-            return Err(Refusal::AlreadyRequested);
-        }
         let booked = match booked_in(tx, purchase.id).await? {
             Some(binding) if binding == (request_id, coins) => true,
             Some(_) => return Err(Refusal::AlreadyRequested),
@@ -1551,8 +1546,7 @@ impl Dispatch {
                 && attempt.is_none()
                 && !dispute_open
                 && closed_dispute.is_none()
-                && (refund.coins > 0
-                    || verified_pre_credit(&mut tx, &purchase, merchant).await?)
+                && (refund.coins > 0 || verified_pre_credit(&mut tx, &purchase, merchant).await?)
             {
                 tx.commit().await?;
                 self.deliver_refund(refund, StripePosting::FirstAttempt)
