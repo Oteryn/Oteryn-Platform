@@ -799,11 +799,15 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 hour')")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind("c".repeat(64))
         .execute(&pool).await?;
-    let browser = web::configured_router_from(pool.clone(), |key| match key {
-        "OTERYN_PLAYERDATA_HUNTS_READ" => Some("true".into()),
-        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some(binding.authority.clone()),
-        _ => None,
-    });
+    let browser = web::configured_router_from(
+        pool.clone(),
+        |key| match key {
+            "OTERYN_PLAYERDATA_HUNTS_READ" => Some("true".into()),
+            "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some(binding.authority.clone()),
+            _ => None,
+        },
+        crate::sessions::party_privacy_accepted(),
+    );
     assert_hunt_pagination(&browser, &token, &page_sessions, 20).await?;
 
     let transfer = Uuid::now_v7();

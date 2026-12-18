@@ -63,6 +63,9 @@ impl SessionSource {
         if self.authority.is_empty() {
             return Err(Error::Unavailable);
         }
+        oteryn_characters::ownership::shared_restore_fence(tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         crate::store::lock_account(tx, &account.to_string())
             .await
             .map_err(|_| Error::Unavailable)?;

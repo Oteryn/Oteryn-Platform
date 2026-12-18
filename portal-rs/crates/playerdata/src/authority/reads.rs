@@ -432,8 +432,8 @@ impl CollectionEvidence {
         mut tx: Transaction<'_, Postgres>,
         actor: Uuid,
     ) -> Result<Vec<(Uuid, String, Uuid)>, Error> {
-        store::lock_account(&mut tx, &actor.to_string()).await?;
         shared_restore_fence(&mut tx).await?;
+        store::lock_account(&mut tx, &actor.to_string()).await?;
         collection_account(&mut tx, actor).await?;
         shared_issuance_fence(&mut tx).await?;
         restore_generation(&mut tx).await?;
@@ -464,8 +464,7 @@ impl CollectionEvidence {
         actor: Uuid,
         source: &str,
     ) -> Result<(), Error> {
-        store::lock_account(tx, &actor.to_string()).await?;
-        store::shared_authority(tx, source).await
+        store::lock_scope(tx, &actor.to_string(), source).await
     }
 
     /// Read only the latest published bestiary values from the current
@@ -592,8 +591,8 @@ impl CollectionEvidence {
         if character.get_version_num() != 7 || character.get_variant() != uuid::Variant::RFC4122 {
             return Err(Error::Invalid);
         }
-        store::lock_account(&mut tx, &actor.to_string()).await?;
         shared_restore_fence(&mut tx).await?;
+        store::lock_account(&mut tx, &actor.to_string()).await?;
         collection_account(&mut tx, actor).await?;
         shared_issuance_fence(&mut tx).await?;
         let restored = restore_generation(&mut tx).await?;

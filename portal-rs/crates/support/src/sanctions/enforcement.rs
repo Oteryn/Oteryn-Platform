@@ -1134,7 +1134,7 @@ pub fn configured_browser(
         pool,
         BrowserJournal {
             profiles,
-            exchange_available: profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail),
+            policy_revision: configured_policy_revision(&|key| std::env::var(key).ok()),
             authority,
         },
     )
@@ -1147,8 +1147,15 @@ use oteryn_admin::console::enforcement::{
 
 struct BrowserJournal {
     profiles: Profiles,
-    exchange_available: bool,
+    policy_revision: Option<i64>,
     authority: Option<String>,
+}
+
+fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
+    lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
+        .parse::<i64>()
+        .ok()
+        .filter(|revision| *revision > 0)
 }
 
 #[derive(Debug, Clone)]
@@ -1166,10 +1173,7 @@ impl StaffIssuer {
         notifications: Arc<oteryn_notify::Notifications>,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Self> {
-        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
-            .parse::<i64>()
-            .ok()
-            .filter(|revision| *revision > 0)?;
+        let policy_revision = configured_policy_revision(lookup)?;
         Some(Self {
             pool,
             profiles,
@@ -1497,6 +1501,53 @@ async fn latest(
     .await
 }
 
+async fn latest_for_stream(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<Latest>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH stream_head AS (
+            SELECT * FROM support_enforcement_commands
+            WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1
+         ) ",
+        latest_projection!()
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Resolve the Game predecessor after a refused correction in the appeal's
+/// publication transaction. Keep the receipt current through journal append.
+pub(super) async fn refused_correction_active_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<i64>, super::Error> {
+    restore::lock_restore(tx, false)
+        .await
+        .map_err(|error| match error {
+            Error::Storage(error) => super::Error::Storage(error),
+            _ => super::Error::Unavailable,
+        })?;
+    // N009 must precede the journal counter, as in console corrections.
+    sqlx::query("SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE")
+        .execute(&mut **tx)
+        .await?;
+    lock_publication(tx).await?;
+    Ok(latest_for_stream(tx, id).await?.and_then(|head| {
+        if matches!(head.intent.as_str(), "REPLACE" | "REVOKE")
+            && head.state.as_deref() == Some("REJECTED")
+            && head.stream_state.as_deref() == Some("ACTIVE")
+            && matches!(head.confirmed_state(), StateLabel::Applied)
+            && head.confirmed_revision == head.accepted_revision
+        {
+            head.confirmed_revision
+        } else {
+            None
+        }
+    }))
+}
+
 pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
@@ -1795,7 +1846,7 @@ impl Backend for BrowserJournal {
         let mut restrictions = Vec::new();
         for profile in BrowserProfile::ALL {
             let mut actions: &'static [Action] = &[];
-            if self.exchange_available && self.profiles.enabled(profile.into()) {
+            if self.policy_revision.is_some() && self.profiles.enabled(profile.into()) {
                 actions = &[Action::Apply];
             }
             let mut row = Restriction {
@@ -1847,7 +1898,8 @@ impl Backend for BrowserJournal {
         use serde_json::json;
 
         let profile = input.profile.into();
-        if !self.exchange_available || !self.profiles.enabled(profile) {
+        let configured_revision = self.policy_revision.ok_or(BrowserError::Unavailable)?;
+        if !self.profiles.enabled(profile) {
             return Err(BrowserError::Unavailable);
         }
         // The shared issuance path takes N009 before the command counter.
@@ -1924,7 +1976,7 @@ impl Backend for BrowserJournal {
             (revision, expires, None)
         } else {
             let policy_revision = match intent {
-                Intent::Apply => 1,
+                Intent::Apply => configured_revision,
                 _ => {
                     let head = previous.as_ref().ok_or(BrowserError::Conflict)?;
                     sqlx::query_scalar(
