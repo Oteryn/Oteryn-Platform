@@ -11,6 +11,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn open(size: u32) -> TestResult<Self> {
+        Self::open_at(size, None).await
+    }
+    async fn open_at(size: u32, version: Option<i64>) -> TestResult<Self> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let root = PgPoolOptions::new()
             .max_connections(5)
@@ -36,7 +39,11 @@ impl Fixture {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         let actor = CheckContext {
             account: Uuid::now_v7(),
             require_staff_mfa: true,
@@ -2223,6 +2230,148 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
         StatusCode::SEE_OTHER
     );
     assert!(assigned().await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn role_removal_retires_pending_grant_requests() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(3).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    for account in [approver, target] {
+        sqlx::query(
+            "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",
+        )
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    }
+    let role: Uuid = sqlx::query_scalar(
+        "WITH new_role AS (INSERT INTO roles(key) VALUES ('grant_only') RETURNING id)
+         INSERT INTO role_permissions(role_id,permission)
+         SELECT id, 'admin.roles.grant' FROM new_role RETURNING role_id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let (cookie, csrf, _) = role_page(&db, enabled(requester), requester).await?;
+    crate::test_staff::recent_password(&db.pool, &cookie).await?;
+    let assignment =
+        |action| format!("action={action}&account={target}&role={role}&reason=role_assignment");
+    assert_eq!(
+        post_role(
+            enabled(requester),
+            &cookie,
+            &csrf,
+            assignment("request-grant")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let request: Uuid =
+        sqlx::query_scalar("SELECT id FROM privileged_role_grants WHERE target=$1 AND role=$2")
+            .bind(target)
+            .bind(role)
+            .fetch_one(&db.pool)
+            .await?;
+
+    // The target gains the role outside this request (as an accepted invitation
+    // does) and then gives it up through the self-revocation path.
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(target)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let (target_cookie, target_csrf, _) = role_page(&db, enabled(target), target).await?;
+    assert_eq!(
+        post_role(
+            enabled(target),
+            &target_cookie,
+            &target_csrf,
+            assignment("revoke")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let assigned = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(role)
+        .fetch_one(&db.pool)
+    };
+    assert!(!assigned().await?);
+
+    let (second_cookie, second_csrf, html) = role_page(&db, enabled(approver), approver).await?;
+    crate::test_staff::recent_password(&db.pool, &second_cookie).await?;
+    assert!(!html.contains(&request.to_string()));
+    let approve =
+        format!("action=approve-grant&grant_request={request}&version=1&reason=role_assignment");
+    assert_eq!(
+        post_role(enabled(approver), &second_cookie, &second_csrf, approve).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!assigned().await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn upgrade_retires_grant_requests_made_before_a_revocation() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open_at(3, Some(20261218100500)).await?;
+    let requester = db.actor.account;
+    let target = Uuid::now_v7();
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='security_admin'")
+        .fetch_one(&db.pool)
+        .await?;
+    let insert_request = |id: Uuid| {
+        sqlx::query(
+            "INSERT INTO privileged_role_grants(id,target,role,requester,role_key,permissions)
+             VALUES ($1,$2,$3,$4,'security_admin','{}')",
+        )
+        .bind(id)
+        .bind(target)
+        .bind(role)
+        .bind(requester)
+        .execute(&db.pool)
+    };
+    let audit = |request: Uuid, action: &'static str| {
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             VALUES ($1,$2,$3,jsonb_build_object('role',$4::uuid),'{}',$5)",
+        )
+        .bind(requester)
+        .bind(action)
+        .bind(target.to_string())
+        .bind(role)
+        .bind(request)
+        .execute(&db.pool)
+    };
+    let stale = Uuid::now_v7();
+    insert_request(stale).await?;
+    audit(stale, "rbac.role.grant_requested").await?;
+    audit(Uuid::now_v7(), "rbac.role.revoked").await?;
+    let fresh = Uuid::now_v7();
+    insert_request(fresh).await?;
+    audit(fresh, "rbac.role.grant_requested").await?;
+
+    oteryn_db::migrate(&db.pool).await?;
+    let live = |id: Uuid| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT expires_at > clock_timestamp() FROM privileged_role_grants WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    assert!(!live(stale).await?);
+    assert!(live(fresh).await?);
     db.close().await
 }
 
