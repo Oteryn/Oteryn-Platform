@@ -1,5 +1,7 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
+
 use oteryn_db::outbox::{self, Job, PgPool};
+use oteryn_minigames::collection_pvp::expiry::TournamentExpiry;
 use oteryn_notify::money_events;
 use oteryn_playerdata::reminders::{Reminders, push};
 use oteryn_playerdata::reports::{self, weekly};
@@ -734,6 +736,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(oteryn_minigames::league::runtime::FeedJob { pool: pool.clone() }),
         )?;
     }
+    if let Some(expiry) = TournamentExpiry::configured(pool.clone()) {
+        registry.cleanup(TournamentExpiry::JOB, 60, Arc::new(expiry))?;
+    }
     registry.cleanup(
         "cleanup.world-kills",
         3600,
@@ -947,6 +952,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         REMINDER_PUSH_JOB,
         oteryn_bazaar::PORTAL_NOTICE_JOB,
         "league.ingest",
+        TournamentExpiry::JOB,
         "identity.email-change",
         "admin.control.expire",
         ENFORCEMENT_EXPIRY_JOB,
