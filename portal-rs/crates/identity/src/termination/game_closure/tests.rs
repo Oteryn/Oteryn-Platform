@@ -813,6 +813,103 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
 }
 
 #[tokio::test]
+async fn historical_close_replies_advertise_the_restore_proof_floor() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+    const FLOOR: &str = "oteryn-closure-proof-not-before";
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let boundary_at = |generation: &str| -> Result<Arc<GameBoundary>> {
+        runtime::Config::load(|key| match key {
+            "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some("true".into()),
+            "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some(generation.into()),
+            "PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX" => {
+                Some(wire::hex(seed().verifying_key().as_bytes()))
+            }
+            "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("oteryn:portfolio-authority".into()),
+            _ => None,
+        })?
+        .boundary(Arc::new(Local), true)?
+        .ok_or(Error::Disabled)
+    };
+    let b = boundary_at("3")?;
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let (_, intent) = issue(&db, &s, account).await;
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (receipt, mut projection, _) = publications(&intent, now, &b.authority);
+    let identity = Identity::san("test-character-command")?;
+    let identities = Arc::new(IdentityMap::new(vec![Binding {
+        identity: identity.clone(),
+        group: http::GROUP.into(),
+    }])?);
+    let app = http::router(
+        db.pool.clone(),
+        boundary_at("5")?,
+        "closure-test".into(),
+        identities,
+    );
+    let post = |path: &str, raw: &[u8]| {
+        Request::post(format!("/internal/v1/game-auth/{path}"))
+            .header("content-type", "application/json")
+            .extension(VerifiedClient::from_verified_tls13_http11(identity.clone()))
+            .body(Body::from(raw.to_vec()))
+    };
+    let accepted = b"{\"contract_version\":2,\"result\":\"accepted\"}".as_slice();
+    // Without an acknowledged restore the reply is the unchanged acknowledgement.
+    let first = app
+        .clone()
+        .oneshot(post("character-commands/receipt", &receipt)?)
+        .await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(!first.headers().contains_key(FLOOR));
+    assert_eq!(to_bytes(first.into_body(), 4096).await?, accepted);
+
+    let acknowledged_at = now + 1;
+    sqlx::query(
+        "INSERT INTO character_restore_notices
+             (restore_event_id,notice_json,new_recovery_generation,received_at,acknowledged_at)
+         VALUES ($1,'{}',$2,to_timestamp($3),to_timestamp($3))",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("{:020}", 5))
+    .bind(acknowledged_at)
+    .execute(&db.pool)
+    .await?;
+    let expected = (acknowledged_at + 6).to_string();
+    let replay = app
+        .clone()
+        .oneshot(post("character-commands/receipt", &receipt)?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()[FLOOR], expected.as_str());
+    assert_eq!(to_bytes(replay.into_body(), 4096).await?, accepted);
+
+    projection.projection_epoch = "4".into();
+    let snapshot = serde_json::to_vec(&projection)?;
+    let published = app
+        .clone()
+        .oneshot(post("account-closure", &snapshot)?)
+        .await?;
+    assert_eq!(published.status(), StatusCode::OK);
+    assert_eq!(published.headers()[FLOOR], expected.as_str());
+    assert_eq!(to_bytes(published.into_body(), 4096).await?, accepted);
+
+    // A refusal keeps its unchanged failure reply.
+    let refused = app.oneshot(post("account-closure", b"{}")?).await?;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert!(!refused.headers().contains_key(FLOOR));
+    db.close().await
+}
+
+#[tokio::test]
 async fn r2_operator_releases_historical_close_only_with_fresh_matching_proof() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let recovery = Arc::new(Recovery(AtomicU64::new(3)));

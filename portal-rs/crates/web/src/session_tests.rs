@@ -375,6 +375,62 @@ async fn check_public_router_session_deadlines(expected_idle: i32) -> TestResult
 }
 
 #[tokio::test]
+async fn database_anonymous_reset_starts_fresh_only_after_deletion() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let layer = SessionLayer::new(db.pool.clone());
+    let winner = BrowserSession::new(db.pool.clone(), layer.config, None, "");
+    let csrf = winner.csrf_token().await?;
+    let old_cookie = winner.inner.lock().await.cookie.clone().ok_or("cookie")?;
+    let presented = old_cookie.split(';').next().ok_or("token")?.to_owned();
+    let admitted = || -> Result<HttpRequest<Body>, axum::http::Error> {
+        HttpRequest::builder()
+            .header(header::COOKIE, &presented)
+            .body(Body::empty())
+    };
+    let stale = run(&layer, &mut admitted()?, true).await?;
+    assert_eq!(stale.existing_csrf_token().await, Some(csrf));
+
+    // A row another request rotated still exists, so the stale copy is refused.
+    rotate(&winner, PrivilegeChange::ResetAnonymous).await?;
+    assert!(matches!(
+        rotate(&stale, PrivilegeChange::ResetAnonymous).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    let stored_hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id_hash FROM web_sessions")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(
+        stored_hashes,
+        vec![winner.identity_hash().await.ok_or("hash")?]
+    );
+
+    // After deletion the admitted request starts a fresh anonymous session.
+    let rotated = winner.inner.lock().await.cookie.clone().ok_or("cookie")?;
+    let presented = rotated.split(';').next().ok_or("token")?.to_owned();
+    let admitted = run(
+        &layer,
+        &mut HttpRequest::builder()
+            .header(header::COOKIE, &presented)
+            .body(Body::empty())?,
+        true,
+    )
+    .await?;
+    sqlx::query("DELETE FROM web_sessions")
+        .execute(&db.pool)
+        .await?;
+    rotate(&admitted, PrivilegeChange::ResetAnonymous).await?;
+    let fresh = admitted.identity_hash().await.ok_or("hash")?;
+    let stored: Vec<(Vec<u8>, Option<Uuid>)> =
+        sqlx::query_as("SELECT id_hash,account_id FROM web_sessions")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(stored, vec![(fresh, None)]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

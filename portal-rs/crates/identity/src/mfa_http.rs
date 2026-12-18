@@ -27,7 +27,7 @@ use oteryn_web::{
     Language,
     chrome::TurnstileCsp,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
+    session::{self, BrowserSession, SessionKey, SessionLayer},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -1184,17 +1184,14 @@ async fn login(
             return Ok(error.response(language, false));
         }
         let account = authorization.account;
-        session
-            .set(GRANT, &String::new())
-            .await
-            .map_err(unavailable)?;
-        session
-            .set(PENDING, &String::new())
-            .await
-            .map_err(unavailable)?;
-        session::rotate(
+        crate::login_http::rotate_password_session(
             &session,
-            PrivilegeChange::AuthorizedLogin(account, authorization.generation()),
+            account,
+            authorization.generation(),
+            async {
+                session.set(GRANT, &String::new()).await?;
+                session.set(PENDING, &String::new()).await
+            },
         )
         .await
         .map_err(unavailable)?;

@@ -10,7 +10,7 @@ use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{
     Language,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionLayer},
+    session::{self, BrowserSession, SessionLayer},
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -343,7 +343,16 @@ async fn end_register(
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
     let lang = path.get("lang").ok_or(Error::Refused)?;
-    Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
+    Ok(serde_json::json!({"ok":true, "location":sign_in_path(lang)}))
+}
+/// The password form is mounted only with password login; the passkey page
+/// is the sign-in entry otherwise.
+fn sign_in_path(lang: &str) -> String {
+    if oteryn_identity::login::enabled() {
+        format!("/{lang}/login")
+    } else {
+        format!("/{lang}/account/passkeys")
+    }
 }
 async fn begin_authenticate(
     service: &Passkeys,
@@ -382,32 +391,43 @@ async fn end_authenticate(
                 ))
             }
         })?;
-    let proof = match service.finish_authorized(binding, input).await {
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let proof = match service.finish_authorized_in(&mut tx, binding, input).await {
         Err(Error::Refused) => {
+            // Commit the consumed ceremony so an invalid assertion stays burned.
+            tx.commit().await?;
             crate::login_http::record_failure(&service.pool).await;
             return Err(Error::Refused);
         }
         result => result?,
     };
     let account = proof.account;
-    session
-        .set(crate::mfa_http::PENDING, &String::new())
-        .await?;
-    session.set(crate::mfa_http::GRANT, &String::new()).await?;
-    session::rotate(
+    let rotation = session::rotate_guest_login_in_transaction(
         session,
-        PrivilegeChange::AuthorizedLogin(account, proof.generation()),
+        &mut tx,
+        account,
+        proof.generation(),
+        &[
+            crate::mfa_http::PENDING.name(),
+            crate::mfa_http::GRANT.name(),
+        ],
     )
     .await?;
-    let valid = service.authentication_current(&proof).await;
-    if !matches!(valid, Ok(true)) {
-        session.retire(None).await?;
-        valid?;
-        return Err(Error::Refused);
+    oteryn_identity::sessions::Sessions {
+        pool: service.pool(),
     }
-    crate::sessions_http::complete_login(&service.pool(), session, account)
-        .await
-        .map_err(|_| Error::Refused)?;
+    .record_login_in(
+        &mut tx,
+        &oteryn_identity::sessions::Actor {
+            account,
+            hash: rotation.identity_hash(),
+        },
+    )
+    .await
+    .map_err(|_| Error::Refused)?;
+    // The account and credential locks are held until the session is issued.
+    tx.commit().await?;
+    session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
     if let Some(target) = crate::login_http::selected_return(session, target).await? {
         result["location"] = target.into();
@@ -463,7 +483,7 @@ async fn remove(
     }
     .await;
     if result.is_ok() && browser_form {
-        return Redirect::to(&format!("/{}/login", lang.code())).into_response();
+        return Redirect::to(&sign_in_path(lang.code())).into_response();
     }
     refused(&service, &session, result).await
 }

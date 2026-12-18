@@ -116,6 +116,9 @@ impl<T> SessionKey<T> {
             marker: std::marker::PhantomData,
         }
     }
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
 }
 
 struct Record {
@@ -778,7 +781,7 @@ pub enum PrivilegeChange {
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
-    /// Rotates an anonymous session in place and clears its prior data.
+    /// Clears prior anonymous data and rotates the token, or starts fresh if the row was deleted.
     ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
@@ -864,6 +867,75 @@ pub async fn finish_mfa_in(
         },
         data,
     ))
+}
+
+/// Sign the request's guest session in on the caller's transaction, removing
+/// `clear_keys` from its data. Verification can delete the guest row after the
+/// request passed CSRF, so a deleted row is replaced by a fresh authenticated
+/// one; a surviving row with another token was rotated by a competing request.
+pub async fn rotate_guest_login_in_transaction(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    generation: i64,
+    clear_keys: &[&str],
+) -> Result<CommittedRotation, sqlx::Error> {
+    let inner = session.inner.lock().await;
+    let record = inner
+        .record
+        .as_ref()
+        .filter(|record| record.account_id.is_none())
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let id = random_token()?;
+    let csrf = random_token()?;
+    let changed = sqlx::query(
+        "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,
+             authorization_generation=$5,data=data-$6::text[],sudo_until=NULL,
+             updated_at=clock_timestamp(),ip=$8::text::inet,user_agent_summary=$9
+         WHERE id_hash=$1 AND account_id IS NULL AND csrf_token=$7
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+    )
+    .bind(hash(&record.id))
+    .bind(hash(&id))
+    .bind(&csrf)
+    .bind(account)
+    .bind(generation)
+    .bind(clear_keys)
+    .bind(&record.csrf)
+    .bind(session.ip.map(|ip| ip.to_string()))
+    .bind(&session.agent)
+    .execute(&mut **tx)
+    .await?;
+    let session_id = if changed.rows_affected() == 1 {
+        record.session_id
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,account_id,authorization_generation,ip,
+                  user_agent_summary,idle_expires_at,absolute_expires_at)
+             SELECT $1,$2,$3,$4,$5::text::inet,$6,
+                 now()+make_interval(secs=>$7),now()+make_interval(secs=>$8)
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$9)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(account)
+        .bind(generation)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(record.session_id)
+        .fetch_one(&mut **tx)
+        .await?
+    };
+    Ok(CommittedRotation {
+        session_id,
+        id,
+        csrf,
+        account: Some(account),
+    })
 }
 
 pub async fn rotate_in_transaction(
@@ -1195,9 +1267,31 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
     };
-    if result.rows_affected() != 1 {
+    let session_id = if result.rows_affected() == 1 {
+        session_id
+    } else if matches!(change, PrivilegeChange::ResetAnonymous) {
+        // Verification can delete the anonymous row after this request passed
+        // CSRF. A surviving stable ID means the row now belongs to another
+        // token or has expired, so only a deleted row starts fresh.
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at)
+             SELECT $1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$7)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
         return Err(sqlx::Error::RowNotFound);
-    }
+    };
     tx.commit().await?;
     inner.cookie = Some(cookie(&id));
     inner.record = Some(Record {
