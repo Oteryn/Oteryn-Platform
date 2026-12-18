@@ -7350,7 +7350,7 @@ async fn postgres_commerce_refund_heartbeat_preserves_payment_review() {
     let h = Harness::new().await.expect("PostgreSQL required");
     let (_, payment) = queued_refund(&h).await;
     let app = payment_review_app(&h);
-    review_across_refund_heartbeat(&h, &app, payment, "/admin/payment-review", "en").await;
+    review_across_refund_heartbeat(&h, &app, payment, "/admin/commerce/reconcile", "en").await;
     h.close().await;
 }
 
@@ -7497,7 +7497,13 @@ async fn review_across_refund_heartbeat(
     let reclaimed = field(&html, "version");
     let next_request = field(&html, "request_id");
     assert_ne!(reclaimed, version);
-    assert_eq!(post(&request, &version, &csrf).await, StatusCode::CONFLICT);
+    // A replay of the recorded request returns its first result; a new
+    // request with the stale version conflicts.
+    assert_eq!(post(&request, &version, &csrf).await, StatusCode::SEE_OTHER);
+    assert_eq!(
+        post(&next_request, &version, &csrf).await,
+        StatusCode::CONFLICT
+    );
     assert!(
         outbox::finish(&worker, &next, Some("test delivery outcome"), true)
             .await
