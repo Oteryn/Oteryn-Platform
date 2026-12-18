@@ -34,6 +34,22 @@ fn translations_and_bad_names() {
     assert!(crate::types::validate_label("\0", "name").is_err());
 }
 
+#[test]
+fn row_revision_requires_an_explicit_absence_or_valid_uuid() {
+    let revision = Uuid::now_v7();
+    assert_eq!(
+        reviewed_revision(Some(&revision.to_string())),
+        Ok(Some(revision))
+    );
+    assert_eq!(reviewed_revision(Some("absent")), Ok(None));
+    for invalid in [None, Some(""), Some("not-a-uuid")] {
+        assert_eq!(
+            reviewed_revision(invalid),
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        );
+    }
+}
+
 #[derive(Clone)]
 struct Identity {
     account: Uuid,
@@ -288,7 +304,9 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     );
     let store = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
     assert_eq!(store.active_version_id().await.unwrap(), Some(two));
-    let visible = format!("action=visibility&version={two}&kind=test&key=entry&allowed=true");
+    let visible = format!(
+        "action=visibility&version={two}&kind=test&key=entry&allowed=true&row_revision=absent"
+    );
     assert_eq!(
         post(
             app(pool.clone(), identity.clone()),
@@ -306,7 +324,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=visibility&version={two}&kind=test&key=hidden&allowed=true")
+            format!("action=visibility&version={two}&kind=test&key=hidden&allowed=true&row_revision=absent")
         )
         .await
         .status(),
@@ -318,7 +336,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=names&version={two}&kind=test&key=entry&pl=Test&en=Example")
+            format!("action=names&version={two}&kind=test&key=entry&pl=Test&en=Example&row_revision=absent")
         )
         .await
         .status(),
@@ -329,7 +347,9 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             app(pool.clone(), identity.clone()),
             &cookie,
             csrf,
-            format!("action=names&version={two}&kind=test&key=entry&pl=&en=Example")
+            format!(
+                "action=names&version={two}&kind=test&key=entry&pl=&en=Example&row_revision=absent"
+            )
         )
         .await
         .status(),
@@ -439,7 +459,7 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
             .unwrap();
     for (action, status) in [
         (
-            "visibility&kind=Item&key=oteryn%3Aitem.training_sword&allowed=true",
+            "visibility&kind=Item&key=oteryn%3Aitem.training_sword&allowed=true&row_revision=absent",
             StatusCode::SEE_OTHER,
         ),
         ("publish", StatusCode::CONFLICT),
