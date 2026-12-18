@@ -392,7 +392,7 @@ pub(crate) struct CheckoutStatus {
     pub(crate) order: CoinOrder,
     pub(crate) bound: bool,
     pub(crate) sandbox_actions: bool,
-    pub(crate) payment_open: bool,
+    pub(crate) can_pay: bool,
     pub(crate) retry_credit: bool,
 }
 
@@ -1478,10 +1478,10 @@ impl CoinPurchases {
                 .await?
                 .is_some();
         // A held or restricted payer can still read the status; only the
-        // sandbox actions depend on current payment eligibility.
-        let sandbox_actions = payment_open
-            && self.sandbox_enabled()
-            && matches!(self.payment_eligibility(payer, order).await?, (None, _));
+        // payment actions depend on current payment eligibility.
+        let can_pay =
+            payment_open && matches!(self.payment_eligibility(payer, order).await?, (None, _));
+        let sandbox_actions = can_pay && self.sandbox_enabled();
         // A hosted checkout offers the retry only for a verified settlement
         // that a credit retry can still complete.
         let retry_credit = bound
@@ -1500,7 +1500,7 @@ impl CoinPurchases {
             order: row.order,
             bound,
             sandbox_actions,
-            payment_open,
+            can_pay,
             retry_credit,
         })
     }

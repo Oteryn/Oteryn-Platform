@@ -382,11 +382,33 @@ async fn page(
         }
         return Redirect::to(&format!("/{}/login", locale.0)).into_response();
     };
+    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    render_checkout(
+        &service,
+        &session,
+        login,
+        (account, order),
+        locale,
+        query.lang.is_some(),
+        !returned,
+    )
+    .await
+}
+
+async fn render_checkout(
+    service: &CoinPurchases,
+    session: &BrowserSession,
+    login: LoginAvailable,
+    (account, order): (Uuid, Uuid),
+    locale: Locale,
+    explicit_language: bool,
+    show_stripe_action: bool,
+) -> Response {
     let CheckoutStatus {
         order,
         bound,
         sandbox_actions,
-        payment_open,
+        can_pay,
         retry_credit,
     } = match service.checkout_status(account, order).await {
         Ok(status) => status,
@@ -400,7 +422,6 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = bound && service.sandbox_enabled();
-    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     let refundable_coins = if bound
         && order.state == OrderState::Paid
         && order.code == OrderState::Paid.code()
@@ -415,7 +436,7 @@ async fn page(
     };
     CheckoutPage {
         locale,
-        explicit_language: query.lang.is_some(),
+        explicit_language,
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
         retry_credit,
@@ -425,7 +446,7 @@ async fn page(
         price: order.price.display_for_locale(locale.0),
         state: locale.text(order.display_state()),
         sandbox_actions,
-        start_stripe: payment_open && !sandbox && !returned && service.issuance_available(),
+        start_stripe: can_pay && !sandbox && show_stripe_action && service.issuance_available(),
         refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
@@ -498,6 +519,10 @@ async fn act(
             }
             Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
             Err(CoinError::Unauthorized) => sign_in(),
+            Err(CoinError::Conflict) => {
+                conflicted_checkout(&service, &session, login, (account, order), locale, &query)
+                    .await
+            }
             Err(error) => refusal(error),
         };
     }
@@ -525,8 +550,37 @@ async fn act(
     match result {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
         Err(CoinError::Unauthorized) => sign_in(),
+        Err(CoinError::Conflict) if decision.action != "retry_credit" => {
+            conflicted_checkout(&service, &session, login, (account, order), locale, &query).await
+        }
         Err(error) => refusal(error),
     }
+}
+
+/// Eligibility can change after the payer opens the form. Show the current
+/// checkout, without payment actions that would be refused again.
+async fn conflicted_checkout(
+    service: &CoinPurchases,
+    session: &BrowserSession,
+    login: LoginAvailable,
+    target: (Uuid, Uuid),
+    locale: Locale,
+    query: &CheckoutQuery,
+) -> Response {
+    let mut response = render_checkout(
+        service,
+        session,
+        login,
+        target,
+        locale,
+        query.lang.is_some(),
+        false,
+    )
+    .await;
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::CONFLICT;
+    }
+    response
 }
 
 fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Response {
