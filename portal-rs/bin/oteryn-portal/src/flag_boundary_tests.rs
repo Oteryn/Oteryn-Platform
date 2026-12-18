@@ -793,13 +793,19 @@ mod flag_boundary {
             ("client", ExtendedKeyUsagePurpose::ClientAuth),
             ("bazaar", ExtendedKeyUsagePurpose::ClientAuth),
             ("league", ExtendedKeyUsagePurpose::ClientAuth),
+            ("agent", ExtendedKeyUsagePurpose::ClientAuth),
         ] {
-            let names = if matches!(name, "server" | "client") {
-                vec!["localhost".into()]
-            } else {
-                Vec::new()
+            let names = match name {
+                "server" | "client" => vec!["localhost".into()],
+                "agent" => vec!["flag-boundary-agent".into()],
+                _ => Vec::new(),
             };
             let mut params = CertificateParams::new(names)?;
+            if name == "agent" {
+                params
+                    .distinguished_name
+                    .push(rcgen::DnType::CommonName, "oteryn-admin-agent/boundary");
+            }
             params.extended_key_usages.push(purpose);
             let key = KeyPair::generate()?;
             let cert = params.signed_by(&key, &ca)?;
@@ -1044,12 +1050,26 @@ mod flag_boundary {
         let mut leaks = Vec::new();
         for (method, path) in &targets {
             let response = public_host_exchange(address, method, path).await?;
-            // The Game analytics wire answers a container without analytics as disabled.
-            let disabled_wire = path.starts_with("/internal/v1/admin-analytics/")
-                && response.starts_with("HTTP/1.1 503 ");
-            if !response.starts_with("HTTP/1.1 404 ") && !disabled_wire {
+            if !response.starts_with("HTTP/1.1 404 ") {
                 let status = response.lines().next().unwrap_or_default();
                 leaks.push(format!("{method} {path}: {status}"));
+            }
+        }
+        // On the internal listener a valid admin agent is refused, and only the
+        // Game analytics wire keeps its documented disabled answer.
+        let internal: SocketAddr = std::env::var("OTERYN_INTERNAL_TLS_BIND")?.parse()?;
+        let agent = client_tls_for("agent")?;
+        let game = client_tls()?;
+        for (connector, path, status) in [
+            (&agent, "/internal/v1/admin-control/hello", "404"),
+            (&agent, "/internal/v1/admin-control/delivery-evidence", "404"),
+            (&agent, "/internal/v1/admin-control/delivery-dispositions", "404"),
+            (&game, "/internal/v1/admin-analytics/page", "503"),
+        ] {
+            let response = exchange(internal, Some(connector), "POST", path).await?;
+            if response.split_whitespace().nth(1) != Some(status) {
+                let line = response.lines().next().unwrap_or_default();
+                leaks.push(format!("internal POST {path}: {line}, expected {status}"));
             }
         }
         eprintln!("public container probed {} staff routes", targets.len());

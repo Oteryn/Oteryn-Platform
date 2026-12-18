@@ -399,17 +399,29 @@ async fn run_configured(
             // staff-only router, starts none of their tasks and needs none of
             // their settings.
             let staff_panel = oteryn_admin::web::PanelConfig::configured()?.admin_panel;
-            let app = if staff_panel {
-                app.merge(oteryn_admin::console::configured_router(db.clone())?)
-                    .merge(oteryn_admin::analytics::configured_router(db.clone())?)
+            let (app, analytics_wire) = if staff_panel {
+                let (analytics, analytics_wire) =
+                    oteryn_admin::analytics::configured_routers(db.clone())?;
+                let app = app
+                    .merge(oteryn_admin::console::configured_router(db.clone())?)
+                    .merge(analytics)
                     .merge(oteryn_admin::control_http::configured_router(db.clone())?)
                     .merge(oteryn_admin::operations::configured_router(db.clone())?)
                     .merge(oteryn_admin::console::access::configured_router(
                         db.clone(),
-                    )?)
+                    )?);
+                (app, analytics_wire)
             } else {
+                for ignored in [
+                    "OTERYN_ADMIN_ANALYTICS_INGEST",
+                    "PORTAL_ADMIN_CONTROL_ENABLED",
+                ] {
+                    if std::env::var(ignored).as_deref() == Ok("true") {
+                        tracing::warn!(setting = ignored, "ignored without OTERYN_ADMIN_PANEL");
+                    }
+                }
                 // The Game analytics wire keeps its documented disabled answer.
-                app.merge(oteryn_admin::analytics::disabled_router(db.clone())?)
+                (app, oteryn_admin::analytics::disabled_router(db.clone())?)
             };
             let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
             let app = if staff_confirmation.has_routes() {
@@ -877,6 +889,8 @@ async fn run_configured(
             let (public_app, app) =
                 coin_listener_apps(app, oteryn_wallet::wire::configured_router(db.clone()));
             let app = app.merge(coin_purchases::configured_intent_router(db.clone()));
+            // The Game analytics wire is served on the internal listener only.
+            let app = app.merge(analytics_wire);
             let public_app = oteryn_minigames::with_browser_deadlines(public_app);
             let app = app.merge(oteryn_support::sanctions::export::configured_router(
                 db.clone(),
