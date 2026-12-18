@@ -629,27 +629,40 @@ async fn staff_exact_lot_refund(dead: bool) -> Result<(), Box<dyn std::error::Er
 }
 
 async fn paid_coin_purchase(h: &Harness) -> Result<(Uuid, Uuid), sqlx::Error> {
+    paid_coin_purchase_in(h, 499, "PLN", 2).await
+}
+
+async fn paid_coin_purchase_in(
+    h: &Harness,
+    minor_units: i64,
+    currency: &str,
+    exponent: i16,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
     let intent = Uuid::now_v7();
     let order = Uuid::now_v7();
     let invoice = Uuid::now_v7();
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
-                 VALUES($1,$2,'test',$1::uuid::text,499,'PLN','succeeded')")
-        .bind(intent).bind(h.target).execute(&h.pool).await?;
+                 VALUES($1,$2,'test',$1::uuid::text,$3,$4,'succeeded')")
+        .bind(intent).bind(h.target).bind(minor_units).bind(currency).execute(&h.pool).await?;
     sqlx::query(
-        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,499,'PLN')",
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(invoice)
     .bind(intent)
     .bind(h.target)
+    .bind(minor_units)
+    .bind(currency)
     .execute(&h.pool)
     .await?;
     sqlx::query("WITH quote AS (
         INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
-        VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,'testing',now()) RETURNING id,package_id
+        VALUES(uuidv7(),$1,uuidv7(),100,$5,$6,$7,'testing',now())
+        RETURNING id,package_id,minor_units,currency,exponent
     ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
               minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
-      SELECT $2,$1,uuidv7(),id,package_id,100,499,'PLN',2,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
-        .bind(h.target).bind(order).bind(intent).bind(invoice).execute(&h.pool).await?;
+      SELECT $2,$1,uuidv7(),id,package_id,100,minor_units,currency,exponent,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
+        .bind(h.target).bind(order).bind(intent).bind(invoice)
+        .bind(minor_units).bind(currency).bind(exponent).execute(&h.pool).await?;
     let mut tx = h.pool.begin().await?;
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
         .bind(h.target)
@@ -670,6 +683,75 @@ async fn paid_coin_purchase(h: &Harness) -> Result<(Uuid, Uuid), sqlx::Error> {
         .bind(order).bind(h.target).bind(intent).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok((intent, order))
+}
+
+#[tokio::test]
+async fn postgres_native_refund_approval_displays_stored_exponent() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (intent, _) = paid_coin_purchase_in(&h, 250, "EUR", 3).await.unwrap();
+    let app = |actor| {
+        let mut effects = domain_effects(h.pool.clone(), flags(), None);
+        effects.payments.coin_refunds = Some(native_refund_dispatch(&h).unwrap());
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            effects,
+            flags(),
+        )
+    };
+    let proposer = app(h.actor);
+    let (cookie, csrf) = login(proposer.clone()).await;
+    let id = Uuid::now_v7();
+    let response = proposer
+        .oneshot(
+            HttpRequest::post("/admin/commerce/refund-coins")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&target={intent}&request_id={id}&amount=100&reason=refund_requested"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let form = format!(r#"action="/admin/commerce/approvals/{id}""#);
+    let reviewer = app(h.second);
+    for (language, label) in [("en", "Refund amount"), ("pl", "Kwota zwrotu")] {
+        let response = reviewer
+            .clone()
+            .oneshot(
+                HttpRequest::get("/admin/commerce")
+                    .header("host", "staff.test")
+                    .header("accept-language", language)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = payment_review_html(response).await;
+        let approval_form = html
+            .split_once(&form)
+            .expect("approval form")
+            .1
+            .split_once("</form>")
+            .expect("approval form end")
+            .0;
+        // The EUR order was stored with three minor-unit digits.
+        assert!(
+            approval_form.contains(&format!("<p>{label}: 0.250 EUR</p>")),
+            "{language}: {approval_form}"
+        );
+    }
+    h.close().await;
 }
 
 fn payment_review_app(h: &Harness) -> axum::Router {
