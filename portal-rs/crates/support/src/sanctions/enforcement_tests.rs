@@ -1231,9 +1231,17 @@ async fn refused_expiry_dossier(db: &Database) -> TestResult {
         Err(BrowserError::Conflict)
     ));
     tx.rollback().await?;
-    let disabled = BrowserJournal {
+    // An unset policy revision blocks only new restrictions; a disabled
+    // profile offers nothing.
+    let unset = BrowserJournal {
         policy_revision: None,
         profiles: mute(),
+        authority: None,
+    };
+    assert_eq!(dossier(&unset).await?.actions, &[Action::Revoke]);
+    let disabled = BrowserJournal {
+        policy_revision: Some(1),
+        profiles: Profiles::default(),
         authority: None,
     };
     assert!(dossier(&disabled).await?.actions.is_empty());
