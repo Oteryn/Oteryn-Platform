@@ -2275,3 +2275,44 @@ async fn postgres_weekly_note_quota_rolls_back_if_session_expires_during_write()
     assert_eq!(written().await?, (1, 1));
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_language_switch_keeps_note_target() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (service, _) = db.service();
+    let app = http::router(service).layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let query = format!("kind=session&id={}", id(3));
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/journal/reports/notes?{query}"))
+                    .header(header::ACCEPT, "text/html")
+                    .header(
+                        header::COOKIE,
+                        format!("__Host-oteryn_session={}", "a".repeat(64)),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        let link = format!("/{other}/account/journal/reports/notes?{query}");
+        assert!(
+            html.contains(&format!(
+                "href=\"{}\" lang=\"{other}\"",
+                link.replace('&', "&#38;")
+            )),
+            "{html}"
+        );
+    }
+    db.close().await
+}
