@@ -413,12 +413,11 @@ async fn show_page(
                         page_url.as_ref(),
                     )
                 }
-                // Every published page applies the same action and signup gating.
-                _ => render_public_markdown(
+                // Legal and generic pages keep their full text and lose only
+                // links to unavailable actions.
+                _ => render_markdown_with_actions(
                     &body,
                     actions,
-                    lang,
-                    "",
                     chrome
                         .as_ref()
                         .is_some_and(|chrome| chrome.registration_mounted),
@@ -554,6 +553,26 @@ fn render_markdown_with_tickets(
                 return None;
             }
             Some(std::borrow::Cow::Borrowed(value))
+        })
+        .clean(&html)
+        .to_string()
+}
+
+/// Render the whole edition and strip only hrefs to unavailable actions, so
+/// legal and generic copy never loses a paragraph or list item.
+fn render_markdown_with_actions(
+    markdown: &str,
+    actions: PublicActions,
+    signup_available: bool,
+    page_url: Option<&Url>,
+) -> String {
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+    let page_url = page_url.cloned();
+    ammonia::Builder::default()
+        .attribute_filter(move |_, attribute, value| {
+            (attribute != "href" || actions.allows(value, signup_available, page_url.as_ref()))
+                .then_some(std::borrow::Cow::Borrowed(value))
         })
         .clean(&html)
         .to_string()

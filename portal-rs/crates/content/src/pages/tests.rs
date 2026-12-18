@@ -2496,3 +2496,46 @@ async fn support_ticket_actions_require_a_session_when_password_login_is_off()
     drop_pages_schema(root, pool, &schema).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn legal_pages_keep_copy_around_unavailable_signup_links()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((root, pool, schema)) = pages_database().await? else {
+        return Ok(());
+    };
+    assert_eq!(legal::install(&pool, Some("testing")).await?, 3);
+    sqlx::query(
+        "UPDATE editorial_pages SET legal_version='signup-closed-v1',
+         body='These terms apply once you [create an account](/' || locale || '/register).\n\n\
+               - Keep your [sign-in](/' || locale || '/login) details private.\n\n\
+               Closing paragraph.'
+         WHERE page_id=(SELECT id FROM pages WHERE slug='terms-of-service')",
+    )
+    .execute(&pool)
+    .await?;
+    // No shell registration mount and no login: signup and sign-in are closed.
+    let app = router_with_actions(pool.clone(), PublicActions::default());
+    for locale in ["en", "pl"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/{locale}/legal/terms")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{locale}");
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(html.contains("These terms apply once you"), "{locale}");
+        assert!(html.contains("create an account"), "{locale}");
+        assert!(html.contains("details private."), "{locale}");
+        assert!(html.contains("Closing paragraph."), "{locale}");
+        assert!(
+            !html.contains(&format!("href=\"/{locale}/register\"")),
+            "{locale}"
+        );
+        assert!(
+            !html.contains(&format!("href=\"/{locale}/login\"")),
+            "{locale}"
+        );
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
