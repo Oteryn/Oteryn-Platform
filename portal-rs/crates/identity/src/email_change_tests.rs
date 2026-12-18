@@ -258,6 +258,114 @@ async fn delayed_change_waits_from_late_notice_delivery() -> TestResult {
     Ok(())
 }
 
+/// A notice delivered late but before confirmation still extends the change,
+/// so it applies once a full cancellation window has passed after delivery.
+#[tokio::test]
+async fn late_notice_before_confirmation_extends_change() -> TestResult {
+    if !delivery_dispositions_enabled() {
+        return run_with_delivery_dispositions(
+            "email_change::tests::late_notice_before_confirmation_extends_change",
+        );
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((db, s, id)) = setup().await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        s.request(id, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = tokens(&db.pool).await?;
+    // SMTP accepts both mails two days after the request.
+    sqlx::query(
+        "UPDATE account_email_changes SET created_at=created_at-interval '2 days',
+            apply_after=apply_after-interval '2 days',expires_at=expires_at-interval '2 days',
+            revert_until=revert_until-interval '2 days'",
+    )
+    .execute(&db.pool)
+    .await?;
+    Worker {
+        service: s.clone(),
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    }
+    .tick()
+    .await?;
+    assert_eq!(s.confirm(&confirm).await?, Outcome::Confirmed);
+    sqlx::query(
+        "UPDATE account_email_changes SET created_at=created_at-interval '168 hours',
+            apply_after=apply_after-interval '168 hours',expires_at=expires_at-interval '168 hours',
+            revert_until=revert_until-interval '168 hours',
+            confirmed_at=confirmed_at-interval '168 hours'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let aged = sqlx::query(
+        "UPDATE account_email_change_mail m SET delivered_at=delivered_at-interval '168 hours'
+         FROM account_email_changes c WHERE c.id=m.change_id AND m.recipient=c.old_email
+           AND m.delivered_at IS NOT NULL",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(aged.rows_affected(), 1);
+    assert_eq!(s.apply_due().await?, 1);
+    let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(email, "new@example.invalid");
+    db.close().await?;
+    Ok(())
+}
+
+/// A notice delivered after the change expired does not revive it.
+#[tokio::test]
+async fn notice_delivered_after_expiry_does_not_extend() -> TestResult {
+    if !delivery_dispositions_enabled() {
+        return run_with_delivery_dispositions(
+            "email_change::tests::notice_delivered_after_expiry_does_not_extend",
+        );
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((db, s, id)) = setup().await? else {
+        return Ok(());
+    };
+    assert_eq!(
+        s.request(id, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = tokens(&db.pool).await?;
+    assert_eq!(s.confirm(&confirm).await?, Outcome::Confirmed);
+    sqlx::query(
+        "UPDATE account_email_changes SET created_at=created_at-interval '9 days',
+            apply_after=apply_after-interval '9 days',expires_at=expires_at-interval '9 days',
+            revert_until=revert_until-interval '9 days',
+            confirmed_at=confirmed_at-interval '9 days'",
+    )
+    .execute(&db.pool)
+    .await?;
+    Worker {
+        service: s.clone(),
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    }
+    .tick()
+    .await?;
+    let delivered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM account_email_change_mail m JOIN account_email_changes c
+           ON c.id=m.change_id WHERE m.recipient=c.old_email AND m.delivered_at IS NOT NULL)",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(delivered);
+    let expired: bool =
+        sqlx::query_scalar("SELECT expires_at<=statement_timestamp() FROM account_email_changes")
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(expired);
+    assert_eq!(s.apply_due().await?, 0);
+    db.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
     if !delivery_dispositions_enabled() {

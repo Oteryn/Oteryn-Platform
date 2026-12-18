@@ -262,6 +262,7 @@ impl Worker {
                      updated_at=statement_timestamp()
                  FROM delivered d
                  WHERE c.id=d.change_id AND d.recipient=c.old_email AND c.kind='primary'
+                   AND c.expires_at>d.delivered_at
                    AND NOT c.immediate AND c.confirmed_at IS NOT NULL
                    AND NOT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
                    AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL"#,

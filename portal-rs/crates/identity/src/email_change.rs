@@ -747,7 +747,15 @@ impl Service {
                 }
             }
             sqlx::query(
-                "UPDATE account_email_changes SET confirmed_at=now(),updated_at=now() WHERE id=$1",
+                r#"UPDATE account_email_changes c SET confirmed_at=now(),updated_at=now(),
+                   expires_at=COALESCE((
+                     SELECT LEAST(GREATEST(c.expires_at,m.delivered_at+interval '8 days'),c.revert_until)
+                     FROM account_email_change_mail m
+                     WHERE m.change_id=c.id AND m.recipient=c.old_email AND m.delivered_at IS NOT NULL
+                       AND c.expires_at>m.delivered_at AND c.kind='primary' AND NOT c.immediate
+                       AND NOT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
+                     ORDER BY m.delivered_at DESC LIMIT 1),c.expires_at)
+                   WHERE c.id=$1"#,
             )
             .bind(change.id)
             .execute(&mut *tx)
