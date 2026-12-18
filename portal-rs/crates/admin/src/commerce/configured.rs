@@ -1,5 +1,6 @@
 //! Production domain composition. Domain flags are independent of the staff route flag.
 use super::*;
+use oteryn_payments::refund_policy::Refund;
 use oteryn_payments::{TestProvider, coin::CoinSettings, provider_webhook::WebhookSettings};
 use oteryn_store::premium;
 use oteryn_wallet as wallet;
@@ -178,6 +179,14 @@ impl ConfiguredPayments {
     }
 }
 
+fn refund_review(quote: &Refund) -> Value {
+    json!({
+        "coins": quote.coins,
+        "amount": quote.amount.minor_units,
+        "currency": quote.amount.currency,
+    })
+}
+
 async fn reconcile_in(db: &mut PgConnection, intent: Uuid) -> Result<Value, Error> {
     // Commerce already retains the payer's account lock. Keep the existing
     // active-payer check while reading the intent independently of its provider.
@@ -209,9 +218,7 @@ impl PaymentActions for ConfiguredPayments {
         if let RefundRoute::ExactLot(coins) = route {
             let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
             let quote = policy.preview_in(connection, request.target, coins).await?;
-            return Ok(
-                json!({"coins":quote.coins,"amount":quote.amount.minor_units,"currency":quote.amount.currency}),
-            );
+            return Ok(refund_review(&quote));
         }
         let mut review = self
             .legacy
@@ -239,9 +246,12 @@ impl PaymentActions for ConfiguredPayments {
             }));
         }
         let route = self.refund_route_in(tx, request).await?;
-        if matches!(request.command, Command::Refund) {
-            let review: Value = sqlx::query_scalar(
-                "SELECT COALESCE(review,'{}'::jsonb) FROM commerce_operations WHERE id=$1",
+        if matches!(
+            request.command,
+            Command::Refund | Command::RefundCoins { .. }
+        ) {
+            let (actor, review): (Uuid, Value) = sqlx::query_as(
+                "SELECT actor_id, COALESCE(review,'{}'::jsonb) FROM commerce_operations WHERE id=$1",
             )
             .bind(request.request_id)
             .fetch_one(&mut **tx)
@@ -253,28 +263,21 @@ impl PaymentActions for ConfiguredPayments {
             {
                 return Err(Error::Conflict);
             }
-            if let RefundRoute::ExactLot(None) = route {
+            if let RefundRoute::ExactLot(coins) = route {
                 let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
-                let current = policy.preview_in(tx, request.target, None).await?;
-                if review["coins"].as_i64() != Some(current.coins) {
+                // The preview holds the payment and purchase locks through booking.
+                let current = policy.preview_in(tx, request.target, coins).await?;
+                if review != refund_review(&current) {
                     return Err(Error::Conflict);
                 }
-            }
-        }
-        if let RefundRoute::ExactLot(coins) = route {
-            let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
-            let actor: Uuid =
-                sqlx::query_scalar("SELECT actor_id FROM commerce_operations WHERE id=$1")
-                    .bind(request.request_id)
-                    .fetch_one(&mut **tx)
+                let refund = policy
+                    .queue_in(tx, request.target, request.request_id, coins, actor, None)
                     .await?;
-            let refund = policy
-                .queue_in(tx, request.target, request.request_id, coins, actor, None)
-                .await?;
-            return Ok(
-                json!({"intent":refund.intent,"queued":true,"coins":refund.coins,
-                "amount":refund.amount.minor_units,"currency":refund.amount.currency}),
-            );
+                return Ok(
+                    json!({"intent":refund.intent,"queued":true,"coins":refund.coins,
+                    "amount":refund.amount.minor_units,"currency":refund.amount.currency}),
+                );
+            }
         }
         self.legacy
             .as_ref()
