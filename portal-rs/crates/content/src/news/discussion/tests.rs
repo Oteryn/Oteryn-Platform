@@ -11,6 +11,13 @@ use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+fn new_reply(body: &str) -> Write<'_> {
+    Write::Reply {
+        body,
+        submission_id: Some(Uuid::now_v7()),
+    }
+}
+
 const PUBLIC_ORIGIN: &str = "https://players.example.test";
 const CONFIGURED_ORIGIN: &str = "https://players.example.test/";
 
@@ -127,7 +134,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             pool.clone(),
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
         )));
-    let article_reply = Write::Reply("A reply with 2 < 3");
+    let article_reply = new_reply("A reply with 2 < 3");
     assert!(matches!(
         write(
             pool,
@@ -135,7 +142,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             "draft",
             author.account,
             &author_hash,
-            Write::Reply("Draft reply")
+            new_reply("Draft reply")
         )
         .await,
         Err(Error::NotFound)
@@ -147,7 +154,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("**markup**")
+            new_reply("**markup**")
         )
         .await,
         Err(Error::Invalid)
@@ -159,7 +166,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &[],
-            Write::Reply("Stale session")
+            new_reply("Stale session")
         )
         .await,
         Err(Error::Forbidden)
@@ -359,7 +366,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Another reply"),
+            new_reply("Another reply"),
         )
         .await?;
     }
@@ -370,7 +377,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Over quota")
+            new_reply("Over quota")
         )
         .await,
         Err(Error::Limit)
@@ -404,7 +411,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Expired reply")
+            new_reply("Expired reply")
         )
         .await,
         Err(Error::NotFound)
@@ -443,7 +450,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Suspended reply")
+            new_reply("Suspended reply")
         )
         .await,
         Err(Error::Forbidden)
@@ -520,7 +527,10 @@ async fn discussion_reply_and_edit_reject_session_revoked_during_write_wait()
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, origin)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("body={body}&revision=1&_csrf={csrf}")))?;
+            .body(Body::from(format!(
+                "body={body}&revision=1&submission_id={}&_csrf={csrf}",
+                Uuid::now_v7()
+            )))?;
         let pending = tokio::spawn(app.clone().oneshot(request));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !sqlx::query_scalar::<_, bool>(
@@ -656,6 +666,9 @@ async fn browser_replies_with_trailing_slash(
             );
         }
         assert_eq!(replies().await?, expected);
+        assert!(html.contains("name=\"submission_id\""));
+        let submission = Uuid::now_v7();
+        let fields = format!("submission_id={submission}&body=Reply+{lang}");
         assert_eq!(
             post(
                 app,
@@ -665,11 +678,36 @@ async fn browser_replies_with_trailing_slash(
                 &format!("body=Reply+{lang}")
             )
             .await?,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{lang} submit without a submission key"
+        );
+        assert_eq!(
+            post(app, &url, PUBLIC_ORIGIN, &token, &fields).await?,
             StatusCode::SEE_OTHER,
             "{lang} submit from the browser's serialized origin"
         );
         let rows = replies().await?;
         assert_eq!(rows.len(), expected.len() + 1);
+        // A retried submission is acknowledged without creating another reply.
+        assert_eq!(
+            post(app, &url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::SEE_OTHER,
+            "{lang} retried submit"
+        );
+        assert_eq!(replies().await?, rows);
+        assert_eq!(
+            post(
+                app,
+                &url,
+                PUBLIC_ORIGIN,
+                &token,
+                &format!("submission_id={submission}&body=Changed+{lang}")
+            )
+            .await?,
+            StatusCode::CONFLICT,
+            "{lang} reused submission key"
+        );
+        assert_eq!(replies().await?, rows);
         let id = rows[expected.len()].0;
         expected.push((id, format!("Reply {lang}"), "pending".into(), 1));
         assert_eq!(rows, expected);
