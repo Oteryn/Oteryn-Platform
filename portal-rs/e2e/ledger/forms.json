@@ -796,7 +796,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 60,
+    "line": 61,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -816,7 +816,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 92,
+    "line": 97,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -835,7 +835,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 106,
+    "line": 111,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -855,7 +855,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 117,
+    "line": 122,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -874,7 +874,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 130,
+    "line": 135,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -894,7 +894,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 131,
+    "line": 136,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -913,7 +913,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 141,
+    "line": 146,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -933,7 +933,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 144,
+    "line": 149,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -952,7 +952,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 145,
+    "line": 150,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -972,7 +972,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 146,
+    "line": 151,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -992,7 +992,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 148,
+    "line": 153,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
