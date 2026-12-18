@@ -991,6 +991,37 @@ async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
     assert_eq!(panel.status(), StatusCode::OK);
     let stale = app.clone().oneshot(get("/admin/roles", &cookie)?).await?;
     assert_ne!(stale.status(), StatusCode::OK);
+
+    // A session left behind by a security-generation change is replaced, not used as the actor.
+    let bumped = sqlx::query(
+        "UPDATE web_sessions SET authorization_generation=authorization_generation-1
+         WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert!(bumped.rows_affected() > 0);
+    let response = app.clone().oneshot(get(sign_in, &fresh)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf_token(&html)?),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request(sign_in, STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &fresh)
+                .header(header::ORIGIN, format!("https://{STAFF}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
     db.close().await?;
     Ok(())
 }

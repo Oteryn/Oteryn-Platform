@@ -984,10 +984,12 @@ async fn login(
     let step_up = oauth_step_up_target(native.as_ref())?;
     let native_target = native.map(|attempt| attempt.target);
     let current = session.account_id().await;
-    if let Some(account) = current
-        && current != step_up
-        && (staff.is_none() || staff_session_current(&pool, &session, account).await?)
-    {
+    // A stale staff session is replaced by the new sign-in, never used as its actor.
+    let staff_current = match (&staff, current) {
+        (Some(_), Some(account)) => staff_session_current(&pool, &session, account).await?,
+        _ => true,
+    };
+    if current.is_some() && current != step_up && staff_current {
         record_password_submission(&pool, source, None).await?;
         if let Some(staff) = &staff {
             return Ok(staff_host::login_destination(staff.destination()));
@@ -1010,7 +1012,7 @@ async fn login(
             return Ok(error.response(language, false));
         }
     };
-    let actor = if let Some(account) = current {
+    let actor = if let Some(account) = current.filter(|_| staff_current) {
         Some(MutationActor::browser(
             account,
             session.csrf_token().await.map_err(unavailable)?,
