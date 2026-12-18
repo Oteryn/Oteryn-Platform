@@ -1,5 +1,5 @@
 use super::{Edit, Error, Review, Write, eligible, moderate, thread, write};
-use crate::news::{Options, PublicOrigin, label, slug_valid};
+use crate::news::{Options, PublicOrigin, escape, label, slug_valid};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -195,10 +195,15 @@ async fn submit(
     Extension(session): Extension<BrowserSession>,
     Path((lang, slug)): Path<(String, String)>,
     Form(form): Form<ReplyForm>,
-) -> Result<Redirect, LocalizedError> {
+) -> Result<Redirect, Response> {
     let (account, hash) = credentials(&session)
         .await
-        .map_err(|error| failure(&lang, error))?;
+        .map_err(|error| failure(&lang, error).into_response())?;
+    // A page rendered before submission keys existed cannot be retried safely.
+    // Ask for a reload and hand the typed reply back so it is not lost.
+    if form.submission_id.is_none() {
+        return Err(stale_reply_form(&lang, &slug, &form.body));
+    }
     write(
         &pool,
         &lang,
@@ -211,10 +216,29 @@ async fn submit(
         },
     )
     .await
-    .map_err(|error| failure(&lang, error))?;
+    .map_err(|error| failure(&lang, error).into_response())?;
     Ok(Redirect::to(&format!(
         "/{lang}/news/{slug}/discussion#replies"
     )))
+}
+
+fn stale_reply_form(lang: &str, slug: &str, body: &str) -> Response {
+    let lang = if lang == "en" { "en" } else { "pl" };
+    let title = label(lang, "discussion-error-stale-form");
+    let html = format!(
+        "<label for=\"discussion-body\">{}</label>\
+         <textarea id=\"discussion-body\" class=\"op-input\" rows=\"4\" readonly>{}</textarea>\
+         <p><a href=\"/{lang}/news/{}/discussion\">{}</a></p>",
+        escape(&label(lang, "discussion-new")),
+        escape(body),
+        escape(slug),
+        escape(&label(lang, "discussion-title")),
+    );
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        crate::news::page(lang, &title, html),
+    )
+        .into_response()
 }
 
 async fn edit(

@@ -681,6 +681,43 @@ async fn browser_replies_with_trailing_slash(
             StatusCode::UNPROCESSABLE_ENTITY,
             "{lang} submit without a submission key"
         );
+        // A form rendered before submission keys asks for a reload and keeps the text.
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::post(&url)
+                    .header(header::ORIGIN, PUBLIC_ORIGIN)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={token}&body=Typed+%3Cb%3Ereply%3C%2Fb%3E+{lang}"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(stale.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let stale = String::from_utf8(
+            axum::body::to_bytes(stale.into_body(), 64 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(
+            stale.contains(match lang {
+                "en" => "This form is out of date.",
+                _ => "Ten formularz jest nieaktualny.",
+            }),
+            "{lang} stale form message"
+        );
+        assert!(
+            stale.contains(&format!(
+                "readonly>Typed &lt;b&gt;reply&lt;/b&gt; {lang}</textarea>"
+            )),
+            "{lang} typed reply kept"
+        );
+        assert!(
+            stale.contains(&format!("href=\"{path}\"")),
+            "{lang} reload link"
+        );
+        assert_eq!(replies().await?, expected);
         assert_eq!(
             post(app, &url, PUBLIC_ORIGIN, &token, &fields).await?,
             StatusCode::SEE_OTHER,
