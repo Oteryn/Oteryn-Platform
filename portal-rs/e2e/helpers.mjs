@@ -170,7 +170,7 @@ export async function register(page,lang,email=`browser-${crypto.randomUUID()}@l
     const verification=await page.goto(link);
     expect(verification.status(),'email verification page opens').toBe(200);
     const form=page.locator('main form');
-    if(await form.count()) await submit(page);
+    if(await form.count()) await submit(page, 'main form', { password: pass });
     if (createsCharacter) {
       // These accounts are fixtures for other flows. Release each signup's
       // pending queue slot after verification since local Game leaves it pending.

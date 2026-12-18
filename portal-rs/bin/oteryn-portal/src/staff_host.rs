@@ -24,7 +24,53 @@ struct LoginQuery {
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
+    if config.admin_panel
+        && shares_public_host(&config.host, public.as_deref())
+        && oteryn_identity::navigation::mfa_enabled()
+    {
+        return Ok(app.layer(middleware::from_fn_with_state(config, shared_boundary)));
+    }
     Ok(layer(app, config, public.as_deref()))
+}
+
+/// Role confirmation requested by this login on a host shared with the public site.
+#[derive(Clone)]
+pub(crate) struct SharedStaffReturn(Option<String>);
+
+impl SharedStaffReturn {
+    pub(crate) fn login_query(&self) -> Option<String> {
+        self.0
+            .as_deref()
+            .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
+            .map(|query| format!("?{query}"))
+    }
+
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+/// The shared host keeps public sign-in; only role confirmation returns survive it.
+pub(crate) fn shared_return_path(target: &str) -> Option<&str> {
+    let target = oteryn_admin::web::admin_return_path(target)?;
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(path, "/en/admin/roles/confirm" | "/pl/admin/roles/confirm").then_some(target)
+}
+
+async fn shared_boundary(
+    State(config): State<PanelConfig>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if login_path(request.uri().path()) && config.matches_host(request.headers()) {
+        let target = request
+            .uri()
+            .query()
+            .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
+            .and_then(|input| shared_return_path(&input.next).map(str::to_owned));
+        request.extensions_mut().insert(SharedStaffReturn(target));
+    }
+    next.run(request).await
 }
 
 fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {

@@ -178,6 +178,11 @@ pub struct Settings {
     pub profiles: Profiles,
     pub requests_per_minute: u32,
 }
+impl Settings {
+    pub(super) fn allows_profile(self, profile: Profile) -> bool {
+        self.reader_enabled && self.profiles.enabled(profile)
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1134,7 +1139,7 @@ pub fn configured_browser(
         pool,
         BrowserJournal {
             profiles,
-            exchange_available: profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail),
+            policy_revision: configured_policy_revision(&|key| std::env::var(key).ok()),
             authority,
         },
     )
@@ -1147,8 +1152,28 @@ use oteryn_admin::console::enforcement::{
 
 struct BrowserJournal {
     profiles: Profiles,
-    exchange_available: bool,
+    policy_revision: Option<i64>,
     authority: Option<String>,
+}
+
+/// The configured enforcement policy revision shared by every staff surface.
+/// The staff and Game names must agree when both are set, and each value is a
+/// canonical positive integer: "05" and "+5" are refused.
+pub(crate) fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
+    let parse = |value: String| {
+        value
+            .parse::<i64>()
+            .ok()
+            .filter(|revision| *revision > 0 && revision.to_string() == value)
+    };
+    match (
+        lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION"),
+        lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION"),
+    ) {
+        (Some(staff), Some(game)) if staff == game => parse(staff),
+        (Some(value), None) | (None, Some(value)) => parse(value),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1166,10 +1191,7 @@ impl StaffIssuer {
         notifications: Arc<oteryn_notify::Notifications>,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Option<Self> {
-        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
-            .parse::<i64>()
-            .ok()
-            .filter(|revision| *revision > 0)?;
+        let policy_revision = configured_policy_revision(lookup)?;
         Some(Self {
             pool,
             profiles,
@@ -1497,10 +1519,58 @@ async fn latest(
     .await
 }
 
+async fn latest_for_stream(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<Latest>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH stream_head AS (
+            SELECT * FROM support_enforcement_commands
+            WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1
+         ) ",
+        latest_projection!()
+    ))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Resolve the Game predecessor after a refused correction in the appeal's
+/// publication transaction. Keep the receipt current through journal append.
+pub(super) async fn refused_correction_active_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> Result<Option<i64>, super::Error> {
+    restore::lock_restore(tx, false)
+        .await
+        .map_err(|error| match error {
+            Error::Storage(error) => super::Error::Storage(error),
+            _ => super::Error::Unavailable,
+        })?;
+    // N009 must precede the journal counter, as in console corrections.
+    sqlx::query("SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE")
+        .execute(&mut **tx)
+        .await?;
+    lock_publication(tx).await?;
+    Ok(latest_for_stream(tx, id).await?.and_then(|head| {
+        if matches!(head.intent.as_str(), "REPLACE" | "REVOKE")
+            && head.state.as_deref() == Some("REJECTED")
+            && head.stream_state.as_deref() == Some("ACTIVE")
+            && matches!(head.confirmed_state(), StateLabel::Applied)
+            && head.confirmed_revision == head.accepted_revision
+        {
+            head.confirmed_revision
+        } else {
+            None
+        }
+    }))
+}
+
 pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
     version: i64,
+    settings: Settings,
 ) -> Result<Option<CharacterEnforcement>, StaffError> {
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -1519,7 +1589,8 @@ pub(crate) async fn staff_appeal_state(
         "SELECT q.lock_version,q.account_id,coalesce(s.enforcement_character_id,q.character_id),
                 coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL,
                 d.id IS NOT NULL,d.command_revision
-         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         FROM support_staff_sanction_queue q
+         LEFT JOIN sanctions s ON s.id=q.id AND s.account_id=q.account_id
          LEFT JOIN support_enforcement_decisions d ON d.id=q.id
          WHERE q.id=$1",
     )
@@ -1558,6 +1629,31 @@ pub(crate) async fn staff_appeal_state(
     .await
     .map_err(|_| StaffError::Unavailable)?;
     tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+    // Mirror the acceptance checks of the GM appeal revocation.
+    let game_appeal = managed_by_console.then(|| {
+        use oteryn_admin::support::GameAppeal;
+        let profile = match profile {
+            EnforcementProfile::Mute => Profile::Mute,
+            EnforcementProfile::Jail => Profile::Jail,
+        };
+        // Game holding nothing needs no revocation, whatever the profile switch says.
+        let prior = head
+            .as_ref()
+            .filter(|head| {
+                head.state
+                    .as_deref()
+                    .is_some_and(|state| state != "ACCEPTED_PENDING")
+            })
+            .and_then(|head| {
+                game_appeal_prior(head.stream_state.as_deref(), head.accepted_revision).ok()
+            });
+        match prior {
+            Some(None) => GameAppeal::Ready,
+            _ if !settings.allows_profile(profile) => GameAppeal::ProfileDisabled,
+            Some(Some(_)) => GameAppeal::Ready,
+            None => GameAppeal::AwaitingResult,
+        }
+    });
     let confirmed = head
         .as_ref()
         .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
@@ -1572,8 +1668,21 @@ pub(crate) async fn staff_appeal_state(
         outcome,
         confirmed,
         managed_by_console,
+        game_appeal,
         typed,
     }))
+}
+
+/// The Game revision a GM appeal revokes; `None` when Game holds nothing.
+pub(super) fn game_appeal_prior(
+    state: Option<&str>,
+    revision: Option<i64>,
+) -> Result<Option<i64>, StaffError> {
+    match (state, revision) {
+        (Some("ACTIVE"), Some(prior)) => Ok(Some(prior)),
+        (Some("REVOKED" | "EXPIRED" | "NONE"), _) => Ok(None),
+        _ => Err(StaffError::Conflict),
+    }
 }
 
 impl Latest {
@@ -1794,10 +1903,18 @@ impl Backend for BrowserJournal {
     ) -> Result<Vec<Restriction>, BrowserError> {
         let mut restrictions = Vec::new();
         for profile in BrowserProfile::ALL {
-            let mut actions: &'static [Action] = &[];
-            if self.exchange_available && self.profiles.enabled(profile.into()) {
-                actions = &[Action::Apply];
-            }
+            let enabled = self.profiles.enabled(profile.into());
+            // Only a new restriction needs the configured policy; corrections
+            // keep the policy of the decision Game accepted.
+            let available = |actions: &'static [Action]| {
+                if !enabled || (self.policy_revision.is_none() && actions.contains(&Action::Apply))
+                {
+                    &[][..]
+                } else {
+                    actions
+                }
+            };
+            let actions = available(&[Action::Apply]);
             let mut row = Restriction {
                 profile,
                 version: 0,
@@ -1817,11 +1934,7 @@ impl Backend for BrowserJournal {
                 let pending = matches!(last.state.as_deref(), None | Some("ACCEPTED_PENDING"));
                 row.expiry_pending = pending && last.intent == "EXPIRE";
                 row.expiry_blocked = last.expiry_blocked && !pending;
-                row.actions = if actions.is_empty() {
-                    &[]
-                } else {
-                    last.actions()
-                };
+                row.actions = available(last.actions());
                 row.state = last.request_state();
                 row.version = last.position;
                 row.operation = Some(last.operation_id);
@@ -1847,7 +1960,7 @@ impl Backend for BrowserJournal {
         use serde_json::json;
 
         let profile = input.profile.into();
-        if !self.exchange_available || !self.profiles.enabled(profile) {
+        if !self.profiles.enabled(profile) {
             return Err(BrowserError::Unavailable);
         }
         // The shared issuance path takes N009 before the command counter.
@@ -1883,6 +1996,10 @@ impl Backend for BrowserJournal {
             } else {
                 Err(BrowserError::Conflict)
             };
+        }
+        // Only a new restriction takes the configured policy revision.
+        if intent == Intent::Apply && self.policy_revision.is_none() {
+            return Err(BrowserError::Unavailable);
         }
 
         let previous = latest(tx, target.account, target.character, input.profile).await?;
@@ -1923,18 +2040,11 @@ impl Backend for BrowserJournal {
             })?;
             (revision, expires, None)
         } else {
-            let policy_revision = match intent {
-                Intent::Apply => 1,
-                _ => {
-                    let head = previous.as_ref().ok_or(BrowserError::Conflict)?;
-                    sqlx::query_scalar(
-                        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
-                         FROM support_enforcement_commands WHERE operation_id=$1",
-                    )
-                    .bind(head.operation_id)
-                    .fetch_one(&mut **tx)
-                    .await?
-                }
+            // A correction keeps the policy of the decision Game accepted.
+            let policy_revision = match (intent, prior) {
+                (Intent::Apply, _) => self.policy_revision.ok_or(BrowserError::Unavailable)?,
+                (_, Some(revision)) => decision_policy(tx, stream, revision).await?,
+                (_, None) => return Err(BrowserError::Conflict),
             };
             let now_ms = database_now(tx).await?;
             let expires = input
@@ -1999,6 +2109,25 @@ impl Backend for BrowserJournal {
             _ => Err(BrowserError::Unavailable),
         }
     }
+}
+
+/// Read the policy of the decision Game accepted, even if a newer
+/// operation was refused or the stream head is an expiry attempt.
+pub(super) async fn decision_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+    revision: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+         FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND decision_revision=$2 AND intent IN ('APPLY','REPLACE')
+         ORDER BY position DESC LIMIT 1",
+    )
+    .bind(stream)
+    .bind(revision)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 pub(super) async fn lock_publication(

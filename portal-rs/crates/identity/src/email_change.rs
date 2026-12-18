@@ -304,6 +304,7 @@ struct Change {
     created_at: OffsetDateTime,
     old_email: String,
     new_email: String,
+    immediate: bool,
     confirmed_at: Option<OffsetDateTime>,
     initiated_by_staff: bool,
     owner_approved_at: Option<OffsetDateTime>,
@@ -631,15 +632,18 @@ impl Service {
         // Claim the immutable target address before locking the account row.
         crate::accounts::claim_lock(&mut tx, &address).await?;
         // Every path locks account first, then the change, including the worker.
-        let active: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
+        // Keep the old-address safety link usable during staff suspension.
+        let eligible: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
             "SELECT email,email_verified_at,
                     email_change_blocked_until=email_verified_at+interval '72 hours'
-             FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE",
+             FROM accounts WHERE id=$1 AND email_verified_at IS NOT NULL
+               AND (status='active' OR ($2 AND status='suspended')) FOR UPDATE",
         )
         .bind(account)
+        .bind(revert)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((current, verified_at, installed_by_change)) = active else {
+        let Some((current, verified_at, installed_by_change)) = eligible else {
             return Ok(Outcome::Refused);
         };
         let change: Change = sqlx::query_as("SELECT * FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1) FOR UPDATE").bind(token_hash(token)).bind(revert).fetch_one(&mut *tx).await?;
@@ -743,7 +747,15 @@ impl Service {
                 }
             }
             sqlx::query(
-                "UPDATE account_email_changes SET confirmed_at=now(),updated_at=now() WHERE id=$1",
+                r#"UPDATE account_email_changes c SET confirmed_at=now(),updated_at=now(),
+                   expires_at=COALESCE((
+                     SELECT LEAST(GREATEST(c.expires_at,m.delivered_at+interval '8 days'),c.revert_until)
+                     FROM account_email_change_mail m
+                     WHERE m.change_id=c.id AND m.recipient=c.old_email AND m.delivered_at IS NOT NULL
+                       AND c.expires_at>m.delivered_at AND c.kind='primary' AND NOT c.immediate
+                       AND NOT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
+                     ORDER BY m.delivered_at DESC LIMIT 1),c.expires_at)
+                   WHERE c.id=$1"#,
             )
             .bind(change.id)
             .execute(&mut *tx)
@@ -781,7 +793,7 @@ impl Service {
                 .execute(&mut *tx)
                 .await?;
                 Outcome::BackupConfirmed
-            } else if change.apply_after <= now {
+            } else if change.immediate && change.apply_after <= now {
                 if !self.replace(&mut tx, &change, false).await? {
                     return Ok(Outcome::Refused);
                 }
@@ -900,12 +912,29 @@ impl Service {
         Ok(true)
     }
 
-    /// Worker applies only confirmed requests, with authoritative revocation available.
+    /// A delayed change needs a full cancellation window after SMTP accepts the old-address notice.
     pub async fn apply_due(&self) -> Result<usize, sqlx::Error> {
         if !self.ready() {
             return Ok(0);
         }
-        let ids: Vec<(Uuid,Uuid,String)> = sqlx::query_as("SELECT c.id,c.account_id,c.new_email FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE a.status='active' AND a.email_verified_at IS NOT NULL AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email AND kind='primary' AND confirmed_at IS NOT NULL AND (NOT initiated_by_staff OR owner_approved_at IS NOT NULL) AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND apply_after<=clock_timestamp() AND expires_at>clock_timestamp() ORDER BY next_attempt_at,apply_after,c.id LIMIT 100 FOR UPDATE OF a,c SKIP LOCKED").fetch_all(&self.pool).await?;
+        let ids: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT c.id,c.account_id,c.new_email
+             FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
+             WHERE a.status='active' AND a.email_verified_at IS NOT NULL
+               AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email
+               AND c.kind='primary' AND c.confirmed_at IS NOT NULL
+               AND (NOT c.initiated_by_staff OR c.owner_approved_at IS NOT NULL)
+               AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND c.apply_after<=clock_timestamp() AND c.expires_at>clock_timestamp()
+               AND (c.immediate OR (c.revert_until>clock_timestamp() AND EXISTS (
+                    SELECT FROM account_email_change_mail m
+                    WHERE m.change_id=c.id AND m.recipient=c.old_email
+                      AND m.delivered_at<=clock_timestamp()-interval '168 hours'
+               )))
+             ORDER BY c.next_attempt_at,c.apply_after,c.id LIMIT 100 FOR UPDATE OF a,c SKIP LOCKED",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut count = 0;
         for (id, account, address) in ids {
             let mut tx = crate::account_sweep::begin(&self.pool).await?;
@@ -960,6 +989,26 @@ impl Service {
             || c.expires_at <= now
         {
             return Ok(false);
+        }
+        if !c.immediate {
+            // A delayed change needs a full cancellation window after SMTP accepts
+            // the old-address notice. Owner approval creates a new change ID, so a
+            // staff proposal's notice and the new-address confirmation cannot qualify.
+            let notice_ready: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT FROM account_email_change_mail
+                    WHERE change_id=$1 AND recipient=$2
+                      AND delivered_at<=$3::timestamptz-interval '168 hours'
+                )",
+            )
+            .bind(id)
+            .bind(&c.old_email)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !notice_ready || c.revert_until <= now {
+                return Ok(false);
+            }
         }
         let applied = self.replace(&mut tx, &c, false).await?;
         if applied {

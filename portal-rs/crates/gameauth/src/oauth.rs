@@ -510,12 +510,17 @@ async fn redeem_code(
         stamp: current,
         scope,
     } = code;
-    sqlx::query(
-        "UPDATE oauth_authorization_codes SET used_at=now(),updated_at=now() WHERE code_hash=$1",
+    // A code that expired after validation is refused and the transaction rolls back.
+    let consumed = sqlx::query(
+        "UPDATE oauth_authorization_codes SET used_at=now(),updated_at=now()
+         WHERE code_hash=$1 AND expires_at>clock_timestamp()",
     )
     .bind(hash(&input.code))
     .execute(&mut *tx)
     .await?;
+    if consumed.rows_affected() != 1 {
+        return Err(Error::InvalidGrant);
+    }
     let family = Uuid::now_v7();
     let (game_generation, native_generation): (i64, i64) = sqlx::query_as(
         "SELECT game_auth_generation,native_security_generation FROM accounts WHERE id=$1",

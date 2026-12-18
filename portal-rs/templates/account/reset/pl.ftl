@@ -20,6 +20,7 @@ reset-reissue-password = Bieżące hasło
 reset-reissue-save = Zapisz ten klucz w bezpiecznym miejscu. Wpisz go poniżej, aby zastąpić poprzedni klucz.
 reset-reissue-key = Klucz odzyskiwania
 reset-reissue-confirm = Potwierdź nowy klucz
+reset-reissue-restart = Aby zacząć od nowa, otwórz pierwotny link w tej przeglądarce w ciągu dziesięciu minut od pierwszej próby i ponownie wybierz „Wymień klucz odzyskiwania”.
 reset-reissue-new-link = Poproś o nowy link
 
 reset-completed = Twoje hasło zostało zresetowane.

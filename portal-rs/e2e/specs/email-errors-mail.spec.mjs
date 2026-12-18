@@ -18,8 +18,8 @@ const copy = {
     ['New device', 'Device login:'],
   ],
   password: [
-    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione.'],
-    ['Password changed', 'Your account password has been changed.'],
+    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione. Twoje klucze dostępu i klucz odzyskiwania zostały unieważnione; dodaj nowe klucze dostępu i utwórz nowy klucz odzyskiwania.'],
+    ['Password changed', 'Your account password has been changed. Your passkeys and your recovery key were revoked; add new passkeys and create a new recovery key.'],
   ],
   mfa: [
     ['Twój kod weryfikacyjny Oteryn', 'Wpisz ten kod wyłącznie na stronie logowania Oteryn. Próba logowania i kod wygasną o podanej poniżej godzinie. Zignoruj wiadomość, jeśli nie proszono o kod.'],

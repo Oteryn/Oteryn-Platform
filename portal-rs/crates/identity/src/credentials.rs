@@ -119,6 +119,7 @@ impl Credentials {
             .map_err(sqlx::Error::Protocol)?;
         // Revocation and the witness must succeed before any credential update commits.
         self.revoker.revoke(&mut tx, account).await?;
+        crate::recovery_key::revoke_password_replacement_credentials(&mut tx, account).await?;
         crate::email_change::cancel_pending(&mut tx, account).await?;
         self.notifications
             .enqueue(

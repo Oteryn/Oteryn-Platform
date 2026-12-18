@@ -953,6 +953,160 @@ async fn postgres_expiry_keeps_originating_policy_revision() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_console_apply_uses_configured_policy_revision() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let target = Target {
+        account: apply().account_id,
+        character: apply().character_id,
+        name: "Fixture".into(),
+    };
+    let decision = |operation| Decision {
+        actor: id(1),
+        profile: BrowserProfile::Mute,
+        action: Action::Apply,
+        operation,
+        version: 0,
+        minutes: Some(15),
+        reason: oteryn_admin::console::enforcement::Reason::RuleViolation,
+    };
+    let journal = |profiles, policy_revision| BrowserJournal {
+        profiles,
+        policy_revision,
+        authority: None,
+    };
+    let stored = async {
+        oteryn_db::migrate(&db.pool).await?;
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                    ($2,'staff@example.invalid','fixture','active','en')",
+        )
+        .bind(target.account)
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+        // Without a configured policy revision the console offers and accepts nothing.
+        for unavailable in [journal(mute(), None), journal(Profiles::default(), Some(9))] {
+            let mut tx = db.pool.begin().await?;
+            let rows = unavailable
+                .restrictions(&mut tx, &target)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            assert!(rows.iter().all(|row| row.actions.is_empty()));
+            assert!(matches!(
+                unavailable
+                    .submit(&mut tx, &target, decision(id(0x900)))
+                    .await,
+                Err(BrowserError::Unavailable)
+            ));
+            tx.rollback().await?;
+        }
+        let active = journal(mute(), Some(9));
+        let mut tx = db.pool.begin().await?;
+        active
+            .submit(&mut tx, &target, decision(id(0x901)))
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        tx.commit().await?;
+        // A correction keeps the policy Game accepted, not the current setting.
+        let (stream, position): (Uuid, i64) = sqlx::query_as(
+            "SELECT sanction_stream_id,position FROM support_enforcement_commands
+             WHERE operation_id=$1",
+        )
+        .bind(id(0x901))
+        .fetch_one(&db.pool)
+        .await?;
+        super::correction_tests::store_active_receipt(&db.pool, stream, 1, 1, "APPLIED", "OK")
+            .await?;
+        // An unset policy revision only blocks new restrictions: a retry of a
+        // committed decision and corrections of an accepted one still proceed.
+        let unset = journal(mute(), None);
+        let mut tx = db.pool.begin().await?;
+        unset
+            .submit(&mut tx, &target, decision(id(0x901)))
+            .await
+            .map_err(|error| format!("replay without revision: {error:?}"))?;
+        let rows = unset
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mute_row = rows
+            .iter()
+            .find(|row| matches!(row.profile, BrowserProfile::Mute))
+            .ok_or("mute restriction missing")?;
+        assert_eq!(mute_row.actions, [Action::Replace, Action::Revoke]);
+        tx.rollback().await?;
+        for action in [Action::Replace, Action::Revoke] {
+            let mut correction = db.pool.begin().await?;
+            unset
+                .submit(
+                    &mut correction,
+                    &target,
+                    Decision {
+                        action,
+                        version: position,
+                        minutes: (action == Action::Replace).then_some(30),
+                        ..decision(id(0x903))
+                    },
+                )
+                .await
+                .map_err(|error| format!("{action:?} without revision: {error:?}"))?;
+            correction.rollback().await?;
+        }
+        let mut tx = db.pool.begin().await?;
+        journal(mute(), Some(23))
+            .submit(
+                &mut tx,
+                &target,
+                Decision {
+                    action: Action::Replace,
+                    version: position,
+                    minutes: Some(30),
+                    ..decision(id(0x902))
+                },
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        tx.commit().await?;
+        let commands: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT command FROM support_enforcement_commands WHERE account_id=$1
+             ORDER BY position",
+        )
+        .bind(target.account)
+        .fetch_all(&db.pool)
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(commands)
+    }
+    .await;
+    db.cleanup().await?;
+
+    let stored = stored?
+        .iter()
+        .map(|command| serde_json::from_slice::<serde_json::Value>(command))
+        .collect::<Result<Vec<_>, _>>()?;
+    let stored: Vec<_> = stored
+        .iter()
+        .map(|command| {
+            (
+                command["intent"].clone(),
+                command["policy_revision"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (serde_json::json!("APPLY"), serde_json::json!(9)),
+            (serde_json::json!("REPLACE"), serde_json::json!(9)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn refused_expiry_blocks_replacement_in_dossier_on_postgres() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::isolated(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
@@ -992,7 +1146,7 @@ async fn refused_expiry_dossier(db: &Database) -> TestResult {
 
     let browser = BrowserJournal {
         profiles: mute(),
-        exchange_available: true,
+        policy_revision: Some(1),
         authority: None,
     };
     let dossier = async |browser: &BrowserJournal| -> TestResult<Restriction> {
@@ -1077,9 +1231,17 @@ async fn refused_expiry_dossier(db: &Database) -> TestResult {
         Err(BrowserError::Conflict)
     ));
     tx.rollback().await?;
-    let disabled = BrowserJournal {
-        exchange_available: false,
+    // An unset policy revision blocks only new restrictions; a disabled
+    // profile offers nothing.
+    let unset = BrowserJournal {
+        policy_revision: None,
         profiles: mute(),
+        authority: None,
+    };
+    assert_eq!(dossier(&unset).await?.actions, &[Action::Revoke]);
+    let disabled = BrowserJournal {
+        policy_revision: Some(1),
+        profiles: Profiles::default(),
         authority: None,
     };
     assert!(dossier(&disabled).await?.actions.is_empty());
@@ -2420,4 +2582,28 @@ async fn late_receipt_deadlines_survive_upgrade_and_restore() -> TestResult {
     assert_eq!(epochs, [0, 3, 4]);
     assert_eq!(db.count("audit_log").await?, 4);
     db.cleanup().await
+}
+
+#[test]
+fn console_policy_revision_matches_staff_support_parsing() {
+    let revision = |staff: Option<&str>, game: Option<&str>| {
+        super::configured_policy_revision(&|key| match key {
+            "PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION" => staff.map(str::to_owned),
+            "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => game.map(str::to_owned),
+            _ => None,
+        })
+    };
+    assert_eq!(revision(None, Some("5")), Some(5));
+    assert_eq!(revision(Some("5"), None), Some(5));
+    assert_eq!(revision(Some("5"), Some("5")), Some(5));
+    for (staff, game) in [
+        (None, Some("05")),
+        (None, Some("+5")),
+        (Some("05"), None),
+        (None, Some("0")),
+        (Some("5"), Some("6")),
+        (None, None),
+    ] {
+        assert_eq!(revision(staff, game), None, "{staff:?} {game:?}");
+    }
 }

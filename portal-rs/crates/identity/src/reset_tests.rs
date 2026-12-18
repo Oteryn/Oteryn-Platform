@@ -1,4 +1,5 @@
 use super::*;
+use crate::password_replacement_test_support as independent_credentials;
 #[path = "reset_test_db.rs"]
 mod db;
 fn input(email: &str, token: &str) -> Input {
@@ -186,6 +187,7 @@ async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::E
     };
     let p = &db.pool;
     let id = account(p).await?;
+    independent_credentials::seed(p, id, false).await?;
     let handle = crate::native_recovery_test_support::handle(p, id).await?;
     request(p, " RESET@example.test ", &key()).await?;
     let t = token(p).await?;
@@ -206,16 +208,34 @@ async fn success_revokes_and_replay_denied() -> Result<(), Box<dyn std::error::E
         .await?;
     assert_eq!(n, 0);
     assert!(crate::native_recovery_test_support::revoked(p, &handle).await?);
+    independent_credentials::assert_revoked(p, id, true).await?;
     assert_eq!(
         complete(p, input("reset@example.test", &t)).await?,
         Completion::Refused
     );
+    independent_credentials::assert_revoked(p, id, true).await?;
     let n: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action='identity.password_reset_completed'",
     )
     .fetch_one(p)
     .await?;
     assert_eq!(n, 1);
+    // An owner signing in again sees the committed revocations in their export.
+    let session = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,sudo_until)
+         VALUES (sha256($1::bytea),$2,now()+interval '1 hour',now()+interval '1 day','test',repeat('c',64),now()+interval '5 minutes')",
+    )
+    .bind(session.as_bytes()).bind(id).execute(p).await?;
+    let export =
+        crate::export::download(p, &crate::export::ExportConfig { enabled: true }, &session)
+            .await
+            .map_err(|status| status.to_string())?;
+    assert_eq!(export["account_passkeys"], serde_json::json!([]));
+    assert_eq!(export["passkey_ceremonies"], serde_json::json!([]));
+    assert!(export["account_recovery_keys"][0]["revoked_at"].is_string());
+    assert!(export["account_recovery_keys"][0].get("key_hash").is_none());
+    assert_eq!(export["account_recovery_key_events"][0]["kind"], "revoked");
     db.close().await
 }
 #[tokio::test]
@@ -225,6 +245,7 @@ async fn refusal_matrix_and_generic_requests() -> Result<(), Box<dyn std::error:
     };
     let p = &db.pool;
     let id = account(p).await?;
+    independent_credentials::seed(p, id, true).await?;
     let handle = crate::native_recovery_test_support::handle(p, id).await?;
     for e in ["absent@example.test", "bad"] {
         request(p, e, &key()).await?;
@@ -281,6 +302,7 @@ async fn refusal_matrix_and_generic_requests() -> Result<(), Box<dyn std::error:
         .fetch_one(p)
         .await?;
     assert_eq!(h, "old");
+    independent_credentials::assert_revoked(p, id, false).await?;
     db.close().await
 }
 #[tokio::test]
@@ -422,6 +444,7 @@ async fn audit_failure_rolls_back_password_token_and_sessions()
     };
     let p = &db.pool;
     let id = account(p).await?;
+    independent_credentials::seed(p, id, true).await?;
     request(p, "reset@example.test", &key()).await?;
     let t = token(p).await?;
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token) VALUES (decode(repeat('ab',32),'hex'),$1,now()+interval '1 hour',now()+interval '1 day','test',repeat('c',64))").bind(id).execute(p).await?;
@@ -439,6 +462,15 @@ async fn audit_failure_rolls_back_password_token_and_sessions()
         .fetch_one(p)
         .await?;
     assert_eq!(sessions, 1);
+    independent_credentials::assert_revoked(p, id, false).await?;
+    sqlx::query("DROP TRIGGER refuse_reset_audit ON audit_log")
+        .execute(p)
+        .await?;
+    assert_eq!(
+        complete(p, input("reset@example.test", &t)).await?,
+        Completion::Completed
+    );
+    independent_credentials::assert_revoked(p, id, true).await?;
     db.close().await
 }
 
@@ -555,9 +587,14 @@ async fn audit02_verification_and_session_expire_while_waiting_for_account_lock(
     };
     let id = account(&db.pool).await?;
     sqlx::query(
-        "UPDATE accounts SET status='pending_verification',email_verified_at=NULL WHERE id=$1",
+        "UPDATE accounts SET status='pending_verification',email_verified_at=NULL,password_hash=$2 WHERE id=$1",
     )
     .bind(id)
+    .bind(crate::password::PasswordConfig {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    }.hash("verification test password")?)
     .execute(&db.pool)
     .await?;
     let token = "a".repeat(64);
@@ -568,7 +605,9 @@ async fn audit02_verification_and_session_expire_while_waiting_for_account_lock(
         .execute(&mut *lock)
         .await?;
     let pool = db.pool.clone();
-    let consume = tokio::spawn(async move { crate::verify::consume(&pool, &token).await });
+    let consume = tokio::spawn(async move {
+        crate::verify::consume(&pool, &token, "verification test password").await
+    });
     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     assert!(!consume.is_finished());
     lock.commit().await?;
@@ -923,6 +962,11 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         .bind(password::hash(current)?)
         .execute(&db.pool)
         .await?;
+    let mut keys = recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled = Enabled(true);
+    let saved = keys.generate(id, current).await?;
+    keys.confirm(id, current, &saved).await?;
+    let replacement = keys.generate(id, current).await?;
     let backup = "backup@example.test";
     let browser = b"owner browser";
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
@@ -964,6 +1008,17 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         ),
     )
     .await??;
+    let stored: String = sqlx::query_scalar(
+        "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL",
+    ).bind(id).fetch_one(&db.pool).await?;
+    assert!(password::verify(
+        &recovery_key::normalize(&grant.recovery_key),
+        &stored
+    ));
+    assert!(matches!(
+        keys.confirm(id, current, &replacement).await,
+        Err(recovery_key::Error::Rejected)
+    ));
     assert!(matches!(
         confirm_key_reissue(
             &db.pool,
@@ -1040,5 +1095,86 @@ async fn forgot_password_replaces_cancelled_never_claimed_link()
         complete(p, input(email, &fresh)).await?,
         Completion::Refused
     );
+    db.close().await
+}
+
+#[test]
+fn reissue_grant_is_stable_and_scoped_to_link_and_browser() {
+    let token = "a".repeat(64);
+    let browser = &[1; 32];
+    let grant = reissue_grant(&token, browser);
+    assert!(valid_token(&grant));
+    assert_ne!(grant, token);
+    assert_eq!(grant, reissue_grant(&token, browser));
+    assert_ne!(grant, reissue_grant(&token, &[2; 32]));
+    assert_ne!(grant, reissue_grant(&"b".repeat(64), browser));
+}
+
+#[tokio::test]
+async fn backup_reissue_restarts_in_the_same_browser_until_confirmed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let current = "original account password";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(password::hash(current)?)
+        .execute(&db.pool)
+        .await?;
+    let backup = "backup@example.test";
+    let browser = b"owner browser";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    let deadline = || async {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT key_reissue_expires_at::text FROM account_password_resets WHERE account_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+    };
+    // The first response is lost; the same browser restarts with the same link.
+    let lost = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
+    let first_deadline = deadline().await?;
+    assert!(first_deadline.is_some());
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &raw, b"other browser").await,
+        Err(Error::Rejected)
+    ));
+    let restarted = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
+    assert_eq!(deadline().await?, first_deadline);
+    assert_ne!(lost.recovery_key, restarted.recovery_key);
+    // The link stays spent for password reset.
+    assert_eq!(
+        complete(&db.pool, input(backup, &raw)).await?,
+        Completion::Refused
+    );
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &lost.grant,
+            &lost.recovery_key,
+            current,
+            browser
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    confirm_key_reissue(
+        &db.pool,
+        Enabled(true),
+        &restarted.grant,
+        &restarted.recovery_key,
+        current,
+        browser,
+    )
+    .await?;
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await,
+        Err(Error::Rejected)
+    ));
     db.close().await
 }

@@ -6,7 +6,6 @@
 //! unjustified reports. T33 is absent from the base; this module needs only the
 //! public account and browser-session APIs, not ticket internals.
 
-use crate::sanctions::enforcement::{Profile, Profiles};
 use oteryn_admin::support::Error as StaffError;
 use oteryn_identity::AccountId;
 use oteryn_web::session::BrowserSession;
@@ -159,19 +158,10 @@ pub enum Error {
 pub struct Reports {
     pool: PgPool,
     policy: Policy,
-    enforcement_profiles: Profiles,
 }
 impl Reports {
     pub fn new(pool: PgPool, policy: Policy) -> Self {
-        Self {
-            pool,
-            policy,
-            enforcement_profiles: Profiles::default(),
-        }
-    }
-    pub(crate) fn with_enforcement_profiles(mut self, profiles: Profiles) -> Self {
-        self.enforcement_profiles = profiles;
-        self
+        Self { pool, policy }
     }
     fn available(&self) -> Result<(), Error> {
         if !self.policy.enabled || !self.policy.valid() {
@@ -378,20 +368,35 @@ impl Reports {
 #[cfg(test)]
 mod tests;
 
+/// The stored shape of a Platform sanction a report can link to.
+#[derive(Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+pub(crate) enum SanctionSource {
+    Legacy,
+    Typed,
+    Registered,
+}
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct ReportSanction {
     pub(crate) account_id: Uuid,
-    profile: Option<String>,
     pending: bool,
-    typed: bool,
+    source: SanctionSource,
 }
 
 impl ReportSanction {
     pub(crate) async fn lock(&self, db: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
-        let query = if self.typed {
-            "SELECT id FROM support_enforcement_decisions WHERE id=$1 AND account_id=$2 FOR SHARE"
-        } else {
-            "SELECT id FROM sanctions WHERE id=$1 AND account_id=$2 FOR SHARE"
+        let query = match self.source {
+            SanctionSource::Typed => {
+                "SELECT id FROM support_enforcement_decisions WHERE id=$1 AND account_id=$2 FOR SHARE"
+            }
+            SanctionSource::Legacy => {
+                "SELECT id FROM sanctions WHERE id=$1 AND account_id=$2 FOR SHARE"
+            }
+            SanctionSource::Registered => {
+                "SELECT sanction_id FROM support_appeal_workflows
+                 WHERE sanction_id=$1 AND owner_id=$2 FOR SHARE"
+            }
         };
         sqlx::query(query)
             .bind(id)
@@ -437,11 +442,24 @@ impl Reports {
         db: &mut PgConnection,
         id: Uuid,
     ) -> Result<ReportSanction, StaffError> {
+        // A stored Platform decision stays linkable whatever the current Game
+        // configuration. A registered N009 decision has no local sanction row.
         let mut matches: Vec<ReportSanction> = sqlx::query_as(
-            "SELECT account_id, enforcement_profile AS profile, status='pending' AS pending, false AS typed
+            "SELECT account_id, status='pending' AS pending, 'legacy' AS source
              FROM sanctions WHERE id=$1
              UNION ALL
-             SELECT account_id, profile, false, true FROM support_enforcement_decisions WHERE id=$1",
+             SELECT account_id, false, 'typed' FROM support_enforcement_decisions WHERE id=$1
+             UNION ALL
+             SELECT a.owner_id, false, 'registered'
+             FROM support_appeal_workflows a
+             JOIN LATERAL (
+                 SELECT account_id, kind FROM support_sanction_export_revisions
+                 WHERE sanction_stream_id=a.sanction_id
+                 ORDER BY decision_revision DESC LIMIT 1
+             ) d ON d.account_id=a.owner_id AND d.kind IN (1,2)
+             WHERE a.sanction_id=$1 AND NOT a.typed_enforcement
+               AND NOT EXISTS (SELECT 1 FROM sanctions s WHERE s.id=a.sanction_id)
+               AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions t WHERE t.id=a.sanction_id)",
         )
         .bind(id)
         .fetch_all(db)
@@ -450,12 +468,6 @@ impl Reports {
         let sanction = matches.pop().ok_or(StaffError::NotFound)?;
         if !matches.is_empty() {
             return Err(StaffError::Conflict);
-        }
-        if let Some(profile) = sanction.profile.as_deref()
-            && !Profile::parse(profile)
-                .is_some_and(|profile| self.enforcement_profiles.enabled(profile))
-        {
-            return Err(StaffError::NotFound);
         }
         Ok(sanction)
     }
@@ -498,7 +510,7 @@ impl Reports {
         // The adapter locks the underlying report in prepare before authorization.
         let lookup = "SELECT q.status,q.lock_version,q.report_type,q.target_reference,
             coalesce(p.assigned_to,a.assigned_to) AS assigned_to,
-            coalesce(p.sanction_id,p.enforcement_decision_id) AS sanction_id,p.verified_target_account_id,
+            coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id) AS sanction_id,p.verified_target_account_id,
             q.public_outcome,q.moderator_notes FROM support_report_queue q
             LEFT JOIN player_reports p ON q.report_type<>'atlas' AND p.id=q.id
             LEFT JOIN atlas_map_reports a ON q.report_type='atlas' AND a.id=q.id WHERE q.id=$1";
@@ -574,7 +586,8 @@ impl Reports {
             ),
             _ => return Err(StaffError::Invalid),
         };
-        let (legacy_sanction, enforcement_decision) = if let Some(id) = linked {
+        let (legacy_sanction, enforcement_decision, registered_sanction) = if let Some(id) = linked
+        {
             if before.report_type != "player" {
                 return Err(StaffError::Invalid);
             }
@@ -587,13 +600,13 @@ impl Reports {
             if before.verified_target_account_id != Some(sanction.account_id) {
                 return Err(StaffError::Invalid);
             }
-            if sanction.typed {
-                (None, Some(id))
-            } else {
-                (Some(id), None)
+            match sanction.source {
+                SanctionSource::Legacy => (Some(id), None, None),
+                SanctionSource::Typed => (None, Some(id), None),
+                SanctionSource::Registered => (None, None, Some(id)),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
         let report_type = before.report_type.as_str();
         let update = if report_type == "atlas" {
@@ -611,8 +624,12 @@ impl Reports {
                 status=$2,public_outcome=nullif(btrim($3),''),
                 moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,
                 assigned_to=$5,
-                sanction_id=CASE WHEN $8::uuid IS NULL THEN coalesce($7,sanction_id) END,
-                enforcement_decision_id=CASE WHEN $7::uuid IS NULL THEN coalesce($8,enforcement_decision_id) END,
+                sanction_id=CASE WHEN $8::uuid IS NULL AND $9::uuid IS NULL
+                    THEN coalesce($7,sanction_id) END,
+                enforcement_decision_id=CASE WHEN $7::uuid IS NULL AND $9::uuid IS NULL
+                    THEN coalesce($8,enforcement_decision_id) END,
+                registered_sanction_id=CASE WHEN $7::uuid IS NULL AND $8::uuid IS NULL
+                    THEN coalesce($9,registered_sanction_id) END,
                 lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
@@ -628,7 +645,10 @@ impl Reports {
         let query = if report_type == "atlas" {
             query
         } else {
-            query.bind(legacy_sanction).bind(enforcement_decision)
+            query
+                .bind(legacy_sanction)
+                .bind(enforcement_decision)
+                .bind(registered_sanction)
         };
         let updated = query
             .execute(&mut **tx)

@@ -184,7 +184,7 @@ test('verification expires, resends and activates while repeated registration re
   await expect(page.getByRole('button', {
     name: t('Verify e-mail address', 'Potwierdź adres e-mail'),
   })).toBeVisible();
-  await submit(page);
+  await submit(page, 'main form', { password: account.password });
   await expect(page.locator('main [role=status]')).toHaveText(t(
     'Your e-mail has been verified.', 'Twój adres e-mail został zweryfikowany.',
   ));

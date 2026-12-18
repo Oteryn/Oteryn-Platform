@@ -142,8 +142,7 @@ impl ClosureOnly {
 
 pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
     if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")

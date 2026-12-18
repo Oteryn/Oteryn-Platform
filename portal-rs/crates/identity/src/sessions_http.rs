@@ -29,8 +29,7 @@ pub fn configured(app: Router, pool: PgPool) -> Router {
         return app;
     }
     let mut layer = SessionLayer::new(pool.clone());
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    layer.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
     app.merge(router_with_login(

@@ -6,8 +6,8 @@ use crate::{
 };
 use askama::Template;
 use axum::{
-    Extension, Router,
-    extract::State,
+    Extension, Form, Router,
+    extract::{State, rejection::FormRejection},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     routing::post,
@@ -147,6 +147,8 @@ fn render_message(
 {% block content %}<h1>{{ title }}</h1>
 <form method="post" action="/{{ chrome.lang }}/verify-email?token={{ token }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
+{% if refused %}<p role="alert">{{ password_error }}</p>{% endif %}
+<label>{{ password_label }} <input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label>
 <button class="op-button" type="submit">{{ confirm }}</button></form>{% endblock %}
 {% block footer %}
 <footer class="wrap foot-bottom">
@@ -160,10 +162,18 @@ struct Confirmation<'a> {
     chrome: oteryn_ui::Chrome,
     title: String,
     confirm: &'static str,
+    password_label: &'static str,
+    password_error: &'static str,
+    refused: bool,
     other: &'static str,
     other_label: &'static str,
     token: &'a str,
     csrf: String,
+}
+
+#[derive(Deserialize)]
+struct VerificationForm {
+    password: String,
 }
 
 async fn verification(
@@ -173,7 +183,11 @@ async fn verification(
     Extension(session): Extension<BrowserSession>,
     (Extension(query), superseded): (Extension<Token>, Option<Extension<SupersededVerification>>),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
-    (method, headers): (axum::http::Method, axum::http::HeaderMap),
+    (method, headers, form): (
+        axum::http::Method,
+        axum::http::HeaderMap,
+        Result<Form<VerificationForm>, FormRejection>,
+    ),
 ) -> Result<Response, StatusCode> {
     let Some(Extension(axum::extract::ConnectInfo(peer))) = peer else {
         return Ok(crate::ratelimit::Denial::Unavailable.response(language, false));
@@ -192,52 +206,9 @@ async fn verification(
         return Ok(error.response(language, false));
     }
     let token = query.token.as_deref().unwrap_or_default();
-    if method != axum::http::Method::POST {
-        if verify::available(&state.db, token)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        {
-            if superseded.is_some() {
-                return Ok(crate::session::session_changed(language == Language::En));
-            }
-            let (confirm, other, other_label) = match language {
-                Language::En => ("Verify e-mail address", "pl", "Polski"),
-                Language::Pl => ("Potwierdź adres e-mail", "en", "English"),
-            };
-            let lang = language.code();
-            let mut chrome = chrome.map_or_else(
-                || {
-                    oteryn_ui::Registry::default().chrome(
-                        lang,
-                        "/verify-email",
-                        oteryn_ui::Account::Anonymous,
-                    )
-                },
-                |Extension(chrome)| chrome,
-            );
-            chrome.lang = lang.to_owned();
-            return Ok(crate::render(&Confirmation {
-                chrome,
-                title: language.text("verify-title"),
-                confirm,
-                other,
-                other_label,
-                token,
-                csrf: session
-                    .csrf_token()
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            }));
-        }
-        return Ok(message(
-            language,
-            &session,
-            "verify-invalid",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await);
-    }
-    let replace_legacy_session = session.account_id().await.is_some()
+    let submitted = method == axum::http::Method::POST;
+    let replace_legacy_session = submitted
+        && session.account_id().await.is_some()
         && session
             .get(SessionKey::<String>::new(
                 oteryn_identity::login::RETURN_KEY,
@@ -246,17 +217,91 @@ async fn verification(
             .ok()
             .flatten()
             .is_some_and(|target| oteryn_identity::login::authorize_return(&target));
-    let valid = verify::consume(&state.db, token)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let Some(id) = valid else {
-        return Ok(message(
-            language,
-            &session,
-            "verify-invalid",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await);
+    let mut verified = None;
+    if submitted
+        && let Ok(Form(form)) = form
+        && !form.password.is_empty()
+        && form.password.len() <= 1024
+        && token.len() == 64
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        // A valid link permits a password check. Share its budget across
+        // browsers, locales and client addresses.
+        let mut keys = Keys::source(source);
+        keys.credential = Some(token.to_owned());
+        if let Err(error) = limiter
+            .check(NamedPolicy::IdentityVerificationPassword, &[keys])
+            .await
+        {
+            return Ok(error.response(language, false));
+        }
+        verified = verify::consume(&state.db, token, &form.password)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let Some(id) = verified else {
+        if !verify::available(&state.db, token)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Ok(message(
+                language,
+                &session,
+                "verify-invalid",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await);
+        }
+        if superseded.is_some() {
+            return Ok(crate::session::session_changed(language == Language::En));
+        }
+        let (confirm, password_label, password_error, other, other_label) = match language {
+            Language::En => (
+                "Verify e-mail address",
+                "Account password",
+                "Enter the correct account password to continue.",
+                "pl",
+                "Polski",
+            ),
+            Language::Pl => (
+                "Potwierdź adres e-mail",
+                "Hasło do konta",
+                "Wpisz poprawne hasło do konta, aby kontynuować.",
+                "en",
+                "English",
+            ),
+        };
+        let lang = language.code();
+        let mut chrome = chrome.map_or_else(
+            || {
+                oteryn_ui::Registry::default().chrome(
+                    lang,
+                    "/verify-email",
+                    oteryn_ui::Account::Anonymous,
+                )
+            },
+            |Extension(chrome)| chrome,
+        );
+        chrome.lang = lang.to_owned();
+        let mut response = crate::render(&Confirmation {
+            chrome,
+            title: language.text("verify-title"),
+            confirm,
+            password_label,
+            password_error,
+            refused: submitted,
+            other,
+            other_label,
+            token,
+            csrf: session
+                .csrf_token()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        });
+        if submitted && response.status() == StatusCode::OK {
+            *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+        }
+        return Ok(response);
     };
     // Activation has committed. Browser session storage cannot change the result.
     let native_query = match refresh_verified_session(&session, id, replace_legacy_session).await {

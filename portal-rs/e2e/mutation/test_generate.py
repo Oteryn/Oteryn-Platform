@@ -77,8 +77,16 @@ print(perf_counter() - started)
         generated = inventory()
         routes = {(row["method"], row["route"]) for row in generated["routes"]}
         by_action = {}
+        step_up = None
         for form in generated["forms"]:
             if not form["source"].startswith("crates/admin/src/support_web.rs:"):
+                continue
+            if form["action"] == "{}/{}/step-up":
+                # The appeal step-up form verifies a code and carries no action.
+                self.assertEqual(form["actionVariants"], ["/admin/moderation/enforcement/{id}/step-up"])
+                self.assertIn(("POST", form["actionVariants"][0]), routes)
+                self.assertEqual(form["fields"], ["_csrf", "code"])
+                step_up = form
                 continue
             [action] = [item["value"] for item in form["submits"] if item.get("name") == "action"]
             [path] = form["actionVariants"]
@@ -93,6 +101,7 @@ print(perf_counter() - started)
                 "apply_sanction", "revoke_sanction", "revoke_character_sanction", "withdraw_sanction",
             },
         }
+        self.assertTrue(step_up)
         self.assertEqual(set(by_action), set().union(*expected.values()))
         for path, actions in expected.items():
             self.assertEqual({op for op, form in by_action.items() if form["actionVariants"] == [path]}, actions)
@@ -103,6 +112,17 @@ print(perf_counter() - started)
         self.assertIn("public_reason", by_action["revoke_sanction"]["fields"])
         self.assertNotIn("target", by_action["revoke_sanction"]["fields"])
         self.assertIn({"name": "profile", "value": "JAIL"}, by_action["issue_game_sanction"]["submits"])
+
+    def test_clear_moderator_notes_belongs_only_to_report_moderation(self):
+        forms = [
+            form for form in inventory()["forms"]
+            if "clear_moderator_notes" in form["fields"]
+        ]
+        self.assertEqual(len(forms), 1, "expected exactly one form with the clear-notes checkbox")
+        [form] = forms
+        self.assertEqual(form["actionVariants"], ["/admin/moderation/reports/{id}"])
+        self.assertIn({"name": "action", "value": "moderate"}, form["submits"])
+        self.assertIn({"name": "status", "value": "closed"}, form["submits"])
 
 
 if __name__ == "__main__":

@@ -283,9 +283,9 @@ async fn page<C: Collection, P: SetPayment>(
             }
             tournaments = rows.into_iter().map(|row| TournamentView {
                 id: row.id,
-                can_join: available && row.status == "registration" && !row.catalogue_rotated && !row.joined && row.entrants < i64::from(row.capacity),
-                can_start: available && row.status == "registration" && !row.catalogue_rotated && row.organizer == actor && row.entrants >= 2,
-                can_cancel: row.catalogue_rotated && row.organizer == actor && matches!(row.status.as_str(), "registration" | "active"),
+                can_join: available && row.status == "registration" && !row.catalogue_unqualified && !row.joined && row.entrants < i64::from(row.capacity),
+                can_start: available && row.status == "registration" && !row.catalogue_unqualified && row.organizer == actor && row.entrants >= 2,
+                can_cancel: row.catalogue_unqualified && row.organizer == actor && matches!(row.status.as_str(), "registration" | "active"),
                 status: row.status,
                 entrants: row.entrants,
                 capacity: row.capacity,
@@ -504,7 +504,7 @@ async fn action<C: Collection, P: SetPayment>(
                     .await?
             }
             "cancel-tournament" => {
-                s.cancel_rotated_tournament(actor, parse(&c.id)?, Some(&session))
+                s.cancel_unqualified_tournament(actor, parse(&c.id)?, Some(&session))
                     .await?
             }
             "save-deck" => {

@@ -122,7 +122,10 @@ async fn appeal_revocation(pool: PgPool) -> TestResult {
         .map_err(|error| format!("typed appeal: {error}"))?;
     gm_appeal(pool, &auth, context, owner)
         .await
-        .map_err(|error| format!("GM appeal: {error}").into())
+        .map_err(|error| format!("GM appeal: {error}"))?;
+    gm_appeal_without_game_hold(pool, &auth, context, owner)
+        .await
+        .map_err(|error| format!("GM appeal without a Game hold: {error}").into())
 }
 
 async fn postgres_staff_withdraw_pending_sanction(
@@ -759,10 +762,22 @@ async fn gm_appeal(
         ).bind(operation).fetch_one(pool).await
     };
     assert_eq!(timer().await?, Some(ends));
+    let game_appeal = || async {
+        let (_, game) = backend(pool, true)?.load_enforcement(stream, None).await?;
+        Ok::<_, Box<dyn std::error::Error>>(
+            game.ok_or("character enforcement missing")?.game_appeal,
+        )
+    };
+    let awaiting = Some(oteryn_admin::support::GameAppeal::AwaitingResult);
+    assert_eq!(game_appeal().await?, awaiting);
+    assert_eq!(timer().await?, Some(ends));
     for (revision, state, code, stream_state) in [
         (1, "ACCEPTED_PENDING", "PENDING_RUNTIME", "PENDING"),
         (2, "APPLIED", "OK", "ACTIVE"),
     ] {
+        if revision == 2 {
+            assert_eq!(game_appeal().await?, awaiting);
+        }
         let receipt = format!(
             concat!(
                 r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
@@ -883,9 +898,23 @@ async fn gm_appeal(
         .await,
         Err(Error::Unavailable)
     );
+    // The staff page offers acceptance only when the Game transaction can accept it.
+    let (_, disabled_game) = inactive.load_enforcement(stream, None).await?;
+    assert_eq!(
+        disabled_game
+            .ok_or("character enforcement missing")?
+            .game_appeal,
+        Some(oteryn_admin::support::GameAppeal::ProfileDisabled)
+    );
     let (pending, pending_game) = active.load_enforcement(stream, None).await?;
     assert_eq!(pending.appeal_status.as_deref(), Some("requested"));
     assert_eq!(pending.status, "active");
+    let pending_game = pending_game.ok_or("character enforcement missing")?;
+    assert_eq!(
+        pending_game.game_appeal,
+        Some(oteryn_admin::support::GameAppeal::Ready)
+    );
+    let pending_game = Some(pending_game);
     assert!(matches!(
         pending_game.ok_or("character enforcement missing")?.outcome,
         oteryn_admin::support::EnforcementOutcome::StoredResult(receipt)
@@ -964,6 +993,169 @@ async fn gm_appeal(
     .await?;
     assert_eq!(active_state, "REJECTED");
     assert_eq!(timer().await?, None);
+    Ok(())
+}
+
+/// A disabled Game profile does not block accepting an appeal for a sanction
+/// that Game never applied, because there is nothing for Game to revoke.
+async fn gm_appeal_without_game_hold(
+    pool: &PgPool,
+    auth: &Authorizer<PortalIdentity>,
+    context: CheckContext,
+    owner: Uuid,
+) -> TestResult {
+    let stream = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let operation = Uuid::now_v7();
+    let (starts, ends): (i64, i64) = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM now())*1000)::bigint,
+                floor(extract(epoch FROM now()+interval '1 hour')*1000)::bigint",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                               created_by,enforcement_profile,enforcement_character_id)
+         VALUES($1,$2,'restriction','active','Chat conduct',to_timestamp($3::float8/1000),
+                to_timestamp($4::float8/1000),$5,'MUTE',$6)",
+    )
+    .bind(stream)
+    .bind(owner)
+    .bind(starts)
+    .bind(ends)
+    .bind(context.account)
+    .bind(character)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "SELECT support_sanction_export_append($1,$2,$3,1::smallint,7,'Chat conduct',$4,$5,false)",
+    )
+    .bind(stream)
+    .bind(owner)
+    .bind(character)
+    .bind(starts)
+    .bind(ends)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message) VALUES($1,$2,'requested','Review my restriction')")
+        .bind(stream).bind(owner).execute(&mut *tx).await?;
+    let audit_ref = oteryn_admin::audit::append(
+        &mut tx,
+        oteryn_admin::audit::Entry {
+            context: oteryn_admin::audit::AuditContext {
+                actor: Some(context.account),
+                request_id: operation,
+            },
+            target: &stream.to_string(),
+            action: "game.enforcement.requested",
+            before: Value::Null,
+            after: Value::Null,
+        },
+    )
+    .await?;
+    let apply = enforcement::Command {
+        operation_id: operation,
+        sanction_stream_id: stream,
+        intent: Intent::Apply,
+        profile: Profile::Mute,
+        decision_revision: 1,
+        prior_decision_revision: None,
+        policy_revision: 1,
+        account_id: owner,
+        character_id: character,
+        effective_at_ms: Some(starts),
+        expires_at_ms: Some(ends),
+        reason_code: Some(7),
+        decided_at_ms: starts,
+        audit_ref,
+        correlation_id: operation,
+    };
+    let profiles = Profiles::parse(Some(r#"["MUTE"]"#))?;
+    enforcement::persist_typed_decision(&mut tx, &apply).await?;
+    let recorded = enforcement::record(&mut tx, &profiles, &apply)
+        .await?
+        .ok_or("apply not issued")?;
+    tx.commit().await?;
+    // Game refused the command, so it holds no restriction for this stream.
+    // The earlier GM appeal scenario restored Game to recovery generation 2.
+    for (revision, state, code, accepted, stream_state, until) in [
+        (
+            1,
+            "ACCEPTED_PENDING",
+            "PENDING_RUNTIME",
+            1,
+            "PENDING",
+            Some(ends),
+        ),
+        (2, "REJECTED", "TARGET_NOT_APPLICABLE", 0, "NONE", None),
+    ] {
+        let receipt = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":{},"state":"{}","result_code":"{}","#,
+                r#""accepted_decision_revision":{},"stream_state":"{}","effective_until_ms":{},"#,
+                r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":2,"decided_at_ms":{}}}"#,
+            ),
+            operation,
+            stream,
+            recorded.command_digest,
+            revision,
+            state,
+            code,
+            accepted,
+            stream_state,
+            serde_json::to_string(&until)?,
+            starts + 500 + revision,
+        );
+        enforcement::ingest_test_receipt(pool, receipt.as_bytes())
+            .await
+            .map_err(|error| format!("receipt {revision}: {error}"))?;
+    }
+
+    // Settle the earlier scenario's restore so its fence no longer applies.
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=now() WHERE acknowledged_at IS NULL",
+    )
+    .execute(pool)
+    .await?;
+    let inactive = backend(pool, false)?;
+    let (pending, game) = inactive
+        .load_enforcement(stream, None)
+        .await
+        .map_err(|error| format!("staff page: {error}"))?;
+    assert_eq!(
+        game.ok_or("character enforcement missing")?.game_appeal,
+        Some(oteryn_admin::support::GameAppeal::Ready)
+    );
+    let accept = Command::Appeal {
+        appeal_status: "accepted".into(),
+        appeal_outcome: "Review confirmed the restriction should be lifted".into(),
+    };
+    execute(
+        pool,
+        auth,
+        &inactive,
+        context,
+        stream,
+        pending.version,
+        &accept,
+    )
+    .await
+    .map_err(|error| format!("accept: {error}"))?;
+    let (accepted, _) = inactive.load_enforcement(stream, None).await?;
+    assert_eq!(accepted.appeal_status.as_deref(), Some("accepted"));
+    assert_eq!(accepted.status, "revoked");
+    let commands: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+    )
+    .bind(stream)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        commands, 1,
+        "no revocation is sent for a stream Game does not hold"
+    );
     Ok(())
 }
 

@@ -8,12 +8,12 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 605 | 592 |
+| admin | 607 | 594 |
 | content | 148 | 148 |
 | forum | 91 | 91 |
-| web | 89 | 89 |
+| web | 91 | 91 |
 | bazaar | 82 | 82 |
-| identity | 77 | 77 |
+| identity | 75 | 75 |
 | wiki | 68 | 68 |
 | minigames | 52 | 52 |
 | community | 47 | 47 |
@@ -176,21 +176,22 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/community/world_uptime.html:69` · `POST /admin/world-operations` · `summary_en`, `summary_pl`
 - `templates/status/staff.html:62` · `POST /admin/status/incidents/{id}/update` · `message_en`, `message_pl`, `publication_key`
 - `templates/status/staff.html:70` · `POST /admin/status/incidents/{id}/resolve` · `message_en`, `message_pl`, `publication_key`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:994` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
-- `crates/admin/src/support_web.rs:1170` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
+- `crates/admin/src/support_web.rs:1090` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
+- `crates/admin/src/support_web.rs:1284` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
 
 ## content
 
@@ -255,14 +256,15 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 ## web
 
 - `templates/account/correct-email.html:6` · `POST /{lang}/verify-email/correct` · `email`, `new_email`, `password`
+- `templates/account/mfa/page.html:26` · `POST /{lang}/mfa/challenge{native_query}` · `code`, `remember`
 - `templates/account/mfa/page.html:26` · `POST /{lang}/mfa/oauth{oauth_query}` · `code`, `remember`
 - `templates/account/register.html:5` · `POST /{lang}/register{native_query}` · `character_name`, `password`, `password_confirmation`, `privacy`, `sex`, `terms`, `vocation`, `work_nonce`, `work_token`, `world`
 - `templates/badges/selection.html:6` · `POST /account/badges` · `achievement`, `badge`, `profile`, `ranking`, `version`
 - `templates/profile/settings.html:15` · `POST /account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
 - `templates/profile/settings.html:15` · `POST /{lang}/account/characters/{name}/profile` · `baseline`, `comment`, `hidden`, `hide_all_characters`, `is_main_character`, `rendered_hide_all_characters`, `show_account`, `show_deaths`, `show_guild`, `show_house`, `show_kills`, `show_online_time`, `show_skills`, `show_status`
 - `templates/search/index.html:4` · `GET /{lang}/search` · `kind`, `q`
-- `templates/search/index.html:12` · `GET /search` · `kind`, `page`, `q`
-- `templates/search/index.html:12` · `GET /{lang}/search` · `kind`, `page`, `q`
+- `templates/search/index.html:18` · `GET /search` · `kind`, `page`, `q`
+- `templates/search/index.html:18` · `GET /{lang}/search` · `kind`, `page`, `q`
 - `templates/services/manage.html:29` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `request_id`
 - `templates/services/manage.html:44` · `POST /{lang}/account/characters/{character}/services` · `action`, `character_revision`, `confirm`, `confirmed_name`, `deletion_confirmation`, `deletion_operation_id`, `request_id`
 - `templates/services/manage.html:62` · `POST /{lang}/account/characters/{character}/services` · `accepted_price`, `action`, `confirm`, `confirmed_name`, `confirmed_revision`, `request_id`, `requested_name`
@@ -311,7 +313,6 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/account/login/page.html:8` · `POST /{lang}/login` · `email`, `password`
 - `templates/account/mfa/page.html:8` · `POST /{lang}/login` · `email`, `password`
 - `templates/account/mfa/page.html:19` · `POST /{lang}/mfa/disable` · `email`, `recovery_key`
-- `templates/account/mfa/page.html:26` · `POST /{lang}/mfa/challenge` · `code`, `remember`
 - `templates/account/mfa/page.html:37` · `POST /{lang}/mfa/confirm` · `code`, `password`
 - `templates/account/mfa/page.html:37` · `POST /{lang}/mfa/replace/confirm` · `code`, `password`
 - `templates/account/mfa/page.html:48` · `POST /{lang}/mfa/enroll` · `password`
@@ -377,9 +378,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/community/party.html:74` · `POST /{lang}/party/{id}/report` · `reason`
 - `templates/community/party.html:98` · `POST /{lang}/party` · `character`, `expires_at`, `max_level`, `min_level`, `note`, `profession`, `purpose`, `starts_at`
 - `templates/community/party.html:161` · `POST /admin/{lang}/party/{id}/moderate` · `action`, `reason`, `report_ids`
-- `templates/community/referrals.html:27` · `POST /{lang}/account/referrals` · `kind`
-- `templates/community/referrals.html:37` · `POST /{lang}/account/referrals` · `kind`
-- `templates/community/referrals.html:44` · `POST /{lang}/account/referrals` · `kind`
+- `templates/community/referrals.html:29` · `POST /{lang}/account/referrals` · `kind`
+- `templates/community/referrals.html:39` · `POST /{lang}/account/referrals` · `kind`
+- `templates/community/referrals.html:46` · `POST /{lang}/account/referrals` · `kind`
 - `templates/deaths/index.html:9` · `GET /characters/{name}/deaths` · `end`, `start`, `world`
 - `templates/deaths/index.html:9` · `GET /deaths` · `end`, `start`, `world`
 - `templates/deaths/index.html:9` · `GET /{lang}/characters/{name}/deaths` · `end`, `start`, `world`

@@ -3,6 +3,7 @@ use crate::{
     accounts::{Account, AccountId, normalize_email},
     password,
 };
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -182,7 +183,7 @@ impl RecoveryKeys {
         Self::verified(&mut tx, id).await?;
 
         crate::reset::clear_key_reissue(&mut tx, id).await?;
-        store_candidate(&mut tx, id, &digest).await?;
+        store_candidate(&mut tx, id, &raw, &digest).await?;
         if !actor.live_before_commit(&mut tx).await? {
             tx.rollback().await?;
             return Err(Error::Rejected);
@@ -203,7 +204,8 @@ impl RecoveryKeys {
         validate_current(current)?;
         let argon2 = Argon2Slot::acquire().await?;
         let hash = self.verify_current(id, current, &argon2).await?;
-        let digest = key_digest(&self.pool, id, false)
+        let fingerprint = candidate_fingerprint(raw);
+        let digest = candidate_digest(&self.pool, id, &fingerprint)
             .await?
             .ok_or(Error::Rejected)?;
         if !argon2.matches_digest(Some(digest.clone()), raw).await? {
@@ -213,11 +215,15 @@ impl RecoveryKeys {
         Self::authorize(&mut tx, &actor, &hash).await?;
         Self::verified(&mut tx, id).await?;
 
-        if key_digest(&mut *tx, id, false).await?.as_deref() != Some(digest.as_str()) {
+        if candidate_digest(&mut *tx, id, &fingerprint)
+            .await?
+            .as_deref()
+            != Some(digest.as_str())
+        {
             return Err(Error::Rejected);
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
-        mark_confirmed(&mut tx, id).await?;
+        mark_confirmed(&mut tx, id, &digest).await?;
         if !actor.live_before_commit(&mut tx).await? {
             tx.rollback().await?;
             return Err(Error::Rejected);
@@ -240,12 +246,10 @@ impl RecoveryKeys {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, &actor, &hash).await?;
 
-        let result=sqlx::query("UPDATE account_recovery_keys SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL").bind(id).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
+        if !revoke_key(&mut tx, id).await? {
             return Err(Error::Rejected);
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
-        event(&mut tx, id, "revoked").await?;
         if !actor.live_before_commit(&mut tx).await? {
             tx.rollback().await?;
             return Err(Error::Rejected);
@@ -292,7 +296,7 @@ impl RecoveryKeys {
             .fetch_optional(&self.pool)
             .await?;
         let id = id.ok_or(Error::Rejected)?;
-        let digest = key_digest(&self.pool, id, true)
+        let digest = confirmed_digest(&self.pool, id)
             .await?
             .ok_or(Error::Rejected)?;
         if !argon2.matches_digest(Some(digest.clone()), raw).await? {
@@ -309,7 +313,7 @@ impl RecoveryKeys {
             return Err(Error::Rejected);
         }
         Self::locked(&mut tx, id).await?;
-        if key_digest(&mut *tx, id, true).await?.as_deref() != Some(digest.as_str()) {
+        if confirmed_digest(&mut *tx, id).await?.as_deref() != Some(digest.as_str()) {
             return Err(Error::Rejected);
         }
         reset_base(&mut tx, id).await?;
@@ -338,17 +342,15 @@ impl RecoveryKeys {
     }
 }
 
-async fn key_digest<'e>(
+async fn confirmed_digest<'e>(
     db: impl sqlx::PgExecutor<'e>,
     id: AccountId,
-    confirmed: bool,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
-         AND (confirmed_at IS NOT NULL)=$2 AND used_at IS NULL AND revoked_at IS NULL",
+         AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL",
     )
     .bind(id)
-    .bind(confirmed)
     .fetch_optional(db)
     .await
 }
@@ -360,21 +362,108 @@ pub(crate) fn validate_current(current: &str) -> Result<(), Error> {
         Ok(())
     }
 }
-pub(crate) async fn store_candidate(
+
+// The key contains 160 random bits. The fingerprint selects a single Argon2
+// hash for verification even when several replacement pages are open.
+fn candidate_fingerprint(raw: &str) -> [u8; 32] {
+    Sha256::digest(normalize(raw)).into()
+}
+
+async fn candidate_digest<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: AccountId,
+    fingerprint: &[u8],
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(
+            (SELECT key_hash FROM account_recovery_key_candidates
+             WHERE account_id=$1 AND fingerprint=$2 AND expires_at>clock_timestamp()),
+            (SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
+             AND confirmed_at IS NULL AND used_at IS NULL AND revoked_at IS NULL)
+        )",
+    )
+    .bind(id)
+    .bind(fingerprint)
+    .fetch_one(db)
+    .await
+}
+// Callers hold the account lock. Initial enrollment keeps the established
+// row shape, including the ability to acknowledge pre-migration candidates.
+async fn store_candidate(
+    conn: &mut PgConnection,
+    id: AccountId,
+    raw: &str,
+    digest: &str,
+) -> Result<(), Error> {
+    if !write_candidate(conn, id, digest, false).await? {
+        sqlx::query(
+            "DELETE FROM account_recovery_key_candidates
+             WHERE account_id=$1 AND expires_at<=clock_timestamp()",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO account_recovery_key_candidates (account_id,fingerprint,key_hash)
+             SELECT $1,$2,$3
+             WHERE (SELECT count(*) FROM account_recovery_key_candidates WHERE account_id=$1)<10",
+        )
+        .bind(id)
+        .bind(candidate_fingerprint(raw).as_slice())
+        .bind(digest)
+        .execute(&mut *conn)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(Error::Rejected);
+        }
+    }
+    event(conn, id, "generated").await
+}
+
+async fn write_candidate(
+    conn: &mut PgConnection,
+    id: AccountId,
+    digest: &str,
+    replace: bool,
+) -> Result<bool, Error> {
+    Ok(sqlx::query(
+        "INSERT INTO account_recovery_keys (account_id,key_hash) VALUES ($1,$2)
+         ON CONFLICT (account_id) DO UPDATE
+         SET key_hash=EXCLUDED.key_hash,confirmed_at=NULL,used_at=NULL,revoked_at=NULL,
+             created_at=now(),updated_at=now()
+         WHERE $3 OR account_recovery_keys.used_at IS NOT NULL
+                  OR account_recovery_keys.revoked_at IS NOT NULL",
+    )
+    .bind(id)
+    .bind(digest)
+    .bind(replace)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+pub(crate) async fn install_reissued_key(
     conn: &mut PgConnection,
     id: AccountId,
     digest: &str,
 ) -> Result<(), Error> {
-    sqlx::query("INSERT INTO account_recovery_keys (account_id,key_hash) VALUES ($1,$2) ON CONFLICT (account_id) DO UPDATE SET key_hash=EXCLUDED.key_hash,confirmed_at=NULL,used_at=NULL,revoked_at=NULL,created_at=now(),updated_at=now()")
-        .bind(id).bind(digest).execute(&mut *conn).await?;
-    event(conn, id, "generated").await
+    write_candidate(conn, id, digest, true).await?;
+    event(conn, id, "generated").await?;
+    mark_confirmed(conn, id, digest).await
 }
 
-pub(crate) async fn mark_confirmed(conn: &mut PgConnection, id: AccountId) -> Result<(), Error> {
+async fn mark_confirmed(conn: &mut PgConnection, id: AccountId, digest: &str) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE account_recovery_keys SET confirmed_at=now(),updated_at=now() WHERE account_id=$1",
+        "UPDATE account_recovery_keys
+         SET key_hash=$2, confirmed_at=now(), updated_at=now(),
+             created_at=COALESCE(
+                 (SELECT created_at FROM account_recovery_key_candidates
+                  WHERE account_id=$1 AND key_hash=$2), created_at)
+         WHERE account_id=$1",
     )
     .bind(id)
+    .bind(digest)
     .execute(&mut *conn)
     .await?;
     event(conn, id, "confirmed").await
@@ -386,6 +475,22 @@ async fn event(conn: &mut PgConnection, id: AccountId, kind: &str) -> Result<(),
         .execute(conn)
         .await?;
     Ok(())
+}
+
+async fn revoke_key(conn: &mut PgConnection, id: AccountId) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "WITH revoked AS (
+             UPDATE account_recovery_keys SET revoked_at=now(),updated_at=now()
+             WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL
+             RETURNING account_id
+         )
+         INSERT INTO account_recovery_key_events (account_id,kind)
+         SELECT account_id,'revoked' FROM revoked",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 pub fn normalize(raw: &str) -> String {
     raw.bytes()
@@ -469,16 +574,37 @@ pub fn integrated_security(conn: &mut PgConnection, id: AccountId) -> ResetFutur
             "DELETE FROM account_mfa_tokens WHERE account_id=$1",
             "DELETE FROM account_recovery_codes WHERE account_id=$1",
             "DELETE FROM account_mfa_totp WHERE account_id=$1",
-            "DELETE FROM account_passkeys WHERE account_id=$1",
-            "DELETE FROM passkey_ceremonies WHERE account_id=$1",
             "UPDATE accounts SET login_mfa_required=false WHERE id=$1",
         ] {
             sqlx::query(statement).bind(id).execute(&mut *conn).await?;
         }
+        revoke_passkeys(conn, id).await?;
         revoke_authorizations(conn, id).await?;
         Ok(())
     })
 }
+
+async fn revoke_passkeys(conn: &mut PgConnection, id: AccountId) -> Result<(), sqlx::Error> {
+    for statement in [
+        "DELETE FROM account_passkeys WHERE account_id=$1",
+        "DELETE FROM passkey_ceremonies WHERE account_id=$1",
+    ] {
+        sqlx::query(statement).bind(id).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Call under the account lock when replacing its password. These credentials
+/// may have been enrolled using the old password, even when their routes are disabled now.
+pub(crate) async fn revoke_password_replacement_credentials(
+    conn: &mut PgConnection,
+    id: AccountId,
+) -> Result<(), sqlx::Error> {
+    revoke_passkeys(conn, id).await?;
+    revoke_key(conn, id).await?;
+    Ok(())
+}
+
 /// Shared transactional revocation; callers retain MFA and advance the native generation.
 pub async fn revoke_authorizations(
     conn: &mut PgConnection,

@@ -50,20 +50,9 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
-        let parse_revision = |value: String| {
-            value
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0 && n.to_string() == value)
-        };
-        let staff_revision = lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION");
-        let game_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION");
-        let legacy_character_creation = staff_revision.is_some();
-        let policy_revision = match (staff_revision, game_revision) {
-            (Some(staff), Some(game)) if staff == game => parse_revision(staff),
-            (Some(value), None) | (None, Some(value)) => parse_revision(value),
-            _ => None,
-        };
+        let legacy_character_creation =
+            lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION").is_some();
+        let policy_revision = crate::sanctions::enforcement::configured_policy_revision(lookup);
         let issuance_profiles = if sanctions_enabled
             && game_exchange_available
             && policy_revision.is_some()
@@ -129,8 +118,7 @@ impl StaffSupport {
                     pending_limit,
                     unjustified_limit,
                 },
-            )
-            .with_enforcement_profiles(enforcement_profiles),
+            ),
             sanctions: crate::sanctions::Service::new(
                 pool.clone(),
                 crate::sanctions::Features {
@@ -393,6 +381,26 @@ impl Backend for StaffSupport {
         } else {
             None
         };
+        // Restore dispositions take the restore fence before account and RBAC
+        // locks. An accepted appeal can correct a published command under that
+        // fence, so it takes the fence before locking accounts here.
+        if let Command::Appeal { appeal_status, .. } = command
+            && appeal_status == "accepted"
+        {
+            let published: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM support_enforcement_decisions
+                 WHERE id=$1 AND command_revision IS NOT NULL)",
+            )
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+            if published {
+                crate::sanctions::enforcement::lock_restore(tx, false)
+                    .await
+                    .map_err(|_| StaffError::Unavailable)?;
+            }
+        }
         oteryn_admin::rbac::authorize_mutation_with_resources(
             tx,
             &accounts,
@@ -497,7 +505,7 @@ impl Backend for StaffSupport {
                 "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
             }
             Area::Reports => {
-                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id),p.verified_target_account_id,q.report_type='player'
+                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id),p.verified_target_account_id,q.report_type='player'
                  FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
                  WHERE q.id=$1 AND q.lock_version=$2"
             }
@@ -687,8 +695,7 @@ impl Backend for StaffSupport {
                         .map_err(crate::sanctions::staff_error)?
                 {
                     notify(tx, notifications, owner, |locale| {
-                        let locale = crate::reports::web::Locale::from(locale);
-                        format!("{}: {}", locale.text(appeal_status), appeal_outcome.trim())
+                        crate::appeals::decision_notice(locale, appeal_status, appeal_outcome)
                     })
                     .await?;
                     return Ok((before, after));
@@ -809,7 +816,13 @@ impl StaffSupport {
             let version = row
                 .try_get("lock_version")
                 .map_err(|_| StaffError::Unavailable)?;
-            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, version).await?
+            crate::sanctions::enforcement::staff_appeal_state(
+                &self.pool,
+                id,
+                version,
+                self.sanctions.staff_enforcement,
+            )
+            .await?
         } else {
             None
         };

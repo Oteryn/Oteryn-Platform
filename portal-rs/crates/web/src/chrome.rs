@@ -119,6 +119,75 @@ impl TurnstileCsp {
     }
 }
 
+/// An anonymous sign-in gate held until a router dispatched through an outer
+/// fallback service matches the request. An unmatched request drops it.
+#[derive(Clone, Debug)]
+pub struct DeferredGate(std::sync::Arc<std::sync::Mutex<Option<Response>>>);
+
+impl DeferredGate {
+    /// Answer a matched request with its pending gate, if any.
+    pub fn take(request: &Request) -> Option<Response> {
+        let gate = request.extensions().get::<Self>()?;
+        let mut response = gate.0.lock().ok()?.take()?;
+        response.extensions_mut().insert(GateAnswer);
+        Some(response)
+    }
+}
+
+/// Marks a response produced by a deferred gate, which the shell returns as is.
+#[derive(Clone, Copy)]
+struct GateAnswer;
+
+fn anonymous_gate(
+    shell: &Shell,
+    request: &Request,
+    local: &str,
+    lang: &'static str,
+    path: &str,
+    customize: &impl Fn(&mut oteryn_ui::Chrome),
+) -> Response {
+    if local == "account/privacy/export" && crate::session::cookie_id(request.headers()).is_err() {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+    // The Atlas viewer can omit this optional layer when there is no session.
+    if local == "atlas/places"
+        && request
+            .headers()
+            .get("x-oteryn-atlas-layer")
+            .is_some_and(|value| value == "hunting-places")
+    {
+        return (
+            axum::http::StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "private, no-store")],
+        )
+            .into_response();
+    }
+    if !shell.registry.login {
+        // Without a mounted sign-in page there is nowhere to redirect.
+        let status = axum::http::StatusCode::UNAUTHORIZED;
+        let mut response = if explicitly_accepts_browser_html(request) {
+            let mut chrome = shell
+                .registry
+                .chrome(lang, path, oteryn_ui::Account::Anonymous);
+            customize(&mut chrome);
+            oteryn_ui::error(&chrome, status)
+        } else {
+            status.into_response()
+        };
+        ensure_no_store(response.headers_mut());
+        return response;
+    }
+    let mut login = format!("/{lang}/login");
+    if let Some(target) = request.uri().path_and_query()
+        && oteryn_identity::login::weekly_report_return(target.as_str())
+        && let Ok(query) = serde_urlencoded::to_string([("report", target.as_str())])
+    {
+        login.push('?');
+        login.push_str(&query);
+    }
+    axum::response::Redirect::to(&login).into_response()
+}
+
 /// Install as the outermost application middleware so every module can extract Chrome.
 /// Session validation and mutation authorization remain in their existing route layers.
 pub async fn middleware(State(shell): State<Shell>, request: Request, next: Next) -> Response {
@@ -186,7 +255,10 @@ pub async fn with_chrome(
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
-    if matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
+    // Let the router answer unmounted paths, including disabled features. A
+    // route dispatched through an outer fallback service has no match here, so
+    // its gate waits until the inner router matches it.
+    let gate = if matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
         && matches!(account, oteryn_ui::Account::Anonymous)
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
@@ -197,33 +269,22 @@ pub async fn with_chrome(
             || local.starts_with("support/reports")
             || matches!(local, "pass" | "atlas/places"))
     {
-        if local == "account/privacy/export"
-            && crate::session::cookie_id(request.headers()).is_err()
+        Some(anonymous_gate(
+            &shell, &request, local, lang, &path, &customize,
+        ))
+    } else {
+        None
+    };
+    if let Some(gate) = gate {
+        if request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some()
         {
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
+            return gate;
         }
-        // The Atlas viewer can omit this optional layer when there is no session.
-        if local == "atlas/places"
-            && request
-                .headers()
-                .get("x-oteryn-atlas-layer")
-                .is_some_and(|value| value == "hunting-places")
-        {
-            return (
-                axum::http::StatusCode::NO_CONTENT,
-                [(header::CACHE_CONTROL, "private, no-store")],
-            )
-                .into_response();
-        }
-        let mut login = format!("/{lang}/login");
-        if let Some(target) = request.uri().path_and_query()
-            && oteryn_identity::login::weekly_report_return(target.as_str())
-            && let Ok(query) = serde_urlencoded::to_string([("report", target.as_str())])
-        {
-            login.push('?');
-            login.push_str(&query);
-        }
-        return axum::response::Redirect::to(&login).into_response();
+        let slot = DeferredGate(std::sync::Arc::new(std::sync::Mutex::new(Some(gate))));
+        request.extensions_mut().insert(slot);
     }
     let location = request
         .uri()
@@ -268,6 +329,9 @@ pub async fn with_chrome(
     let browser = explicitly_accepts_browser_html(&request);
     let oauth_protocol = crate::surface::oauth_protocol_path(request.uri().path());
     let mut response = next.run(request).await;
+    if response.extensions().get::<GateAnswer>().is_some() {
+        return response;
+    }
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
         || response.headers().contains_key(header::CONTENT_RANGE)
@@ -808,6 +872,68 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn protected_gets_require_authentication_without_disabled_login_redirects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let protected = [
+            "account",
+            "account/privacy",
+            "panel/items/world/character",
+            "support/tickets",
+            "support/tickets/42",
+            "support/reports",
+            "atlas/places",
+        ];
+        for login in [false, true] {
+            let mut registry = Registry::default();
+            registry.login = login;
+            let mut app = Router::new();
+            for path in protected {
+                app = app.route(
+                    &format!("/{{lang}}/{path}"),
+                    get(|| async { StatusCode::OK }),
+                );
+            }
+            let app = app.layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry,
+                    sessions: SessionLayer::new(pool.clone()),
+                },
+                middleware,
+            ));
+            for lang in ["pl", "en"] {
+                for path in protected {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
+                        .await?;
+                    if login {
+                        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{lang}/{path}");
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/login")
+                        );
+                    } else {
+                        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{lang}/{path}");
+                        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                        assert!(!response.headers().contains_key(header::LOCATION));
+                        assert!(!response.headers().contains_key(header::SET_COOKIE));
+                    }
+                }
+                // An unmounted protected page stays a plain not-found answer.
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(format!("/{lang}/pass")).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert!(!response.headers().contains_key(header::LOCATION));
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
         const PAGE: &str = "<html><body><main>Feature</main></body></html>";
@@ -1096,6 +1222,8 @@ mod response_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let pool =
             sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let mut registry = Registry::default();
+        registry.login = true;
         let app = Router::new()
             .route(
                 "/{lang}/cold",
@@ -1145,7 +1273,7 @@ mod response_tests {
             .route("/{lang}/account/passkeys", get(|| async { StatusCode::OK }))
             .layer(axum::middleware::from_fn_with_state(
                 Shell {
-                    registry: Registry::default(),
+                    registry,
                     sessions: SessionLayer::new(pool),
                 },
                 middleware,

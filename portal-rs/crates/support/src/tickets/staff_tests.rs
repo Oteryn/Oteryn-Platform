@@ -157,6 +157,15 @@ async fn postgres_legacy_character_revoke_form_has_a_writer() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_flag_off_settled_appeal_accepts_after_step_up() -> TestResult {
+    configured_staff_fixture(
+        "postgres_flag_off_settled_appeal_accepts_after_step_up",
+        Some("settled_appeal"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_published_character_lifts_require_dispatch() -> TestResult {
     configured_staff_fixture(
         "postgres_published_character_lifts_require_dispatch",
@@ -505,7 +514,9 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return Ok(());
     }
-    if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch")) = scenario {
+    if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch" | "settled_appeal")) =
+        scenario
+    {
         let fixture = CharacterFixture {
             pool: &pool,
             actor: staff,
@@ -1803,6 +1814,35 @@ async fn typed_issuance_and_appeals(
     assert_eq!(post(csrf, &legacy).await?, StatusCode::NOT_FOUND);
     assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
     assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through-60 WHERE id=1",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        post(csrf, &valid).await?,
+        StatusCode::SEE_OTHER,
+        "acknowledging a committed issuance must work after the feed watermark goes stale"
+    );
+    assert_eq!(
+        staff_post(
+            app.clone(),
+            host,
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            Uuid::now_v7(),
+            &valid,
+        )
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a new issuance still needs a fresh ownership snapshot"
+    );
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through+60 WHERE id=1",
+    )
+    .execute(pool)
+    .await?;
     assert_eq!(post("invalid", &valid).await?, StatusCode::FORBIDDEN);
     assert_eq!(
         post(csrf, &valid.replace("Private+evidence", "Changed+evidence")).await?,
@@ -2069,6 +2109,159 @@ impl CharacterFixture<'_> {
         .await
     }
 
+    /// With the Game flag off, an appeal whose Game result is settled needs no
+    /// command, so staff can still accept it after a step-up.
+    async fn settled_appeal(&self, flag_off: Router) -> TestResult {
+        let id = self.issue(false, true).await?;
+        let (operation, digest, character): (Uuid, String, Uuid) = sqlx::query_as(
+            "SELECT operation_id,command_digest,character_id FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+        )
+        .bind(id)
+        .fetch_one(self.pool)
+        .await?;
+        // A GM-issued sanction is managed by the enforcement console.
+        sqlx::query(
+            "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                                   created_by,enforcement_profile,enforcement_character_id)
+             VALUES($1,$2,'restriction','active','Retained penalty',to_timestamp(1794000000),
+                    to_timestamp(1894000000),$3,'MUTE',$4)",
+        )
+        .bind(id)
+        .bind(self.owner)
+        .bind(self.actor)
+        .bind(character)
+        .execute(self.pool)
+        .await?;
+        let now: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM now()))::bigint")
+            .fetch_one(self.pool)
+            .await?;
+        let body = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+                r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"runtime_effect":"NONE","#,
+                r#""capability_revision":"fixture-1","recovery_generation":1,"decided_at_ms":{}}}"#
+            ),
+            operation,
+            id,
+            digest,
+            now * 1000
+        );
+        let receipt = oteryn_internal_api::canonical::decode(body.as_bytes(), 1024, 4)?;
+        crate::sanctions::enforcement::ingest(
+            self.pool,
+            &crate::sanctions::enforcement::Receipt::decode(&receipt)?,
+            body.as_bytes(),
+        )
+        .await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(self.actor)
+            .execute(self.pool)
+            .await?;
+        let page = || async {
+            let response = flag_off
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/{}/{id}", Self::AREA))
+                        .header("host", self.host)
+                        .header("cookie", self.cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(
+                to_bytes(response.into_body(), 128 * 1024).await?.to_vec(),
+            )?)
+        };
+        let html = page().await?;
+        assert!(html.contains(&format!("/admin/{}/{id}/step-up", Self::AREA)));
+        assert!(!html.contains("value=\"accepted\""));
+        sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_set(data,'{admin_control_step_up}',
+                jsonb_build_object('account',account_id,'step_up_at',
+                    floor(extract(epoch FROM clock_timestamp()))::bigint))
+             WHERE account_id=$1",
+        )
+        .bind(self.actor)
+        .execute(self.pool)
+        .await?;
+        let html = page().await?;
+        assert!(html.contains("value=\"accepted\""));
+        assert_eq!(
+            self.post(flag_off, id, Self::ACCEPT).await?,
+            StatusCode::SEE_OTHER
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM support_appeal_workflows WHERE sanction_id=$1")
+                .bind(id)
+                .fetch_one(self.pool)
+                .await?;
+        assert_eq!(status, "accepted");
+        let commands: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+        )
+        .bind(id)
+        .fetch_one(self.pool)
+        .await?;
+        assert_eq!(commands, 1, "a settled stream needs no revocation command");
+        Ok(())
+    }
+
+    /// Restore dispositions take the restore fence before account locks. A
+    /// published appeal correction waits on that fence before locking accounts.
+    async fn post_during_restore(
+        &self,
+        router: Router,
+        id: Uuid,
+        form: &str,
+    ) -> TestResult<StatusCode> {
+        use sqlx::Connection;
+        // The fixture pool has one connection, which the request needs.
+        let path: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+            .fetch_one(self.pool)
+            .await?;
+        let mut restore =
+            sqlx::PgConnection::connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+        sqlx::query("SELECT set_config('search_path',$1,false)")
+            .bind(path)
+            .execute(&mut restore)
+            .await?;
+        sqlx::query("BEGIN").execute(&mut restore).await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .execute(&mut restore)
+            .await?;
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut restore)
+            .await?;
+        let call = self.post(router, id, form);
+        tokio::pin!(call);
+        let mut waited = false;
+        for _ in 0..400 {
+            tokio::select! {
+                _ = &mut call => return Err("appeal finished without waiting for restore".into()),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+            waited = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&mut restore)
+            .await?;
+            if waited {
+                break;
+            }
+        }
+        assert!(waited, "appeal did not wait for the restore fence");
+        sqlx::query("SELECT id FROM accounts WHERE id IN ($1,$2) ORDER BY id FOR SHARE NOWAIT")
+            .bind(self.owner)
+            .bind(self.actor)
+            .execute(&mut restore)
+            .await?;
+        sqlx::query("COMMIT").execute(&mut restore).await?;
+        call.await
+    }
+
     async fn assert_lift(&self, id: Uuid, typed: bool, lifted: bool) -> TestResult {
         let version = if lifted { 2_i64 } else { 1 };
         let export = sqlx::query_as::<_, (i64, bool)>("SELECT decision_revision,revoked FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1").bind(id).fetch_one(self.pool).await?;
@@ -2139,13 +2332,18 @@ impl CharacterFixture<'_> {
                         notices
                     );
                 }
-                assert_eq!(
-                    self.post(enabled.clone(), id, form).await?,
-                    StatusCode::SEE_OTHER
-                );
+                let status = if typed && has_appeal {
+                    self.post_during_restore(enabled.clone(), id, form).await?
+                } else {
+                    self.post(enabled.clone(), id, form).await?
+                };
+                assert_eq!(status, StatusCode::SEE_OTHER);
                 self.assert_lift(id, typed, true).await?;
             }
             return Ok(());
+        }
+        if scenario == "settled_appeal" {
+            return self.settled_appeal(router(false, true)?).await;
         }
         let typed = scenario == "typed_revoke";
         let id = self.issue(typed, typed).await?;
@@ -3243,10 +3441,12 @@ async fn check_report_sanction_links(
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (enabled.clone(), decision, 1, StatusCode::CONFLICT),
-        (enabled.clone(), disabled_profile, 2, StatusCode::NOT_FOUND),
+        // A stored decision resolves whatever the current Game profiles are:
+        // only the stale form version refuses it.
+        (enabled.clone(), disabled_profile, 1, StatusCode::CONFLICT),
         (enabled.clone(), pending, 2, StatusCode::NOT_FOUND),
         (enabled.clone(), Uuid::now_v7(), 2, StatusCode::NOT_FOUND),
-        (disabled, unrelated, 2, StatusCode::NOT_FOUND),
+        (disabled, unrelated, 1, StatusCode::CONFLICT),
     ] {
         assert_eq!(post(app, other_report, link(id, version)).await?, expected);
     }
@@ -3262,6 +3462,56 @@ async fn check_report_sanction_links(
         post(enabled.clone(), other_report, link(legacy, 2)).await?,
         StatusCode::SEE_OTHER
     );
+    // A registered N009 character sanction has no local sanction row.
+    let registered = Uuid::now_v7();
+    sqlx::query(
+        "WITH next AS (
+             UPDATE support_sanction_export_counter SET position=position+1
+             WHERE singleton RETURNING position
+         )
+         INSERT INTO support_sanction_export_revisions
+            (position,sanction_stream_id,decision_revision,account_id,character_id,kind,
+             reason_code,reason_text,starts_at_ms,ends_at_ms,revoked)
+         SELECT position,$1,1,$2,$3,2,7,'Registered conduct',1794000000000,1894000000000,false
+         FROM next",
+    )
+    .bind(registered)
+    .bind(target)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id) VALUES($1,$2)")
+        .bind(registered)
+        .bind(target)
+        .execute(pool)
+        .await?;
+    let registered_report: Uuid = sqlx::query_scalar(
+        "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,
+                                    target_reference,verified_target_account_id)
+         VALUES($1,$2,'player','conduct','Registered report',$3) RETURNING id",
+    )
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .bind(target)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        post(enabled.clone(), registered_report, link(registered, 1)).await?,
+        StatusCode::SEE_OTHER,
+        "a registered N009 sanction for the verified target must link"
+    );
+    let links: (Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT sanction_id,enforcement_decision_id,registered_sanction_id
+         FROM player_reports WHERE id=$1",
+    )
+    .bind(registered_report)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(links, (None, None, Some(registered)));
+    let after = audit(registered_report)
+        .await?
+        .ok_or("registered link audit missing")?;
+    assert_eq!(after["sanction_id"], serde_json::json!(registered));
     for (report, id, account) in [(report, decision, target), (other_report, legacy, owner)] {
         let after = audit(report).await?.ok_or("link audit missing")?;
         assert_eq!(after["sanction_id"], serde_json::json!(id));

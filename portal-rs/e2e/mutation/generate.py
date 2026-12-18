@@ -167,6 +167,26 @@ def support_forms(row, source, domain):
     selections["status", "Enforcement"].extend(
         re.findall(r'"([a-z_]+)"', " ".join(re.findall(r"=> &(\[[^\]]*\])", status_match)))
     )
+    # Inventory fields are the union across the rendered states of each action.
+    moderate_markup = [
+        section(
+            source,
+            r'else if \*action == "moderate" && report_status_choices\(&record.status\) == \["closed"\]'
+            r' \{(.*?)\n        \}',
+        ),
+        section(
+            source,
+            r'\n        if \*action == "moderate" && record\.messages\.iter\(\)\.any\(\|message\| message\.internal\)'
+            r' \{(.*?)\n        \}',
+        ),
+    ]
+    moderate_fields = list(dict.fromkeys(
+        attributes(tag[2])["name"]
+        for markup in moderate_markup
+        for tag in TAG.finditer(markup) if tag[1] == "input"
+    ))
+    if moderate_fields != ["clear_moderator_notes"]:
+        raise ValueError(f"unresolved report moderation fields: {moderate_fields}")
     actions_by_area = {}
     for area, actions in areas:
         entries = re.findall(ACTION, actions)
@@ -192,6 +212,8 @@ def support_forms(row, source, domain):
             for field in inputs:
                 for value in dict.fromkeys(selections.get((field, area), selections.get((field, "_"), []))):
                     submits.append({"name": field, "value": value})
+            if area == "Reports" and action == "moderate":
+                inputs.extend(moderate_fields)
             yield {**row, "actionVariants": [bases[area] + "/{id}"],
                    "fields": ["_csrf", "lock_version", "action", *extra.get(action, []), *inputs],
                    "submits": [*submits, {}]}
@@ -418,6 +440,9 @@ def forms(path, source, all_sources):
             handler = "activate" if "revision" in fields else "stage" if "offer" in fields else None
             destination = section(router, rf'\.route\("([^"]+)", get\(\w+\).post\({handler}\)\)')
             action_variants = [destination + target]
+        if path == SUPPORT_PANEL and target == "{}/{}/step-up":
+            # Only an enforcement appeal acceptance renders the step-up form.
+            action_variants = [support_bases(source)["Enforcement"] + "/{id}/step-up"]
         location_key = location(path, source, start)
         row = dict(source=location_key, action=target, actionVariants=action_variants,
                    fields=list(dict.fromkeys(fields)), submits=submits)
