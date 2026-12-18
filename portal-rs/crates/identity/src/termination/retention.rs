@@ -66,6 +66,10 @@ impl Retention {
             .bind(limit)
             .execute(&self.0)
             .await?;
+        sqlx::query("SELECT platform_redact_expired_legacy_staff_invitation_recipients($1)")
+            .bind(limit)
+            .execute(&self.0)
+            .await?;
         // Older disposals consumed the address digests. Match only the account
         // IDs on the invite and keep the original disposal marker and audit.
         // Issuance ownership counts for unaccepted invites issued before the
