@@ -248,11 +248,8 @@ pub(super) fn acceptance_router(pool: PgPool, config: super::PanelConfig) -> Rou
         return Router::new();
     }
     let mut layer = SessionLayer::new(pool.clone());
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .map(|origin| origin.trim_end_matches('/').to_owned())
-        .into_iter()
-        .collect();
+    layer.csrf.trusted_origins =
+        trusted_origins(std::env::var("OTERYN_PUBLIC_ORIGIN").ok().as_deref());
     let csrf = layer.csrf.clone();
     Router::new()
         .route("/{lang}/staff-invitation", get(confirm).post(accept))
@@ -264,6 +261,15 @@ pub(super) fn acceptance_router(pool: PgPool, config: super::PanelConfig) -> Rou
         .route_layer(Extension(config.csrf_origin()))
         .route_layer(middleware::map_response(invitation_headers))
         .with_state(pool)
+}
+
+/// Compare browser Origin headers with the public origin serialized the same
+/// way the browser does, as the public registration forms do.
+fn trusted_origins(configured: Option<&str>) -> Vec<String> {
+    configured
+        .and_then(oteryn_notify::smtp::public_origin)
+        .into_iter()
+        .collect()
 }
 
 async fn invitation_headers(mut response: Response) -> Response {
@@ -433,4 +439,30 @@ fn accept_error(mut page: Confirmation, error: InviteError) -> Response {
         }
     };
     page.response(status)
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::trusted_origins;
+
+    #[test]
+    fn invitation_csrf_trusts_the_browser_serialized_public_origin() {
+        for (configured, browser) in [
+            ("https://PORTAL.example.test:443/", "https://portal.example.test"),
+            ("https://portal.example.test", "https://portal.example.test"),
+            ("https://portal.example.test:8443/", "https://portal.example.test:8443"),
+            ("http://localhost:80/", "http://localhost"),
+        ] {
+            assert_eq!(trusted_origins(Some(configured)), [browser], "{configured}");
+        }
+        for invalid in [
+            "ftp://portal.example.test",
+            "https://user@portal.example.test",
+            "https://portal.example.test/path",
+            "https://portal.example.test/#fragment",
+        ] {
+            assert!(trusted_origins(Some(invalid)).is_empty(), "{invalid}");
+        }
+        assert!(trusted_origins(None).is_empty());
+    }
 }
