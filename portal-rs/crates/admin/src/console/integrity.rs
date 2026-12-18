@@ -22,6 +22,7 @@ struct Integrity {
     pool: PgPool,
     console: bool,
     control: bool,
+    flags: bool,
 }
 
 pub(super) fn routes(pool: PgPool, console: bool) -> Router {
@@ -29,13 +30,29 @@ pub(super) fn routes(pool: PgPool, console: bool) -> Router {
         pool,
         console,
         control: control_enabled(),
+        flags: account_flags_enabled(),
     }
     .router()
 }
 
+/// Account flags from active integrity rules, off by default. A flag only marks the
+/// account (owner decision 2026-12-16); nothing outside this console reads it.
+pub(crate) fn account_flags_enabled() -> bool {
+    std::env::var("OTERYN_ADMIN_INTEGRITY_FLAGS").as_deref() == Ok("true")
+}
+
+const FLAGS: &str = "/console/integrity/flags";
+
 impl Integrity {
     fn router(self) -> Router {
-        Router::new()
+        let router = if self.flags {
+            Router::new()
+                .route(FLAGS, get(flags))
+                .route("/console/integrity/flags/{id}", post(clear_flag))
+        } else {
+            Router::new()
+        };
+        router
             .route(ROOT, get(cases).post(open))
             .route("/console/integrity/cases/{id}", get(case).post(change_case))
             .route(
@@ -956,6 +973,7 @@ pub(crate) async fn watch_badge(pool: &PgPool, actor: CheckContext, subject: &st
         pool: pool.clone(),
         console: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
         control: control_enabled(),
+        flags: account_flags_enabled(),
     };
     match read_watch_badge(&state, actor, subject).await {
         Ok(true) => WatchBadge::Watched,
@@ -985,6 +1003,220 @@ async fn read_watch_badge(state: &Integrity, actor: CheckContext, subject: &str)
     .await?;
     tx.commit().await.map_err(storage)?;
     Ok(rows.is_some_and(|(expires, ended, now)| active(expires, ended, now)))
+}
+
+/// Label for open integrity flags on the staff account page, or `None` when hidden.
+pub(crate) async fn flag_badge(
+    pool: &PgPool,
+    actor: CheckContext,
+    account: Uuid,
+    lang: &str,
+) -> Option<String> {
+    let state = Integrity {
+        pool: pool.clone(),
+        console: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
+        control: control_enabled(),
+        flags: account_flags_enabled(),
+    };
+    match read_flag_badge(&state, actor, account).await {
+        Ok(true) => Some(super::text(lang, "integrity-flagged")),
+        Err(StatusCode::SERVICE_UNAVAILABLE) => {
+            Some(super::text(lang, "integrity-flag-unavailable"))
+        }
+        Ok(false) | Err(_) => None,
+    }
+}
+
+async fn read_flag_badge(state: &Integrity, actor: CheckContext, account: Uuid) -> Result<bool> {
+    if !state.flags {
+        return Err(MISSING);
+    }
+    let mut tx = state.transaction(actor, MANAGE, &[]).await?;
+    let open: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_integrity_account_flags
+         WHERE account_id=$1 AND cleared_at IS NULL)",
+    )
+    .bind(account)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(storage)?;
+    audit(
+        &mut tx,
+        actor,
+        "console.integrity.flag.badge_viewed",
+        &format!("account:{account}"),
+        Value::Null,
+    )
+    .await?;
+    tx.commit().await.map_err(storage)?;
+    Ok(open)
+}
+
+#[cfg(test)]
+pub(super) fn flags_test_router(pool: PgPool, flags: bool) -> Router {
+    Integrity {
+        pool,
+        console: true,
+        control: true,
+        flags,
+    }
+    .router()
+}
+
+#[cfg(test)]
+pub(super) async fn test_flag_badge(
+    pool: &PgPool,
+    actor: CheckContext,
+    account: Uuid,
+    flags: bool,
+) -> Result<bool> {
+    let state = Integrity {
+        pool: pool.clone(),
+        console: true,
+        control: true,
+        flags,
+    };
+    read_flag_badge(&state, actor, account).await
+}
+
+#[derive(sqlx::FromRow)]
+struct Flag {
+    id: Uuid,
+    account_id: Uuid,
+    rule_name: String,
+    version: i32,
+    window_start: OffsetDateTime,
+    evaluation_id: Uuid,
+    flagged_at: OffsetDateTime,
+    cleared_at: Option<OffsetDateTime>,
+    cleared_reason: Option<String>,
+}
+
+#[derive(Template)]
+#[template(
+    path = "admin/integrity_flags.html",
+    config = "src/console/templates/askama.toml"
+)]
+struct Flags {
+    rows: Vec<Flag>,
+    account: Option<Uuid>,
+    csrf: String,
+    next: Option<Uuid>,
+    lang: &'static str,
+}
+
+#[derive(Deserialize)]
+struct FlagQuery {
+    account: Option<Uuid>,
+    before: Option<Uuid>,
+    lang: Option<String>,
+}
+
+async fn flags(
+    state: Integrity,
+    Extension(actor): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
+    Query(query): Query<FlagQuery>,
+) -> Result<Response> {
+    let lang = locale::select(query.lang.as_deref(), &headers).ok_or(INVALID)?;
+    let mut tx = state.transaction(actor, MANAGE, &[]).await?;
+    let mut rows: Vec<Flag> = sqlx::query_as(
+        "SELECT f.id,f.account_id,v.config->>'name' AS rule_name,f.version,f.window_start,
+         f.evaluation_id,f.flagged_at,f.cleared_at,f.cleared_reason
+         FROM admin_integrity_account_flags f
+         JOIN admin_integrity_rule_versions v USING(rule_id,version)
+         WHERE ($1::uuid IS NULL OR f.account_id=$1) AND ($2::uuid IS NULL OR f.id<$2)
+         ORDER BY f.id DESC LIMIT 201",
+    )
+    .bind(query.account)
+    .bind(query.before)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(storage)?;
+    let next = if rows.len() > 200 {
+        rows.pop();
+        rows.last().map(|row| row.id)
+    } else {
+        None
+    };
+    let view = Flags {
+        rows,
+        account: query.account,
+        next,
+        csrf: csrf(&session).await?,
+        lang,
+    };
+    audit(
+        &mut tx,
+        actor,
+        "console.integrity.flags.viewed",
+        FLAGS,
+        json!({"account":query.account,"before":query.before}),
+    )
+    .await?;
+    tx.commit().await.map_err(storage)?;
+    Ok(page(&view))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ClearFlag {
+    #[serde(skip_serializing)]
+    _csrf: String,
+    #[serde(skip_serializing)]
+    submission: Uuid,
+    reason: String,
+}
+
+/// Clearing records who, when and why; it changes nothing outside the flag row.
+async fn clear_flag(
+    state: Integrity,
+    Extension(actor): Extension<CheckContext>,
+    Extension(_): Extension<oteryn_web::csrf::Verified>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<locale::LocaleQuery>,
+    Form(form): Form<ClearFlag>,
+) -> Result<Response> {
+    let mut tx = state.transaction(actor, MANAGE, &[]).await?;
+    let route = format!("{FLAGS}/{id}");
+    let location = format!("{FLAGS}{}", locale_suffix(query.lang.as_deref())?);
+    if let Some(response) = replay(&mut tx, actor, form.submission, &route, &form).await? {
+        return Ok(response);
+    }
+    let normalized = oteryn_web::normalize_textarea(&form.reason);
+    let reason = bounded(&normalized)?;
+    let (account, cleared): (Uuid, bool) = sqlx::query_as(
+        "SELECT account_id,cleared_at IS NOT NULL FROM admin_integrity_account_flags
+         WHERE id=$1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(storage)?
+    .ok_or(MISSING)?;
+    if cleared {
+        return Err(CONFLICT);
+    }
+    sqlx::query(
+        "UPDATE admin_integrity_account_flags
+         SET cleared_at=clock_timestamp(),cleared_by=$2,cleared_reason=$3 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(actor.account)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await
+    .map_err(storage)?;
+    audit(
+        &mut tx,
+        actor,
+        "console.integrity.flag.cleared",
+        &format!("account:{account}"),
+        json!({"flag_id":id,"reason":reason}),
+    )
+    .await?;
+    finish_mutation(tx, actor, form.submission, &route, &form, &location).await
 }
 
 #[derive(sqlx::FromRow)]

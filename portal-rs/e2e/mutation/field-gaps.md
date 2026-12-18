@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 602 | 589 |
+| admin | 605 | 592 |
 | content | 148 | 148 |
 | forum | 91 | 91 |
 | web | 89 | 89 |
@@ -74,17 +74,17 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `crates/admin/src/operations/page.html:15` · `GET /admin/operations/statistics` · `days`
 - `crates/admin/src/players/page.html:11` · `POST /admin/players/{id}` · `action`, `reason`, `request`
 - `crates/admin/src/players/page.html:25` · `GET /admin/players` · `field`, `match`, `q`
-- `crates/admin/src/players/page.html:59` · `POST /admin/players/{id}` · `action`, `reason`, `value`
-- `crates/admin/src/players/page.html:91` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:105` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:115` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:128` · `POST /admin/players/{id}` · `action`, `body`, `submission`
-- `crates/admin/src/players/page.html:129` · `POST /admin/players/{id}` · `action`, `reason`
-- `crates/admin/src/players/page.html:139` · `POST /admin/players/{id}` · `action`, `reason`, `request`
-- `crates/admin/src/players/page.html:142` · `POST /admin/players/{id}` · `action`, `ticket`
-- `crates/admin/src/players/page.html:143` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
-- `crates/admin/src/players/page.html:144` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
-- `crates/admin/src/players/page.html:146` · `POST /admin/players/{id}` · `action`, `request`
+- `crates/admin/src/players/page.html:60` · `POST /admin/players/{id}` · `action`, `reason`, `value`
+- `crates/admin/src/players/page.html:92` · `POST /admin/players/{id}` · `action`, `body`
+- `crates/admin/src/players/page.html:106` · `POST /admin/players/{id}` · `action`, `body`
+- `crates/admin/src/players/page.html:116` · `POST /admin/players/{id}` · `action`, `body`
+- `crates/admin/src/players/page.html:129` · `POST /admin/players/{id}` · `action`, `body`, `submission`
+- `crates/admin/src/players/page.html:130` · `POST /admin/players/{id}` · `action`, `reason`
+- `crates/admin/src/players/page.html:140` · `POST /admin/players/{id}` · `action`, `reason`, `request`
+- `crates/admin/src/players/page.html:143` · `POST /admin/players/{id}` · `action`, `ticket`
+- `crates/admin/src/players/page.html:144` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
+- `crates/admin/src/players/page.html:145` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
+- `crates/admin/src/players/page.html:147` · `POST /admin/players/{id}` · `action`, `request`
 - `crates/admin/templates/support_queue.html:6` · `GET /admin/support/tickets` · `category`, `status`
 - `templates/admin/alert_triage.html:21` · `POST /console/monitoring/alerts` · `lang`, `scope`
 - `templates/admin/alert_triage.html:69` · `POST /console/monitoring/alerts/ack` · `alert_id`, `lang`, `request`
@@ -129,10 +129,12 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/integrity_case.html:41` · `POST /console/integrity/cases/{id}` · `action`, `outcome`, `submission`
 - `templates/admin/integrity_cases.html:5` · `GET /console/integrity` · `assignee`, `lang`, `state`, `subject`
 - `templates/admin/integrity_cases.html:25` · `POST /console/integrity` · `subject`, `submission`, `summary`
-- `templates/admin/integrity_rules.html:21` · `POST /console/integrity/rules` · `create_id`, `kind`, `name`, `shadow_days`, `threshold`, `window_days`, `world`
-- `templates/admin/integrity_rules.html:45` · `POST /console/integrity/rules/{id}` · `kind`, `name`, `shadow_days`, `threshold`, `version`, `window_days`, `world`
-- `templates/admin/integrity_rules.html:59` · `POST /console/integrity/rules/{rule_id}/archive` · `version`
-- `templates/admin/integrity_rules.html:59` · `POST /console/integrity/rules/{rule_id}/promote` · `version`
+- `templates/admin/integrity_flags.html:16` · `POST /console/integrity/flags/{id}` · `reason`, `submission`
+- `templates/admin/integrity_rules.html:23` · `POST /console/integrity/rules` · `create_id`, `kind`, `name`, `shadow_days`, `threshold`, `window_days`, `world`
+- `templates/admin/integrity_rules.html:47` · `POST /console/integrity/rules/{id}` · `kind`, `name`, `shadow_days`, `threshold`, `version`, `window_days`, `world`
+- `templates/admin/integrity_rules.html:61` · `POST /console/integrity/rules/{rule_id}/archive` · `version`
+- `templates/admin/integrity_rules.html:61` · `POST /console/integrity/rules/{rule_id}/demote` · `version`
+- `templates/admin/integrity_rules.html:61` · `POST /console/integrity/rules/{rule_id}/promote` · `version`
 - `templates/admin/integrity_watchlist.html:5` · `POST /console/integrity/watchlist` · `days`, `reason`, `subject`, `submission`
 - `templates/admin/integrity_watchlist.html:21` · `POST /console/integrity/watchlist/{id}` · `action`, `days`, `reason`, `submission`
 - `templates/admin/integrity_watchlist.html:30` · `POST /console/integrity/watchlist/{id}` · `action`, `reason`, `submission`

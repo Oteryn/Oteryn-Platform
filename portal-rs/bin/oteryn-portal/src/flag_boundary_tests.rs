@@ -1863,6 +1863,7 @@ mod flag_boundary {
         "OTERYN_ADMIN_COMMERCE",
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_CONTROL",
+        "OTERYN_ADMIN_INTEGRITY_FLAGS",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_ADMIN_PLAYERS",
         "OTERYN_ADMIN_PLAYER_CHARACTERS",
@@ -2328,6 +2329,12 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_CONSOLE"],
             paths: &["/console", "/admin/console"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_INTEGRITY_FLAGS"],
+            paths: &["/console/integrity/flags"],
             registration_removed: true,
             disabled_status: None,
         },

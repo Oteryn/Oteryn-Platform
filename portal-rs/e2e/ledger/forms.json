@@ -796,7 +796,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 59,
+    "line": 60,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -816,7 +816,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 91,
+    "line": 92,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -835,7 +835,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 105,
+    "line": 106,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -854,7 +854,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 115,
+    "line": 116,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -873,7 +873,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 128,
+    "line": 129,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -893,7 +893,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 129,
+    "line": 130,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -912,7 +912,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 139,
+    "line": 140,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -932,7 +932,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 142,
+    "line": 143,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -951,7 +951,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 143,
+    "line": 144,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -971,7 +971,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 144,
+    "line": 145,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -991,7 +991,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 146,
+    "line": 147,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -2675,8 +2675,24 @@
     ]
   },
   {
+    "template": "templates/admin/integrity_flags.html",
+    "line": 16,
+    "action": "/console/integrity/flags/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/flags/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "submission"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/integrity_rules.html",
-    "line": 21,
+    "line": 23,
     "action": "/console/integrity/rules",
     "method": "POST",
     "route_pattern": "/console/integrity/rules",
@@ -2697,7 +2713,7 @@
   },
   {
     "template": "templates/admin/integrity_rules.html",
-    "line": 45,
+    "line": 47,
     "action": "/console/integrity/rules/{id}",
     "method": "POST",
     "route_pattern": "/console/integrity/rules/{id}",
@@ -2718,7 +2734,7 @@
   },
   {
     "template": "templates/admin/integrity_rules.html",
-    "line": 59,
+    "line": 61,
     "action": "/console/integrity/rules/{rule_id}/archive",
     "method": "POST",
     "route_pattern": "/console/integrity/rules/{id}/{action}",
@@ -2733,7 +2749,22 @@
   },
   {
     "template": "templates/admin/integrity_rules.html",
-    "line": 59,
+    "line": 61,
+    "action": "/console/integrity/rules/{rule_id}/demote",
+    "method": "POST",
+    "route_pattern": "/console/integrity/rules/{id}/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_rules.html",
+    "line": 61,
     "action": "/console/integrity/rules/{rule_id}/promote",
     "method": "POST",
     "route_pattern": "/console/integrity/rules/{id}/{action}",

@@ -1,0 +1,26 @@
+{% extends "admin/integrity_layout.html" %}
+{% block title %}{{ crate::console::text(lang, "integrity-flags") }}{% endblock %}
+{% block content %}
+<h1>{{ crate::console::text(lang, "integrity-flags") }}</h1>
+<p>{{ crate::console::text(lang, "integrity-flag-info") }}</p>
+{% if let Some(account) = account %}<p>{{ crate::console::text(lang, "integrity-flag-account") }} <a href="/admin/players/{{ account }}">{{ account }}</a> · <a href="/console/integrity/flags?lang={{ lang }}">{{ crate::console::text(lang, "integrity-flags-all") }}</a></p>{% endif %}
+{% for row in rows %}
+<section class="op-card op-stack">
+  <h2><a href="/admin/players/{{ row.account_id }}">{{ row.account_id }}</a></h2>
+  <p>{{ row.rule_name }} · {{ crate::console::text(lang, "integrity-version") }} {{ row.version }} · {{ crate::console::text(lang, "integrity-window") }} {{ row.window_start }}</p>
+  <p>{{ crate::console::text(lang, "integrity-flag-evidence") }} {{ row.evaluation_id }} · {{ crate::console::text(lang, "integrity-flagged-at") }} {{ row.flagged_at }}</p>
+  {% if let Some(at) = row.cleared_at %}
+  <p>{{ crate::console::text(lang, "integrity-flag-cleared") }} {{ at }}</p>
+  {% if let Some(reason) = row.cleared_reason %}<p>{{ reason }}</p>{% endif %}
+  {% else %}
+  <form class="op-stack" method="post" action="/console/integrity/flags/{{ row.id }}?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
+    <label>{{ crate::console::text(lang, "integrity-flag-clear-reason") }} <textarea name="reason" required maxlength="2000"></textarea></label>
+    <button class="op-button">{{ crate::console::text(lang, "integrity-flag-clear") }}</button>
+  </form>
+  {% endif %}
+</section>
+{% else %}<p>{{ crate::console::text(lang, "integrity-flags-empty") }}</p>{% endfor %}
+{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}{% if let Some(account) = account %}&amp;account={{ account }}{% endif %}&amp;lang={{ lang }}">{{ crate::console::text(lang, "integrity-older-entries") }}</a>{% endif %}
+{% endblock %}
