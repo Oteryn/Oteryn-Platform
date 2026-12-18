@@ -2216,6 +2216,12 @@ async fn postgres_due_worker_orders_restore_before_account() -> TestResult {
         .bind(account).execute(&db.pool).await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(other_admin).execute(&db.pool).await?;
+    // A protected-role survivor needs confirmed staff TOTP.
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
+        .bind(other_admin)
+        .bind([0u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
     let t = request(&s, account).await;
     db.due(t.id).await?;
 
