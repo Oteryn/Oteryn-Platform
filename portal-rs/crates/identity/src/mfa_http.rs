@@ -429,12 +429,11 @@ fn login_query(
 async fn show_login(
     (State(context), Extension(language)): (State<Context>, Extension<Language>),
     Extension(session): Extension<BrowserSession>,
-    OriginalUri(uri): OriginalUri,
+    (OriginalUri(uri), headers): (OriginalUri, HeaderMap),
     (links, flags): (
         Option<Extension<RecoveryLinks>>,
         Option<Extension<FeatureFlags>>,
     ),
-    headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
     (staff, signup): LoginSurface,
     shared: Option<Extension<SharedStaffReturn>>,
@@ -961,21 +960,19 @@ type LoginRequest = (
 );
 async fn login(
     State(context): State<Context>,
-    Extension(language): Extension<Language>,
+    (Extension(language), shared): (Extension<Language>, Option<Extension<SharedStaffReturn>>),
     Extension(session): Extension<BrowserSession>,
     (supplied, peer, headers, uri, (links, flags)): LoginRequest,
     (turnstile, admitted): AdmittedTurnstileForm,
     (staff, signup): LoginSurface,
-    shared: Option<Extension<SharedStaffReturn>>,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
         return show_login(
             (State(context), Extension(language)),
             Extension(session),
-            uri,
+            (uri, headers),
             (links, flags),
-            headers,
             turnstile,
             (staff, signup),
             shared,
