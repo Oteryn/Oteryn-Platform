@@ -1,7 +1,7 @@
 new-device = Nowe urządzenie
 device-login = Logowanie z urządzenia
 password-changed = Zmieniono hasło
-password-body = Hasło Twojego konta zostało zmienione.
+password-body = Hasło Twojego konta zostało zmienione. Twoje klucze dostępu i klucz odzyskiwania zostały unieważnione; dodaj nowe klucze dostępu i utwórz nowy klucz odzyskiwania.
 support = Pomoc Oteryn
 newsletter-unsubscribe = Wypisz się z newslettera
 operational-unsubscribe = Wypisz się z wiadomości organizacyjnych

@@ -22,6 +22,19 @@ fn signer() -> Unsubscribe {
     )
     .unwrap()
 }
+/// A password change also revokes passkeys and the recovery key, so the
+/// owner's notice says so plainly in both languages.
+#[test]
+fn password_changed_notice_states_revoked_credentials() {
+    for (locale, passkeys, recovery) in [
+        (Locale::En, "passkeys", "recovery key were revoked"),
+        (Locale::Pl, "klucze dostępu", "klucz odzyskiwania zostały unieważnione"),
+    ] {
+        let rendered = EmailTemplate::PasswordChanged.render(locale).unwrap();
+        assert!(rendered.text.contains(passkeys), "{}", rendered.text);
+        assert!(rendered.text.contains(recovery), "{}", rendered.text);
+    }
+}
 #[test]
 fn templates_and_tokens() {
     let id = Uuid::now_v7();
