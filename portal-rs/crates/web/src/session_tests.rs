@@ -1366,3 +1366,146 @@ async fn authenticated_data_changes_and_retirement_wait_for_ingress() -> TestRes
     }
     db.close().await
 }
+
+async fn lifetime(pool: &PgPool, hash: &[u8]) -> Result<(f64, f64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT extract(epoch FROM idle_expires_at-clock_timestamp())::float8,
+                extract(epoch FROM absolute_expires_at-clock_timestamp())::float8
+         FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(hash)
+    .fetch_one(pool)
+    .await
+}
+
+async fn age(pool: &PgPool, hash: &[u8]) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE web_sessions SET idle_expires_at=clock_timestamp()+interval '30 seconds',
+             absolute_expires_at=clock_timestamp()+interval '60 seconds' WHERE id_hash=$1",
+    )
+    .bind(hash)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sign_in_and_mfa_challenge_start_a_new_session_lifetime() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let config = SessionConfig::default();
+    let (idle, absolute) = (
+        f64::from(config.idle_seconds.min(config.absolute_seconds)),
+        f64::from(config.absolute_seconds),
+    );
+    let fresh = |(i, a): (f64, f64)| i > idle - 60.0 && i <= idle && a > absolute - 60.0;
+    let account: (Uuid, i64) = sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ('lifetime-renewal@example.test','test','active',clock_timestamp(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+
+    let session = BrowserSession::new(db.pool.clone(), config, None, "login");
+    session.csrf_token().await?;
+    age(&db.pool, &session.identity_hash().await.ok_or("guest")?).await?;
+    rotate(
+        &session,
+        PrivilegeChange::AuthorizedLogin(account.0, account.1),
+    )
+    .await?;
+    let signed_in = session.identity_hash().await.ok_or("signed in")?;
+    assert!(fresh(lifetime(&db.pool, &signed_in).await?));
+    // Sudo does not extend the authenticated lifetime.
+    age(&db.pool, &signed_in).await?;
+    rotate(&session, PrivilegeChange::Sudo(OffsetDateTime::now_utc())).await?;
+    let sudo = session.identity_hash().await.ok_or("sudo")?;
+    assert!(lifetime(&db.pool, &sudo).await?.1 <= 60.0);
+
+    let challenge = BrowserSession::new(db.pool.clone(), config, None, "login");
+    challenge.csrf_token().await?;
+    age(&db.pool, &challenge.identity_hash().await.ok_or("guest")?).await?;
+    let mut data = serde_json::Map::new();
+    data.insert("mfa_pending".into(), "pending fixture".into());
+    rotate_for_mfa(&challenge, data, None).await?;
+    let pending = challenge.identity_hash().await.ok_or("challenge")?;
+    assert!(fresh(lifetime(&db.pool, &pending).await?));
+    age(&db.pool, &pending).await?;
+    let mut tx = db.pool.begin().await?;
+    let (rotation, _) =
+        finish_mfa_in(&challenge, &mut tx, account.0, "pending fixture", "grant").await?;
+    tx.commit().await?;
+    assert!(fresh(lifetime(&db.pool, &rotation.identity_hash()).await?));
+    db.close().await
+}
+
+#[tokio::test]
+async fn authorized_login_refuses_guest_expired_while_waiting_for_row_lock() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account: (Uuid, i64) = sqlx::query_as(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ('rotation-expiry@example.test','test','active',clock_timestamp(),'en')
+         RETURNING id,native_security_generation",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "login");
+    let csrf = session.csrf_token().await?;
+    let hash = session.identity_hash().await.ok_or("missing guest token")?;
+    let deadline: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE web_sessions SET absolute_expires_at=clock_timestamp()+interval '1 second'
+         WHERE id_hash=$1 RETURNING absolute_expires_at",
+    )
+    .bind(&hash)
+    .fetch_one(&db.pool)
+    .await?;
+    let mut writer = db.pool.begin().await?;
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM web_sessions WHERE id_hash=$1 FOR UPDATE")
+            .bind(&hash)
+            .fetch_one(&mut *writer)
+            .await?;
+    let rotating_session = session.clone();
+    let rotating = tokio::spawn(async move {
+        rotate(
+            &rotating_session,
+            PrivilegeChange::AuthorizedLogin(account.0, account.1),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("SELECT pg_sleep(greatest(0,extract(epoch FROM ($1-clock_timestamp())))+0.02)")
+        .bind(deadline)
+        .execute(&mut *writer)
+        .await?;
+    writer.commit().await?;
+    let result = rotating.await?;
+    let guest: Option<(Option<Uuid>, String, OffsetDateTime)> = sqlx::query_as(
+        "SELECT account_id,csrf_token,absolute_expires_at FROM web_sessions WHERE id_hash=$1",
+    )
+    .bind(hash)
+    .fetch_optional(&db.pool)
+    .await?;
+    db.close().await?;
+    assert!(
+        matches!(result, Err(sqlx::Error::RowNotFound)),
+        "{result:?}"
+    );
+    assert_eq!(guest, Some((None, csrf, deadline)));
+    assert_eq!(session.account_id().await, None);
+    Ok(())
+}
