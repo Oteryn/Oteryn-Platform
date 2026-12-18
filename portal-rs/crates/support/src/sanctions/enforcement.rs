@@ -1156,11 +1156,24 @@ struct BrowserJournal {
     authority: Option<String>,
 }
 
-fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
-    lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
-        .parse::<i64>()
-        .ok()
-        .filter(|revision| *revision > 0)
+/// The configured enforcement policy revision shared by every staff surface.
+/// The staff and Game names must agree when both are set, and each value is a
+/// canonical positive integer: "05" and "+5" are refused.
+pub(crate) fn configured_policy_revision(lookup: &dyn Fn(&str) -> Option<String>) -> Option<i64> {
+    let parse = |value: String| {
+        value
+            .parse::<i64>()
+            .ok()
+            .filter(|revision| *revision > 0 && revision.to_string() == value)
+    };
+    match (
+        lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION"),
+        lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION"),
+    ) {
+        (Some(staff), Some(game)) if staff == game => parse(staff),
+        (Some(value), None) | (None, Some(value)) => parse(value),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1890,10 +1903,18 @@ impl Backend for BrowserJournal {
     ) -> Result<Vec<Restriction>, BrowserError> {
         let mut restrictions = Vec::new();
         for profile in BrowserProfile::ALL {
-            let mut actions: &'static [Action] = &[];
-            if self.policy_revision.is_some() && self.profiles.enabled(profile.into()) {
-                actions = &[Action::Apply];
-            }
+            let enabled = self.profiles.enabled(profile.into());
+            // Only a new restriction needs the configured policy; corrections
+            // keep the policy of the decision Game accepted.
+            let available = |actions: &'static [Action]| {
+                if !enabled || (self.policy_revision.is_none() && actions.contains(&Action::Apply))
+                {
+                    &[][..]
+                } else {
+                    actions
+                }
+            };
+            let actions = available(&[Action::Apply]);
             let mut row = Restriction {
                 profile,
                 version: 0,
@@ -1913,11 +1934,7 @@ impl Backend for BrowserJournal {
                 let pending = matches!(last.state.as_deref(), None | Some("ACCEPTED_PENDING"));
                 row.expiry_pending = pending && last.intent == "EXPIRE";
                 row.expiry_blocked = last.expiry_blocked && !pending;
-                row.actions = if actions.is_empty() {
-                    &[]
-                } else {
-                    last.actions()
-                };
+                row.actions = available(last.actions());
                 row.state = last.request_state();
                 row.version = last.position;
                 row.operation = Some(last.operation_id);
@@ -1943,7 +1960,6 @@ impl Backend for BrowserJournal {
         use serde_json::json;
 
         let profile = input.profile.into();
-        let configured_revision = self.policy_revision.ok_or(BrowserError::Unavailable)?;
         if !self.profiles.enabled(profile) {
             return Err(BrowserError::Unavailable);
         }
@@ -1980,6 +1996,10 @@ impl Backend for BrowserJournal {
             } else {
                 Err(BrowserError::Conflict)
             };
+        }
+        // Only a new restriction takes the configured policy revision.
+        if intent == Intent::Apply && self.policy_revision.is_none() {
+            return Err(BrowserError::Unavailable);
         }
 
         let previous = latest(tx, target.account, target.character, input.profile).await?;
@@ -2022,7 +2042,7 @@ impl Backend for BrowserJournal {
         } else {
             // A correction keeps the policy of the decision Game accepted.
             let policy_revision = match (intent, prior) {
-                (Intent::Apply, _) => configured_revision,
+                (Intent::Apply, _) => self.policy_revision.ok_or(BrowserError::Unavailable)?,
                 (_, Some(revision)) => decision_policy(tx, stream, revision).await?,
                 (_, None) => return Err(BrowserError::Conflict),
             };

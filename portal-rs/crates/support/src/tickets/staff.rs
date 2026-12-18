@@ -50,20 +50,9 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
-        let parse_revision = |value: String| {
-            value
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0 && n.to_string() == value)
-        };
-        let staff_revision = lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION");
-        let game_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION");
-        let legacy_character_creation = staff_revision.is_some();
-        let policy_revision = match (staff_revision, game_revision) {
-            (Some(staff), Some(game)) if staff == game => parse_revision(staff),
-            (Some(value), None) | (None, Some(value)) => parse_revision(value),
-            _ => None,
-        };
+        let legacy_character_creation =
+            lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION").is_some();
+        let policy_revision = crate::sanctions::enforcement::configured_policy_revision(lookup);
         let issuance_profiles = if sanctions_enabled
             && game_exchange_available
             && policy_revision.is_some()

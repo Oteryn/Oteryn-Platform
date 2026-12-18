@@ -1021,6 +1021,41 @@ async fn postgres_console_apply_uses_configured_policy_revision() -> TestResult 
         .await?;
         super::correction_tests::store_active_receipt(&db.pool, stream, 1, 1, "APPLIED", "OK")
             .await?;
+        // An unset policy revision only blocks new restrictions: a retry of a
+        // committed decision and corrections of an accepted one still proceed.
+        let unset = journal(mute(), None);
+        let mut tx = db.pool.begin().await?;
+        unset
+            .submit(&mut tx, &target, decision(id(0x901)))
+            .await
+            .map_err(|error| format!("replay without revision: {error:?}"))?;
+        let rows = unset
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mute_row = rows
+            .iter()
+            .find(|row| matches!(row.profile, BrowserProfile::Mute))
+            .ok_or("mute restriction missing")?;
+        assert_eq!(mute_row.actions, [Action::Replace, Action::Revoke]);
+        tx.rollback().await?;
+        for action in [Action::Replace, Action::Revoke] {
+            let mut correction = db.pool.begin().await?;
+            unset
+                .submit(
+                    &mut correction,
+                    &target,
+                    Decision {
+                        action,
+                        version: position,
+                        minutes: (action == Action::Replace).then_some(30),
+                        ..decision(id(0x903))
+                    },
+                )
+                .await
+                .map_err(|error| format!("{action:?} without revision: {error:?}"))?;
+            correction.rollback().await?;
+        }
         let mut tx = db.pool.begin().await?;
         journal(mute(), Some(23))
             .submit(
@@ -2539,4 +2574,28 @@ async fn late_receipt_deadlines_survive_upgrade_and_restore() -> TestResult {
     assert_eq!(epochs, [0, 3, 4]);
     assert_eq!(db.count("audit_log").await?, 4);
     db.cleanup().await
+}
+
+#[test]
+fn console_policy_revision_matches_staff_support_parsing() {
+    let revision = |staff: Option<&str>, game: Option<&str>| {
+        super::configured_policy_revision(&|key| match key {
+            "PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION" => staff.map(str::to_owned),
+            "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => game.map(str::to_owned),
+            _ => None,
+        })
+    };
+    assert_eq!(revision(None, Some("5")), Some(5));
+    assert_eq!(revision(Some("5"), None), Some(5));
+    assert_eq!(revision(Some("5"), Some("5")), Some(5));
+    for (staff, game) in [
+        (None, Some("05")),
+        (None, Some("+5")),
+        (Some("05"), None),
+        (None, Some("0")),
+        (Some("5"), Some("6")),
+        (None, None),
+    ] {
+        assert_eq!(revision(staff, game), None, "{staff:?} {game:?}");
+    }
 }
