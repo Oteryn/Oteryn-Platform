@@ -560,10 +560,11 @@ async fn refuse_refund(
     .fetch_one(&mut *tx)
     .await?;
     // Capacity refunds can own delivery after the original job completes.
-    // A fresh job uses the same intent key in the wallet ledger.
+    // A fresh job uses the same intent key in the wallet ledger. An extended
+    // ceiling on the original job includes its spent attempts.
     sqlx::query(
         "INSERT INTO outbox(kind,payload,idempotency_key,max_attempts)
-         SELECT kind,payload,$2,max_attempts FROM outbox
+         SELECT kind,payload,$2,LEAST(max_attempts,100) FROM outbox
          WHERE kind='wallet.top_up' AND idempotency_key=$1 AND (state<>'done' OR $3)
          ON CONFLICT(kind,idempotency_key) DO NOTHING",
     )
