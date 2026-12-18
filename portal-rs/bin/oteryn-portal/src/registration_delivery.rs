@@ -768,26 +768,37 @@ pub fn admission(app: axum::Router, delivery: bool, login: bool) -> axum::Router
                 http::{Method, StatusCode},
                 response::IntoResponse,
             };
-            let path = request.uri().path();
-            let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
-            if (!signup && registration && request.method() == Method::POST)
-                || (!delivery
-                    && matches!(*request.method(), Method::GET | Method::HEAD | Method::POST)
-                    && matches!(
-                        path,
-                        "/verify-email/resend"
-                            | "/pl/verify-email/resend"
-                            | "/en/verify-email/resend"
-                            | "/verify-email/correct"
-                            | "/pl/verify-email/correct"
-                            | "/en/verify-email/correct"
-                    ))
-            {
-                return (
+            let unavailable = || {
+                (
                     StatusCode::SERVICE_UNAVAILABLE,
                     [("cache-control", "no-store")],
                 )
-                    .into_response();
+                    .into_response()
+            };
+            let path = request.uri().path();
+            let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
+            let mail_action = !delivery
+                && matches!(
+                    path,
+                    "/verify-email/resend"
+                        | "/pl/verify-email/resend"
+                        | "/en/verify-email/resend"
+                        | "/verify-email/correct"
+                        | "/pl/verify-email/correct"
+                        | "/en/verify-email/correct"
+                );
+            if (!signup && registration || mail_action) && request.method() == Method::POST {
+                return unavailable();
+            }
+            if mail_action && matches!(*request.method(), Method::GET | Method::HEAD) {
+                // Reads have no side effect: keep a route that is not mounted a 404,
+                // and do not offer a form whose submission cannot send mail.
+                let response = next.run(request).await;
+                return if response.status() == StatusCode::NOT_FOUND {
+                    response
+                } else {
+                    unavailable()
+                };
             }
             next.run(request).await
         },
@@ -894,6 +905,15 @@ mod admission_tests {
                 );
             }
         }
+        // A correction route this deployment does not mount stays a 404 on reads.
+        assert_eq!(
+            status(&off, "GET", "/pl/verify-email/correct").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(&off, "POST", "/pl/verify-email/correct").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         // The token link itself still works; it does not send mail.
         assert_eq!(
             status(&off, "GET", "/pl/verify-email").await,
