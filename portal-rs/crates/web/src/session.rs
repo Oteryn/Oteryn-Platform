@@ -741,7 +741,7 @@ pub enum PrivilegeChange {
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
-    /// Rotates an anonymous session in place and clears its prior data.
+    /// Clears prior anonymous data and rotates the token, or starts fresh if the row was deleted.
     ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
@@ -1119,9 +1119,31 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
     };
-    if result.rows_affected() != 1 {
+    let session_id = if result.rows_affected() == 1 {
+        session_id
+    } else if matches!(change, PrivilegeChange::ResetAnonymous) {
+        // Verification can delete the anonymous row after this request passed
+        // CSRF. A surviving stable ID means the row now belongs to another
+        // token or has expired, so only a deleted row starts fresh.
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at)
+             SELECT $1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$7)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
         return Err(sqlx::Error::RowNotFound);
-    }
+    };
     tx.commit().await?;
     inner.cookie = Some(cookie(&id));
     inner.record = Some(Record {
