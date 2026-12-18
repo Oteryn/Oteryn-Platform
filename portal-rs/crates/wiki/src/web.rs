@@ -199,9 +199,9 @@ fn other_language(lang: &str) -> &'static str {
     if lang == "en" { "pl" } else { "en" }
 }
 
-struct StaffLocale {
-    lang: &'static str,
-    alternate: String,
+pub(crate) struct StaffLocale {
+    pub(crate) lang: &'static str,
+    pub(crate) alternate: String,
 }
 
 impl<S: Sync> FromRequestParts<S> for StaffLocale {
@@ -231,7 +231,7 @@ impl<S: Sync> FromRequestParts<S> for StaffLocale {
     }
 }
 
-fn language_page(template: impl Template, alternate: String) -> Response {
+pub(crate) fn language_page(template: impl Template, alternate: String) -> Response {
     let mut response = page(template);
     response
         .extensions_mut()
@@ -298,6 +298,8 @@ struct Message<'a> {
 struct Index<'a> {
     lang: &'a str,
     canonical: String,
+    route: &'static str,
+    suffix: String,
     query: String,
     rows: Vec<Translation>,
     next: i64,
@@ -349,7 +351,6 @@ async fn index(
             } else {
                 "wiki"
             };
-            let mut canonical = format!("/{lang}/{route}");
             let mut params = url::form_urlencoded::Serializer::new(String::new());
             if !query.q.is_empty() {
                 params.append_pair("q", &query.q);
@@ -358,18 +359,27 @@ async fn index(
                 params.append_pair("page", &number.to_string());
             }
             let params = params.finish();
-            if !params.is_empty() {
-                canonical.push('?');
-                canonical.push_str(&params);
-            }
-            page(Index {
-                canonical,
-                has_next,
-                lang,
-                query: query.q,
-                rows,
-                next: number + 1,
-            })
+            // The language switch keeps the same search and page as the canonical URL.
+            let suffix = if params.is_empty() {
+                params
+            } else {
+                format!("?{params}")
+            };
+            let canonical = format!("/{lang}/{route}{suffix}");
+            let alternate = format!("/{}/{route}{suffix}", other_language(lang));
+            language_page(
+                Index {
+                    canonical,
+                    route,
+                    suffix,
+                    has_next,
+                    lang,
+                    query: query.q,
+                    rows,
+                    next: number + 1,
+                },
+                alternate,
+            )
         }
         Err(Error::Invalid) => notice(StatusCode::BAD_REQUEST, lang, text(lang, "invalid")),
         Err(e) => failure(e, lang),
@@ -519,6 +529,8 @@ struct Edit<'a> {
     values: Vec<Translation>,
     csrf: String,
     existing: bool,
+    preview_pl: bool,
+    preview_en: bool,
     entity_key: String,
     can_publish: bool,
     binding_error: bool,
@@ -566,6 +578,8 @@ async fn create_form<A: AccountStateReader>(
                 values: vec![blank("pl"), blank("en")],
                 csrf,
                 existing: false,
+                preview_pl: false,
+                preview_en: false,
                 entity_key: String::new(),
                 can_publish: false,
                 binding_error: false,
@@ -604,6 +618,8 @@ async fn existing_editor<A: AccountStateReader>(
         Ok(result) => result,
         Err(e) => return failure(e, lang),
     };
+    let preview_pl = stored.iter().any(|value| value.locale == "pl");
+    let preview_en = stored.iter().any(|value| value.locale == "en");
     let binding_error = rejected.is_some();
     let (mut values, entity_key, version, note) = match rejected {
         Some(input) if !guide.is_editable() || input.lock_version != guide.version => {
@@ -644,6 +660,8 @@ async fn existing_editor<A: AccountStateReader>(
             values,
             csrf,
             existing: true,
+            preview_pl,
+            preview_en,
             entity_key,
             can_publish,
             binding_error,

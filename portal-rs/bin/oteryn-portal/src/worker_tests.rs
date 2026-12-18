@@ -4641,3 +4641,49 @@ fn staff_invite_recovery_handoff(predecessor: bool) -> TestResult {
     })
 }
 
+#[tokio::test]
+async fn weekly_email_without_unsubscribe_routes_disables_only_weekly_jobs() -> TestResult {
+    use oteryn_playerdata::reports::{Flags, Reports};
+
+    let reports = Reports {
+        pool: sqlx::PgPool::connect_lazy("postgres://weekly.invalid/portal")?,
+        source: Arc::new(WeeklyTestSource {
+            unavailable: Vec::new(),
+            interrupted: Uuid::nil(),
+            outage: std::sync::atomic::AtomicBool::new(false),
+        }),
+        flags: Flags {
+            enabled: true,
+            weekly_email: true,
+        },
+    };
+    // A valid HTTPS origin with an unsubscribe URL that has no localized route.
+    let unsubscribe = oteryn_notify::Unsubscribe::new(
+        vec![42; 32],
+        "https://portal.example.test/en/account".into(),
+    )
+    .map_err(|e| e.to_string())?;
+    assert!(!unsubscribe.operational_ready());
+    let mut registry = Registry::default();
+    register_weekly_reports(
+        &mut registry,
+        reports,
+        Arc::new(oteryn_notify::CaptureSender::default()),
+        unsubscribe,
+        "https://portal.example.test".into(),
+    )?;
+    assert!(
+        !registry
+            .schedules
+            .contains_key("journal.weekly-email.schedule")
+    );
+    assert!(
+        !registry
+            .handlers
+            .contains_key("journal.weekly-email.deliver")
+    );
+    for job in ["journal.weekly-email.schedule", "journal.weekly-email.deliver"] {
+        assert!(registry.disabled.iter().any(|name| name == job), "{job}");
+    }
+    Ok(())
+}

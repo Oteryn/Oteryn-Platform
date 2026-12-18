@@ -827,13 +827,13 @@ async fn staff_links_use_public_origin(
     account: uuid::Uuid,
     cookie: &str,
 ) -> TestResult {
-    let reply: uuid::Uuid = sqlx::query_scalar(
+    let (reply, article): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
         "WITH article AS (
             INSERT INTO news(slug,title,body,published_at)
             VALUES('staff-link-example','Publication','Body',now()) RETURNING id
          )
          INSERT INTO news_discussion_replies(news_id,author_id,body)
-         SELECT id,$1,'Discussion reply' FROM article RETURNING id",
+         SELECT id,$1,'Discussion reply' FROM article RETURNING id,news_id",
     )
     .bind(account)
     .fetch_one(pool)
@@ -863,11 +863,11 @@ async fn staff_links_use_public_origin(
     for (staff_url, public_path) in [
         (
             format!("/admin/news/discussions/{reply}"),
-            "/en/news/staff-link-example/discussion",
+            format!("/en/news/staff-link-example/discussion?article_id={article}"),
         ),
         (
             format!("/admin/forum/threads/{thread}?lang=en"),
-            "/en/forum/profiles/ExampleAuthor",
+            "/en/forum/profiles/ExampleAuthor".to_owned(),
         ),
     ] {
         let page = app
@@ -886,12 +886,12 @@ async fn staff_links_use_public_origin(
         );
         let visitor = app
             .clone()
-            .oneshot(browser_request(public_path, PUBLIC).body(Body::empty())?)
+            .oneshot(browser_request(&public_path, PUBLIC).body(Body::empty())?)
             .await?;
         assert_eq!(visitor.status(), StatusCode::OK);
         let blocked = app
             .clone()
-            .oneshot(browser_request(public_path, STAFF).body(Body::empty())?)
+            .oneshot(browser_request(&public_path, STAFF).body(Body::empty())?)
             .await?;
         assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
     }

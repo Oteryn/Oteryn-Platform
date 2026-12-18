@@ -30,11 +30,12 @@ infer these from names. T42's exact creature thumbnail is hash-verified, bounded
 matched to the world release commit and served from private database storage.
 Publication is immutable and idempotent. A missing mapping is unavailable.
 
-`OTERYN_COLLECTION_ENABLED` and `OTERYN_WORLD_ENABLED` accept only exact `true`;
-both default off. Disabled collection mounts no routes. The separate journal
-read flag controls the character selector, private source availability view and
-G-11 card eligibility. Card unlocks require a published world card and a matching
-record in the current T72 bestiary cut.
+`OTERYN_COLLECTION_ENABLED` accepts only exact `true` and defaults off. Disabled
+collection mounts no routes. World reads use `OTERYN_WORLD_ENABLED=true`,
+`PORTAL_WORLD_ENABLED=1`, or both. Every World flag you set must use its enabled
+value. The separate journal read flag controls the character selector, private
+source availability view and G-11 card eligibility. Card unlocks require a
+published world card and a matching record in the current T72 bestiary cut.
 
 Every private card/deck/battle action requires an active verified account.
 Card unlocks are derived anew from complete fresh owner-only T77 progress with

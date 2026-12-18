@@ -1,13 +1,25 @@
 use super::*;
 use axum::{
+    Extension, Router,
     body::Body,
     http::{Request, StatusCode, header},
 };
+use oteryn_web::csrf::CsrfConfig;
 use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn new_reply(body: &str) -> Write<'_> {
+    Write::Reply {
+        body,
+        submission_id: Some(Uuid::now_v7()),
+    }
+}
+
+const PUBLIC_ORIGIN: &str = "https://players.example.test";
+const CONFIGURED_ORIGIN: &str = "https://players.example.test/";
 
 #[test]
 fn plain_text_limits_and_markup() {
@@ -63,6 +75,15 @@ async fn account(pool: &PgPool, role: Option<&str>) -> TestResult<CheckContext> 
 
 #[tokio::test]
 async fn postgres_article_discussion_lifecycle() -> TestResult {
+    with_discussion_db(lifecycle).await
+}
+
+#[tokio::test]
+async fn postgres_review_link_refuses_reused_article_slug() -> TestResult {
+    with_discussion_db(review_link_lifecycle).await
+}
+
+async fn with_discussion_db(test: impl AsyncFnOnce(&PgPool) -> TestResult) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         return Ok(());
@@ -83,14 +104,17 @@ async fn postgres_article_discussion_lifecycle() -> TestResult {
         })
         .connect(&url)
         .await?;
-    let result = lifecycle(&pool).await;
+    let result = async {
+        oteryn_db::migrate(&pool).await?;
+        test(&pool).await
+    }
+    .await;
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     result
 }
 
 async fn lifecycle(pool: &PgPool) -> TestResult {
-    oteryn_db::migrate(pool).await?;
     let author = account(pool, None).await?;
     let editor = account(pool, Some("content_editor")).await?;
     let author_hash = author.session_proof.ok_or("author session")?.session_hash;
@@ -110,7 +134,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             pool.clone(),
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
         )));
-    let article_reply = Write::Reply("A reply with 2 < 3");
+    let article_reply = new_reply("A reply with 2 < 3");
     assert!(matches!(
         write(
             pool,
@@ -118,7 +142,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             "draft",
             author.account,
             &author_hash,
-            Write::Reply("Draft reply")
+            new_reply("Draft reply")
         )
         .await,
         Err(Error::NotFound)
@@ -130,7 +154,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("**markup**")
+            new_reply("**markup**")
         )
         .await,
         Err(Error::Invalid)
@@ -142,7 +166,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &[],
-            Write::Reply("Stale session")
+            new_reply("Stale session")
         )
         .await,
         Err(Error::Forbidden)
@@ -156,17 +180,23 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         article_reply,
     )
     .await?;
-    let id: Uuid = sqlx::query_scalar("SELECT id FROM news_discussion_replies")
-        .fetch_one(pool)
-        .await?;
+    let (id, article): (Uuid, Uuid) =
+        sqlx::query_as("SELECT id,news_id FROM news_discussion_replies")
+            .fetch_one(pool)
+            .await?;
 
     let app = super::super::configured_router_from(pool.clone(), &|key| match key {
-        "OTERYN_PUBLIC_ORIGIN" => Some("https://players.example.test/".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some(CONFIGURED_ORIGIN.into()),
         "OTERYN_ADMIN_PANEL" => Some("true".into()),
         "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
         "OTERYN_MFA_KEY" => Some("11".repeat(32)),
         _ => None,
-    })?;
+    })?
+    // The portal applies register::configured after merging the news router.
+    .layer(Extension(CsrfConfig {
+        trusted_origins: vec![CONFIGURED_ORIGIN.into()],
+        ..Default::default()
+    }));
     let staff_path = format!("/admin/news/discussions/{id}?lang=pl");
     let visit_review = async |host, cookie: &str| {
         let response = app
@@ -183,29 +213,41 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     let anonymous = visit_review("staff.example.test", "").await?;
     assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
 
-    let bearer = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
-    sqlx::query(
-        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
-         VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",
-    )
-    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
-    .bind("a".repeat(64))
-    .execute(pool)
-    .await?;
-    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
-    crate::test_staff::browser(pool, editor.account, &cookie).await?;
+    let cookie = browser_cookie(pool, editor.account).await?;
     let wrong_host = visit_review("players.example.test", &cookie).await?;
     assert_eq!(wrong_host.status(), StatusCode::NOT_FOUND);
     let review = visit_review("staff.example.test", &cookie).await?;
     assert_eq!(review.status(), StatusCode::OK);
     let html = axum::body::to_bytes(review.into_body(), 64 * 1024).await?;
-    let href = format!("https://players.example.test/en/news/{slug}/discussion");
+    let href = format!("{PLAYER_ORIGIN}/en/news/{slug}/discussion?article_id={article}");
     assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{href}\"")));
     let linked = app
         .clone()
         .oneshot(Request::get(&href).body(Body::empty())?)
         .await?;
     assert_eq!(linked.status(), StatusCode::OK);
+
+    let without_panel = super::super::configured_router_from(pool.clone(), &|key| match key {
+        "OTERYN_PUBLIC_ORIGIN" => Some(CONFIGURED_ORIGIN.into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
+        _ => None,
+    })?;
+    for path in [
+        "/admin/news",
+        "/admin/news/discussions",
+        staff_path.as_str(),
+    ] {
+        let disabled = without_panel
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::HOST, "staff.example.test")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 
     let encoded = "A reply with 2 &#60; 3";
     for lang in ["en", "pl"] {
@@ -217,6 +259,12 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
         assert!(!String::from_utf8_lossy(&html).contains("A reply with"));
     }
+    let public_without_panel = without_panel
+        .oneshot(Request::get(&href).body(Body::empty())?)
+        .await?;
+    assert_eq!(public_without_panel.status(), StatusCode::OK);
+    browser_replies_with_trailing_slash(pool, &app, slug, &cookie).await?;
+
     let malformed = app
         .clone()
         .oneshot(Request::get("/en/news/not_a_slug/discussion").body(Body::empty())?)
@@ -318,7 +366,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Another reply"),
+            new_reply("Another reply"),
         )
         .await?;
     }
@@ -329,7 +377,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Over quota")
+            new_reply("Over quota")
         )
         .await,
         Err(Error::Limit)
@@ -346,7 +394,10 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     let review = visit_review("staff.example.test", &cookie).await?;
     assert_eq!(review.status(), StatusCode::OK);
     let html = axum::body::to_bytes(review.into_body(), 64 * 1024).await?;
-    assert!(!String::from_utf8_lossy(&html).contains(&href));
+    assert!(
+        !String::from_utf8_lossy(&html)
+            .contains(&format!("{PLAYER_ORIGIN}/en/news/{slug}/discussion"))
+    );
 
     let expired = app
         .clone()
@@ -360,7 +411,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Expired reply")
+            new_reply("Expired reply")
         )
         .await,
         Err(Error::NotFound)
@@ -399,7 +450,7 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
             slug,
             author.account,
             &author_hash,
-            Write::Reply("Suspended reply")
+            new_reply("Suspended reply")
         )
         .await,
         Err(Error::Forbidden)
@@ -442,7 +493,8 @@ async fn discussion_reply_and_edit_reject_session_revoked_during_write_wait()
     .fetch_one(pool)
     .await?;
     let origin = "https://players.example.test";
-    let app = super::web::public_routes(pool.clone(), origin);
+    let app =
+        super::web::public_routes(pool.clone(), &crate::news::PublicOrigin::new(Some(origin)));
     let path = "/en/news/session-wait/discussion";
     for (edit, revoke) in [(false, true), (false, false), (true, true), (true, false)] {
         let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, author).await?;
@@ -475,7 +527,10 @@ async fn discussion_reply_and_edit_reject_session_revoked_during_write_wait()
             .header(header::COOKIE, cookie)
             .header(header::ORIGIN, origin)
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(format!("body={body}&revision=1&_csrf={csrf}")))?;
+            .body(Body::from(format!(
+                "body={body}&revision=1&submission_id={}&_csrf={csrf}",
+                Uuid::now_v7()
+            )))?;
         let pending = tokio::spawn(app.clone().oneshot(request));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !sqlx::query_scalar::<_, bool>(
@@ -518,4 +573,515 @@ async fn discussion_reply_and_edit_reject_session_revoked_during_write_wait()
         }
     }
     db.close().await
+}
+
+async fn browser_replies_with_trailing_slash(
+    pool: &PgPool,
+    app: &Router,
+    slug: &str,
+    staff_cookie: &str,
+) -> TestResult {
+    let player = account(pool, None).await?.account;
+    let bearer = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                  user_agent_summary,csrf_token,authorization_generation)
+         SELECT $1,id,now()+interval '1 hour',now()+interval '1 day',
+                'discussion-player',$2,native_security_generation
+         FROM accounts WHERE id=$3",
+    )
+    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+    .bind(&token)
+    .bind(player)
+    .execute(pool)
+    .await?;
+    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+    let get = async |url: &str, host: &str, cookie: &str| -> TestResult<String> {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(url)
+                    .header(header::HOST, host)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        Ok(String::from_utf8(html.to_vec())?)
+    };
+    let post =
+        async |app: &Router, url: &str, origin: &str, token: &str, fields: &str| -> TestResult<_> {
+            Ok(app
+                .clone()
+                .oneshot(
+                    Request::post(url)
+                        .header(header::ORIGIN, origin)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!("_csrf={token}&{fields}")))?,
+                )
+                .await?
+                .status())
+        };
+    let replies = async || -> TestResult<Vec<(Uuid, String, String, i64)>> {
+        Ok(sqlx::query_as(
+            "SELECT id,body,status,revision FROM news_discussion_replies
+             WHERE author_id=$1 ORDER BY id",
+        )
+        .bind(player)
+        .fetch_all(pool)
+        .await?)
+    };
+
+    let mut expected = Vec::new();
+    let unconfigured = super::super::configured_router_from(pool.clone(), &|_| None)?
+        .layer(Extension(CsrfConfig::default()));
+    assert_eq!(
+        post(
+            &unconfigured,
+            &format!("/en/news/{slug}/discussion"),
+            "http://localhost:3000",
+            &token,
+            "body=Refused"
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/news/{slug}/discussion");
+        let url = format!("{PUBLIC_ORIGIN}{path}");
+        let html = get(&url, "players.example.test", &cookie).await?;
+        assert!(html.contains(&format!("action=\"{path}\"")));
+        assert!(html.contains(&format!("name=\"_csrf\" value=\"{token}\"")));
+        for (origin, token) in [
+            ("https://staff.example.test", token.as_str()),
+            (PUBLIC_ORIGIN, "invalid"),
+        ] {
+            assert_eq!(
+                post(app, &url, origin, token, "body=Refused").await?,
+                StatusCode::FORBIDDEN,
+                "{lang} submit"
+            );
+        }
+        assert_eq!(replies().await?, expected);
+        assert!(html.contains("name=\"submission_id\""));
+        let submission = Uuid::now_v7();
+        let fields = format!("submission_id={submission}&body=Reply+{lang}");
+        assert_eq!(
+            post(
+                app,
+                &url,
+                PUBLIC_ORIGIN,
+                &token,
+                &format!("body=Reply+{lang}")
+            )
+            .await?,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{lang} submit without a submission key"
+        );
+        // A form rendered before submission keys asks for a reload and keeps the text.
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::post(&url)
+                    .header(header::ORIGIN, PUBLIC_ORIGIN)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={token}&body=Typed+%3Cb%3Ereply%3C%2Fb%3E+{lang}"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(stale.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let stale = String::from_utf8(
+            axum::body::to_bytes(stale.into_body(), 64 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(
+            stale.contains(match lang {
+                "en" => "This form is out of date.",
+                _ => "Ten formularz jest nieaktualny.",
+            }),
+            "{lang} stale form message"
+        );
+        assert!(
+            stale.contains(&format!(
+                "readonly>Typed &lt;b&gt;reply&lt;/b&gt; {lang}</textarea>"
+            )),
+            "{lang} typed reply kept"
+        );
+        assert!(
+            stale.contains(&format!("href=\"{path}\"")),
+            "{lang} reload link"
+        );
+        assert_eq!(replies().await?, expected);
+        assert_eq!(
+            post(app, &url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::SEE_OTHER,
+            "{lang} submit from the browser's serialized origin"
+        );
+        let rows = replies().await?;
+        assert_eq!(rows.len(), expected.len() + 1);
+        // A retried submission is acknowledged without creating another reply.
+        assert_eq!(
+            post(app, &url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::SEE_OTHER,
+            "{lang} retried submit"
+        );
+        assert_eq!(replies().await?, rows);
+        assert_eq!(
+            post(
+                app,
+                &url,
+                PUBLIC_ORIGIN,
+                &token,
+                &format!("submission_id={submission}&body=Changed+{lang}")
+            )
+            .await?,
+            StatusCode::CONFLICT,
+            "{lang} reused submission key"
+        );
+        assert_eq!(replies().await?, rows);
+        let id = rows[expected.len()].0;
+        expected.push((id, format!("Reply {lang}"), "pending".into(), 1));
+        assert_eq!(rows, expected);
+
+        let edit_path = format!("{path}/{id}/edit?page=1");
+        let html = get(&url, "players.example.test", &cookie).await?;
+        assert!(html.contains(&format!("action=\"{edit_path}\"")));
+        assert!(html.contains(&format!("Reply {lang}")));
+        let edit_url = format!("{PUBLIC_ORIGIN}{edit_path}");
+        let fields = format!("body=Edited+{lang}&revision=1");
+        for (origin, token) in [
+            ("https://staff.example.test", token.as_str()),
+            (PUBLIC_ORIGIN, "invalid"),
+        ] {
+            assert_eq!(
+                post(app, &edit_url, origin, token, &fields).await?,
+                StatusCode::FORBIDDEN,
+                "{lang} edit"
+            );
+        }
+        assert_eq!(replies().await?, expected);
+        assert_eq!(
+            post(app, &edit_url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::SEE_OTHER,
+            "{lang} edit from the browser's serialized origin"
+        );
+        assert_eq!(
+            post(app, &edit_url, PUBLIC_ORIGIN, &token, &fields).await?,
+            StatusCode::CONFLICT,
+            "{lang} replay of the old revision"
+        );
+        *expected.last_mut().ok_or("created reply missing")? =
+            (id, format!("Edited {lang}"), "pending".into(), 2);
+        assert_eq!(replies().await?, expected);
+        let html = get(&url, "players.example.test", &cookie).await?;
+        assert!(html.contains(&format!("Edited {lang}")));
+
+        let queue = get(
+            "/admin/news/discussions",
+            "staff.example.test",
+            staff_cookie,
+        )
+        .await?;
+        let review_path = format!("/admin/news/discussions/{id}?lang={lang}");
+        assert!(queue.contains(&format!("/admin/news/discussions/{id}?lang=")));
+        let review = get(&review_path, "staff.example.test", staff_cookie).await?;
+        assert!(review.contains(&format!("Edited {lang}")));
+    }
+    Ok(())
+}
+const CSRF: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PLAYER_ORIGIN: &str = "https://players.example.test";
+const STAFF_HOST: &str = "staff.example.test";
+
+async fn browser_cookie(pool: &PgPool, actor: Uuid) -> TestResult<String> {
+    let bearer = hex::encode(Sha256::digest(Uuid::now_v7().as_bytes()));
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",
+    )
+    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+    .bind(CSRF)
+    .execute(pool)
+    .await?;
+    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+    crate::test_staff::browser(pool, actor, &cookie).await?;
+    Ok(cookie)
+}
+
+fn review_router(pool: &PgPool, staff_enabled: bool) -> TestResult<Router> {
+    super::super::configured_router_from(pool.clone(), &|key| match key {
+        "OTERYN_PUBLIC_ORIGIN" => Some(format!("{PLAYER_ORIGIN}/")),
+        "OTERYN_ADMIN_PANEL" => Some(staff_enabled.to_string()),
+        "OTERYN_ADMIN_HOST" => Some(STAFF_HOST.into()),
+        "OTERYN_MFA_KEY" => Some("11".repeat(32)),
+        _ => None,
+    })
+}
+
+async fn get(app: &Router, url: &str, staff: Option<&str>) -> TestResult<(StatusCode, String)> {
+    let mut request = Request::get(url);
+    if let Some(cookie) = staff {
+        request = request
+            .header(header::HOST, STAFF_HOST)
+            .header(header::COOKIE, cookie);
+    }
+    let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 128 * 1024).await?;
+    Ok((status, String::from_utf8(body.to_vec())?))
+}
+
+async fn post_staff(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    csrf: &str,
+    data: &str,
+) -> TestResult<StatusCode> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::HOST, STAFF_HOST)
+                .header(header::ORIGIN, format!("https://{STAFF_HOST}"))
+                .header(header::COOKIE, cookie)
+                .header("x-csrf-token", csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(data.to_owned()))?,
+        )
+        .await?;
+    Ok(response.status())
+}
+
+async fn review_link_lifecycle(pool: &PgPool) -> TestResult {
+    let reviewer = account(pool, Some("content_editor")).await?;
+    let editor = account(pool, Some("content_editor")).await?;
+    let author = account(pool, None).await?;
+    let reviewer_cookie = browser_cookie(pool, reviewer.account).await?;
+    let editor_cookie = browser_cookie(pool, editor.account).await?;
+    let enabled = review_router(pool, true)?;
+    let other_worker = review_router(pool, true)?;
+    let disabled = review_router(pool, false)?;
+
+    // Use the current row shape before any review link exists.
+    let original: Uuid = sqlx::query_scalar(
+        "INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,
+                          translation_published_at,translation_source_updated_at)
+         VALUES('shared-slug','Original article','Body',now(),'Pierwszy artykuł','Treść',now(),now())
+         RETURNING id",
+    ).fetch_one(pool).await?;
+    sqlx::query(
+        "INSERT INTO news_discussion_replies(news_id,author_id,body,status)
+         SELECT $1,$2,'Earlier reply','published' FROM generate_series(1,20)",
+    )
+    .bind(original)
+    .bind(author.account)
+    .execute(pool)
+    .await?;
+    let reply: Uuid = sqlx::query_scalar(
+        "INSERT INTO news_discussion_replies(news_id,author_id,body)
+         VALUES($1,$2,'Original reply') RETURNING id",
+    )
+    .bind(original)
+    .bind(author.account)
+    .fetch_one(pool)
+    .await?;
+
+    let mut opened = Vec::new();
+    for lang in ["en", "pl"] {
+        let queue = format!("/admin/news/discussions?lang={lang}");
+        let detail = format!("/admin/news/discussions/{reply}?lang={lang}");
+        for path in ["/admin/news", &queue, &detail] {
+            let (status, html) = get(&disabled, path, Some(&reviewer_cookie)).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!html.contains("/discussion"));
+        }
+        let (status, html) = get(
+            &enabled,
+            &format!("/admin/news?lang={lang}"),
+            Some(&reviewer_cookie),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"href="{queue}""#)));
+        let (status, html) = get(&enabled, &queue, Some(&reviewer_cookie)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"href="{detail}""#)));
+        let (status, html) = get(&enabled, &detail, Some(&reviewer_cookie)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"action="{detail}""#)));
+        let href = html
+            .split_once(&format!(r#"href="{PLAYER_ORIGIN}/en/news/"#))
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map(|(path, _)| format!("{PLAYER_ORIGIN}/en/news/{path}"))
+            .ok_or("review discussion link missing")?;
+        let (status, html) = get(&enabled, &href, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Original article"));
+        let (status, html) = get(&disabled, &href, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Original article"));
+        opened.push((detail, href));
+    }
+
+    let news_form = |slug, title, title_pl| {
+        format!(
+            "reason=Review+news+change&request_key={}&slug={slug}&title={title}&body=Body&title_pl={title_pl}&body_pl=Tresc&published_at=2026-01-01T00%3A00%3A00Z&translation_published_at=2026-01-01T00%3A00%3A00Z",
+            Uuid::now_v7()
+        )
+    };
+    let revision = article_revision(&other_worker, &editor_cookie, original).await?;
+    let rename_form = news_form("renamed", "Original+article", "Pierwszy+artykul");
+    let rename = post_staff(
+        &other_worker,
+        &format!("/admin/news/{original}"),
+        &editor_cookie,
+        CSRF,
+        &format!("expected_revision={revision}&{rename_form}"),
+    )
+    .await?;
+    assert_eq!(rename, StatusCode::FOUND);
+    let replacement = post_staff(
+        &other_worker,
+        "/admin/news",
+        &editor_cookie,
+        CSRF,
+        &news_form("shared-slug", "Replacement+article", "Drugi+artykul"),
+    )
+    .await?;
+    assert_eq!(replacement, StatusCode::FOUND);
+
+    let restarted = review_router(pool, true)?;
+    for (detail, stale_href) in &opened {
+        for app in [&enabled, &restarted] {
+            let (status, html) = get(app, stale_href, None).await?;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "an open review followed the reused slug"
+            );
+            assert!(!html.contains("Replacement article"));
+        }
+        let (status, html) = get(&restarted, detail, Some(&reviewer_cookie)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(
+            r#"href="{PLAYER_ORIGIN}/en/news/renamed/discussion?article_id={original}""#
+        )));
+    }
+    for (lang, replacement_title) in [("en", "Replacement article"), ("pl", "Drugi artykul")] {
+        let plain = format!("/{lang}/news/shared-slug/discussion");
+        let (status, html) = get(&restarted, &plain, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(replacement_title));
+        assert_eq!(
+            get(&restarted, &format!("{plain}?article_id=invalid"), None)
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get(&restarted, &format!("{plain}?article_id={original}"), None)
+                .await?
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    let (detail, _) = &opened[0];
+    let publish = "decision=publish&revision=1&reason=Reviewed";
+    assert_eq!(
+        post_staff(&restarted, detail, &reviewer_cookie, "", publish).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_staff(&restarted, detail, &reviewer_cookie, CSRF, publish).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post_staff(&restarted, detail, &reviewer_cookie, CSRF, publish).await?,
+        StatusCode::CONFLICT
+    );
+    let persisted: (Uuid, String, i64) =
+        sqlx::query_as("SELECT news_id,status,revision FROM news_discussion_replies WHERE id=$1")
+            .bind(reply)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(persisted, (original, "published".into(), 2));
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='news.discussion.moderated' AND target=$1",
+    )
+    .bind(reply.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(audits, 1);
+
+    for lang in ["en", "pl"] {
+        let renamed = format!("/{lang}/news/renamed/discussion?article_id={original}");
+        let (status, html) = get(&restarted, &renamed, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Original reply"));
+        assert!(html.contains(&format!(
+            r#"href="?page=2&amp;article_id={original}#replies""#
+        )));
+        let (status, html) = get(&restarted, &format!("{renamed}&page=2"), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(
+            r#"href="?page=1&amp;article_id={original}#replies""#
+        )));
+    }
+    // Restoring the renamed revision withdraws the article. Its bound links
+    // must still observe publication eligibility, and the old slug is still reused.
+    let source: i64 = sqlx::query_scalar(
+        "SELECT id FROM editorial_revisions WHERE kind='news' AND object_key=$1",
+    )
+    .bind(original.to_string())
+    .fetch_one(pool)
+    .await?;
+    let revision = article_revision(&restarted, &editor_cookie, original).await?;
+    let restore = format!("/admin/news/{original}/revisions/{source}/restore");
+    assert_eq!(
+        post_staff(
+            &other_worker,
+            &restore,
+            &editor_cookie,
+            CSRF,
+            &format!("reason=Review+news+change&expected_revision={revision}")
+        )
+        .await?,
+        StatusCode::FOUND
+    );
+    for (detail, stale_href) in &opened {
+        assert_eq!(
+            get(&restarted, stale_href, None).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, html) = get(&restarted, detail, Some(&reviewer_cookie)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("/news/renamed/discussion"));
+    }
+    for lang in ["en", "pl"] {
+        let restored = format!("/{lang}/news/renamed/discussion?article_id={original}");
+        assert_eq!(
+            get(&restarted, &restored, None).await?.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    Ok(())
+}
+
+async fn article_revision(app: &Router, cookie: &str, id: Uuid) -> TestResult<String> {
+    let (status, html) = get(app, &format!("/admin/news/{id}/edit"), Some(cookie)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let revision = html
+        .split_once(r#"name="expected_revision" value=""#)
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(value, _)| value.replace('+', "%2B").replace(' ', "%20"))
+        .ok_or("article revision missing")?;
+    Ok(revision)
 }

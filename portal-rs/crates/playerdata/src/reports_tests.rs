@@ -520,10 +520,55 @@ impl oteryn_notify::AccountState for Accounts {
     }
 }
 #[tokio::test]
+async fn postgres_weekly_opt_in_requires_a_present_worker() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (service, _) = db.service();
+    assert!(!weekly::worker_ready(&db.pool).await?);
+    assert!(matches!(
+        service.email_preference(id(1), 0, true).await,
+        Err(Error::Disabled)
+    ));
+    assert!(!service.email_enabled(id(1)).await?);
+
+    let worker = weekly::register_worker(&db.pool).await?;
+    assert!(weekly::worker_ready(&db.pool).await?);
+    service.email_preference(id(1), 0, true).await?;
+    assert!(service.email_enabled(id(1)).await?);
+
+    // A stopped worker withdraws the offer; existing choices stay as stored.
+    sqlx::Connection::close(worker).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while weekly::worker_ready(&db.pool).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+    .map_err(|_| "worker presence outlived its connection")??;
+    let revision: i64 =
+        sqlx::query_scalar("SELECT pd_report_email_revision FROM accounts WHERE id=$1")
+            .bind(id(1))
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(matches!(
+        service.email_preference(id(1), revision, true).await,
+        Err(Error::Disabled)
+    ));
+    assert!(service.email_enabled(id(1)).await?);
+    service.email_preference(id(1), revision, false).await?;
+    assert!(!service.email_enabled(id(1)).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_optional_email_deduplicates_and_denies_unknown_owner() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (service, source) = db.service();
     let notify = oteryn_notify::Notifications {
         pool: db.pool.clone(),
@@ -581,6 +626,8 @@ async fn postgres_email_week_real_account_adapter_one_connection() -> TestResult
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let path = db.schema.clone();
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -846,6 +893,8 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (week, now) = previous_closed_week();
     let report = format!("/en/account/journal/reports?week={week}");
     let session_note = format!(
@@ -1259,6 +1308,8 @@ async fn postgres_weekly_reports_do_not_publish_or_schedule_a_g9_prefix() -> Tes
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (week, now) = previous_closed_week();
     seed_report_journal(&db, now, week).await?;
     let reports = configured_reports(&db);
@@ -1331,6 +1382,8 @@ async fn postgres_weekly_email_expired_smtp_claim_is_never_sent_twice() -> TestR
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (reports, _) = db.service();
     enable_weekly_email(&reports).await?;
     let smtp = Arc::new(LostSmtpAcknowledgement::default());
@@ -1398,6 +1451,8 @@ async fn postgres_weekly_email_handoff_checks_live_claim_and_locks_address_and_c
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (reports, _) = db.service();
     enable_weekly_email(&reports).await?;
     let smtp = Arc::new(ConsentProbe {
@@ -1524,6 +1579,8 @@ async fn postgres_report_email_refuses_stale_opt_in_after_withdrawal() -> TestRe
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (service, _) = db.service();
     let app = http::router(service.clone());
     let path = "/en/account/journal/reports";
@@ -1876,20 +1933,22 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     use std::sync::{Mutex, atomic::Ordering};
 
     #[derive(Debug, Default)]
-    struct Sender(Mutex<Vec<(Uuid, String)>>);
+    struct Sender(Mutex<Vec<(Uuid, String, Option<String>)>>);
     impl EmailSender for Sender {
         fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
             Box::pin(async move {
                 self.0
                     .lock()
                     .map_err(|_| "mail capture unavailable")?
-                    .push((email.id, email.text.clone()));
+                    .push((email.id, email.text.clone(), email.unsubscribe.clone()));
                 Ok(())
             })
         }
     }
 
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (service, source) = db.service();
     let revision = sqlx::query_scalar("SELECT pd_report_email_revision FROM accounts WHERE id=$1")
         .bind(id(1))
@@ -1908,6 +1967,22 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .execute(&db.pool)
         .await?;
     let sender = Arc::new(Sender::default());
+    // Unsubscribe bases outside the localized routes cannot be used for weekly mail.
+    for base in [
+        "https://portal.example.invalid/other",
+        "https://user@portal.example.invalid/unsubscribe",
+    ] {
+        let unsubscribe = Unsubscribe::new(vec![7; 32], base.into()).map_err(|e| e.to_string())?;
+        assert!(matches!(
+            weekly::WeeklyEmail::new(
+                service.clone(),
+                sender.clone(),
+                unsubscribe,
+                "https://portal.example.invalid".into(),
+            ),
+            Err(Error::Invalid)
+        ));
+    }
     let worker = weekly::WeeklyEmail::new(
         service,
         sender.clone(),
@@ -1973,6 +2048,11 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     assert_eq!(emails.len(), 1);
     assert_eq!(emails[0].0, job_id);
     assert!(emails[0].1.contains("/pl/account/journal/reports"));
+    let unsubscribe = emails[0].2.as_deref().ok_or("missing unsubscribe link")?;
+    assert!(
+        unsubscribe.starts_with("https://portal.example.invalid/pl/unsubscribe?token="),
+        "{unsubscribe}"
+    );
     let mut job = job.clone();
     job.payload = "{}".into();
     assert_eq!(worker.deliver(&job).await, Err(Error::Invalid));
@@ -2024,6 +2104,8 @@ async fn postgres_weekly_email_consent_without_a_readable_report() -> TestResult
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
+    // Weekly opt-ins need a worker advertising delivery.
+    let _worker = weekly::register_worker(&db.pool).await?;
     let (mut service, _) = db.service();
     service.source = Arc::new(DenySource);
     let app = http::router(service.clone());
@@ -2191,5 +2273,46 @@ async fn postgres_weekly_note_quota_rolls_back_if_session_expires_during_write()
         StatusCode::SEE_OTHER
     );
     assert_eq!(written().await?, (1, 1));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_language_switch_keeps_note_target() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (service, _) = db.service();
+    let app = http::router(service).layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let query = format!("kind=session&id={}", id(3));
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/journal/reports/notes?{query}"))
+                    .header(header::ACCEPT, "text/html")
+                    .header(
+                        header::COOKIE,
+                        format!("__Host-oteryn_session={}", "a".repeat(64)),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        let link = format!("/{other}/account/journal/reports/notes?{query}");
+        assert!(
+            html.contains(&format!(
+                "href=\"{}\" lang=\"{other}\"",
+                link.replace('&', "&#38;")
+            )),
+            "{html}"
+        );
+    }
     db.close().await
 }

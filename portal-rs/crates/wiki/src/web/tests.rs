@@ -377,6 +377,8 @@ fn rules_rendering_and_localized_forms() {
             values: input(),
             csrf: "test".into(),
             existing: false,
+            preview_pl: false,
+            preview_en: false,
             entity_key: String::new(),
             can_publish: false,
             binding_error: false,
@@ -388,6 +390,7 @@ fn rules_rendering_and_localized_forms() {
         assert!(html.contains("for=\"pl_markdown\""));
         assert!(html.contains("for=\"en_title\""));
         assert!(html.contains("op-input"));
+        assert!(!html.contains("/preview/"));
         std::fs::write(format!("/tmp/t13-edit-{lang}.html"), &html).unwrap();
         for key in ["wiki", "save", "denied", "invalid", "draft", "conflict"] {
             assert!(!text(lang, key).is_empty());
@@ -1420,8 +1423,10 @@ async fn edit_form_requires_manage_wiki_articles() {
         get(db.app(), "/admin/wiki/articles").await.status(),
         StatusCode::OK
     );
-    let response = get(db.app(), &format!("/admin/wiki/articles/{id}/edit")).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for page in ["edit", "preview/pl", "preview/en"] {
+        let response = get(db.app(), &format!("/admin/wiki/articles/{id}/{page}")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     db.close().await;
 }
 
@@ -1608,21 +1613,89 @@ async fn edit_form_saves_and_validates_entity_binding() {
 #[tokio::test]
 async fn game_evidence_status_uses_the_wiki_staff_guard() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some(mut db) = Database::open().await else {
-        return;
-    };
+    let mut db = Database::open().await.expect("disposable PostgreSQL");
     let path = "/admin/wiki/game-evidence";
-    let listed = get(db.app(), "/admin/wiki").await;
-    assert_eq!(listed.status(), StatusCode::OK);
-    assert!(body(listed).await.contains(path));
-
-    let response = get(db.app(), path).await;
+    let app = db.app();
+    let response = get(app.clone(), path).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert!(body(response).await.contains("Game evidence status"));
+    let html = body(response).await;
+    assert!(html.contains("Game evidence status"));
+    for public in ["/en/wiki", "/pl/wiki"] {
+        assert!(!html.contains(&format!(r#"href="{public}""#)));
+    }
+
+    for (lang, other, title) in [
+        ("en", "pl", "Game evidence status"),
+        ("pl", "en", "Stan danych z gry"),
+    ] {
+        let home = format!("/admin/wiki/articles?lang={lang}");
+        let evidence = format!("{path}?lang={lang}");
+        let alternate = format!("{path}?lang={other}");
+        let response = get(app.clone(), &evidence).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<oteryn_web::chrome::AlternateUrl>()
+                .map(|url| url.0.as_str()),
+            Some(alternate.as_str())
+        );
+        let html = body(response).await;
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!(r#"href="{alternate}" lang="{other}""#)));
+        assert!(html.contains(&format!(r#"href="{home}">Oteryn Wiki</a>"#)));
+        assert!(html.contains(&format!(r#"href="/admin/wiki?lang={lang}""#)));
+        for public in ["/en/wiki", "/pl/wiki"] {
+            assert!(!html.contains(&format!(r#"href="{public}""#)));
+        }
+
+        for list in [home, format!("/admin/wiki?lang={lang}")] {
+            let listed = get(app.clone(), &list).await;
+            assert_eq!(listed.status(), StatusCode::OK);
+            assert!(
+                body(listed)
+                    .await
+                    .contains(&format!(r#"href="{evidence}""#))
+            );
+        }
+    }
+
+    let invalid = get(app, &format!("{path}?lang=https%3A%2F%2Fexample.invalid")).await;
+    assert_eq!(invalid.status(), StatusCode::OK);
+    let html = body(invalid).await;
+    assert!(html.contains(r#"<html lang="en">"#));
+    assert!(html.contains(&format!(r#"href="{path}?lang=pl""#)));
+    assert!(!html.contains("example.invalid"));
+
+    let disabled = public_router(db.pool.clone()).merge(staff_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        db.identity.clone(),
+        db.identity.clone(),
+    ));
+    for lang in ["en", "pl"] {
+        for admin in ["/admin/wiki", "/admin/wiki/articles", path] {
+            let response = get(disabled.clone(), &format!("{admin}?lang={lang}")).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!body(response).await.contains(path));
+        }
+        let public = get(disabled.clone(), &format!("/{lang}/wiki")).await;
+        assert_eq!(public.status(), StatusCode::OK);
+        let html = body(public).await;
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(!html.contains(path));
+    }
 
     db.identity.actor = Uuid::now_v7();
-    assert_eq!(get(db.app(), path).await.status(), StatusCode::FORBIDDEN);
+    for lang in ["en", "pl"] {
+        let response = get(db.app(), &format!("{path}?lang={lang}")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
     db.close().await;
 }
 
@@ -1848,6 +1921,125 @@ async fn staff_browser_saves_single_language_drafts_but_refuses_publication() {
     assert_eq!(guide.status, "in_review");
     assert_eq!(values.len(), 1);
     assert_eq!(values[0].locale, "pl");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn staff_editor_previews_only_saved_translations() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let app = db.app();
+    let disabled = public_router(db.pool.clone()).merge(staff_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        db.identity.clone(),
+        db.identity.clone(),
+    ));
+    let (cookie, token) = editor_session(&app).await;
+    for (saved, missing) in [("pl", "en"), ("en", "pl")] {
+        let form = format!(
+            "_csrf={token}&{saved}_title=Saved+{saved}&{saved}_slug=preview-{saved}&{saved}_summary=Summary&{saved}_markdown=Saved+body"
+        );
+        let created = submit_editor_form(&app, ARTICLES, &cookie, form.clone()).await;
+        assert_eq!(created.status(), StatusCode::SEE_OTHER);
+        let edit = created.headers()[header::LOCATION].to_str().unwrap();
+        let path = edit.strip_suffix("/edit").unwrap();
+        let id = path.rsplit('/').next().unwrap().parse().unwrap();
+        let saved_preview = format!("{path}/preview/{saved}");
+        let missing_preview = format!("{path}/preview/{missing}");
+        let saved_link = format!(r#"href="{saved_preview}""#);
+        let missing_link = format!(r#"href="{missing_preview}""#);
+
+        for listing in ["/admin/wiki", ARTICLES] {
+            let html = body(get(app.clone(), listing).await).await;
+            assert!(html.contains(&format!(r#"href="{edit}""#)));
+            assert!(!html.contains("/preview/"));
+            assert_eq!(
+                get(disabled.clone(), listing).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let editor = get(app.clone(), &format!("{edit}?lang={saved}")).await;
+        assert_eq!(editor.status(), StatusCode::OK);
+        let html = body(editor).await;
+        assert!(html.contains(&saved_link));
+        assert!(!html.contains(&missing_link), "offered {missing_preview}");
+        assert!(html.contains(&format!(r#"name="{missing}_title""#)));
+        let preview = get(app.clone(), &saved_preview).await;
+        assert_eq!(preview.status(), StatusCode::OK);
+        let html = body(preview).await;
+        assert!(html.contains("Saved body"));
+        assert!(html.contains(&format!(r#"href="{edit}?lang={missing}""#)));
+        assert!(!html.contains(&missing_link));
+        for route in [missing_preview.as_str(), &format!("{path}/preview/fr")] {
+            assert_eq!(
+                get(app.clone(), route).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for route in [edit, saved_preview.as_str(), missing_preview.as_str()] {
+            assert_eq!(
+                get(disabled.clone(), route).await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let public = get(disabled.clone(), &format!("/{saved}/wiki")).await;
+        assert_eq!(public.status(), StatusCode::OK);
+        assert!(!body(public).await.contains("/admin/wiki"));
+
+        let second = format!(
+            "{missing}_title=New+translation&{missing}_slug=second-{saved}&{missing}_summary=Summary&{missing}_markdown=New+body"
+        );
+        let invalid = format!("_csrf={token}&{second}&entity_key=invalid&lock_version=1");
+        let rejected = submit_editor_form(&app, path, &cookie, invalid).await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body(rejected).await;
+        assert!(html.contains("New translation"));
+        assert!(html.contains(&saved_link));
+        assert!(!html.contains(&missing_link));
+
+        let bilingual = format!("{form}&{second}&lock_version=1");
+        let updated = submit_editor_form(&app, path, &cookie, bilingual).await;
+        assert_eq!(updated.status(), StatusCode::SEE_OTHER);
+        let html = body(get(app.clone(), edit).await).await;
+        assert!(html.contains(&saved_link));
+        assert!(html.contains(&missing_link));
+        let preview = get(app.clone(), &missing_preview).await;
+        assert_eq!(preview.status(), StatusCode::OK);
+        assert!(body(preview).await.contains("New body"));
+
+        let history = format!("{path}/revisions");
+        let restore = format!("{history}/1/restore");
+        let html = body(get(app.clone(), &history).await).await;
+        assert!(html.contains(&format!(r#"action="{restore}""#)));
+        assert!(!html.contains("/preview/"));
+        for status in [StatusCode::SEE_OTHER, StatusCode::CONFLICT] {
+            let response = post(
+                app.clone(),
+                &restore,
+                &cookie,
+                &token,
+                "lock_version=2&reason=Review+wiki+change",
+            )
+            .await;
+            assert_eq!(response.status(), status);
+        }
+        let (guide, translations) = db.repo().get(db.context(), id).await.unwrap();
+        assert_eq!(guide.version, 3);
+        assert_eq!(translations.len(), 1);
+        assert_eq!(translations[0].locale, saved);
+        let fresh_app = db.app();
+        let html = body(get(fresh_app.clone(), edit).await).await;
+        assert!(html.contains(&saved_link));
+        assert!(!html.contains(&missing_link));
+        assert_eq!(
+            get(fresh_app, &missing_preview).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
     db.close().await;
 }
 

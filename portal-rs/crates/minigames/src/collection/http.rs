@@ -112,16 +112,18 @@ pub(super) fn router_with_evidence(
             pool,
         })
 }
+/// Resolve World reads with the same primary and legacy flags as other World consumers.
+fn world_options(lookup: &dyn Fn(&str) -> Option<String>) -> WorldOptions {
+    WorldOptions {
+        enabled: oteryn_world::configured_world_enabled_from(lookup),
+    }
+}
+
 pub fn configured_router(pool: PgPool) -> Router {
     let flags = Flags {
         collection: std::env::var("OTERYN_COLLECTION_ENABLED").as_deref() == Ok("true"),
     };
-    let world = WorldStore::new(
-        pool.clone(),
-        WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
-        },
-    );
+    let world = WorldStore::new(pool.clone(), world_options(&|key| std::env::var(key).ok()));
     let evidence = (std::env::var("OTERYN_COLLECTION_JOURNAL_READ_ENABLED").as_deref()
         == Ok("true"))
     .then(|| EvidenceSources {
@@ -743,4 +745,33 @@ async fn delete_deck(
         .await
         .map_err(status)?;
     Ok(Redirect::to(&format!("/{lang}/collection/{character}")))
+}
+
+#[cfg(test)]
+mod world_flag_tests {
+    use super::world_options;
+
+    #[test]
+    fn configured_router_resolves_world_flags_like_other_world_readers() {
+        for (primary, legacy, enabled) in [
+            (None, None, false),
+            (Some("true"), None, true),
+            (None, Some("1"), true),
+            (Some("true"), Some("1"), true),
+            (Some("true"), Some("0"), false),
+            (Some("false"), Some("1"), false),
+            (Some("1"), None, false),
+        ] {
+            let lookup = |key: &str| match key {
+                "OTERYN_WORLD_ENABLED" => primary.map(str::to_owned),
+                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                _ => None,
+            };
+            assert_eq!(
+                world_options(&lookup).enabled,
+                enabled,
+                "{primary:?} {legacy:?}"
+            );
+        }
+    }
 }

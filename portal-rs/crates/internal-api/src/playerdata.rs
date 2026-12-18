@@ -217,6 +217,15 @@ pub const ITEMS_GROUP: &str = "playerdata-journal-items";
 pub const PROGRESS_GROUP: &str = "playerdata-journal-progress";
 pub const PROGRESS_FAMILIES: &str = "bestiary boss_cooldown quest achievement skill_history death_recap pvp skull stamina premium_end game_login";
 pub fn progress(raw: &[u8]) -> Result<Record> {
+    let record = progress_for_fenced_replay(raw)?;
+    validate_progress_remove_key(&record)?;
+    Ok(record)
+}
+
+/// Decode for journal ingestion, where an older achievement removal can be
+/// replayed only if a fenced lookup proves its immutable binding. Call
+/// `validate_progress_remove_key` before processing every non-exact delivery.
+pub fn progress_for_fenced_replay(raw: &[u8]) -> Result<Record> {
     let v = decode(raw, 262144)?;
     fields(
         &v,
@@ -227,9 +236,6 @@ pub fn progress(raw: &[u8]) -> Result<Record> {
     let scope = progress_scope(&v)?;
     let entity = s(&v, "entity_key")?.to_owned();
     progress_key(&entity, 512)?;
-    if scope.family == "achievement" {
-        achievement_key(&entity)?;
-    }
     let kind = s(&v, "record_kind")?.to_owned();
     one(&kind, "UPSERT REMOVE")?;
     let payload = get(&v, "payload")?.clone();
@@ -242,6 +248,9 @@ pub fn progress(raw: &[u8]) -> Result<Record> {
             _ => (),
         }
     } else {
+        if scope.family == "achievement" {
+            achievement_key(&entity)?;
+        }
         progress_payload(&scope, &entity, &payload)?;
     }
     Ok(Record {
@@ -257,6 +266,15 @@ pub fn progress(raw: &[u8]) -> Result<Record> {
         progress: true,
     })
 }
+
+/// Enforce the current achievement key rule on a non-replayed removal.
+pub fn validate_progress_remove_key(record: &Record) -> Result<()> {
+    if record.scope.family == "achievement" && record.kind == "REMOVE" {
+        achievement_key(&record.entity)?;
+    }
+    Ok(())
+}
+
 fn progress_scope(v: &Value) -> Result<Scope> {
     let family = progress_family(v)?.to_owned();
     let authority = s(v, "source_authority")?.to_owned();

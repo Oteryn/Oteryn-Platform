@@ -12,6 +12,41 @@ use uuid::Uuid;
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
+
+// Use the two-integer advisory lock namespace, scoped to the preferences table.
+// Multiple workers can advertise concurrently. Session state cannot be restored
+// from a backup or carried over by a worker that restarts with delivery off.
+const WORKER_PRESENCE: i32 = 121250;
+
+/// Hold this connection while running both configured weekly email jobs.
+pub async fn register_worker(pool: &sqlx::PgPool) -> Result<sqlx::PgConnection> {
+    let mut connection = pool.acquire().await?.detach();
+    // Bound stale presence if the worker stops reaching the database.
+    sqlx::query("SET idle_session_timeout = '2min'")
+        .execute(&mut connection)
+        .await?;
+    sqlx::query("SELECT pg_advisory_lock_shared($1, 'pd_report_preferences'::regclass::oid::int)")
+        .bind(WORKER_PRESENCE)
+        .execute(&mut connection)
+        .await?;
+    Ok(connection)
+}
+
+/// Whether a running worker currently advertises weekly email delivery.
+pub async fn worker_ready(pool: &sqlx::PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM pg_locks
+            WHERE locktype = 'advisory' AND granted AND mode = 'ShareLock'
+              AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+              AND classid = $1::int::oid AND objsubid = 2
+              AND objid = 'pd_report_preferences'::regclass::oid
+        )",
+    )
+    .bind(WORKER_PRESENCE)
+    .fetch_one(pool)
+    .await?)
+}
 const MAX_DELIVERY_ATTEMPTS: i32 = 5;
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -53,6 +88,10 @@ impl WeeklyEmail {
             || uri.query().is_some()
             || origin.contains('#')
         {
+            return Err(Error::Invalid);
+        }
+        // Weekly and operational mail use the same localized unsubscribe routes.
+        if !unsubscribe.operational_ready() {
             return Err(Error::Invalid);
         }
         Ok(Self {
@@ -258,10 +297,13 @@ impl WeeklyEmail {
             ),
         };
         let rendered = template.render(notify_locale).map_err(|_| Error::Invalid)?;
-        let unsubscribe = self
+        let link = self
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
+        let mut unsubscribe = url::Url::parse(&link).map_err(|_| Error::Unavailable)?;
+        unsubscribe.set_path(&format!("/{}/unsubscribe", locale.code()));
+        let unsubscribe = String::from(unsubscribe);
         // Commit the SMTP fence separately while the account and consents remain
         // locked. Close the retry window atomically with the persisted handoff.
         let started: bool = sqlx::query_scalar(

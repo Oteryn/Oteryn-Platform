@@ -61,6 +61,7 @@ discussion-error-forbidden = To konto nie może wprowadzić tej zmiany w dyskusj
 discussion-error-invalid = Sprawdź odpowiedź lub uzasadnienie decyzji i spróbuj ponownie.
 discussion-error-conflict = Odpowiedź lub artykuł uległy zmianie. Odśwież stronę przed ponowną próbą.
 discussion-error-limit = Możesz wysłać do pięciu odpowiedzi w ciągu godziny. Spróbuj później.
+discussion-error-stale-form = Ten formularz jest nieaktualny. Skopiuj odpowiedź poniżej, odśwież dyskusję i wyślij ją ponownie.
 archive-count = { $count ->
     [0] { no-results }
     [one] Jeden wpis na tej stronie

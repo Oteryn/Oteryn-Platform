@@ -856,6 +856,96 @@ async fn postgres_league_missing_feed_response_requires_working_database() -> Te
 }
 
 #[tokio::test]
+async fn postgres_league_sample_lookup_qualifies_only_confirmed_absence() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await? else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let config = real_config(dir.path());
+    write_recovery(&config, "1")?;
+    let app = |samples| {
+        web::public_router(
+            League::new(
+                db.pool.clone(),
+                flags(),
+                runtime::GameAuthority::new(config.clone()),
+            ),
+            || NOW as i64,
+            samples,
+        )
+    };
+    let page = |app: axum::Router, status: StatusCode, qualified: bool| async move {
+        for lang in ["pl", "en"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{lang}/league")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status, "{lang}");
+            assert_eq!(
+                response.headers().contains_key("x-oteryn-game-data"),
+                qualified,
+                "{lang}"
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+
+    let schema::Snapshot::Season(mut season) =
+        schema::Snapshot::decode(&wire("tied_guilds_frozen")?, true, NOW)?
+    else {
+        return Err("missing frozen guild standings fixture".into());
+    };
+    season.source_authority = "staging-sample".into();
+    let world = schema::id(&season.world_id)?;
+    let fresh = schema::id(&season.season_id)?;
+    let sample = serde_json::to_vec(&season)?;
+    // The second row's payload is unreadable until retention clears it.
+    for (subject, wire, finalized_at) in [
+        (fresh, sample, None),
+        (Uuid::now_v7(), b"{".to_vec(), Some(1_i64)),
+    ] {
+        sqlx::query(
+            "INSERT INTO league_subjects(authority,family,world_id,subject_id,epoch,revision,
+             recovery_generation,wire,content_hash,record_hash,final_state,finalized_at)
+             VALUES ('staging-sample','guild_season',$1,$2,1,1,1,$3,repeat('0',64),repeat('0',64),true,
+                     COALESCE($4, extract(epoch FROM now())::bigint))",
+        )
+        .bind(world)
+        .bind(subject)
+        .bind(wire)
+        .bind(finalized_at)
+        .execute(&db.pool)
+        .await?;
+    }
+
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    page(app(false), unavailable, true).await?;
+    page(app(true), unavailable, false).await?;
+
+    runtime::Retention {
+        pool: db.pool.clone(),
+    }
+    .run()
+    .await?;
+    let lengths: Vec<i32> = sqlx::query_scalar(
+        "SELECT octet_length(wire) FROM league_subjects WHERE authority='staging-sample'
+         ORDER BY octet_length(wire)",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(lengths.first(), Some(&0));
+    page(app(true), StatusCode::OK, false).await?;
+    db.close().await
+}
+
+#[tokio::test]
 async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
     use axum::{
         body::Body,

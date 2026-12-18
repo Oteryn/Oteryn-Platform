@@ -143,7 +143,7 @@ async fn publish(State(state): State<HttpState>, bytes: Bytes) -> Response {
     response(result)
 }
 async fn progress(State(state): State<HttpState>, bytes: Bytes) -> Response {
-    let r = match playerdata::progress(&bytes) {
+    let r = match playerdata::progress_for_fenced_replay(&bytes) {
         Ok(r) => r,
         Err(playerdata::Error::ArrayTooLarge) => {
             return guard::failure(StatusCode::PAYLOAD_TOO_LARGE);
@@ -295,7 +295,8 @@ async fn no_store(request: axum::extract::Request, next: Next) -> Response {
 /// configured for both is an overlapping binding and disables both. Order per
 /// request: flag and configuration (503), peer identity (401), per-peer budget
 /// (429), transport and JSON bounds (400/413), source binding (401), closed
-/// codec (400), per-account budget for progress records (429), store.
+/// codec (400), per-account budget for progress records (429), store. The
+/// store checks the current achievement removal key after its replay lookup.
 pub fn router(state: HttpState, identities: Arc<IdentityMap>) -> Router {
     let flags = &state.store.flags;
     let items = Budget {

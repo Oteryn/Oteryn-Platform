@@ -917,3 +917,56 @@ async fn postgres_world_visible_pagination() -> TestResult {
     assert!(second[0].href.ends_with("dragon-22"));
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_search_locale_link_replays_validated_provider_filters() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let provider: Provider = Arc::new(|lang, q, page| {
+        Box::pin(async move {
+            assert_eq!(q, "żółć & ogień");
+            assert_eq!(page, 3);
+            Ok(vec![Hit {
+                title: format!("{lang} result"),
+                href: format!("/{lang}/wiki/items/visible"),
+                kind: "world".into(),
+            }])
+        })
+    });
+    let app = routes(SearchState {
+        pool: db.pool.clone(),
+        world: Some(provider),
+        characters: None,
+    })
+    .layer(axum::middleware::from_fn_with_state(
+        crate::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: crate::session::SessionLayer::new(db.pool.clone()),
+        },
+        crate::chrome::middleware,
+    ));
+    for (lang, other) in [("pl", "en"), ("en", "pl")] {
+        let url = format!(
+            "/{lang}/search?q=++%C5%BC%C3%B3%C5%82%C4%87++%26+ogie%C5%84&kind=world&page=3"
+        );
+        let (status, body) = get(app.clone(), &url).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&format!("{lang} result")));
+        let link =
+            format!("/{other}/search?q=%C5%BC%C3%B3%C5%82%C4%87+%26+ogie%C5%84&kind=world&page=3");
+        let footer = body
+            .split_once("class=\"foot-langs\"")
+            .ok_or("language menu")?
+            .1;
+        assert!(
+            footer.contains(&format!(
+                "href=\"{}\" lang=\"{other}\"",
+                link.replace('&', "&#38;")
+            )),
+            "{footer}"
+        );
+        let (status, body) = get(app.clone(), &link).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&format!("{other} result")));
+    }
+    db.close().await
+}
