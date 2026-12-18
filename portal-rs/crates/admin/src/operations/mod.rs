@@ -1,6 +1,10 @@
 use crate::{
-    analytics::IngestAvailability, audit_evidence::EXPORT_MINUTE_QUOTA,
-    downloads::PUBLICATION_MINUTE_QUOTA, rbac::Permission, staff_quotas, web,
+    analytics::IngestAvailability,
+    audit_evidence::EXPORT_MINUTE_QUOTA,
+    control::controls::{STEP_UP_RATE_LIMIT, STEP_UP_RATE_POLICY, STEP_UP_RATE_WINDOW_SECONDS},
+    downloads::PUBLICATION_MINUTE_QUOTA,
+    rbac::Permission,
+    staff_quotas, web,
 };
 use askama::Template;
 use axum::{
@@ -29,6 +33,10 @@ pub struct InternalRoutingAccepted(pub bool);
 #[derive(Clone, Copy, Debug)]
 pub struct AccountExportReachable(pub bool);
 
+/// Whether the staff player panel, and so its rolling quotas, is mounted.
+#[derive(Clone, Copy)]
+struct PlayersQuotas(bool);
+
 type ReadResult = Result<Response, StatusCode>;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
@@ -47,7 +55,10 @@ fn operations_router(
         .layer(Extension(StatisticsSlots::new()));
     let limits = Router::new()
         .route("/admin/operations/rate-limits", get(rate_limits))
-        .route("/admin/operations/rate-limits.csv", get(rate_export));
+        .route("/admin/operations/rate-limits.csv", get(rate_export))
+        .layer(Extension(PlayersQuotas(
+            lookup("OTERYN_ADMIN_PLAYERS").as_deref() == Some("true"),
+        )));
     let flags = Router::new()
         .route("/admin/operations/flags", get(effective_flags))
         .layer(Extension(ingest));
@@ -320,7 +331,7 @@ async fn statistics(
     page.response()
 }
 
-async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
+async fn rate_rows(pool: &PgPool, players_enabled: bool) -> Result<Rows, StatusCode> {
     const REGISTRATION_ATTEMPT: &str = "identity-registration-attempt";
     const REGISTRATION_CHALLENGE: &str = "identity-registration-challenge";
     // The registration policy has never allowed more than five charges.
@@ -349,8 +360,10 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
     let staff = [
         PUBLICATION_MINUTE_QUOTA,
         EXPORT_MINUTE_QUOTA,
+        web::EDITORIAL_MEDIA_UPLOAD_QUOTA,
         staff_quotas::INCIDENT_READ,
         staff_quotas::INCIDENT_CHANGE,
+        staff_quotas::STATUS_PUBLICATION,
         staff_quotas::CHARACTER_CASE_WRITE,
         staff_quotas::MAIL_OUTBOX_READ,
         staff_quotas::MAIL_OUTBOX_CHANGE,
@@ -361,12 +374,38 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         ("world-incident-change", 30),
     ]
     .map(|(name, limit)| (name, limit, 60));
+    // Fixed one-minute policies enforced by collection PvP, weekly notes and hunting places.
+    let player = [
+        ("collection-pvp-action", 60, 60),
+        ("journal-weekly-note-save", 30, 60),
+        ("journal-weekly-note-export", 10, 60),
+        ("atlas-hunting-places-read", 30, 60),
+        ("atlas-hunting-places-participation", 10, 60),
+    ];
     let mut policies: Vec<_> = NamedPolicy::ALL
         .iter()
         .map(|policy| (policy.name(), policy.limit(), policy.window_seconds()))
         .chain(identity)
         .chain(staff)
+        .chain(player)
+        .chain([staff_quotas::STAFF_INVITATION_ISSUANCE])
+        .chain([(
+            STEP_UP_RATE_POLICY,
+            i64::from(STEP_UP_RATE_LIMIT),
+            STEP_UP_RATE_WINDOW_SECONDS,
+        )])
         .collect();
+    if players_enabled {
+        policies.extend(
+            [staff_quotas::PLAYER_SEARCH, staff_quotas::PLAYER_CONTACT].map(|(name, limit)| {
+                (
+                    name,
+                    i64::from(limit),
+                    i64::from(oteryn_db::ingest_budget::WINDOW_SECONDS),
+                )
+            }),
+        );
+    }
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
     // Legacy registration counters have no recorded threshold and the policy can
@@ -378,21 +417,28 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
             _ => *limit,
         })
         .collect();
-    // The counter saturates at limit + 1. Each saturated window proves at least
+    // Web counters saturate at limit + 1. Each saturated window proves at least
     // one denied key charge, but cannot tell us how many later charges it denied.
+    // The shared step-up limiter retains only the latest window per staff account.
     let counts = bounded(pool, |connection| {
         Box::pin(
             sqlx::query_scalar::<_, i64>(
-                "SELECT count(r.limiter_name)
+                "SELECT CASE WHEN p.name = $3 THEN (
+             SELECT count(*) FROM admin_control_step_up_attempts
+             WHERE attempts > p.legacy_threshold
+               AND window_start BETWEEN extract(epoch FROM statement_timestamp())::bigint - 3600
+                                    AND extract(epoch FROM statement_timestamp())::bigint
+           ) ELSE count(r.limiter_name) END
          FROM unnest($1::text[], $2::bigint[]) WITH ORDINALITY AS p(name, legacy_threshold, ord)
-         LEFT JOIN web_rate_limits r ON r.limiter_name = p.name
+         LEFT JOIN web_rate_limits r ON p.name <> $3 AND r.limiter_name = p.name
            AND (r.denied OR (r.limit_threshold IS NULL AND r.count > p.legacy_threshold))
            AND r.window_start >= statement_timestamp() - interval '1 hour'
            AND r.window_start <= statement_timestamp()
-         GROUP BY p.ord ORDER BY p.ord",
+         GROUP BY p.ord, p.name, p.legacy_threshold ORDER BY p.ord",
             )
             .bind(names)
             .bind(legacy_thresholds)
+            .bind(STEP_UP_RATE_POLICY)
             .fetch_all(connection),
         )
     })
@@ -413,6 +459,7 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
 
 async fn rate_limits(
     State(pool): State<PgPool>,
+    Extension(PlayersQuotas(players_enabled)): Extension<PlayersQuotas>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
@@ -422,17 +469,21 @@ async fn rate_limits(
         web::page_language(&headers, chrome.as_deref()),
         "ops-rate-limits",
         &["ops-policy", "ops-limit", "ops-window", "ops-saturated"],
-        rate_rows(&pool).await?,
+        rate_rows(&pool, players_enabled).await?,
     );
     page.note = "ops-rate-note";
     page.export = true;
     page.response()
 }
 
-async fn rate_export(State(pool): State<PgPool>, RawQuery(raw): RawQuery) -> ReadResult {
+async fn rate_export(
+    State(pool): State<PgPool>,
+    Extension(PlayersQuotas(players_enabled)): Extension<PlayersQuotas>,
+    RawQuery(raw): RawQuery,
+) -> ReadResult {
     no_query(raw.as_deref())?;
     let mut csv = String::from("policy,limit,window_seconds,saturated_key_windows_last_hour\r\n");
-    for row in rate_rows(&pool).await? {
+    for row in rate_rows(&pool, players_enabled).await? {
         // Policy names are static identifiers. All other columns are integers.
         csv.push_str(&row.join(","));
         csv.push_str("\r\n");

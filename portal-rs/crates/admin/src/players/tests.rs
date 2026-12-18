@@ -3420,6 +3420,21 @@ async fn postgres_targeted_search_and_account_field_edits() {
             .await,
         Err(Error::RateLimited)
     ));
+    // Each rolling denial reaches the staff rate-limit inventory.
+    let denials: Vec<(String, i64, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT limiter_name, count, limit_threshold, denied FROM web_rate_limits
+         WHERE limiter_name LIKE 'staff.players.%' ORDER BY limiter_name",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        denials,
+        [
+            ("staff.players.contact".into(), 7, Some(6), true),
+            ("staff.players.search".into(), 31, Some(30), true),
+        ]
+    );
     db.close().await;
 }
 

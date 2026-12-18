@@ -294,6 +294,15 @@ async fn staff_actions_enforce_grants_lifecycle_limits_and_input()
         .fetch_one(&mut *connection)
         .await?;
     assert_eq!(incident_count, 3);
+    // The staff rate-limit inventory sees one denied window for this actor.
+    let denials: Vec<(i64, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT count, limit_threshold, denied FROM web_rate_limits
+         WHERE limiter_name='platform-status-publication' AND key_hash=sha256(uuid_send($1))",
+    )
+    .bind(actor)
+    .fetch_all(&mut *connection)
+    .await?;
+    assert_eq!(denials, [(13, Some(12), true)]);
 
     rate_clock::install(&db).await?;
     let limiter = RateLimiter::new(db.clone());

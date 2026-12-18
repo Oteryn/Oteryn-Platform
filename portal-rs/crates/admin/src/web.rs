@@ -336,6 +336,9 @@ const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
     Permission::GameSanctionEnforce,
 ];
 
+/// Successful editorial uploads allowed per editor in a rolling minute.
+pub const EDITORIAL_MEDIA_UPLOAD_QUOTA: (&str, i64) = ("editorial-media-upload", 10);
+
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
 #[derive(Clone)]

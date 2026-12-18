@@ -256,7 +256,7 @@ async fn reads_success_and_bad_input() -> TestResult {
             .ok_or("numeric counter for the policy")
     };
     let before = saturated(
-        rate_rows(&pool)
+        rate_rows(&pool, true)
             .await
             .map_err(|status| status.to_string())?,
     )?;
@@ -265,7 +265,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         // Extra denied charges must still contribute only one saturated window.
         let _ = limiter.check(policy, std::slice::from_ref(&keys)).await;
     }
-    let rate = rate_rows(&pool)
+    let rate = rate_rows(&pool, true)
         .await
         .map_err(|status| status.to_string())?;
     assert_eq!(saturated(rate)?, before + 1);
@@ -276,7 +276,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         ('identity-registration-attempt',decode(repeat('02',32),'hex'),now()-interval '3 minutes',3,3,false),
         ('identity-registration-attempt',decode(repeat('03',32),'hex'),now()-interval '2 minutes',3,2,false)")
         .execute(&pool).await?;
-    let registration_rows = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    let registration_rows = rate_rows(&pool, true).await.map_err(|s| s.to_string())?;
     assert!(
         registration_rows.contains(
             &["identity-registration-attempt", "5", "120", "1"]
@@ -297,7 +297,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         ('identity-registration-challenge',decode(repeat('06',32),'hex'),now()-interval '2 minutes',6),
         ('identity-registration-challenge',decode(repeat('07',32),'hex'),now()-interval '2 minutes',5)")
         .execute(&pool).await?;
-    let registration_rows = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    let registration_rows = rate_rows(&pool, true).await.map_err(|s| s.to_string())?;
     assert!(
         registration_rows.contains(
             &["identity-registration-challenge", "3", "120", "1"]
@@ -348,6 +348,7 @@ async fn reads_success_and_bad_input() -> TestResult {
     let staff_quotas = [
         crate::staff_quotas::INCIDENT_READ,
         crate::staff_quotas::INCIDENT_CHANGE,
+        crate::staff_quotas::STATUS_PUBLICATION,
         crate::staff_quotas::CHARACTER_CASE_WRITE,
         crate::staff_quotas::MAIL_OUTBOX_READ,
         crate::staff_quotas::MAIL_OUTBOX_CHANGE,
@@ -375,13 +376,97 @@ async fn reads_success_and_bad_input() -> TestResult {
     .bind(staff_actor)
     .execute(&pool)
     .await?;
-    let inventory = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    let inventory = rate_rows(&pool, true).await.map_err(|s| s.to_string())?;
     for (name, limit) in staff_quotas
         .into_iter()
         .chain([("world-incident-change", 30)])
     {
         let row = [name.to_owned(), limit.to_string(), "60".into(), "1".into()];
         assert!(inventory.contains(&row.to_vec()), "{name}");
+    }
+    // Rolling staff limiters report their own windows and denials.
+    sqlx::query(
+        "INSERT INTO admin_control_step_up_attempts(account_id,window_start,attempts)
+         VALUES($1,floor(extract(epoch FROM clock_timestamp()))::bigint,6),
+               ($2,floor(extract(epoch FROM clock_timestamp()))::bigint,5)",
+    )
+    .bind(staff_actor)
+    .bind(uuid::Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+         VALUES('staff-invitation-issuance',sha256(uuid_send($1)),
+                date_trunc('hour',statement_timestamp(),'UTC'),51,50,true)",
+    )
+    .bind(staff_actor)
+    .execute(&pool)
+    .await?;
+    // Player browser quotas saturate their shared counters at limit + 1.
+    for (name, limit) in [
+        ("collection-pvp-action", 60),
+        ("journal-weekly-note-save", 30),
+        ("journal-weekly-note-export", 10),
+        ("atlas-hunting-places-read", 30),
+        ("atlas-hunting-places-participation", 10),
+    ] {
+        sqlx::query(
+            "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
+             VALUES($1,sha256(uuid_send(uuidv7())),date_trunc('minute',statement_timestamp()),$2)",
+        )
+        .bind(name)
+        .bind(limit + 1_i64)
+        .execute(&pool)
+        .await?;
+    }
+    // Rolling staff player searches record their denial once per saturated window.
+    for _ in 0..30 {
+        assert!(
+            oteryn_db::ingest_budget::admit(&pool, staff_actor.as_bytes(), "staff.players.search", 30)
+                .await?
+        );
+    }
+    let mut budget = pool.begin().await?;
+    let denied = oteryn_db::ingest_budget::admit_in(
+        &mut budget,
+        staff_actor.as_bytes(),
+        "staff.players.search",
+        30,
+    )
+    .await?;
+    budget.commit().await?;
+    let denied = denied.ok_or("the 31st search is denied")?;
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+         VALUES('staff.players.search',sha256(uuid_send($1)),to_timestamp($2),31,30,true)",
+    )
+    .bind(staff_actor)
+    .bind(denied)
+    .execute(&pool)
+    .await?;
+    let without_players = rate_rows(&pool, false).await.map_err(|s| s.to_string())?;
+    assert!(!without_players.iter().any(|row| row[0].starts_with("staff.players.")));
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+         VALUES('editorial-media-upload',sha256(uuid_send(uuidv7())),
+                date_trunc('minute',statement_timestamp()),11,10,true)",
+    )
+    .execute(&pool)
+    .await?;
+    let inventory = rate_rows(&pool, true).await.map_err(|s| s.to_string())?;
+    for row in [
+        ["staff-totp-step-up", "5", "60", "1"],
+        ["staff-invitation-issuance", "50", "86400", "1"],
+        ["collection-pvp-action", "60", "60", "1"],
+        ["journal-weekly-note-save", "30", "60", "1"],
+        ["journal-weekly-note-export", "10", "60", "1"],
+        ["atlas-hunting-places-read", "30", "60", "1"],
+        ["atlas-hunting-places-participation", "10", "60", "1"],
+        ["editorial-media-upload", "10", "60", "1"],
+        ["staff.players.search", "30", "60", "1"],
+        ["staff.players.contact", "6", "60", "0"],
+    ] {
+        assert!(inventory.contains(&row.map(str::to_owned).to_vec()), "{row:?}");
     }
     let app = Router::new()
         .route(ROUTES[0].0, get(statistics))
@@ -391,6 +476,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         .route(ROUTES[4].0, get(system_health))
         .with_state(pool.clone())
         .layer(Extension(IngestAvailability(false)))
+        .layer(Extension(PlayersQuotas(true)))
         .layer(Extension(StatisticsSlots::new()));
     for &(path, query, expected) in ROUTES {
         let response = send(app.clone(), path, query).await?;
