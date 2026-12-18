@@ -794,7 +794,8 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept origin-relative paths under `/admin` and localized staff role confirmation routes.
+/// Accept origin-relative paths under `/admin`, localized staff role confirmation routes
+/// and the console pages that send staff to sign-in.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -810,7 +811,13 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
         || !(path.starts_with("/admin/")
             || matches!(
                 path,
-                "/admin" | "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
+                "/admin"
+                    | "/en/admin/roles/confirm"
+                    | "/pl/admin/roles/confirm"
+                    | "/console/dashboard"
+                    | "/console/worlds"
+                    | "/console/nodes"
+                    | "/console/database"
             ))
     {
         return None;
