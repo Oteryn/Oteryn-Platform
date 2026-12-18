@@ -396,6 +396,9 @@ impl Passkeys {
     }
     // The recovery-key check runs Argon2, so it happens before any lock.
     async fn prepare(&self, account: Uuid, proof: &str) -> Result<crate::step_up::Prepared, Error> {
+        if !crate::step_up::may_be_key(proof) {
+            return Ok(crate::step_up::Prepared::default());
+        }
         let unavailable = |_| {
             Error::Storage(sqlx::Error::Protocol(
                 "step-up verification unavailable".into(),

@@ -8,7 +8,6 @@ mfa-current-authenticator-code = Current authenticator code
 mfa-code-error = The code could not be verified. Try a current authenticator code or an unused recovery code.
 mfa-remember = Trust this device for 30 days
 mfa-verify = Verify code
-mfa-email-refused = Codes sent by email cannot complete sign-in to an account with an authenticator app. Use a current authenticator code or one of your saved recovery codes. If you have neither, use your account recovery key to turn off two-factor authentication.
 mfa-provision = Add this secret to your authenticator using SHA-1, six digits and a 30-second period. Then confirm with a new code.
 mfa-save = Save these recovery codes privately. Each code works once and is shown only here. Sign in again to continue.
 mfa-recovery = Recovery code

@@ -1816,3 +1816,60 @@ async fn backup_reset_reissue_never_replaces_a_confirmed_key() -> Result {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn backup_reset_reissue_confirm_refuses_a_key_confirmed_after_issue() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let backup = "backup@example.test";
+    let token = "a".repeat(64);
+    sqlx::query(
+        "WITH backup AS (
+             INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES ($1,$2,clock_timestamp()) RETURNING verified_at
+         )
+         INSERT INTO account_password_resets(account_id,recovery_email,token_hash,expires_at,backup_verified_at)
+         SELECT $1,$2,$3,now()+interval '1 hour',verified_at FROM backup",
+    )
+    .bind(id)
+    .bind(backup)
+    .bind(token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    let browser = b"test browser";
+    let reissue =
+        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, browser).await?;
+    // A key confirmed after the grant was issued, without clearing the grant.
+    let confirmed = password::hash(&normalize("OTERYN-KEPT-0000-0000-0000"))?;
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at,created_at)
+         VALUES ($1,$2,now(),now())
+         ON CONFLICT (account_id) DO UPDATE SET key_hash=$2,confirmed_at=now(),
+           used_at=NULL,revoked_at=NULL",
+    )
+    .bind(id)
+    .bind(&confirmed)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        crate::reset::confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &reissue.grant,
+            &reissue.recovery_key,
+            CURRENT,
+            browser,
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    let stored: String =
+        sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, confirmed);
+    db.close().await
+}

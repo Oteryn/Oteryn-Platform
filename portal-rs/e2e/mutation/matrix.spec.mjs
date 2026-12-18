@@ -4494,9 +4494,6 @@ for (const prefix of ['locale', 'unprefixed']) {
 
       await login(page, lang, owner);
       await expect(page).toHaveURL(new URL(challengePath, page.url()).href);
-      // An account with an authenticator offers no e-mailed code at sign-in.
-      await expect(page.locator('main form[action$="/mfa/email"]')).toHaveCount(0);
-      await expect(page.locator('#mfa-email-refused')).toBeVisible();
       const code = recoveryCodes[0];
       expect((await state()).tokens).toEqual([{ purpose: 'challenge', count: 1 }]);
       const challenge = 'main form[action$="/mfa/challenge"]';

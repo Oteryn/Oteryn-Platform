@@ -8,7 +8,6 @@ mfa-current-authenticator-code = Kod z obecnej aplikacji uwierzytelniającej
 mfa-code-error = Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji albo nieużytego kodu odzyskiwania.
 mfa-remember = Zaufaj temu urządzeniu na 30 dni
 mfa-verify = Potwierdź kod
-mfa-email-refused = Kod wysłany e-mailem nie pozwala zalogować się na konto z aplikacją uwierzytelniającą. Użyj aktualnego kodu z aplikacji lub jednego z zapisanych kodów odzyskiwania. Jeśli nie masz żadnego z nich, wyłącz weryfikację dwuetapową kluczem odzyskiwania konta.
 mfa-provision = Dodaj ten sekret do aplikacji uwierzytelniającej: SHA-1, sześć cyfr, okres 30 sekund. Następnie potwierdź nowym kodem.
 mfa-save = Zapisz te kody odzyskiwania w bezpiecznym miejscu. Każdy działa raz i jest widoczny tylko tutaj. Zaloguj się ponownie, aby kontynuować.
 mfa-recovery = Kod odzyskiwania

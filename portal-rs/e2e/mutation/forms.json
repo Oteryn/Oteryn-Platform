@@ -153,13 +153,24 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:37",
+      "source": "templates/account/mfa/page.html:36",
       "ordinal": 1,
-      "action": "/{{ lang }}/mfa/{% if mode == \"replacement\" %}replace/{% endif %}confirm",
-      "actionVariants": [
-        "/{{ lang }}/mfa/replace/confirm",
-        "/{{ lang }}/mfa/confirm"
+      "action": "/{{ lang }}/mfa/replace/confirm",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "password",
+        "code"
       ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:41",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/confirm",
+      "actionVariants": [],
       "fields": [
         "_csrf",
         "password",
@@ -171,7 +182,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:49",
+      "source": "templates/account/mfa/page.html:53",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/enroll",
       "actionVariants": [],
@@ -184,7 +195,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:55",
+      "source": "templates/account/mfa/page.html:59",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/manage",
       "actionVariants": [],
@@ -211,7 +222,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:71",
+      "source": "templates/account/mfa/page.html:75",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/devices",
       "actionVariants": [],
@@ -224,7 +235,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:80",
+      "source": "templates/account/mfa/page.html:84",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/native-devices",
       "actionVariants": [],

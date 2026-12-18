@@ -33,6 +33,16 @@ pub(crate) struct Prepared {
     key: Option<String>,
 }
 
+/// Whether `proof` could be a recovery key, so [`prepare`] needs Argon2 work.
+/// Callers skip waiting for an Argon2 slot when it cannot.
+pub(crate) fn may_be_key(proof: &str) -> bool {
+    let proof = proof.trim();
+    !(proof.is_empty()
+        || proof.len() > 160
+        || crate::mfa::valid_token(proof)
+        || (proof.len() == 6 && proof.bytes().all(|b| b.is_ascii_digit())))
+}
+
 /// Matches `proof` against the confirmed key outside any transaction. Codes
 /// shaped as authenticator or backup codes skip the Argon2 work.
 pub(crate) async fn prepare<'e>(
@@ -41,14 +51,10 @@ pub(crate) async fn prepare<'e>(
     id: AccountId,
     proof: &str,
 ) -> Result<Prepared, Error> {
-    let proof = proof.trim();
-    if proof.is_empty()
-        || proof.len() > 160
-        || crate::mfa::valid_token(proof)
-        || (proof.len() == 6 && proof.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if !may_be_key(proof) {
         return Ok(Prepared::default());
     }
+    let proof = proof.trim();
     let stored: Option<String> = sqlx::query_scalar(
         "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
            AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL",

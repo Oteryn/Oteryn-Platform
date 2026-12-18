@@ -395,7 +395,9 @@ impl Mfa {
     ) -> Result<Option<Vec<String>>, sqlx::Error> {
         let actor = id.into();
         let id = actor.account;
-        let prepared = {
+        let prepared = if !crate::step_up::may_be_key(step_up) {
+            crate::step_up::Prepared::default()
+        } else {
             let unavailable = |_| sqlx::Error::Protocol("step-up verification unavailable".into());
             let argon2 = crate::recovery_key::Argon2Slot::acquire()
                 .await

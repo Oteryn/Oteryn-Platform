@@ -207,9 +207,6 @@ test('security notices use the account language and a used MFA recovery code rej
   await expect(page.locator("textarea[readonly]").first()).toBeVisible();
   await login(page, other, updated);
   await expect(page).toHaveURL(/\/mfa\/challenge$/);
-  // An account with an authenticator is never offered an e-mailed code.
-  await expect(page.locator('form[action$="/mfa/email"]')).toHaveCount(0);
-  await expect(page.locator('#mfa-email-refused')).toBeVisible();
   const code = codes[0].trim();
   await submit(page, 'form[action$="/mfa/challenge"]', { code });
   await expect(page).not.toHaveURL(/\/mfa\/challenge$/);

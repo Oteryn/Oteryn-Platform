@@ -2498,8 +2498,7 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
 }
 
 #[tokio::test]
-async fn totp_login_challenge_refuses_email_code_and_points_to_recovery_codes()
--> Result<(), Box<dyn std::error::Error>> {
+async fn totp_login_challenge_offers_no_email_code() -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -2590,9 +2589,7 @@ async fn totp_login_challenge_refuses_email_code_and_points_to_recovery_codes()
             .await?
             .to_vec(),
     )?;
-    let hint = "Use a current authenticator code or one of your saved recovery codes.";
     assert!(!html.contains("/mfa/email"));
-    assert!(html.contains(hint));
     let csrf = csrf_of(&html)?;
     let email = app
         .clone()

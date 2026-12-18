@@ -176,14 +176,8 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   await submit(page, challenge, { code: recovery });
   await expect(page.locator('main [role=alert]')).toHaveText(mfaCodeError(locale));
 
-  // An account with an authenticator is never offered an e-mailed code; the
-  // page points to recovery codes instead. Another unused recovery code signs in.
+  // Another unused recovery code signs in from a separate client source.
   await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
-  await expect(page.locator('main form[action$="/mfa/email"]')).toHaveCount(0);
-  await expect(page.locator('#mfa-email-refused')).toHaveText(t(
-    'Codes sent by email cannot complete sign-in to an account with an authenticator app. Use a current authenticator code or one of your saved recovery codes. If you have neither, use your account recovery key to turn off two-factor authentication.',
-    'Kod wysłany e-mailem nie pozwala zalogować się na konto z aplikacją uwierzytelniającą. Użyj aktualnego kodu z aplikacji lub jednego z zapisanych kodów odzyskiwania. Jeśli nie masz żadnego z nich, wyłącz weryfikację dwuetapową kluczem odzyskiwania konta.',
-  ));
   await submit(page, challenge, { code: second });
   await expect(page).toHaveURL(`/${locale}/`);
   await page.setExtraHTTPHeaders({});

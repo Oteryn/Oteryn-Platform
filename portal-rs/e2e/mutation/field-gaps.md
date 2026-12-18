@@ -13,7 +13,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | forum | 91 | 91 |
 | web | 89 | 89 |
 | bazaar | 82 | 82 |
-| identity | 79 | 79 |
+| identity | 78 | 78 |
 | wiki | 68 | 68 |
 | minigames | 52 | 52 |
 | community | 47 | 47 |
@@ -312,12 +312,12 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/account/mfa/page.html:8` · `POST /{lang}/login` · `email`, `password`
 - `templates/account/mfa/page.html:19` · `POST /{lang}/mfa/disable` · `email`, `recovery_key`
 - `templates/account/mfa/page.html:26` · `POST /{lang}/mfa/challenge` · `code`, `remember`
-- `templates/account/mfa/page.html:37` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
-- `templates/account/mfa/page.html:37` · `POST /{lang}/mfa/replace/confirm` · `code`, `password`, `step_up`
-- `templates/account/mfa/page.html:49` · `POST /{lang}/mfa/enroll` · `password`
-- `templates/account/mfa/page.html:55` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
-- `templates/account/mfa/page.html:71` · `POST /{lang}/mfa/devices` · `device`
-- `templates/account/mfa/page.html:80` · `POST /{lang}/mfa/native-devices` · `family`
+- `templates/account/mfa/page.html:36` · `POST /{lang}/mfa/replace/confirm` · `code`, `password`
+- `templates/account/mfa/page.html:41` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
+- `templates/account/mfa/page.html:53` · `POST /{lang}/mfa/enroll` · `password`
+- `templates/account/mfa/page.html:59` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
+- `templates/account/mfa/page.html:75` · `POST /{lang}/mfa/devices` · `device`
+- `templates/account/mfa/page.html:84` · `POST /{lang}/mfa/native-devices` · `family`
 - `templates/account/native_devices.html:33` · `POST /account/security/native-devices` · `family`
 - `templates/account/native_devices.html:33` · `POST /{lang}/account/security/native-devices` · `family`
 - `templates/account/profile.html:19` · `POST /{lang}/account/profile` · `display_name`

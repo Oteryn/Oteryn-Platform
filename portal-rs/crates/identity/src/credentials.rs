@@ -181,6 +181,9 @@ impl Credentials {
         session_hash: &[u8],
         proof: &str,
     ) -> Result<crate::step_up::Prepared, sqlx::Error> {
+        if !crate::step_up::may_be_key(proof) {
+            return Ok(crate::step_up::Prepared::default());
+        }
         let account: Option<AccountId> =
             sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE id_hash=$1")
                 .bind(session_hash)

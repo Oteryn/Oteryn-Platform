@@ -12,8 +12,6 @@ test('MFA aliases accept a real challenge and revoke its remembered device', asy
   const [recoveryCode] = await enrollMfa(page, lang, account);
   await login(page, lang, account);
   await expect(page).toHaveURL(/\/mfa\/challenge$/);
-  // An account with an authenticator is not offered an e-mailed code.
-  await expect(page.locator('main form[action$="/mfa/email"]')).toHaveCount(0);
 
   const origin = new URL(page.url()).origin;
   const csrf = await page.locator('main form[action$="/mfa/challenge"] [name=_csrf]').inputValue();

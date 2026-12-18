@@ -10,7 +10,7 @@ test('auth form POST aliases reject missing CSRF and login rejects another brows
   const loginPath = `/${lang}/login`;
   const unissuedToken = '0'.repeat(64);
   const guestRoutes = [
-    '/login', '/mfa/login', '/mfa/challenge', '/mfa/email', '/register',
+    '/login', '/mfa/login', '/mfa/challenge', '/register',
     '/verify-email', '/verify-email/resend', '/forgot-password', '/reset-password',
     '/recovery-key', `/email-change/confirm/${unissuedToken}`,
     `/email-change/revert/${unissuedToken}`,

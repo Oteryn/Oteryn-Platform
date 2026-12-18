@@ -223,7 +223,6 @@ async fn fixture(name: &str, mode: &str) -> Result {
         for fragment in [
             "/verify-email?token=",
             "/reset-password/",
-            "123456",
             "/staff-invite?token=",
         ] {
             assert!(
@@ -254,7 +253,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
         assert_eq!(count, 1);
     }
     if name == "production_smtp_senders_both_tls_modes" {
-        assert_eq!(count, 5);
+        assert_eq!(count, 4);
     }
     Ok(())
 }
@@ -1196,15 +1195,6 @@ async fn production_smtp_senders_both_tls_modes() -> Result {
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(attempts, 1);
-    send_email(
-        "localhost",
-        "portal@example.test",
-        "smtp@example.test",
-        "MFA code".into(),
-        "123456".into(),
-    )
-    .await
-    .map_err(|_| "MFA send failed")?;
     db.close().await?;
     eprintln!(
         "PG production_smtp_senders_both_tls_modes {} {:.3}s",
@@ -1401,38 +1391,4 @@ async fn recovery_mail_admission_matches_consumers() -> Result {
         assert!(crate::worker::configured(db.pool.clone()).await.is_err());
     }
     db.close().await
-}
-
-/// Sends one message through the production SMTP transport.
-async fn send_email(
-    host: &str,
-    from: &str,
-    to: &str,
-    subject: String,
-    body: String,
-) -> std::result::Result<(), axum::http::StatusCode> {
-    use lettre::AsyncTransport;
-    let smtp = oteryn_notify::smtp::transport(
-        host,
-        std::env::var("OTERYN_SMTP_USERNAME")
-            .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?,
-        std::env::var("OTERYN_SMTP_PASSWORD")
-            .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?,
-    )
-    .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
-    let message = lettre::Message::builder()
-        .from(
-            from.parse()
-                .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?,
-        )
-        .to(to
-            .parse()
-            .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?)
-        .subject(subject)
-        .body(body)
-        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
-    smtp.send(message)
-        .await
-        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(())
 }
