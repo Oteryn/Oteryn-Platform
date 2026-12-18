@@ -614,8 +614,7 @@ pub async fn confirm_key_reissue(
     if consumed.rows_affected() != 1 {
         return Err(Error::Rejected);
     }
-    recovery_key::store_candidate(&mut tx, id, &digest).await?;
-    recovery_key::mark_confirmed(&mut tx, id).await?;
+    recovery_key::install_reissued_key(&mut tx, id, &digest).await?;
     sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
