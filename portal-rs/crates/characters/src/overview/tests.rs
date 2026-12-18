@@ -283,7 +283,16 @@ async fn postgres_overview_success_and_denial() -> Result<(), Box<dyn std::error
         html.contains("href=\"/en/characters/Aldric\""),
         expected_profile_link
     );
-    let polish = show(&pool, Some(id), "pl", true, settings.clone()).await;
+    let polish = load(
+        &pool,
+        Some(id),
+        "pl",
+        true,
+        settings.clone(),
+        Some(authority),
+        Some(&visible_profile),
+    )
+    .await;
     assert_eq!(polish.status(), StatusCode::OK);
     let polish = String::from_utf8(
         axum::body::to_bytes(polish.into_body(), 65536)
