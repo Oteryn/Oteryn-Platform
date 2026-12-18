@@ -46,6 +46,11 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
             .find(|(key, _)| key == name)
             .map(|(_, raw)| raw.as_str())
     });
+    let analytics_ingest = identity_config::analytics_ingest(|name| {
+        vars.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw.as_str())
+    });
     for (key, raw) in vars {
         if identity_config::shape(key.as_str(), locator_enabled)
             == Some(identity_config::Shape::Map)
@@ -70,8 +75,11 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
             if dedicated && !dns_name(&raw) {
                 return Err(guard::ConfigError);
             }
+            let Some(identity) = identity_config::single_san(&key, &raw, analytics_ingest)? else {
+                continue;
+            };
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
+                identity,
                 group: if dedicated { GROUP.into() } else { key },
             });
         }

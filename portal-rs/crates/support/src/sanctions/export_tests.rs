@@ -3,6 +3,18 @@ use axum::body::to_bytes;
 use oteryn_internal_api::guard::VerifiedClient;
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
+
+/// Mirror the configured router over explicit settings.
+fn router_from_config(pool: PgPool, vars: Vec<(String, String)>) -> Router {
+    let mut settings = Settings::from_lookup(|key| {
+        vars.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    });
+    let identities = identities(vars.clone());
+    settings.enabled &= identities.is_ok();
+    router(pool, settings, Arc::new(identities.unwrap_or_default()))
+}
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const REQUEST: &[u8] =
     include_bytes!("../../../../../docs/contracts/fixtures/sanction-export-v1/request.json");
@@ -439,6 +451,65 @@ async fn sanction_export_fixtures_match() -> TestResult {
             limit: 1
         }
     );
+    let configured = |pool, route_enabled: &str, ingest: &str, analytics: &str| {
+        router_from_config(
+            pool,
+            vec![
+                (
+                    "PORTAL_SANCTION_EXPORT_ENABLED".into(),
+                    route_enabled.into(),
+                ),
+                (
+                    "PORTAL_SANCTION_EXPORT_IDENTITY".into(),
+                    "sanctions.game.example.invalid".into(),
+                ),
+                ("OTERYN_ADMIN_ANALYTICS_INGEST".into(), ingest.into()),
+                ("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), analytics.into()),
+            ],
+        )
+    };
+    for (route, ingest, analytics, peer, expected) in [
+        (
+            "true",
+            "false",
+            "",
+            Some("sanctions.game.example.invalid"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "true",
+            "false",
+            "",
+            Some("unrelated.test"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "false",
+            "false",
+            "",
+            Some("sanctions.game.example.invalid"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "true",
+            "true",
+            "",
+            Some("sanctions.game.example.invalid"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "true",
+            "false",
+            "sanctions.game.example.invalid",
+            Some("sanctions.game.example.invalid"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let response = configured(lazy_pool()?, route, ingest, analytics)
+            .oneshot(request("{}", peer)?)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -458,7 +529,7 @@ async fn sanction_export_fixtures_match() -> TestResult {
     db.insert(&mut conn, id, "suspension", "Public rules violation")
         .await?;
     drop(conn);
-    let response = app(db.pool.clone(), true)?
+    let response = configured(db.pool.clone(), "true", "false", "")
         .oneshot(request(REQUEST, Some("sanctions.game.example.invalid"))?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);

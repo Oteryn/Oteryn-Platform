@@ -50,6 +50,11 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
             .find(|(key, _)| key == name)
             .map(|(_, raw)| raw.as_str())
     });
+    let analytics_ingest = identity_config::analytics_ingest(|name| {
+        vars.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw.as_str())
+    });
     for (key, raw) in vars {
         if identity_config::shape(key.as_str(), locator_enabled)
             == Some(identity_config::Shape::Map)
@@ -74,8 +79,11 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
             if dedicated && !dns_name(&raw) {
                 return Err(guard::ConfigError);
             }
+            let Some(identity) = identity_config::single_san(&key, &raw, analytics_ingest)? else {
+                continue;
+            };
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
+                identity,
                 group: if dedicated { GROUP.into() } else { key },
             });
         }
@@ -101,9 +109,16 @@ fn dns_name(name: &str) -> bool {
 
 fn qualified(mut get: impl FnMut(&str) -> Option<String>) -> (Settings, IdentityMap) {
     let mut settings = Settings::from_lookup(&mut get);
-    use oteryn_internal_api::identity_config::{self, PROTOCOL3_ENABLED, RECOVERY_ENABLED};
+    use oteryn_internal_api::identity_config::{
+        self, ANALYTICS_INGEST_FLAG, PROTOCOL3_ENABLED, RECOVERY_ENABLED,
+    };
     let bindings = identity_config::keys()
-        .chain(["OTERYN_ENV", PROTOCOL3_ENABLED, RECOVERY_ENABLED])
+        .chain([
+            "OTERYN_ENV",
+            PROTOCOL3_ENABLED,
+            RECOVERY_ENABLED,
+            ANALYTICS_INGEST_FLAG,
+        ])
         .filter_map(|key| get(key).map(|value| (key.to_owned(), value)))
         .collect();
     let identities = identities(bindings);
