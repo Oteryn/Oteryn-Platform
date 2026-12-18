@@ -1517,10 +1517,10 @@
   {
     "template": "templates/account/mfa/page.html",
     "line": 26,
-    "action": "/{lang}/mfa/challenge",
+    "action": "/{lang}/mfa/challenge{native_query}",
     "method": "POST",
-    "route_pattern": "/{lang}/mfa/challenge",
-    "crate": "identity",
+    "route_pattern": null,
+    "crate": "web",
     "fields": [
       "_csrf",
       "code",
@@ -1549,7 +1549,7 @@
   {
     "template": "templates/account/mfa/page.html",
     "line": 31,
-    "action": "/{lang}/mfa/email{oauth_query}",
+    "action": "/{lang}/mfa/email{native_query}",
     "method": "POST",
     "route_pattern": null,
     "crate": "web",
@@ -4779,7 +4779,7 @@
   },
   {
     "template": "templates/community/referrals.html",
-    "line": 18,
+    "line": 20,
     "action": "/{lang}/account/referrals",
     "method": "POST",
     "route_pattern": "/{lang}/account/referrals",
@@ -4793,7 +4793,7 @@
   },
   {
     "template": "templates/community/referrals.html",
-    "line": 27,
+    "line": 29,
     "action": "/{lang}/account/referrals",
     "method": "POST",
     "route_pattern": "/{lang}/account/referrals",
@@ -4811,7 +4811,7 @@
   },
   {
     "template": "templates/community/referrals.html",
-    "line": 37,
+    "line": 39,
     "action": "/{lang}/account/referrals",
     "method": "POST",
     "route_pattern": "/{lang}/account/referrals",
@@ -4827,7 +4827,7 @@
   },
   {
     "template": "templates/community/referrals.html",
-    "line": 44,
+    "line": 46,
     "action": "/{lang}/account/referrals",
     "method": "POST",
     "route_pattern": "/{lang}/account/referrals",
@@ -6307,7 +6307,7 @@
   },
   {
     "template": "templates/search/index.html",
-    "line": 12,
+    "line": 18,
     "action": "/search",
     "method": "GET",
     "route_pattern": "/search",
@@ -6323,7 +6323,7 @@
   },
   {
     "template": "templates/search/index.html",
-    "line": 12,
+    "line": 18,
     "action": "/{lang}/search",
     "method": "GET",
     "route_pattern": "/{lang}/search",
@@ -7073,7 +7073,22 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1091,
+    "action": "/admin/moderation/enforcement/{id}/step-up",
+    "method": "POST",
+    "route_pattern": "/admin/moderation/enforcement/{id}/step-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "code"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/support_web.rs",
+    "line": 1106,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7096,7 +7111,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7118,7 +7133,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7140,7 +7155,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7164,7 +7179,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7186,7 +7201,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7209,7 +7224,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7234,7 +7249,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7262,7 +7277,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7282,7 +7297,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7302,7 +7317,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7323,7 +7338,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7352,7 +7367,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7372,7 +7387,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 994,
+    "line": 1106,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7394,7 +7409,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1170,
+    "line": 1285,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

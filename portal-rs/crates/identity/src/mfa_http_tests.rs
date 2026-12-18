@@ -3178,6 +3178,169 @@ async fn oauth_first_use_tabs_complete_mfa_to_their_own_attempt() -> OAuthTestRe
     Ok(())
 }
 
+#[tokio::test]
+async fn oauth_selected_attempt_outranks_stale_staff_return_after_mfa() -> OAuthTestResult {
+    let name = "oauth_selected_attempt_outranks_stale_staff_return_after_mfa";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = oauth_account(&db).await?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa
+        .enroll(account, OAUTH_PASSWORD)
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
+    let codes = mfa
+        .confirm(
+            account,
+            OAUTH_PASSWORD,
+            &totp.generate_current().to_string(),
+        )
+        .await?
+        .ok_or("confirmation")?;
+    let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
+    let target = format!(
+        "/oauth/authorize?{}",
+        oauth_query_for("state-from-selected-tab")?
+    );
+    let mut jar = OAuthJar::default();
+    let first = app
+        .clone()
+        .oneshot(oauth_request("GET", &target, "", String::new())?)
+        .await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    jar.apply(&first);
+    let login = first.headers()[header::LOCATION].to_str()?.to_owned();
+    let (action, csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request("GET", &login, &jar.header(), String::new())?)
+            .await?,
+    )
+    .await?;
+    let staged = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &jar.header(),
+            format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(staged.status(), StatusCode::FOUND);
+    jar.apply(&staged);
+    let challenge = staged.headers()[header::LOCATION].to_str()?.to_owned();
+    // Another tab on the shared staff host left a role confirmation return.
+    sqlx::query(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('identity.staff_return',
+             '/en/admin/roles/confirm'::text) WHERE data ? 'mfa_pending'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let (action, csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request(
+                "GET",
+                &challenge,
+                &jar.header(),
+                String::new(),
+            )?)
+            .await?,
+    )
+    .await?;
+    let complete = app
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &jar.header(),
+            format!("_csrf={csrf}&code={}", codes[0]),
+        )?)
+        .await?;
+    assert_eq!(complete.status(), StatusCode::FOUND);
+    assert_eq!(complete.headers()[header::LOCATION], target.as_str());
+    db.close().await?;
+    Ok(())
+}
+
+/// The shell's anonymous gate still applies to routes that the MFA wrapper
+/// dispatches through its outer fallback service.
+#[tokio::test]
+async fn configured_mfa_keeps_anonymous_gates_for_wrapped_routes() -> OAuthTestResult {
+    let name = "configured_mfa_keeps_anonymous_gates_for_wrapped_routes";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let private = || async { "private page" };
+    let inner = Router::new()
+        .route("/{lang}/account", get(private))
+        .route("/{lang}/account/journal/reports", get(private))
+        .route("/{lang}/account/privacy/export", get(private))
+        .route("/{lang}/atlas/places", get(private));
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    let app = configured(inner, db.pool.clone(), None).await?.layer(
+        axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: SessionLayer::new(db.pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ),
+    );
+    let get_page = |path: &str, header: Option<(&'static str, &'static str)>| {
+        let mut request = axum::http::Request::get(path).header(header::ACCEPT, "text/html");
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        request.body(axum::body::Body::empty())
+    };
+    let account = app.clone().oneshot(get_page("/pl/account", None)?).await?;
+    assert_eq!(account.status(), StatusCode::SEE_OTHER);
+    assert_eq!(account.headers()[header::LOCATION], "/pl/login");
+    let now = sqlx::types::time::OffsetDateTime::now_utc();
+    let week = now.unix_timestamp().div_euclid(86400) * 86400
+        - (i64::from(now.weekday().number_days_from_monday()) + 14) * 86400;
+    let report = format!("/en/account/journal/reports?week={week}");
+    let response = app.clone().oneshot(get_page(&report, None)?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!(
+            "/en/login?{}",
+            serde_urlencoded::to_string([("report", report.as_str())])?
+        )
+        .as_str()
+    );
+    let export = app
+        .clone()
+        .oneshot(get_page(
+            "/en/account/privacy/export",
+            Some(("cookie", "__Host-oteryn_session=not-a-session-id")),
+        )?)
+        .await?;
+    assert_eq!(export.status(), StatusCode::BAD_REQUEST);
+    let places = app
+        .clone()
+        .oneshot(get_page(
+            "/en/atlas/places",
+            Some(("x-oteryn-atlas-layer", "hunting-places")),
+        )?)
+        .await?;
+    assert_eq!(places.status(), StatusCode::NO_CONTENT);
+    // An unmounted feature is still answered by the router.
+    let unmounted = app.oneshot(get_page("/en/support/tickets", None)?).await?;
+    assert_eq!(unmounted.status(), StatusCode::NOT_FOUND);
+    db.close().await?;
+    Ok(())
+}
+
 /// A configured public origin written with a trailing slash or default port
 /// still matches the Origin header browsers send on MFA forms.
 #[test]

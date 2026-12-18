@@ -98,7 +98,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   });
 
   await test.step('Open the verification email and verify the account', async () => {
-    await verifyPlayer(page, lang, account.email);
+    await verifyPlayer(page, lang, account);
   });
 
   await test.step('Reject a wrong password, then sign in and see the account', async () => {
@@ -224,7 +224,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
       expect((await buyer.goto(path(''))).status()).toBe(200);
       await follow(buyer, '#jak-zaczac');
       const opponent = await newPlayer(buyer, lang);
-      await verifyPlayer(buyer, lang, opponent.email);
+      await verifyPlayer(buyer, lang, opponent);
       await follow(buyer, path('login'));
       await signIn(buyer, opponent);
       await expect(buyer).toHaveURL(path(''));

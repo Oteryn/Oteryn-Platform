@@ -440,6 +440,9 @@ def forms(path, source, all_sources):
             handler = "activate" if "revision" in fields else "stage" if "offer" in fields else None
             destination = section(router, rf'\.route\("([^"]+)", get\(\w+\).post\({handler}\)\)')
             action_variants = [destination + target]
+        if path == SUPPORT_PANEL and target == "{}/{}/step-up":
+            # Only an enforcement appeal acceptance renders the step-up form.
+            action_variants = [support_bases(source)["Enforcement"] + "/{id}/step-up"]
         location_key = location(path, source, start)
         row = dict(source=location_key, action=target, actionVariants=action_variants,
                    fields=list(dict.fromkeys(fields)), submits=submits)

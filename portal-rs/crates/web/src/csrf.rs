@@ -154,7 +154,9 @@ pub async fn verify(
             || uri.authority().is_none()
             || uri.path() != "/"
             || uri.query().is_some()
-            || !config.trusted_origins.iter().any(|v| v == origin)
+            || !config.trusted_origins.iter().any(|configured| {
+                normalize_configured_origin(configured).as_deref() == Some(origin)
+            })
         {
             return Err(StatusCode::FORBIDDEN);
         }

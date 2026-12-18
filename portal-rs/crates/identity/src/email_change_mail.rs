@@ -249,7 +249,28 @@ impl Worker {
         if !sent {
             sqlx::query("UPDATE account_email_change_mail SET delivery_attempts=delivery_attempts+1,next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(3600,30*power(2,LEAST(delivery_attempts,7)))::double precision),updated_at=clock_timestamp() WHERE id=$1").bind(id).execute(&mut *tx).await.map_err(|_| "email delivery unavailable".to_owned())?;
         } else {
-            sqlx::query("UPDATE account_email_change_mail SET delivered_at=statement_timestamp(),body='',updated_at=statement_timestamp() WHERE id=$1").bind(id).execute(&mut *tx).await.map_err(|_|"email delivery unavailable".to_owned())?;
+            // The delayed change's cancellation window starts at this delivery,
+            // so keep it alive one day past that window, within its revert period.
+            sqlx::query(
+                r#"WITH delivered AS (
+                    UPDATE account_email_change_mail
+                    SET delivered_at=statement_timestamp(),body='',updated_at=statement_timestamp()
+                    WHERE id=$1 RETURNING change_id,recipient,delivered_at
+                 )
+                 UPDATE account_email_changes c
+                 SET expires_at=LEAST(GREATEST(c.expires_at,d.delivered_at+interval '8 days'),c.revert_until),
+                     updated_at=statement_timestamp()
+                 FROM delivered d
+                 WHERE c.id=d.change_id AND d.recipient=c.old_email AND c.kind='primary'
+                   AND c.expires_at>d.delivered_at
+                   AND NOT c.immediate AND c.confirmed_at IS NOT NULL
+                   AND NOT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
+                   AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL"#,
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| "email delivery unavailable".to_owned())?;
         }
         tx.commit()
             .await

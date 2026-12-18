@@ -225,6 +225,11 @@ pub fn carry_matched_path(router: Router) -> Router {
             ) {
                 let _ = context.0.set(path.clone());
             }
+            if request.extensions().get::<MatchedPath>().is_some()
+                && let Some(gate) = crate::chrome::DeferredGate::take(&request)
+            {
+                return gate;
+            }
             next.run(request).await
         },
     ))

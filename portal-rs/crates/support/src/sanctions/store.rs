@@ -907,15 +907,8 @@ impl Service {
                 let workflow = workflow.as_ref().ok_or(StaffError::NotFound)?;
                 let gm_accept = row.enforcement_profile.is_some() && appeal_status == "accepted";
                 if gm_accept {
-                    // Refuse before authorization when Game cannot take the revocation.
-                    let profile = row
-                        .enforcement_profile
-                        .as_deref()
-                        .and_then(enforcement::Profile::parse)
-                        .ok_or(StaffError::Unavailable)?;
-                    if !self.staff_enforcement.allows_profile(profile) {
-                        return Err(StaffError::Unavailable);
-                    }
+                    // A disabled profile refuses only when Game still holds the
+                    // sanction; the revocation command checks it then.
                     let game_authorizer = authorizer.with_game_flags(rbac::GamePermissionFlags {
                         enabled: true,
                         deploy: false,

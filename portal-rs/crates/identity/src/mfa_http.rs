@@ -969,7 +969,9 @@ async fn establish(
             .as_str()
             .and_then(staff_host::shared_return_path)
             .map(str::to_owned);
-        crate::login_http::login_destination(language, shared.or(target))
+        // A tab's own selected attempt is never displaced by a staff return.
+        let destination = if chosen { target } else { shared.or(target) };
+        crate::login_http::login_destination(language, destination)
     };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
@@ -1321,6 +1323,7 @@ async fn challenge(
             Page {
                 step_up,
                 failed: true,
+                native_query: attempt.query(),
                 ..Page::new(language, "challenge", false)
             },
             &session,

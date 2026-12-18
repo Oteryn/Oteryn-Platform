@@ -67,10 +67,11 @@ export async function newPlayer(page, lang, { showErrors = false } = {}) {
   return account;
 }
 
-export async function verifyPlayer(page, lang, email) {
+export async function verifyPlayer(page, lang, { email, password }) {
   const link = await mailLink(page, email, /https:\/\/localhost:18443\/(?:pl|en)\/verify-email\?token=[a-f0-9]+/);
   expect((await page.goto(link)).status()).toBe(200);
-  if (await page.locator('main form').count()) await submit(page);
+  // Verification confirms the signup password before it activates the account.
+  if (await page.locator('main form').count()) await submit(page, 'main form', { password });
   await expect(page.locator('main [role=status]')).toHaveText(localized(lang,
     'Twój adres e-mail został zweryfikowany.', 'Your e-mail has been verified.'));
   await expect(page.locator('html')).toHaveAttribute('lang', lang);

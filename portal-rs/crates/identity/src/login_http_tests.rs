@@ -1627,13 +1627,13 @@ async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> T
         },
         |_| None,
     );
+    // Sign-in is mounted, as the shell registry records in production.
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
     let app = router(pool, true, sessions.clone())
         .merge(oteryn_playerdata::reports::http::router(reports))
         .layer(axum::middleware::from_fn_with_state(
-            oteryn_web::chrome::Shell {
-                registry: oteryn_ui::Registry::default(),
-                sessions,
-            },
+            oteryn_web::chrome::Shell { registry, sessions },
             oteryn_web::chrome::middleware,
         ));
 
