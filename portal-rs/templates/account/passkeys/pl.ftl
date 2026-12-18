@@ -8,3 +8,5 @@ passkeys-remove = Usuń klucz dostępu
 passkeys-login = Zaloguj kluczem dostępu
 passkeys-username = Autouzupełnianie konta
 passkeys-revoke = Dodanie lub usunięcie klucza wyloguje wszystkie sesje przeglądarki. Nadal możesz logować się hasłem.
+passkeys-step-up = Kod z aplikacji, kod odzyskiwania lub klucz odzyskiwania konta
+passkeys-step-up-help = Wymagane, gdy konto ma aplikację uwierzytelniającą lub potwierdzony klucz odzyskiwania. Kod wysłany e-mailem nie jest akceptowany.

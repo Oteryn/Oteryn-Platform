@@ -23,11 +23,13 @@
         buttons.forEach(b => { b.disabled = true; });
         try {
             const password = document.getElementById("passkey-password");
+            const stepUp = document.getElementById("passkey-step-up");
+            const proof = () => ({password: password.value, step_up: stepUp ? stepUp.value : ""});
             if (button.dataset.remove) {
-                await post("/" + button.dataset.remove + "/remove", {password: password.value});
+                await post("/" + button.dataset.remove + "/remove", proof());
             } else {
                 const kind = button.dataset.passkey;
-                const start = await post("/" + kind + "/start", kind === "register" ? {password: password.value} : {});
+                const start = await post("/" + kind + "/start", kind === "register" ? proof() : {});
                 const options = start.options;
                 options.publicKey.challenge = decode(options.publicKey.challenge);
                 if (options.publicKey.user) options.publicKey.user.id = decode(options.publicKey.user.id);

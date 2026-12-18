@@ -92,11 +92,15 @@ pub struct RecoveryKeys {
     pub reset: SecurityReset,
     /// Breached-password range source for the new password set by `recover`.
     pub breach: crate::breach::Checker,
+    /// Verifies authenticator codes for the step-up on a confirmed key. Without
+    /// it only backup codes satisfy the step-up of a TOTP-enrolled account.
+    pub mfa: Option<crate::mfa::Mfa>,
 }
 impl RecoveryKeys {
     pub fn new(pool: PgPool) -> Self {
         Self {
             breach: crate::breach::Checker::from_env(pool.clone()),
+            mfa: crate::mfa::Mfa::configured(pool.clone()).ok(),
             pool,
             enabled: Enabled::default(),
             reset: integrated_security,
@@ -166,10 +170,44 @@ impl RecoveryKeys {
         }
         Ok(())
     }
+    /// A confirmed key may be replaced or revoked only with a second proof.
+    /// Call under the account lock.
+    async fn step_up(
+        &self,
+        conn: &mut PgConnection,
+        id: AccountId,
+        proof: &str,
+    ) -> Result<(), Error> {
+        if crate::step_up::verify(
+            conn,
+            self.mfa.as_ref(),
+            id,
+            crate::step_up::Action::RecoveryKey,
+            proof,
+        )
+        .await?
+        {
+            Ok(())
+        } else {
+            Err(Error::Rejected)
+        }
+    }
+    /// Creates the first key with the password alone. Replacing a confirmed key
+    /// fails here; use [`Self::generate_with_step_up`].
     pub async fn generate(
         &self,
         id: impl Into<crate::mutation_actor::MutationActor>,
         current: &str,
+    ) -> Result<String, Error> {
+        self.generate_with_step_up(id, current, "").await
+    }
+    /// `step_up` is an authenticator or backup code when TOTP is enrolled,
+    /// otherwise the current confirmed key. It is ignored without a confirmed key.
+    pub async fn generate_with_step_up(
+        &self,
+        id: impl Into<crate::mutation_actor::MutationActor>,
+        current: &str,
+        step_up: &str,
     ) -> Result<String, Error> {
         let actor = id.into();
         let id = actor.account;
@@ -181,6 +219,7 @@ impl RecoveryKeys {
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, &actor, &hash).await?;
         Self::verified(&mut tx, id).await?;
+        self.step_up(&mut tx, id, step_up).await?;
 
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         store_candidate(&mut tx, id, &raw, &digest).await?;
@@ -191,11 +230,22 @@ impl RecoveryKeys {
         tx.commit().await?;
         Ok(raw)
     }
+    /// Confirms the first key with the password alone. Confirming a replacement
+    /// of a confirmed key fails here; use [`Self::confirm_with_step_up`].
     pub async fn confirm(
         &self,
         id: impl Into<crate::mutation_actor::MutationActor>,
         current: &str,
         raw: &str,
+    ) -> Result<(), Error> {
+        self.confirm_with_step_up(id, current, raw, "").await
+    }
+    pub async fn confirm_with_step_up(
+        &self,
+        id: impl Into<crate::mutation_actor::MutationActor>,
+        current: &str,
+        raw: &str,
+        step_up: &str,
     ) -> Result<(), Error> {
         let actor = id.into();
         let id = actor.account;
@@ -222,6 +272,7 @@ impl RecoveryKeys {
         {
             return Err(Error::Rejected);
         }
+        self.step_up(&mut tx, id, step_up).await?;
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         mark_confirmed(&mut tx, id, &digest).await?;
         if !actor.live_before_commit(&mut tx).await? {
@@ -231,10 +282,20 @@ impl RecoveryKeys {
         tx.commit().await?;
         Ok(())
     }
+    /// Revokes an unconfirmed key with the password alone. Revoking a confirmed
+    /// key fails here; use [`Self::revoke_with_step_up`].
     pub async fn revoke(
         &self,
         id: impl Into<crate::mutation_actor::MutationActor>,
         current: &str,
+    ) -> Result<(), Error> {
+        self.revoke_with_step_up(id, current, "").await
+    }
+    pub async fn revoke_with_step_up(
+        &self,
+        id: impl Into<crate::mutation_actor::MutationActor>,
+        current: &str,
+        step_up: &str,
     ) -> Result<(), Error> {
         let actor = id.into();
         let id = actor.account;
@@ -245,6 +306,7 @@ impl RecoveryKeys {
         drop(argon2);
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, &actor, &hash).await?;
+        self.step_up(&mut tx, id, step_up).await?;
 
         if !revoke_key(&mut tx, id).await? {
             return Err(Error::Rejected);
@@ -478,16 +540,26 @@ async fn event(conn: &mut PgConnection, id: AccountId, kind: &str) -> Result<(),
 }
 
 async fn revoke_key(conn: &mut PgConnection, id: AccountId) -> Result<bool, sqlx::Error> {
+    revoke_key_where(conn, id, false).await
+}
+
+async fn revoke_key_where(
+    conn: &mut PgConnection,
+    id: AccountId,
+    unconfirmed_only: bool,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "WITH revoked AS (
              UPDATE account_recovery_keys SET revoked_at=now(),updated_at=now()
              WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL
+               AND (NOT $2 OR confirmed_at IS NULL)
              RETURNING account_id
          )
          INSERT INTO account_recovery_key_events (account_id,kind)
          SELECT account_id,'revoked' FROM revoked",
     )
     .bind(id)
+    .bind(unconfirmed_only)
     .execute(conn)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -602,6 +674,24 @@ pub(crate) async fn revoke_password_replacement_credentials(
 ) -> Result<(), sqlx::Error> {
     revoke_passkeys(conn, id).await?;
     revoke_key(conn, id).await?;
+    Ok(())
+}
+
+/// Call under the account lock when an e-mailed reset replaces the password.
+/// Passkeys go, as they may have been added by whoever knew the old password.
+/// The confirmed recovery key stays: it needs a second proof to change, and it
+/// is the owner's way back when someone else controls the mailbox. An
+/// unconfirmed key and pending replacement candidates are discarded.
+pub(crate) async fn revoke_mailbox_reset_credentials(
+    conn: &mut PgConnection,
+    id: AccountId,
+) -> Result<(), sqlx::Error> {
+    revoke_passkeys(conn, id).await?;
+    sqlx::query("DELETE FROM account_recovery_key_candidates WHERE account_id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    revoke_key_where(conn, id, true).await?;
     Ok(())
 }
 

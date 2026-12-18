@@ -4432,8 +4432,8 @@ for (const prefix of ['locale', 'unprefixed']) {
         ? 'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.'
         : 'The request could not be verified. Check your details and try again.';
       const codeError = lang === 'pl'
-        ? 'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.'
-        : 'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.';
+        ? 'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji albo nieużytego kodu odzyskiwania.'
+        : 'The code could not be verified. Try a current authenticator code or an unused recovery code.';
       const refuse = async (form, name, values) => {
         const data = await prepare(page, form, values);
         const url = new URL(`${base}/${name}`, data.url).href;
@@ -4484,6 +4484,7 @@ for (const prefix of ['locale', 'unprefixed']) {
       await useFormMethod(page, verification.url, 'POST', () => submit(page, confirm, values), verification.target);
       const recovery = page.locator('textarea[readonly]');
       await expect(recovery).toHaveCount(8);
+      const recoveryCodes = (await recovery.allTextContents()).map((value) => value.trim());
       const confirmed = await state();
       expect(confirmed).toEqual({
         factor: [{ ...opened.factor[0], confirmed: true }], codes: 8, tokens: [], sessions: 0,
@@ -4493,12 +4494,11 @@ for (const prefix of ['locale', 'unprefixed']) {
 
       await login(page, lang, owner);
       await expect(page).toHaveURL(new URL(challengePath, page.url()).href);
-      const email = 'main form[action$="/mfa/email"]';
-      const dispatch = await refuse(email, 'email');
-      await useFormMethod(page, dispatch.url, 'POST', () => submit(page, email), dispatch.target);
-      await expect(page).toHaveURL(new URL(challengePath, page.url()).href);
-      const code = (await mailLink(page, owner.email, /(?:^|\r?\n)[a-f0-9]{64}(?:\r?\n|$)/)).trim();
-      expect((await state()).tokens).toEqual([{ purpose: 'challenge', count: 1 }, { purpose: 'email', count: 1 }]);
+      // An account with an authenticator offers no e-mailed code at sign-in.
+      await expect(page.locator('main form[action$="/mfa/email"]')).toHaveCount(0);
+      await expect(page.locator('#mfa-email-refused')).toBeVisible();
+      const code = recoveryCodes[0];
+      expect((await state()).tokens).toEqual([{ purpose: 'challenge', count: 1 }]);
       const challenge = 'main form[action$="/mfa/challenge"]';
       const proof = await refuse(challenge, 'challenge', { code, remember: 'yes' });
       await reserve('identity-mfa-challenge', 0);

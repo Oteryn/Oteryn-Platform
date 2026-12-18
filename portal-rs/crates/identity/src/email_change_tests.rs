@@ -446,7 +446,9 @@ async fn postgres_integrated_recovery_proof_confirm_revert_and_refusals() -> Tes
     keys.enabled = crate::recovery_key::Enabled(true);
     let key = keys.generate(account, "test-password").await?;
     keys.confirm(account, "test-password", &key).await?;
-    let replacement = keys.generate(account, "test-password").await?;
+    let replacement = keys
+        .generate_with_step_up(account, "test-password", &key)
+        .await?;
     let mut request = input(true, false);
     request.proof = replacement.clone();
     assert_eq!(service.request(account, request).await?, Outcome::Refused);

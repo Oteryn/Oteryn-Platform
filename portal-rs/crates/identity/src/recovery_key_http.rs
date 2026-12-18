@@ -72,6 +72,9 @@ pub struct Input {
     pub email: String,
     pub recovery_key: String,
     pub current_password: String,
+    /// Authenticator or backup code with TOTP, otherwise the current confirmed
+    /// key; needed to replace or revoke a confirmed key.
+    pub step_up: String,
     pub password: String,
     pub password_confirmation: String,
 }
@@ -84,7 +87,7 @@ pub struct Input {
 <form class="op-stack" method="post" action="/{{ context.language }}/{% if mode != "recover" %}account/{% endif %}recovery-key{% if mode == "confirm" %}/confirm{% endif %}"><input type="hidden" name="_csrf" value="{{ context.csrf }}">
 {% if mode == "recover" %}<label class="op-field" for="email">{{ self.text("email") }}<input class="op-input" id="email" name="email" type="email" autocomplete="email" maxlength="254" required></label>{% endif %}
 {% if mode == "recover" || mode == "confirm" %}<label class="op-field" for="key">{{ self.text("key") }}<input class="op-input" id="key" name="recovery_key" autocomplete="off" maxlength="160" spellcheck="false" required></label>{% endif %}
-{% if mode == "recover" %}<label class="op-field" for="password">{{ self.text("password") }}<input class="op-input" id="password" name="password" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label><label class="op-field" for="confirmation">{{ self.text("confirmation") }}<input class="op-input" id="confirmation" name="password_confirmation" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label>{% else %}<label class="op-field" for="current">{{ self.text("current") }}<input class="op-input" id="current" name="current_password" type="password" autocomplete="current-password" maxlength="1024" required></label>{% endif %}
+{% if mode == "recover" %}<label class="op-field" for="password">{{ self.text("password") }}<input class="op-input" id="password" name="password" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label><label class="op-field" for="confirmation">{{ self.text("confirmation") }}<input class="op-input" id="confirmation" name="password_confirmation" type="password" autocomplete="new-password" minlength="10" maxlength="256" required></label>{% else %}<label class="op-field" for="current">{{ self.text("current") }}<input class="op-input" id="current" name="current_password" type="password" autocomplete="current-password" maxlength="1024" required></label><label class="op-field" for="step-up">{{ self.text("step-up") }}<input class="op-input" id="step-up" name="step_up" autocomplete="off" maxlength="160" spellcheck="false" aria-describedby="step-up-help"></label><p id="step-up-help">{{ self.text("step-up-help") }}</p>{% endif %}
 <button class="op-button op-button--primary" type="submit">{% if mode == "recover" %}{{ self.text("recover") }}{% else if mode == "confirm" %}{{ self.text("confirm") }}{% else %}{{ self.text("generate") }}{% endif %}</button>
 {% if mode == "manage" %}<button class="op-button" type="submit" formaction="/{{ context.language }}/account/recovery-key/revoke">{{ self.text("revoke") }}</button>{% endif %}</form></section>{% endblock %}"##,
     ext = "html"
@@ -241,9 +244,10 @@ async fn generate(
         return Ok(response);
     }
     match service
-        .generate(
+        .generate_with_step_up(
             crate::mutation_actor::MutationActor::browser(id, context.csrf.clone()),
             &input.current_password,
+            &input.step_up,
         )
         .await
     {
@@ -264,10 +268,11 @@ async fn confirm(
         return Ok(response);
     }
     match service
-        .confirm(
+        .confirm_with_step_up(
             crate::mutation_actor::MutationActor::browser(id, context.csrf.clone()),
             &input.current_password,
             &input.recovery_key,
+            &input.step_up,
         )
         .await
     {
@@ -289,9 +294,10 @@ async fn revoke(
         return Ok(response);
     }
     let mut response = match service
-        .revoke(
+        .revoke_with_step_up(
             crate::mutation_actor::MutationActor::browser(id, context.csrf.clone()),
             &input.current_password,
+            &input.step_up,
         )
         .await
     {

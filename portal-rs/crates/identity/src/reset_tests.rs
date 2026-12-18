@@ -470,7 +470,8 @@ async fn audit_failure_rolls_back_password_token_and_sessions()
         complete(p, input("reset@example.test", &t)).await?,
         Completion::Completed
     );
-    independent_credentials::assert_revoked(p, id, true).await?;
+    // The e-mailed reset removes passkeys and keeps the confirmed recovery key.
+    independent_credentials::assert_passkeys_and_key(p, id, true, false).await?;
     db.close().await
 }
 
@@ -966,7 +967,7 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
     keys.enabled = Enabled(true);
     let saved = keys.generate(id, current).await?;
     keys.confirm(id, current, &saved).await?;
-    let replacement = keys.generate(id, current).await?;
+    let replacement = keys.generate_with_step_up(id, current, &saved).await?;
     let backup = "backup@example.test";
     let browser = b"owner browser";
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
@@ -1016,7 +1017,8 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         &stored
     ));
     assert!(matches!(
-        keys.confirm(id, current, &replacement).await,
+        keys.confirm_with_step_up(id, current, &replacement, &grant.recovery_key)
+            .await,
         Err(recovery_key::Error::Rejected)
     ));
     assert!(matches!(

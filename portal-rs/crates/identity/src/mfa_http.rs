@@ -303,6 +303,7 @@ struct Page {
     native_query: String,
     oauth_query: String,
     step_up: bool,
+    email_refused: bool,
     passkeys_enabled: bool,
     recovery_links: RecoveryLinks,
     secret: String,
@@ -327,6 +328,7 @@ impl Page {
             native_query: String::new(),
             oauth_query: String::new(),
             step_up: false,
+            email_refused: false,
             passkeys_enabled: false,
             recovery_links: RecoveryLinks::default(),
             secret: String::new(),
@@ -1212,7 +1214,10 @@ async fn email(
     supplied: Option<Extension<RateLimiter>>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    (staff, peer): (
+        Option<Extension<StaffHost>>,
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+    ),
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_some() {
@@ -1259,6 +1264,22 @@ async fn email(
     .await
     {
         return Ok(*r);
+    }
+    // The mailbox alone can also reset the password, so an e-mailed code never
+    // completes the challenge of an account with an enrolled authenticator.
+    if context.mfa.enrolled(id).await.map_err(unavailable)? {
+        let mut response = render_page(
+            Page {
+                email_refused: true,
+                ..Page::new(language, "challenge", staff.is_some())
+            },
+            &session,
+        )
+        .await?;
+        if response.status() == StatusCode::OK {
+            *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+        }
+        return Ok(response);
     }
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

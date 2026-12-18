@@ -275,6 +275,10 @@ async fn refused(
 #[serde(deny_unknown_fields)]
 struct Password {
     password: String,
+    /// Authenticator or backup code with TOTP, otherwise the confirmed
+    /// recovery key; required when either exists.
+    #[serde(default)]
+    step_up: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -282,10 +286,10 @@ struct Empty {}
 async fn confirm(
     service: &Passkeys,
     session: &BrowserSession,
-    input: Password,
+    password: String,
 ) -> Result<oteryn_identity::login::Authorization, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
-    service.confirm_password(account, input.password).await
+    service.confirm_password(account, password).await
 }
 // Each endpoint charges the shared limiter before credential verification.
 macro_rules! endpoint {
@@ -324,10 +328,10 @@ async fn begin_register(
     _: &std::collections::HashMap<String, String>,
     _: &Uri,
 ) -> Result<serde_json::Value, Error> {
-    let account = confirm(service, session, input).await?;
+    let account = confirm(service, session, input.password).await?;
     serde_json::to_value(
         service
-            .begin_registration_authorized(binding, account)
+            .begin_registration_with_step_up(binding, account, &input.step_up)
             .await?,
     )
     .map_err(|_| Error::Refused)
@@ -419,6 +423,8 @@ async fn end_authenticate(
 struct RemovalForm {
     _csrf: String,
     password: String,
+    #[serde(default)]
+    step_up: String,
 }
 
 async fn remove(
@@ -449,6 +455,7 @@ async fn remove(
                 .map_err(|_| Error::Refused)?;
             Password {
                 password: input.password,
+                step_up: input.step_up,
             }
         } else {
             let Json(input) = Json::<Password>::from_request(request, &())
@@ -457,8 +464,10 @@ async fn remove(
             input
         };
         let binding = session.csrf_token().await?;
-        let account = confirm(&service, &session, input).await?;
-        service.remove_authorized(&binding, account, id).await?;
+        let account = confirm(&service, &session, input.password).await?;
+        service
+            .remove_with_step_up(&binding, account, id, &input.step_up)
+            .await?;
         Ok(serde_json::json!({"ok":true}))
     }
     .await;

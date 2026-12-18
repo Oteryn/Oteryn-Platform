@@ -228,10 +228,11 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
     let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     assert!(mfa.complete(&other.token, &email, false).await?.is_none());
+    // A delivered e-mailed code still cannot complete a TOTP account's challenge.
     assert!(
         mfa.complete(&challenge.token, &email, false)
             .await?
-            .is_some()
+            .is_none()
     );
     assert!(
         mfa.complete(&challenge.token, &email, false)
@@ -733,7 +734,7 @@ async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
         .ok_or("PostgreSQL required")?;
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id = account(&db.pool, "resend@example.test").await?;
-    ready(&mfa, id).await?;
+    let backup = ready(&mfa, id).await?;
     let challenge = mfa
         .begin_login(&credentials("resend@example.test", "test password"))
         .await?
@@ -744,15 +745,14 @@ async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
         .ok_or("first email")?;
     mfa.email_delivered(&challenge.token, &delivered).await?;
     let (_, undelivered, _) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
+    for code in [&delivered, &undelivered] {
+        assert!(mfa.complete(&challenge.token, code, false).await?.is_none());
+    }
+    // The refused e-mailed codes leave the challenge open for a backup code.
     assert!(
-        mfa.complete(&challenge.token, &delivered, false)
+        mfa.complete(&challenge.token, &backup[0], false)
             .await?
             .is_some()
-    );
-    assert!(
-        mfa.complete(&challenge.token, &undelivered, false)
-            .await?
-            .is_none()
     );
     db.close().await
 }
@@ -810,16 +810,13 @@ async fn r2_mfa_email_and_challenge_share_deadline() -> Result<(), Box<dyn std::
             .await?
             .is_none()
     );
-    assert!(
-        mfa.complete(&challenge.token, &email_code, false)
-            .await?
-            .is_some()
-    );
-    assert!(
-        mfa.complete(&challenge.token, &email_code, false)
-            .await?
-            .is_none()
-    );
+    for _ in 0..2 {
+        assert!(
+            mfa.complete(&challenge.token, &email_code, false)
+                .await?
+                .is_none()
+        );
+    }
     db.close().await
 }
 
@@ -875,7 +872,7 @@ async fn postgres_mfa_email_respects_browser_deadline() -> Result<(), Box<dyn st
     assert!(
         mfa.complete(&challenge.token, &code, false)
             .await?
-            .is_some()
+            .is_none()
     );
     db.close().await
 }
@@ -918,11 +915,10 @@ async fn mfa_email_uses_the_challenge_deadline() -> Result<(), Box<dyn std::erro
             .await?;
             assert!(mfa.email_code(&challenge.token).await?.is_none());
         }
-        assert_eq!(
+        assert!(
             mfa.complete(&challenge.token, &delivery.1, false)
                 .await?
-                .is_some(),
-            !expires
+                .is_none()
         );
     }
     db.close().await
@@ -954,12 +950,68 @@ async fn concurrent_mfa_emails_survive_out_of_order_acceptance()
     assert!(
         mfa.complete(&challenge.token, &first.1, false)
             .await?
-            .is_some()
+            .is_none()
     );
     assert!(
         mfa.complete(&challenge.token, &second.1, false)
             .await?
             .is_none()
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn email_code_is_refused_at_login_when_totp_is_enrolled()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let email = "mailbox-only@example.test";
+    let backup = ready(&mfa, account(&db.pool, email).await?).await?;
+    let challenge = mfa
+        .begin_login(&credentials(email, "test password"))
+        .await?
+        .ok_or("challenge")?;
+    let (_, code, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    mfa.email_delivered(&challenge.token, &code).await?;
+    assert!(
+        mfa.complete(&challenge.token, &code, false)
+            .await?
+            .is_none()
+    );
+    let email_logins: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='mfa.login.email'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(email_logins, 0);
+    // A backup code still completes the same challenge.
+    assert!(
+        mfa.complete(&challenge.token, &backup[0], false)
+            .await?
+            .is_some()
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn login_without_totp_keeps_password_sign_in_without_mfa_challenge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let email = "no-totp@example.test";
+    let id = account(&db.pool, email).await?;
+    // No authenticator: no challenge, so no e-mailed code is ever needed or refused.
+    assert!(
+        mfa.begin_login(&credentials(email, "test password"))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        crate::login::authenticate(&db.pool, credentials(email, "test password")).await?,
+        Some(id)
     );
     db.close().await
 }

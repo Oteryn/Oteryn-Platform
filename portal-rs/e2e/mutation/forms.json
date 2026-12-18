@@ -153,18 +153,6 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:31",
-      "ordinal": 1,
-      "action": "/{{ lang }}/mfa/email{{ oauth_query }}",
-      "actionVariants": [],
-      "fields": [
-        "_csrf"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
       "source": "templates/account/mfa/page.html:37",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/{% if mode == \"replacement\" %}replace/{% endif %}confirm",
@@ -261,7 +249,7 @@
       ]
     },
     {
-      "source": "templates/account/passkeys/page.html:18",
+      "source": "templates/account/passkeys/page.html:19",
       "ordinal": 1,
       "action": "/{{ lang }}/account/passkeys/{{ first }}/remove",
       "actionVariants": [],
@@ -4880,7 +4868,7 @@
       ]
     },
     {
-      "source": "crates/identity/src/recovery_key_http.rs:84",
+      "source": "crates/identity/src/recovery_key_http.rs:87",
       "ordinal": 1,
       "action": "/{{ context.language }}/{% if mode != \"recover\" %}account/{% endif %}recovery-key{% if mode == \"confirm\" %}/confirm{% endif %}",
       "actionVariants": [
@@ -4894,7 +4882,8 @@
         "recovery_key",
         "password",
         "password_confirmation",
-        "current_password"
+        "current_password",
+        "step_up"
       ],
       "submits": [
         {},

@@ -18,12 +18,8 @@ const copy = {
     ['New device', 'Device login:'],
   ],
   password: [
-    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione.'],
-    ['Password changed', 'Your account password has been changed.'],
-  ],
-  mfa: [
-    ['Twój kod weryfikacyjny Oteryn', 'Wpisz ten kod wyłącznie na stronie logowania Oteryn. Próba logowania i kod wygasną o podanej poniżej godzinie. Zignoruj wiadomość, jeśli nie proszono o kod.'],
-    ['Your Oteryn verification code', 'Enter this code only on the Oteryn sign-in page. The sign-in challenge and this code expire at the time below. Ignore this email if you did not request it.'],
+    ['Zmieniono hasło', 'Hasło Twojego konta zostało zmienione. Zakończono wszystkie inne logowania, a Twoje klucze dostępu i klucz odzyskiwania konta zostały unieważnione. Zaloguj się i utwórz nowy klucz odzyskiwania w ustawieniach bezpieczeństwa. Jeśli ta zmiana nie pochodzi od Ciebie, zresetuj hasło i skontaktuj się z pomocą.'],
+    ['Password changed', 'Your account password has been changed. All other sign-ins were ended, and your passkeys and account recovery key were revoked. Sign in and set up a new recovery key in your security settings. If you did not make this change, reset your password and contact support.'],
   ],
   confirm: [
     ['Bezpieczeństwo adresu e-mail', 'Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.'],
@@ -183,7 +179,7 @@ test('email change delivers separate confirmation and reversal capabilities', as
   }
 });
 
-test('security notices use the account language and the existing MFA fallback rejects replay', async ({ page }, info) => {
+test('security notices use the account language and a used MFA recovery code rejects replay', async ({ page }, info) => {
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const other = lang === 'pl' ? 'en' : 'pl';
@@ -207,19 +203,14 @@ test('security notices use the account language and the existing MFA fallback re
 
   const updated = { ...account, password: next };
   await login(page, other, updated);
-  await enrollMfa(page, other, updated);
+  const codes = await enrollMfa(page, other, updated);
   await expect(page.locator("textarea[readonly]").first()).toBeVisible();
   await login(page, other, updated);
   await expect(page).toHaveURL(/\/mfa\/challenge$/);
-  await submit(page, 'form[action$="/mfa/email"]');
-  const fallback = await securityMail(page, account.email, other, 'mfa');
-  const [intro, code, ...extra] = fallback.text.split('\n\n');
-  // The copy is followed by the single UTC deadline shared by the challenge and the code.
-  const [mfaCopy, deadline, ...introExtra] = intro.split('\n');
-  expect(mfaCopy === copy.mfa[other === 'pl' ? 0 : 1][1] && introExtra.length === 0 && extra.length === 0).toBe(true);
-  expect(deadline).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$/);
-  expect(/^[a-f0-9]{64}$/.test(code), 'the existing MFA challenge supplies exactly one code').toBe(true);
-  expect(fallback.headers.has('list-unsubscribe')).toBe(false);
+  // An account with an authenticator is never offered an e-mailed code.
+  await expect(page.locator('form[action$="/mfa/email"]')).toHaveCount(0);
+  await expect(page.locator('#mfa-email-refused')).toBeVisible();
+  const code = codes[0].trim();
   await submit(page, 'form[action$="/mfa/challenge"]', { code });
   await expect(page).not.toHaveURL(/\/mfa\/challenge$/);
   await login(page, other, updated);

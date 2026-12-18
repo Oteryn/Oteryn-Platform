@@ -1547,20 +1547,6 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 31,
-    "action": "/{lang}/mfa/email{oauth_query}",
-    "method": "POST",
-    "route_pattern": null,
-    "crate": "web",
-    "fields": [
-      "_csrf"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
     "line": 37,
     "action": "/{lang}/mfa/confirm",
     "method": "POST",
@@ -1685,7 +1671,7 @@
   },
   {
     "template": "templates/account/passkeys/page.html",
-    "line": 18,
+    "line": 19,
     "action": "/{lang}/account/passkeys/{id}/remove",
     "method": "POST",
     "route_pattern": "/{lang}/account/passkeys/{id}/remove",

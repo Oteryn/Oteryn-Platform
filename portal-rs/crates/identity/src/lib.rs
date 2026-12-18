@@ -36,6 +36,7 @@ pub mod navigation;
 
 pub mod recovery_key;
 pub mod recovery_key_http;
+mod step_up;
 
 /// Account security revocation stream (internal mTLS) and the staff kick seam.
 pub mod security_revocations;
