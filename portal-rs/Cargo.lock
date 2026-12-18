@@ -3048,6 +3048,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lettre",
+ "oteryn-characters",
  "oteryn-db",
  "oteryn-internal-api",
  "oteryn-notify",

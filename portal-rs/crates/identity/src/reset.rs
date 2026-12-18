@@ -399,6 +399,7 @@ pub async fn complete_with(
                 .execute(&mut *tx)
                 .await?;
             crate::recovery_key::revoke_authorizations(&mut tx, id).await?;
+            recovery_key::revoke_password_replacement_credentials(&mut tx, id).await?;
             crate::email_change::cancel_pending(&mut tx, id).await?;
             sqlx::query("INSERT INTO credential_security_events(account_id,kind) VALUES($1,'password_changed')").bind(id).execute(&mut *tx).await?;
             accepted = true;
@@ -634,8 +635,7 @@ pub async fn confirm_key_reissue(
     if consumed.rows_affected() != 1 {
         return Err(Error::Rejected);
     }
-    recovery_key::store_candidate(&mut tx, id, &digest).await?;
-    recovery_key::mark_confirmed(&mut tx, id).await?;
+    recovery_key::install_reissued_key(&mut tx, id, &digest).await?;
     sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)

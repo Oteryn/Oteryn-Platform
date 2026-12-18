@@ -105,8 +105,8 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
     .bind(token_hash(&old_token)).bind(&csrf).bind(RETURN_KEY).bind(target)
     .fetch_one(&db.pool).await?;
     let id: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-mfa@example.test','unused','en') RETURNING id",
-    ).fetch_one(&db.pool).await?;
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-mfa@example.test',$1,'en') RETURNING id",
+    ).bind(oteryn_identity::password::hash("verify password")?).fetch_one(&db.pool).await?;
     let email_token = "c".repeat(64);
     sqlx::query(
         "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
@@ -139,7 +139,8 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
         &old_cookie,
         &csrf,
     )
-    .body(axum::body::Body::empty())?;
+    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+    .body(axum::body::Body::from("password=verify+password"))?;
     let verifying = tokio::spawn(verification.oneshot(verify_request));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

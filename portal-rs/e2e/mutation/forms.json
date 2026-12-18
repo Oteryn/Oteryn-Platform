@@ -5388,14 +5388,15 @@
       "action": "/{{ chrome.lang }}/verify-email?token={{ token }}",
       "actionVariants": [],
       "fields": [
-        "_csrf"
+        "_csrf",
+        "password"
       ],
       "submits": [
         {}
       ]
     },
     {
-      "source": "crates/web/src/routes/verify.rs:359",
+      "source": "crates/web/src/routes/verify.rs:189",
       "ordinal": 1,
       "action": "/{{ lang }}/verify-email/resend",
       "actionVariants": [],

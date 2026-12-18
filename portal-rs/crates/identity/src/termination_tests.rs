@@ -8,6 +8,9 @@ pub(super) struct Database {
 }
 impl Database {
     pub(super) async fn new() -> TestResult<Option<Self>> {
+        Self::new_at(None).await
+    }
+    pub(super) async fn new_at(target: Option<i64>) -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED termination PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -32,7 +35,11 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(target) = target {
+            oteryn_db::MIGRATOR.run_to(target, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         Ok(Some(Self {
             pool,
             admin,

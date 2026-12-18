@@ -280,7 +280,8 @@ async fn audit02_production_facts_report_four_and_revocations()
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
-    let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('wizard-audit@example.test','unused','active','en',now()) RETURNING id").fetch_one(&db.pool).await?;
+    let current = "current wizard password";
+    let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('wizard-audit@example.test',$1,'active','en',now()) RETURNING id").bind(crate::password::hash(current)?).fetch_one(&db.pool).await?;
     sqlx::query(
         "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
     )
@@ -290,6 +291,9 @@ async fn audit02_production_facts_report_four_and_revocations()
     .await?;
     sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('ab','hex'),true)").bind(id).execute(&db.pool).await?;
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,'backup-wizard@example.test',now())").bind(id).execute(&db.pool).await?;
+    let mut keys = crate::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled.0 = true;
+    let pending = keys.generate(id, current).await?;
     let app = production(db.pool.clone(), true).layer(Extension(Viewer(id)));
     let response = app
         .clone()
@@ -335,6 +339,10 @@ async fn audit02_production_facts_report_four_and_revocations()
     let loaded = facts.load(id).await?;
     assert_eq!(loaded.mfa, Evidence::Missing);
     assert_eq!(loaded.recovery_key, Evidence::Missing);
+    assert!(matches!(
+        keys.confirm(id, current, &pending).await,
+        Err(crate::recovery_key::Error::Rejected)
+    ));
     assert_eq!(loaded.backup_email, Evidence::Missing);
     db.close().await
 }
@@ -380,6 +388,8 @@ async fn audit02_password_history_includes_reset_and_recovery()
         .await?
         .password_changed_at
         .ok_or("ordinary change date")?;
+    crate::password_replacement_test_support::seed(&db.pool, id, true).await?;
+    assert_eq!(facts.load(id).await?.recovery_key, Evidence::Complete);
     let token = "d".repeat(64);
     sqlx::query("INSERT INTO account_password_resets(account_id,token_hash,expires_at) VALUES($1,$2,now()+interval '1 hour')")
         .bind(id).bind(crate::verify::token_hash(&token)).execute(&db.pool).await?;
@@ -397,20 +407,35 @@ async fn audit02_password_history_includes_reset_and_recovery()
         .await?,
         crate::reset::Completion::Completed
     );
-    let reset_date = facts
-        .load(id)
-        .await?
-        .password_changed_at
-        .ok_or("reset date")?;
+    let reset_facts = facts.load(id).await?;
+    assert_eq!(reset_facts.recovery_key, Evidence::Missing);
+    let reset_date = reset_facts.password_changed_at.ok_or("reset date")?;
     assert!(reset_date > old);
-    let response = production(db.pool.clone(), true)
+    let flags: crate::recovery_key::FeatureFlags = [crate::recovery_key::FEATURE.into()].into();
+    let app = production(db.pool.clone(), true)
         .layer(Extension(Viewer(id)))
-        .oneshot(Request::get("/en/account/security/wizard").body(Body::empty())?)
-        .await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-    assert!(html.contains(&reset_date.date().to_string()));
-    assert!(!html.contains(&old.date().to_string()));
+        .layer(Extension(flags));
+    for (lang, missing) in [("en", "Action needed"), ("pl", "Wymagane działanie")] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(format!("/{lang}/account/security/wizard")).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&reset_date.date().to_string()));
+        assert!(!html.contains(&old.date().to_string()));
+        let key_step = html
+            .split_once(&format!("<li><a href=\"/{lang}/account/recovery-key\">"))
+            .ok_or("recovery key step missing")?
+            .1;
+        assert!(
+            key_step
+                .split_once("</li>")
+                .ok_or("recovery key step truncated")?
+                .0
+                .ends_with(missing)
+        );
+    }
     sqlx::query("UPDATE credential_security_events SET created_at=now()-interval '1 day' WHERE account_id=$1 AND created_at>$2").bind(id).bind(old).execute(&db.pool).await?;
     let before_recovery = facts
         .load(id)

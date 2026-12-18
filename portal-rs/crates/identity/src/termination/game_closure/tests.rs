@@ -7,7 +7,7 @@ use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
-type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FIXTURE: &[u8] = include_bytes!("../fixtures/closure.json");
 fn vectors() -> Vec<(String, Vec<u8>, String)> {
     let value: Value = serde_json::from_slice(FIXTURE).unwrap();
@@ -94,6 +94,63 @@ impl Boundary for Local {
         })
     }
 }
+// Pause a restore disposition after its exclusive fence, before its actor and
+// RBAC locks. Observe the real caller waiting in PostgreSQL before continuing.
+async fn during_restore<T>(
+    pool: &PgPool,
+    restore_actor: Uuid,
+    check_rbac: bool,
+    call: impl Future<Output = T>,
+) -> std::result::Result<T, Box<dyn std::error::Error>> {
+    let mut restore = pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *restore)
+        .await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *restore)
+        .await?;
+    let wait = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::pin!(call);
+    tokio::select! {
+        _ = &mut call => return Err("closure finished without waiting for restore".into()),
+        waiting = tokio::time::timeout(std::time::Duration::from_secs(2), wait) => waiting??,
+    }
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE NOWAIT")
+        .bind(restore_actor)
+        .fetch_one(&mut *restore)
+        .await?;
+    if check_rbac {
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                AND classid=0 AND objid=71010 AND objsubid=1 AND mode='ExclusiveLock'
+                AND granted AND $1=ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(&mut *restore)
+        .await?;
+        assert!(
+            !held,
+            "closure must wait for restore before taking the exclusive RBAC fence"
+        );
+    }
+    restore.commit().await?;
+    Ok(call.await)
+}
+
 fn boundary(settings: Settings, recovery: Arc<Recovery>) -> Arc<GameBoundary> {
     Arc::new(
         GameBoundary::new(
@@ -321,6 +378,7 @@ async fn pre_game_requests_remain_cancellable_or_are_adopted_once_when_due() -> 
 
 fn publications(intent: &Intent, now: i64, authority: &str) -> (Vec<u8>, Projection, Watermark) {
     let mut receipt = Receipt::parse(&vectors().remove(1).1).unwrap();
+    receipt.command.clone_from(&intent.command);
     receipt.operation_id = intent.operation_id.clone();
     receipt.decided_at = intent.issued_at_source.clone();
     receipt.recovery_generation = intent.expected_recovery_generation.clone();
@@ -328,6 +386,15 @@ fn publications(intent: &Intent, now: i64, authority: &str) -> (Vec<u8>, Project
     result.account_id = intent.account_id.clone();
     result.termination_id = intent.termination_id.clone();
     result.lifecycle_generation = intent.lifecycle_generation.clone();
+    if let Some(decision) = intent.decision.as_deref() {
+        result.closure_state = if decision == "CANCEL" {
+            "CANCELLED"
+        } else {
+            "FINALIZED"
+        }
+        .into();
+    }
+    let closure_state = result.closure_state.clone();
     let bytes = serde_json::to_vec(result).unwrap();
     let marker = b",\"proof_sha256\":";
     let pos = bytes
@@ -346,6 +413,7 @@ fn publications(intent: &Intent, now: i64, authority: &str) -> (Vec<u8>, Project
     record.termination_id = intent.termination_id.clone();
     record.operation_id = intent.operation_id.clone();
     record.lifecycle_generation = intent.lifecycle_generation.clone();
+    record.closure_state = closure_state;
     record.receipt_digest = wire::hex(&digest(&raw));
     record.proof_sha256 = proof_hash;
     let wm = Watermark {
@@ -1496,11 +1564,24 @@ async fn postgres_production_factory_and_guarded_http_pull_read_signed_receipt()
         request
             .extensions_mut()
             .insert(VerifiedClient::from_verified_tls13_http11(identity.clone()));
-        assert_eq!(
-            app.clone().oneshot(request).await?.status(),
-            StatusCode::OK,
-            "{path}"
-        );
+        let call = app.clone().oneshot(request);
+        let response = if path.ends_with("/receipt") {
+            // Two authenticated deliveries race behind restore. Both acknowledge,
+            // and the later delivery must reread the immutable receipt.
+            let mut duplicate = raw_request(path, &body);
+            duplicate
+                .extensions_mut()
+                .insert(VerifiedClient::from_verified_tls13_http11(identity.clone()));
+            let (first, second) = during_restore(&db.pool, account, false, async {
+                tokio::join!(call, app.clone().oneshot(duplicate))
+            })
+            .await?;
+            assert_eq!(second?.status(), StatusCode::OK);
+            first?
+        } else {
+            call.await?
+        };
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
     publish_empty_portfolio(&db, &b, &intent, now).await;
     let receipt = raw;
@@ -1514,9 +1595,51 @@ async fn postgres_production_factory_and_guarded_http_pull_read_signed_receipt()
     request
         .extensions_mut()
         .insert(VerifiedClient::from_verified_tls13_http11(identity));
-    assert_eq!(app.oneshot(request).await?.status(), StatusCode::OK);
+    let mut restore = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *restore)
+        .await?;
+    lock(&mut restore, account).await?.ok_or("test account")?;
+    let notice = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
+         VALUES ($1,'{}','00000000000000000003')",
+    )
+    .bind(notice)
+    .execute(&mut *restore)
+    .await?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.clone().oneshot(request),
+    )
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+    restore.commit().await?;
+    assert!(matches!(
+        b.read_lifecycle(&db.pool, &lifecycle_raw).await,
+        Err(Error::UnknownState)
+    ));
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=now() WHERE restore_event_id=$1",
+    )
+    .bind(notice)
+    .execute(&db.pool)
+    .await?;
+    let (stored, queued): (Vec<u8>, i64) = sqlx::query_as(
+        "SELECT r.receipt,(SELECT count(*) FROM plat3_closure_audit_outbox a
+                          WHERE a.operation_id=r.operation_id)
+         FROM plat3_closure_receipts r WHERE operation_id=$1",
+    )
+    .bind(wire::id(&intent.operation_id)?)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, receipt);
+    assert_eq!(queued, 1);
     assert_eq!(s.run_worker(100).await?.finalized, 1);
     let mut tx = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
     assert!(
         runtime::DurableRecoveryFence { generation: 2 }
             .current(&mut tx)
@@ -1665,7 +1788,16 @@ async fn postgres_lifecycle_current_state_and_unknown_refusal() -> TestResult {
         return Ok(());
     };
     let account = db.account().await?;
-    let b = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+
+    let b = runtime_config(true)
+        .boundary(Arc::new(Local), true)?
+        .ok_or("closure boundary")?;
     let s = service(&db, b.clone());
     let t = request(&s, account).await;
     let mut req = wire::LifecycleRequest {
@@ -1678,8 +1810,30 @@ async fn postgres_lifecycle_current_state_and_unknown_refusal() -> TestResult {
         audience: "OTERYN_PLATFORM_CHARACTER_AUTHORITY".into(),
     };
     let raw = serde_json::to_vec(&req)?;
+    let identity = Identity::san("test-character-lifecycle")?;
+    let app = http::router(
+        db.pool.clone(),
+        b.clone(),
+        "closure-test".into(),
+        Arc::new(IdentityMap::new(vec![Binding {
+            identity: identity.clone(),
+            group: http::GROUP.into(),
+        }])?),
+    );
+    let path = "/internal/v1/game-auth/account-closure/lifecycle/read";
+    let bad_request = Request::post(path).body(Body::from(raw.clone()))?;
+    assert_eq!(
+        app.clone().oneshot(bad_request).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .extension(VerifiedClient::from_verified_tls13_http11(identity))
+        .body(Body::from(raw.clone()))?;
+    let response = during_restore(&db.pool, account, false, app.oneshot(request)).await??;
+    assert_eq!(response.status(), StatusCode::OK);
     let observation: wire::LifecycleObservation =
-        serde_json::from_slice(&b.read_lifecycle(&db.pool, &raw).await?)?;
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
     assert_eq!(observation.phase, "CLOSE");
     assert!(observation.financial_obligations_clear);
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING")
@@ -1945,6 +2099,72 @@ async fn r7_cancel_at_capacity() -> TestResult {
         .is_ok(),
         "full queue blocked cancellation"
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_due_worker_orders_restore_before_account() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut config = runtime_config(true);
+    config.public_key = Some(seed().verifying_key());
+    let b = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("closure boundary")?;
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let other_admin = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_master_senior')")
+        .bind(account).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(other_admin).execute(&db.pool).await?;
+    let t = request(&s, account).await;
+    db.due(t.id).await?;
+
+    let pass = during_restore(&db.pool, account, false, s.run_worker(100)).await??;
+    assert_eq!(
+        pass,
+        WorkerResult {
+            finalized: 0,
+            blocked: 1
+        }
+    );
+    let raw: Vec<u8> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE termination_id=$1 AND command='CloseAccount'",
+    )
+    .bind(t.id)
+    .fetch_one(&db.pool)
+    .await?;
+    let close = Intent::parse(&raw)?;
+    publish(&db, &b, &close, true).await;
+
+    let restarted = service(
+        &db,
+        config
+            .boundary(Arc::new(Local), true)?
+            .ok_or("closure boundary")?,
+    );
+    let pass = during_restore(&db.pool, account, false, restarted.run_worker(100)).await??;
+    assert_eq!(
+        pass,
+        WorkerResult {
+            finalized: 1,
+            blocked: 0
+        }
+    );
+    let (closed, event_count, work): (bool, i64, String) = sqlx::query_as(
+        "SELECT t.finalized_at IS NOT NULL AND a.status='closed',
+                (SELECT count(*) FROM account_termination_events e
+                 WHERE e.termination_id=t.id AND e.kind='finalized'), w.resolution
+         FROM account_terminations t JOIN accounts a ON a.id=t.account_id
+         JOIN plat3_closure_work w ON w.termination_id=t.id WHERE t.id=$1",
+    )
+    .bind(t.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((closed, event_count, work.as_str()), (true, 1, "FINALIZE"));
+    assert_eq!(restarted.run_worker(100).await?, WorkerResult::default());
     db.close().await
 }
 
@@ -2794,10 +3014,26 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     .execute(&db.pool)
     .await?;
     let hash = digest(&matching);
-    let (first, second) = tokio::join!(
-        b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
-        b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
-    );
+    let restore_actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+        .bind(restore_actor).execute(&db.pool).await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, restore_actor, t.id, &hash)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, t.id, &hash[..31])
+            .await,
+        Err(Error::InvalidInput)
+    ));
+    let (first, second) = during_restore(&db.pool, restore_actor, true, async {
+        tokio::join!(
+            b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+            b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+        )
+    })
+    .await?;
     assert_ne!(
         first?, second?,
         "only one operator may release the quarantine"
@@ -3029,5 +3265,632 @@ async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_pro
             .is_none()
     );
     assert_eq!(s.run_worker(100).await?.finalized, 1);
+    db.close().await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptOrder {
+    DelayedFirst,
+    CurrentFirst,
+    Legacy,
+}
+
+#[tokio::test]
+async fn restore_late_close_receipt_keeps_recovery_pending() -> TestResult {
+    restore_late_receipt(None, ReceiptOrder::DelayedFirst).await
+}
+
+#[tokio::test]
+async fn restore_late_cancel_receipt_keeps_recovery_pending() -> TestResult {
+    restore_late_receipt(Some("CANCEL"), ReceiptOrder::DelayedFirst).await
+}
+
+#[tokio::test]
+async fn restore_late_finalize_receipt_keeps_recovery_pending() -> TestResult {
+    restore_late_receipt(Some("FINALIZE"), ReceiptOrder::DelayedFirst).await
+}
+
+#[tokio::test]
+async fn restore_late_receipt_after_current_refusal_does_not_quarantine() -> TestResult {
+    restore_late_receipt(None, ReceiptOrder::CurrentFirst).await
+}
+
+#[tokio::test]
+async fn restore_legacy_close_receipt_allows_replacement() -> TestResult {
+    restore_late_receipt(None, ReceiptOrder::Legacy).await
+}
+
+async fn restore_late_receipt(decision: Option<&str>, order: ReceiptOrder) -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+        response::Response,
+    };
+    use oteryn_characters::{commands, restore};
+    use oteryn_internal_api::guard::{Binding, Identity, IdentityMap, VerifiedClient};
+    use tower::ServiceExt;
+
+    async fn post(
+        app: &Router,
+        path: &str,
+        raw: Vec<u8>,
+        identity: Option<&Identity>,
+    ) -> TestResult<Response> {
+        let mut request = Request::post(path).header("content-type", "application/json");
+        if let Some(identity) = identity {
+            request =
+                request.extension(VerifiedClient::from_verified_tls13_http11(identity.clone()));
+        }
+        Ok(app.clone().oneshot(request.body(Body::from(raw))?).await?)
+    }
+
+    const RECEIPT: &str = "/internal/v1/game-auth/character-commands/receipt";
+    const PENDING: &str = "/internal/v1/game-auth/character-commands/pending";
+    const READ: &str = "/internal/v1/game-auth/character-commands/read";
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let boundary_at = |generation| -> Result<Arc<GameBoundary>> {
+        let mut config = runtime_config(true);
+        config.recovery_generation = Some(generation);
+        config.public_key = Some(seed().verifying_key());
+        config
+            .boundary(Arc::new(Local), true)?
+            .ok_or(Error::Disabled)
+    };
+    let original = boundary_at(3)?;
+    let s = service(&db, original.clone());
+    let account = db.account().await?;
+    if decision == Some("CANCEL") {
+        sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+    }
+    let (t, close) = issue(&db, &s, account).await;
+    let intent = if let Some(decision) = decision {
+        let resolution_boundary = boundary_at(4)?;
+        let s = service(&db, resolution_boundary);
+        // A successful close at generation 3 survives the later restore of
+        // generation 4, which can lose the resolve decision alone.
+        if decision == "FINALIZE" {
+            let (_, mut projection) = publish(&db, &original, &close, true).await;
+            let now = i64::try_from(now(&mut db.pool.begin().await?).await?)?;
+            projection.projection_epoch = "4".into();
+            projection.source_observed_at = now.to_string();
+            let bytes = serde_json::to_vec(&projection)?;
+            original
+                .ingest_projection(&db.pool, &bytes, &seed().sign(&bytes).to_bytes())
+                .await?;
+            let (_, _, mut watermark) = publications(&close, now, &original.authority);
+            watermark.projection_epoch = "4".into();
+            let bytes = serde_json::to_vec(&watermark)?;
+            original
+                .ingest_watermark(&db.pool, &bytes, &seed().sign(&bytes).to_bytes())
+                .await?;
+            sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1")
+                .bind(now).execute(&db.pool).await?;
+            sqlx::query(
+                "UPDATE account_character_snapshots SET projection_epoch='4' WHERE account_id=$1",
+            )
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+            assert!(s.finalize(account).await?);
+        } else {
+            s.cancel(
+                account,
+                &ActorProof(account.to_string()),
+                "termination test password",
+            )
+            .await?;
+        }
+        let raw: Vec<u8> = sqlx::query_scalar(
+            "SELECT intent FROM plat3_closure_commands WHERE termination_id=$1 AND command='ResolveAccountClosure'",
+        )
+        .bind(t.id)
+        .fetch_one(&db.pool)
+        .await?;
+        Intent::parse(&raw)?
+    } else {
+        close
+    };
+    let old_generation = wire::number(&intent.expected_recovery_generation, true)?;
+    let decided_at = wire::time(&intent.issued_at_source)?;
+    let (old_raw, mut delayed_projection, mut watermark) =
+        publications(&intent, decided_at, &original.authority);
+    let operation = wire::id(&intent.operation_id)?;
+    let character_peer = Identity::san("closure-character")?;
+    let restore_peer = Identity::san("closure-restore")?;
+    let identities = Arc::new(IdentityMap::new(vec![
+        Binding {
+            identity: character_peer.clone(),
+            group: http::GROUP.into(),
+        },
+        Binding {
+            identity: restore_peer.clone(),
+            group: restore::GROUP.into(),
+        },
+    ])?);
+    let restore_app = restore::router(
+        restore::Restore::new(
+            db.pool.clone(),
+            restore::Settings {
+                enabled: true,
+                source_authority: original.authority.clone(),
+                ..Default::default()
+            },
+        ),
+        commands::Settings::default(),
+        identities.clone(),
+    );
+    let notice = |restored: u64, new: u64| {
+        format!(
+        r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"{}","restore_event_id":"{}","restored_generation":"{restored}","new_recovery_generation":"{new}","restore_point":"1","backup_label":"restore-fixture"}}"#,
+        original.authority, Uuid::now_v7()
+    ).into_bytes()
+    };
+    let first_notice = notice(old_generation, old_generation + 1);
+    let ack = post(
+        &restore_app,
+        restore::PATH,
+        first_notice.clone(),
+        Some(&restore_peer),
+    )
+    .await?;
+    assert_eq!(ack.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&to_bytes(ack.into_body(), 512).await?)?["status"],
+        "ACKNOWLEDGED"
+    );
+    // A later narrower restore must not erase the first loss interval.
+    let new_generation = old_generation + 2;
+    assert_eq!(
+        post(
+            &restore_app,
+            restore::PATH,
+            notice(old_generation + 1, new_generation),
+            Some(&restore_peer)
+        )
+        .await?
+        .status(),
+        StatusCode::OK
+    );
+    let current = boundary_at(new_generation)?;
+    let app = http::router(db.pool.clone(), current, String::new(), identities.clone());
+    if order == ReceiptOrder::DelayedFirst && decision.is_none() {
+        let off = runtime_config(false)
+            .boundary(Arc::new(Local), true)?
+            .map_or_else(Router::new, |boundary| {
+                http::router(db.pool.clone(), boundary, String::new(), identities.clone())
+            });
+        assert_eq!(
+            post(&off, RECEIPT, old_raw.clone(), Some(&character_peer))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        // Force the audit write to fail after retaining the receipt. A retry
+        // must do both writes again, so a partial receipt cannot be replayed.
+        sqlx::query("ALTER TABLE plat3_closure_restore_audit_outbox ADD CONSTRAINT reject_fixture CHECK (false)")
+            .execute(&db.pool).await?;
+        assert_eq!(
+            post(&app, RECEIPT, old_raw.clone(), Some(&character_peer))
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query(
+            "ALTER TABLE plat3_closure_restore_audit_outbox DROP CONSTRAINT reject_fixture",
+        )
+        .execute(&db.pool)
+        .await?;
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM plat3_closure_restore_receipts")
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(receipts, 0);
+    }
+    assert_eq!(
+        post(&app, RECEIPT, old_raw.clone(), Some(&restore_peer))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(&app, RECEIPT, b"{}".to_vec(), Some(&character_peer))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut future = Receipt::parse(&old_raw)?;
+    future.recovery_generation = (new_generation + 1).to_string();
+    assert_eq!(
+        post(
+            &app,
+            RECEIPT,
+            serde_json::to_vec(&future)?,
+            Some(&character_peer)
+        )
+        .await?
+        .status(),
+        StatusCode::CONFLICT
+    );
+    let mut current_refusal = Receipt::parse(&old_raw)?;
+    current_refusal.recovery_generation = new_generation.to_string();
+    current_refusal.outcome = "REJECTED".into();
+    current_refusal.result_code = "CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION".into();
+    current_refusal.result_data = None;
+    let refusal = serde_json::to_vec(&current_refusal)?;
+    if order == ReceiptOrder::CurrentFirst {
+        assert_eq!(
+            post(&app, RECEIPT, refusal.clone(), Some(&character_peer))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    if order == ReceiptOrder::Legacy {
+        sqlx::query(
+            "INSERT INTO plat3_closure_receipts(operation_id,receipt,signature,receipt_sha256,recovery_generation)
+             VALUES($1,$2,$3,$4,$5)",
+        )
+        .bind(operation)
+        .bind(&old_raw)
+        .bind(publication_digest(&old_raw))
+        .bind(digest(&old_raw))
+        .bind(old_generation.to_string())
+        .execute(&db.pool)
+        .await?;
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            post(&app, RECEIPT, old_raw.clone(), Some(&character_peer))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let pending_body = format!(
+        r#"{{"contract_version":1,"operation":"ListPendingCharacterCommandsV1","source_authority":"{}","after_source_revision":"0","after_operation_id":"{}","max_entries":32}}"#,
+        original.authority, Uuid::nil()
+    ).into_bytes();
+    let pending = post(&app, PENDING, pending_body.clone(), Some(&character_peer)).await?;
+    assert_eq!(pending.status(), StatusCode::OK);
+    let entries: Value = serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await?)?;
+    assert_eq!(
+        entries["pending"]
+            .as_array()
+            .ok_or("entries")?
+            .iter()
+            .any(|entry| entry["operation_id"] == intent.operation_id),
+        order != ReceiptOrder::CurrentFirst,
+        "only the current receipt can remove the original command"
+    );
+    let read = format!(
+        r#"{{"contract_version":1,"operation":"ReadCharacterCommandIntentV1","source_authority":"{}","issuer_authority":"OTERYN_PLATFORM_CHARACTER_AUTHORITY","command":"{}","operation_id":"{}"}}"#,
+        original.authority, intent.command, operation
+    );
+    let response = post(&app, READ, read.into_bytes(), Some(&character_peer)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await?.as_ref(),
+        intent.bytes()?
+    );
+
+    if order != ReceiptOrder::CurrentFirst {
+        let cut = "5";
+        let observed: i64 =
+            sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+                .fetch_one(&db.pool)
+                .await?;
+        delayed_projection.projection_epoch = cut.into();
+        delayed_projection.source_observed_at = observed.to_string();
+        watermark.projection_epoch = cut.into();
+        watermark.complete_through = observed.to_string();
+        watermark.observed_at = observed.to_string();
+        for (path, body) in [
+            (
+                "/internal/v1/game-auth/account-closure",
+                serde_json::to_vec(&delayed_projection)?,
+            ),
+            (
+                "/internal/v1/game-auth/account-closure/watermark",
+                serde_json::to_vec(&watermark)?,
+            ),
+        ] {
+            assert_eq!(
+                post(&app, path, body, Some(&character_peer))
+                    .await?
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        if decision.is_none() {
+            publish_empty_portfolio(&db, &original, &intent, observed).await;
+            sqlx::query("UPDATE account_character_feed SET highest_epoch=$1,watermark_epoch=$1")
+                .bind(cut)
+                .execute(&db.pool)
+                .await?;
+            sqlx::query(
+                "UPDATE account_character_snapshots SET projection_epoch=$1 WHERE account_id=$2",
+            )
+            .bind(cut)
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
+        }
+    }
+
+    let restarted = service(&db, boundary_at(new_generation)?);
+    let status = restarted
+        .latest_status(account)
+        .await?
+        .ok_or("owner status")?;
+    let expected_game = if order == ReceiptOrder::CurrentFirst {
+        GameState::Refused
+    } else {
+        GameState::Unavailable
+    };
+    assert_eq!(status.game, expected_game);
+    assert_eq!(
+        operator_status(&db.pool, &t.id.to_string()).await?,
+        Some(status)
+    );
+    assert!(
+        restarted
+            .latest_status(db.account().await?)
+            .await?
+            .is_none()
+    );
+    assert_eq!(restarted.run_worker(100).await?.finalized, 0);
+
+    // A delayed replay can arrive while the current attempt is publishing.
+    let (current_response, replay_response) = tokio::join!(
+        post(&app, RECEIPT, refusal.clone(), Some(&character_peer)),
+        post(&app, RECEIPT, old_raw.clone(), Some(&character_peer)),
+    );
+    assert_eq!(current_response?.status(), StatusCode::OK);
+    assert_eq!(replay_response?.status(), StatusCode::OK);
+    assert_eq!(
+        post(&app, RECEIPT, refusal.clone(), Some(&character_peer))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    // Restore admission continues to refuse a cut that would lose a known
+    // current receipt, including one replacing a legacy canonical receipt.
+    assert_eq!(
+        post(
+            &restore_app,
+            restore::PATH,
+            notice(new_generation, new_generation + 1),
+            Some(&restore_peer)
+        )
+        .await?
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (left, right) = tokio::join!(restarted.run_worker(100), restarted.run_worker(100));
+    left?;
+    right?;
+    let pending = post(&app, PENDING, pending_body, Some(&character_peer)).await?;
+    assert_eq!(pending.status(), StatusCode::OK);
+    let entries: Value = serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await?)?;
+    let entries = entries["pending"].as_array().ok_or("entries")?;
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["operation_id"] == intent.operation_id)
+    );
+    let retries: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE termination_id=$1 AND command=$2 AND source_revision>$3",
+    )
+    .bind(t.id)
+    .bind(&intent.command)
+    .bind(intent.source_revision.parse::<i64>()?)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(retries.len(), 1);
+    let retry = Intent::parse(&retries[0])?;
+    assert_eq!(
+        retry.expected_recovery_generation,
+        new_generation.to_string()
+    );
+    assert_eq!(retry.lifecycle_generation, intent.lifecycle_generation);
+    assert_eq!(retry.decision, intent.decision);
+    assert_eq!(retry.close_operation_id, intent.close_operation_id);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["operation_id"] == retry.operation_id)
+    );
+    let retained: Vec<u8> = sqlx::query_scalar(
+        "SELECT receipt FROM plat3_closure_current_receipts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(retained, refusal);
+    let audit: Vec<u8> = sqlx::query_scalar(
+        "SELECT payload FROM plat3_closure_restore_audit_outbox WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&db.pool)
+    .await?;
+    let audit = AccountClosureDecisionV1::decode(audit.as_slice())?;
+    audit.validate(&intent.bytes()?)?;
+    assert_eq!(
+        audit.receipt,
+        if order == ReceiptOrder::Legacy {
+            refusal
+        } else {
+            old_raw
+        }
+    );
+    sqlx::query(
+        "UPDATE plat3_closure_restore_audit_outbox SET expires_at=now() WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .execute(&db.pool)
+    .await?;
+    oteryn_db::outbox::Cleanup::clean(&AuditRetention(db.pool.clone()))
+        .await
+        .map_err(std::io::Error::other)?;
+    assert_eq!(
+        post(&app, RECEIPT, audit.receipt, Some(&character_peer))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let finite_copies: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM plat3_closure_restore_audit_outbox WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(finite_copies, 0);
+    db.close().await
+}
+
+#[tokio::test]
+async fn restore_migration_repairs_only_proven_cross_generation_quarantines() -> TestResult {
+    use oteryn_characters::restore;
+
+    let db = Database::new_at(Some(20261218150000))
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let authority = "oteryn:character-authority:primary";
+    let notice = format!(
+        r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"{authority}","restore_event_id":"{}","restored_generation":"3","new_recovery_generation":"4","restore_point":"1","backup_label":"restore-fixture"}}"#,
+        Uuid::now_v7()
+    );
+    let restore = restore::Restore::new(
+        db.pool.clone(),
+        restore::Settings {
+            enabled: true,
+            source_authority: authority.into(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        restore
+            .notice(notice.as_bytes())
+            .await?
+            .contains("ACKNOWLEDGED")
+    );
+
+    let local = Terminations::new(
+        db.pool.clone(),
+        Config {
+            enabled: true,
+            ..Config::default()
+        },
+        Arc::new(Local),
+    )?;
+    let mut fixtures = Vec::new();
+    // Model both arrival orders on the predecessor schema and a genuine
+    // same-generation dispute that still needs operator review.
+    for (first_generation, second_generation) in [("3", "4"), ("4", "3"), ("4", "4")] {
+        let account = db.account().await?;
+        let t = request(&local, account).await;
+        db.due(t.id).await?;
+        let mut tx = db.pool.begin().await?;
+        let t = super::pending(&mut tx, account)
+            .await?
+            .ok_or("termination")?;
+        let operation = Uuid::now_v7();
+        let issued = now(&mut tx).await?;
+        let revision: i64 = sqlx::query_scalar("SELECT nextval('plat3_closure_source_revision')")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut intent = Intent::new(&t, operation, 1, 3, issued, None, None)?;
+        intent.source_revision = revision.to_string();
+        let intent_raw = intent.bytes()?;
+        sqlx::query("INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,1)")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,invalid,receipt_conflict_operation_id) VALUES($1,$2,1,$3,true,$3)")
+            .bind(t.id).bind(account).bind(operation).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO plat3_closure_commands(operation_id,termination_id,source_revision,command,intent,intent_sha256) VALUES($1,$2,$3,'CloseAccount',$4,$5)")
+            .bind(operation).bind(t.id).bind(revision).bind(&intent_raw).bind(digest(&intent_raw)).execute(&mut *tx).await?;
+        let (committed, _, _) = publications(&intent, i64::try_from(issued)?, authority);
+        let refusal = |result_code: &str| -> TestResult<Vec<u8>> {
+            let mut receipt = Receipt::parse(&committed)?;
+            receipt.recovery_generation = "4".into();
+            receipt.outcome = "REJECTED".into();
+            receipt.result_code = result_code.into();
+            receipt.result_data = None;
+            Ok(serde_json::to_vec(&receipt)?)
+        };
+        let stale = refusal("CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION")?;
+        let expired = refusal("CHAR_CMD_INTENT_EXPIRED")?;
+        let first = if first_generation == "3" {
+            &committed
+        } else {
+            &stale
+        };
+        let second = if second_generation == "3" {
+            &committed
+        } else if first_generation == second_generation {
+            &expired
+        } else {
+            &stale
+        };
+        sqlx::query("INSERT INTO plat3_closure_receipts(operation_id,receipt,signature,receipt_sha256,recovery_generation) VALUES($1,$2,$3,$4,$5)")
+            .bind(operation).bind(first).bind(publication_digest(first)).bind(digest(first)).bind(first_generation).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO plat3_closure_receipt_conflicts(operation_id,receipt_sha256,receipt) VALUES($1,$2,$3)")
+            .bind(operation).bind(digest(second)).bind(second).execute(&mut *tx).await?;
+        tx.commit().await?;
+        fixtures.push((t.id, operation, account, stale));
+    }
+
+    oteryn_db::migrate(&db.pool).await?;
+    let mut config = runtime_config(true);
+    config.recovery_generation = Some(4);
+    config.public_key = Some(seed().verifying_key());
+    let b = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or(Error::Disabled)?;
+    let s = service(&db, b.clone());
+    let [
+        (first, operation, owner, refusal),
+        (second, _, _, _),
+        (third, _, reviewed, _),
+    ] = fixtures.as_slice()
+    else {
+        return Err("missing fixtures".into());
+    };
+    assert_eq!(
+        s.latest_status(*owner).await?.ok_or("status")?.game,
+        GameState::Unavailable
+    );
+    assert_eq!(
+        s.latest_status(*reviewed).await?.ok_or("status")?.game,
+        GameState::Review
+    );
+    b.ingest_receipt(&db.pool, refusal, &seed().sign(refusal).to_bytes())
+        .await?;
+    s.run_worker(100).await?;
+    let pending = b.pending_intents(&db.pool, 0, 40).await?;
+    let terminations: Vec<_> = pending
+        .iter()
+        .map(|raw| Intent::parse(raw).and_then(|intent| wire::id(&intent.termination_id)))
+        .collect::<Result<_>>()?;
+    assert_eq!(terminations.len(), 2);
+    assert!(terminations.contains(first));
+    assert!(terminations.contains(second));
+    let reclassified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='account.closure.restore_quarantine_reclassified' AND actor IS NULL",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(reclassified, 2);
+    assert!(!terminations.contains(third));
+    let conflict: Vec<u8> = sqlx::query_scalar(
+        "SELECT receipt FROM plat3_closure_receipt_conflicts WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(&conflict, refusal);
     db.close().await
 }
