@@ -501,6 +501,7 @@ error-409-description = Rekord został zmieniony lub działanie jest sprzeczne z
 error-409-open-form = Otwórz aktualny formularz
 error-409-stale-description = Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.
 error-409-ticket-state-description = Ta czynność jest niedostępna w obecnym stanie zgłoszenia.
+error-403-ticket-sign-in-unavailable = Zgłoszenia do pomocy wymagają zalogowania na konto. Logowanie jest obecnie niedostępne.
 
 panel-identity-profile = Profil konta
 panel-identity-mfa = Uwierzytelnianie dwuskładnikowe
