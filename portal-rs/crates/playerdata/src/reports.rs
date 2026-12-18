@@ -489,6 +489,14 @@ impl Reports {
             .await
     }
 
+    /// Offer opt-in only while a configured worker advertises weekly delivery.
+    pub(super) async fn can_opt_in(&self) -> Result<bool> {
+        if !self.flags.email_delivery() {
+            return Ok(false);
+        }
+        weekly::worker_ready(&self.pool).await
+    }
+
     pub(super) async fn email_preference_with_session(
         &self,
         account: Uuid,
@@ -496,7 +504,7 @@ impl Reports {
         enabled: bool,
         session_hash: Option<&[u8]>,
     ) -> Result<()> {
-        if enabled && !self.flags.email_delivery() {
+        if enabled && !self.can_opt_in().await? {
             return Err(Error::Disabled);
         }
         let mut tx = self.pool.begin().await?;

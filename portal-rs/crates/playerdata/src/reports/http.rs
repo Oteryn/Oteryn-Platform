@@ -154,7 +154,7 @@ async fn report(
             query.week,
             &token,
             &state,
-            service.flags.email_delivery(),
+            service.can_opt_in().await.map_err(status)?,
         )
         .map_err(status)?
     } else {

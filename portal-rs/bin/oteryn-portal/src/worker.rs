@@ -471,6 +471,10 @@ async fn run_until(
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
     let mut progress_due = tokio::time::Instant::now();
+    let weekly_enabled = registry.schedules.contains_key(weekly::SCHEDULE_JOB)
+        && registry.handlers.contains_key(weekly::DELIVERY_JOB);
+    // Opt-ins are offered only while this connection holds the presence lock.
+    let mut weekly_presence: Option<sqlx::PgConnection> = None;
     loop {
         tokio::select! {
             biased;
@@ -506,6 +510,20 @@ async fn run_until(
         if tokio::time::Instant::now() >= progress_due {
             if let Err(error) = oteryn_admin::system::record_worker_heartbeat(&pool).await {
                 tracing::warn!(%error, "worker progress could not be recorded");
+            }
+            if weekly_enabled {
+                let refresh = async {
+                    if let Some(mut connection) = weekly_presence.take()
+                        && sqlx::Connection::ping(&mut connection).await.is_ok()
+                    {
+                        return Ok(connection);
+                    }
+                    weekly::register_worker(&pool).await
+                };
+                match tokio::time::timeout(Duration::from_secs(5), refresh).await {
+                    Ok(Ok(connection)) => weekly_presence = Some(connection),
+                    _ => tracing::warn!("weekly email worker presence could not be recorded"),
+                }
             }
             progress_due = tokio::time::Instant::now() + progress_interval;
         }
