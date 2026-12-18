@@ -19,11 +19,42 @@ use sqlx::{PgPool, Row};
 pub type SearchFuture = Pin<Box<dyn Future<Output = Result<Vec<Hit>, StatusCode>> + Send>>;
 pub type Provider = Arc<dyn Fn(String, String, i64) -> SearchFuture + Send + Sync>;
 
+pub type LocalizedWorldReader =
+    Arc<dyn Fn(String, String, String) -> VisibilityFuture + Send + Sync>;
+
+/// World queries and the form use the same source-bound publication selection.
+#[derive(Clone)]
+pub struct WorldProvider {
+    pub selection: SelectionReader,
+    pub reader: LocalizedWorldReader,
+}
+
+impl std::fmt::Debug for WorldProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorldProvider").finish_non_exhaustive()
+    }
+}
+
+impl WorldProvider {
+    async fn search(
+        &self,
+        pool: &PgPool,
+        lang: &str,
+        query: &str,
+        page: i64,
+    ) -> Result<Vec<Hit>, StatusCode> {
+        let reader = self.reader.clone();
+        let locale = lang.to_owned();
+        let reader: WorldReader = Arc::new(move |kind, key| reader(locale.clone(), kind, key));
+        world_search_selected(pool, lang, query, page, reader, self.selection.clone()).await
+    }
+}
+
 #[derive(Clone)]
 pub struct SearchState {
     pub pool: PgPool,
     /// Public world API adapter, supplied by the composition root to avoid cycles.
-    pub world: Option<Provider>,
+    pub world: Option<WorldProvider>,
     /// Public character directory adapter, supplied by the composition root.
     pub characters: Option<Provider>,
 }
@@ -56,6 +87,10 @@ impl Filters {
     fn validate(&mut self) -> Result<(), StatusCode> {
         if self.q.len() > 1024 || self.q.chars().any(char::is_control) {
             return Err(StatusCode::BAD_REQUEST);
+        }
+        // Recovery forms need a nonempty value for an explicit Editorial choice.
+        if self.kind == "editorial" {
+            self.kind.clear();
         }
         let minimum = if self.kind == "characters" {
             self.q = self.q.trim().to_owned();
@@ -113,7 +148,9 @@ struct Page {
     next: i64,
     more: bool,
     unavailable: bool,
+    source_disabled: bool,
 }
+
 impl Page {
     fn t(&self, id: &str) -> String {
         text(self.lang, id)
@@ -245,22 +282,19 @@ async fn show(
             invalid(lang)
         };
     }
+    let source_disabled = match filters.kind.as_str() {
+        "world" => state.world.is_none(),
+        "characters" => state.characters.is_none(),
+        _ => false,
+    };
     let mut hits = vec![];
-    let mut unavailable = false;
-    if !filters.q.is_empty() {
-        let result = match filters.kind.as_str() {
-            "world" | "characters" => {
-                let provider = if filters.kind == "world" {
-                    &state.world
-                } else {
-                    &state.characters
-                };
-                match provider {
-                    Some(provider) => {
-                        provider(lang.into(), filters.q.clone(), filters.page.unwrap_or(1)).await
-                    }
-                    None => Err(StatusCode::SERVICE_UNAVAILABLE),
-                }
+    let mut unavailable = source_disabled;
+    if !source_disabled && !filters.q.is_empty() {
+        let page = filters.page.unwrap_or(1);
+        let result = match (filters.kind.as_str(), &state.world, &state.characters) {
+            ("world", Some(world), _) => world.search(&state.pool, lang, &filters.q, page).await,
+            ("characters", _, Some(provider)) => {
+                provider(lang.into(), filters.q.clone(), page).await
             }
             _ => editorial(&state.pool, lang, &filters)
                 .await
@@ -281,8 +315,21 @@ async fn show(
     let more = hits.len() > 20;
     hits.truncate(20);
     let next = filters.page.unwrap_or(1) + 1;
+    let world_available = match &state.world {
+        // A successful World search has already rechecked the active selection.
+        Some(_) if filters.kind == "world" && !filters.q.is_empty() && !unavailable => true,
+        // A failed selection read keeps an explicit World retry scope; an
+        // absent publication never offers World.
+        Some(world) => match (world.selection)().await {
+            Ok(selected) => selected.is_some(),
+            Err(_) => filters.kind == "world",
+        },
+        None => false,
+    };
     let mut kinds = vec!["news", "pages", "events", "wiki"];
-    kinds.extend(state.world.as_ref().map(|_| "world"));
+    if world_available {
+        kinds.push("world");
+    }
     kinds.extend(state.characters.as_ref().map(|_| "characters"));
     let mut response = crate::render(&Page {
         lang,
@@ -292,6 +339,7 @@ async fn show(
         next,
         more: more && next <= 1000,
         unavailable,
+        source_disabled,
     });
     if unavailable && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
@@ -428,21 +476,33 @@ pub async fn world_search_selected(
 /// Select only the public presentation name from an approved world entity.
 /// Unknown or malformed presentation falls back to the stable public key.
 pub fn world_title(data: &serde_json::Value, key: &str, lang: &str) -> String {
+    fn label(value: Option<&serde_json::Value>) -> Option<&str> {
+        value
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
+    }
+
     let body = data
         .get("definition")
         .or_else(|| data.get("declaration"))
         .or_else(|| data.pointer("/bundle/spell"))
         .unwrap_or(data);
-    [
-        data.pointer("/authoring/profile/details/display_name"),
-        body.get("names").and_then(|v| v.get(lang)),
-        body.get("display_name"),
-        body.get("name"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|v| v.as_str())
-    .find(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
-    .unwrap_or(key)
-    .to_owned()
+    let localized = body.get("names").and_then(|v| v.get(lang));
+    let presentation = body.pointer("/semantics/presentation");
+    let known_name = presentation
+        .filter(|p| p.get("state").and_then(|v| v.as_str()) == Some("KNOWN"))
+        .and_then(|p| p.pointer("/value/name"))
+        .filter(|n| n.get("state").and_then(|v| v.as_str()) == Some("KNOWN"))
+        .and_then(|n| n.get("value"));
+
+    // Match Wiki presentation precedence. An explicitly supplied localized
+    // string can fall back to known presentation or the key if it is invalid.
+    label(data.pointer("/authoring/profile/details/display_name"))
+        .or_else(|| match localized.and_then(serde_json::Value::as_str) {
+            Some(_) => label(localized),
+            None => label(body.get("display_name")).or_else(|| label(body.get("name"))),
+        })
+        .or_else(|| label(known_name))
+        .unwrap_or(key)
+        .to_owned()
 }
