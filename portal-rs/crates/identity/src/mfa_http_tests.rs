@@ -259,8 +259,9 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
     .fetch_one(&db.pool)
     .await?;
     let verifying_account: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-first@example.test','unused','en') RETURNING id",
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-first@example.test',$1,'en') RETURNING id",
     )
+    .bind(oteryn_identity::password::hash("verify password")?)
     .fetch_one(&db.pool)
     .await?;
     let email_token = "f".repeat(64);
@@ -321,7 +322,8 @@ async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dy
                 &old_cookie,
                 &csrf,
             )
-            .body(axum::body::Body::empty())?,
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("password=verify+password"))?,
         )
         .await?;
     assert_eq!(verified.status(), StatusCode::OK);
@@ -474,7 +476,7 @@ async fn password_login_after_verification(
         let email_token = format!("{:064x}", index + 10);
         sqlx::query(
             "WITH pending AS (
-                INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused',$2) RETURNING id
+                INSERT INTO accounts(email,password_hash,locale) VALUES($1,$4,$2) RETURNING id
              )
              INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
              SELECT id,$3,'verify_email',now()+interval '1 hour' FROM pending",
@@ -482,6 +484,7 @@ async fn password_login_after_verification(
         .bind(format!("verify-password-login-{index}@example.test"))
         .bind(lang)
         .bind(token_hash(&email_token))
+        .bind(oteryn_identity::password::hash("verify password")?)
         .execute(&other_pool)
         .await?;
 
@@ -550,7 +553,8 @@ async fn password_login_after_verification(
                     &old_cookie,
                     &csrf,
                 )
-                .body(Body::empty())?,
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("password=verify+password"))?,
             )
             .await?;
         assert_eq!(verified.status(), StatusCode::OK);
