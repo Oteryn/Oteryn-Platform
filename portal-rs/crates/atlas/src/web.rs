@@ -97,14 +97,20 @@ pub fn router(viewer: Viewer) -> Router {
         .with_state(Arc::new(viewer))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Coordinates {
+    #[serde(skip_serializing_if = "Option::is_none")]
     x: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     y: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     z: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     zoom: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     q: Option<String>,
 }
 
@@ -298,6 +304,7 @@ struct SearchHit {
 #[template(path = "atlas/page.html", config = "src/web-askama.toml")]
 struct Page {
     lang: String,
+    locale_route: String,
     title: String,
     help: String,
     controls: String,
@@ -349,7 +356,7 @@ async fn page(
     Query(coords): Query<Coordinates>,
     wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords, wiki_enabled, wiki).await
+    render_page(&v, &lang, coords, false, wiki_enabled, wiki).await
 }
 
 async fn coordinate_page(
@@ -365,13 +372,14 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords, wiki_enabled, wiki).await
+    render_page(&v, &lang, coords, true, wiki_enabled, wiki).await
 }
 
 async fn render_page(
     v: &Viewer,
     lang: &str,
     coords: Coordinates,
+    path_coordinates: bool,
     wiki_enabled: Option<Extension<WikiEntityLinks>>,
     wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
@@ -503,9 +511,24 @@ async fn render_page(
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    // The other language edition reopens the same validated viewport and publication.
+    let route = if path_coordinates {
+        format!("/atlas/{floor}/{x}/{y}")
+    } else {
+        "/atlas".to_owned()
+    };
+    let suffix = oteryn_web::chrome::query_suffix(Coordinates {
+        x: (!path_coordinates).then_some(x),
+        y: (!path_coordinates).then_some(y),
+        z: (!path_coordinates).then_some(floor),
+        zoom: Some(zoom),
+        version: Some(id),
+        q: (!query.is_empty()).then(|| query.to_owned()),
+    });
     let text = |key| translate(lang, key);
     let template = Page {
         lang: lang.to_owned(),
+        locale_route: format!("{route}{suffix}"),
         title: text("title"),
         help: text("help"),
         controls: text("controls"),
@@ -535,6 +558,11 @@ async fn render_page(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     )
     .into_response();
+    response
+        .extensions_mut()
+        .insert(oteryn_web::chrome::AlternateUrl::localized(
+            lang, &route, &suffix,
+        ));
     let csp = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     );

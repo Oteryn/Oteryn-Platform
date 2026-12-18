@@ -83,6 +83,22 @@ pub struct TurnstileCsp(String);
 #[derive(Clone, Debug)]
 pub struct AlternateUrl(pub String);
 
+impl AlternateUrl {
+    /// The route and query come from the handler that validated the request.
+    pub fn localized(lang: &str, route: &str, query: &str) -> Self {
+        let other = if lang == "pl" { "en" } else { "pl" };
+        Self(format!("/{other}{route}{query}"))
+    }
+}
+
+/// Encode validated query fields for a link. Templates escape the resulting URL as HTML.
+pub fn query_suffix(filters: impl serde::Serialize) -> String {
+    match serde_urlencoded::to_string(filters) {
+        Ok(query) if !query.is_empty() => format!("?{query}"),
+        _ => String::new(),
+    }
+}
+
 impl TurnstileCsp {
     pub fn mark(response: &mut Response, widget: &oteryn_identity::abuse::turnstile::Widget) {
         if !widget.site_key.is_empty() {

@@ -305,18 +305,34 @@ async fn page(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct PageQuery {
-    #[serde(default, deserialize_with = "optional_text")]
+    #[serde(
+        default,
+        deserialize_with = "optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
     class: Option<String>,
-    #[serde(default, deserialize_with = "optional_text")]
+    #[serde(
+        default,
+        deserialize_with = "optional_text",
+        skip_serializing_if = "Option::is_none"
+    )]
     difficulty: Option<String>,
-    #[serde(default, deserialize_with = "optional_stars")]
+    #[serde(
+        default,
+        deserialize_with = "optional_stars",
+        skip_serializing_if = "Option::is_none"
+    )]
     stars: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     x: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     y: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     z: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     zoom: Option<u32>,
 }
 
@@ -338,8 +354,8 @@ async fn owner_page(
         return Err(Error::BadInput);
     }
     let filters = Filters {
-        class: query.class.take(),
-        difficulty: query.difficulty.take(),
+        class: query.class.clone(),
+        difficulty: query.difficulty.clone(),
         stars: query.stars,
     };
     let (snapshot, map) = load_map(source, account, character, lang, &filters, now).await?;
@@ -347,6 +363,18 @@ async fn owner_page(
         Some(Extension(viewer)) => overlay::View::load(&viewer, &snapshot, &map, &query).await?,
         None => None,
     };
+    // Carry the map viewport to the other language only while it is shown.
+    if overlay.is_none() {
+        query.x = None;
+        query.y = None;
+        query.z = None;
+        query.zoom = None;
+    }
+    let alternate = oteryn_web::chrome::AlternateUrl::localized(
+        lang,
+        &format!("/atlas/bestiary/{character}"),
+        &oteryn_web::chrome::query_suffix(&query),
+    );
     let nonce = match (overlay.is_some(), context.nonce) {
         (true, Some(Extension(CspNonce(nonce)))) => nonce,
         (true, None) => {
@@ -366,6 +394,7 @@ async fn owner_page(
         context.wiki_places,
     )?;
     let mut response = Html(body).into_response();
+    response.extensions_mut().insert(alternate);
     if !nonce.is_empty() {
         let csp = format!(
             "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
