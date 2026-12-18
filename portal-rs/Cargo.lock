@@ -3151,6 +3151,7 @@ dependencies = [
  "http",
  "lettre",
  "oteryn-db",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
