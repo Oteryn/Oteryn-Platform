@@ -1,5 +1,11 @@
 //! CC v2 pull/read/receipt and private closure projection transport. Mount only
 //! behind verified Character mTLS (TLS 1.3/HTTP 1.1).
+//!
+//! After a restore, accepted receipt and closure snapshot replies for a
+//! pending historical Close carry `oteryn-closure-proof-not-before`, a Unix
+//! second. It asks Game to re-observe the closure and portfolio feeds at or
+//! after it and publish them in a new projection epoch. It is advisory: the
+//! status and body are unchanged, and the proof rules decide acceptance.
 use super::*;
 use axum::{
     Router,
@@ -238,22 +244,32 @@ async fn read(State(state): State<StateData>, body: Bytes) -> Response {
     )
 }
 async fn receipt(State(state): State<StateData>, body: Bytes) -> Response {
-    response(
-        async {
-            state.boundary.store_receipt(&state.pool, &body).await?;
-            accepted()
-        }
-        .await,
-    )
+    match state.boundary.store_receipt(&state.pool, &body).await {
+        Ok(account) => publication_reply(&state, account).await,
+        Err(error) => response(Err(error)),
+    }
 }
 async fn projection(State(state): State<StateData>, body: Bytes) -> Response {
-    response(
-        async {
-            state.boundary.store_projection(&state.pool, &body).await?;
-            accepted()
-        }
-        .await,
-    )
+    let stored = async {
+        state.boundary.store_projection(&state.pool, &body).await?;
+        wire::id(&Projection::parse(&body)?.account_id)
+    }
+    .await;
+    match stored {
+        Ok(account) => publication_reply(&state, account).await,
+        Err(error) => response(Err(error)),
+    }
+}
+async fn publication_reply(state: &StateData, account: AccountId) -> Response {
+    let mut reply = response(accepted());
+    // The floor is a hint; failing to compute it never changes the acknowledgement.
+    if let Ok(Some(floor)) = state.boundary.resnapshot_floor(&state.pool, account).await {
+        reply.headers_mut().insert(
+            "oteryn-closure-proof-not-before",
+            header::HeaderValue::from(floor),
+        );
+    }
+    reply
 }
 async fn watermark(State(state): State<StateData>, body: Bytes) -> Response {
     response(
