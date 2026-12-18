@@ -127,6 +127,10 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
 
     for (request, status) in [
         (
+            importer.approval("", first, 0, "new")?,
+            StatusCode::FORBIDDEN,
+        ),
+        (
             approver.approval("", "bad", 0, "new")?,
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -160,8 +164,8 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), 100_000).await?;
         let body = std::str::from_utf8(&body)?;
-        // Importers may request activation of any revision, including their own.
-        assert!(body.contains(first) && body.contains(next));
+        assert_eq!(body.contains(first), staff.id == approver.id);
+        assert_eq!(body.contains(next), staff.id == importer.id);
     }
     assert_eq!(
         sqlx::query_scalar::<_, Option<String>>(CURRENT)
