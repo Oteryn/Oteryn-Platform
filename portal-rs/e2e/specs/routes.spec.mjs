@@ -133,7 +133,10 @@ async function verify(row, page, browser, info) {
      const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
      const revision=async()=>String((await db.query('SELECT pd_report_email_revision FROM accounts WHERE email=$1',[account.email])).rows[0].pd_report_email_revision);
      const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
-     const delivery=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY==='smtp';
+     // Standalone runs pass the portal's mode explicitly; unset is not read as off.
+     const mode=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY;
+     if(mode!=='off'&&mode!=='smtp')throw new Error('Set OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY to "off" or "smtp" to match the isolated portal.');
+     const delivery=mode==='smtp';
      const subscribe={enabled:'true',revision:await revision()};
      expect((await update(subscribe)).status()).toBe(delivery?204:503);
      expect(await enabled()).toBe(delivery?true:undefined);

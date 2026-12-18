@@ -1139,8 +1139,15 @@ mod tests {
     #[test]
     fn serve_graceful_shutdown_handles_container_signals() -> Result<(), Box<dyn std::error::Error>>
     {
+        use rustix::process::{Signal, getpid, kill_process};
+
         const SIGNAL: &str = "PORTAL_TEST_SERVE_SHUTDOWN_SIGNAL";
         if let Ok(signal) = std::env::var(SIGNAL) {
+            let signal = match signal.as_str() {
+                "TERM" => Signal::TERM,
+                "INT" => Signal::INT,
+                _ => return Err(format!("unexpected shutdown signal: {signal}").into()),
+            };
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -1153,10 +1160,7 @@ mod tests {
                         () = &mut shutdown => return Err("shutdown resolved before a signal".into()),
                         () = std::future::ready(()) => {}
                     }
-                    let status = std::process::Command::new("kill")
-                        .args(["-s", &signal, &std::process::id().to_string()])
-                        .status()?;
-                    assert!(status.success());
+                    kill_process(getpid(), signal)?;
                     tokio::time::timeout(std::time::Duration::from_secs(5), shutdown).await?;
                     Ok(())
                 });
@@ -1168,6 +1172,7 @@ mod tests {
                     "tests::serve_graceful_shutdown_handles_container_signals",
                 ])
                 .env(SIGNAL, signal)
+                .env("PATH", "")
                 .status()?;
             assert!(
                 status.success(),
