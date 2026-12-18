@@ -8,8 +8,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 607 | 594 |
-| content | 148 | 148 |
+| admin | 609 | 596 |
+| content | 149 | 149 |
 | forum | 91 | 91 |
 | web | 91 | 91 |
 | bazaar | 82 | 82 |
@@ -17,9 +17,9 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | wiki | 68 | 68 |
 | minigames | 52 | 52 |
 | community | 47 | 47 |
+| world | 33 | 33 |
 | support | 32 | 32 |
 | stats | 31 | 31 |
-| world | 28 | 28 |
 | playerdata | 27 | 27 |
 | gameauth | 13 | 13 |
 | payments | 13 | 13 |
@@ -207,8 +207,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/content/discovery-editor.html:15` · `POST /admin/discovery/events/{id}` · `description_en`, `description_pl`, `indexing`, `menu_key`, `menu_label_en`, `menu_label_pl`, `menu_position`, `placement`, `revision`, `title_en`, `title_pl`
 - `templates/content/discovery-editor.html:15` · `POST /admin/discovery/news/{id}` · `description_en`, `description_pl`, `indexing`, `menu_key`, `menu_label_en`, `menu_label_pl`, `menu_position`, `placement`, `revision`, `title_en`, `title_pl`
 - `templates/content/discovery-editor.html:15` · `POST /admin/discovery/pages/{id}` · `description_en`, `description_pl`, `indexing`, `menu_key`, `menu_label_en`, `menu_label_pl`, `menu_position`, `placement`, `revision`, `title_en`, `title_pl`
-- `templates/content/discussion.html:7` · `POST /{lang}/news/{slug}/discussion` · `body`
-- `templates/content/discussion.html:30` · `POST /{lang}/news/{slug}/discussion/{id}/edit` · `body`, `revision`
+- `templates/content/discussion.html:7` · `POST /{lang}/news/{slug}/discussion` · `body`, `submission_id`
+- `templates/content/discussion.html:31` · `POST /{lang}/news/{slug}/discussion/{id}/edit` · `body`, `revision`
 - `templates/content/discussion_review.html:19` · `POST /admin/news/discussions/{id}` · `decision`, `reason`, `revision`
 - `templates/content/media.html:14` · `POST /admin/media` · `alt_text`, `image`, `lang`, `reason`, `upload_key`
 - `templates/content/media.html:25` · `GET /admin/media` · `lang`, `q`
@@ -345,11 +345,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/wiki/entities_list.html:10` · `GET /{lang}/wiki/{kind}` · `category`, `classification`, `kind`, `q`
 - `templates/wiki/entities_list.html:27` · `GET /wiki/{kind}` · `category`, `classification`, `kind`, `page`, `q`
 - `templates/wiki/entities_list.html:27` · `GET /{lang}/wiki/{kind}` · `category`, `classification`, `kind`, `page`, `q`
-- `templates/wiki/index.html:4` · `GET /{lang}/wiki/search` · `q`
-- `templates/wiki/index.html:7` · `GET /wiki` · `page`, `q`
-- `templates/wiki/index.html:7` · `GET /wiki/search` · `page`, `q`
-- `templates/wiki/index.html:7` · `GET /{lang}/wiki` · `page`, `q`
-- `templates/wiki/index.html:7` · `GET /{lang}/wiki/search` · `page`, `q`
+- `templates/wiki/index.html:5` · `GET /{lang}/wiki/search` · `q`
+- `templates/wiki/index.html:8` · `GET /wiki` · `page`, `q`
+- `templates/wiki/index.html:8` · `GET /wiki/search` · `page`, `q`
+- `templates/wiki/index.html:8` · `GET /{lang}/wiki` · `page`, `q`
+- `templates/wiki/index.html:8` · `GET /{lang}/wiki/search` · `page`, `q`
 
 ## minigames
 
@@ -395,6 +395,15 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/profiles/page.html:13` · `GET /{lang}/characters` · `name`
 - `templates/today/operator.html:21` · `GET /admin/today` · `lang`, `world`
 
+## world
+
+- `templates/admin/world/index.html:27` · `GET /admin/world` · `compare`, `page`, `version`
+- `templates/admin/world/index.html:33` · `POST /admin/world` · `action`, `expected_active`, `expected_revision`, `publication_id`, `version`
+- `templates/admin/world/index.html:44` · `POST /admin/world` · `action`, `version`
+- `templates/admin/world/index.html:47` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `row_revision`, `version`
+- `templates/admin/world/index.html:50` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `row_revision`, `version`
+- `templates/admin/world/review.html:39` · `POST /admin/world/catalog/authorize` · `active`, `artifact_sha256`, `authority_epoch`, `configured`, `content_profile_id`, `rollback_selected`, `rollback_token`, `ruleset_id`, `snapshot_id`, `source_revision`
+
 ## support
 
 - `crates/support/src/tickets/page.html:8` · `POST /{lang}/support/tickets` · `body`, `category`, `request_key`, `subject`
@@ -420,15 +429,6 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/stats/readiness/watches.html:33` · `POST /{lang}/account/stats-watches` · `action`
 - `templates/stats/world/index.html:6` · `GET /stats/world` · `end`, `start`, `world`
 - `templates/stats/world/index.html:6` · `GET /{lang}/stats/world` · `end`, `start`, `world`
-
-## world
-
-- `templates/admin/world/index.html:27` · `GET /admin/world` · `compare`, `page`, `version`
-- `templates/admin/world/index.html:32` · `POST /admin/world` · `action`, `version`
-- `templates/admin/world/index.html:33` · `POST /admin/world` · `action`, `version`
-- `templates/admin/world/index.html:36` · `POST /admin/world` · `action`, `allowed`, `key`, `kind`, `version`
-- `templates/admin/world/index.html:39` · `POST /admin/world` · `action`, `en`, `key`, `kind`, `pl`, `version`
-- `templates/admin/world/review.html:39` · `POST /admin/world/catalog/authorize` · `active`, `artifact_sha256`, `authority_epoch`, `configured`, `content_profile_id`, `rollback_selected`, `rollback_token`, `ruleset_id`, `snapshot_id`, `source_revision`
 
 ## playerdata
 

@@ -3665,22 +3665,6 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 32,
-    "action": "/admin/world",
-    "method": "POST",
-    "route_pattern": "/admin/world",
-    "crate": "world",
-    "fields": [
-      "_csrf",
-      "action",
-      "version"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/admin/world/index.html",
     "line": 33,
     "action": "/admin/world",
     "method": "POST",
@@ -3689,6 +3673,9 @@
     "fields": [
       "_csrf",
       "action",
+      "expected_active",
+      "expected_revision",
+      "publication_id",
       "version"
     ],
     "buttons": [
@@ -3697,7 +3684,23 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 36,
+    "line": 44,
+    "action": "/admin/world",
+    "method": "POST",
+    "route_pattern": "/admin/world",
+    "crate": "world",
+    "fields": [
+      "_csrf",
+      "action",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/world/index.html",
+    "line": 47,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3708,6 +3711,7 @@
       "allowed",
       "key",
       "kind",
+      "row_revision",
       "version"
     ],
     "buttons": [
@@ -3716,7 +3720,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 39,
+    "line": 50,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3728,6 +3732,7 @@
       "key",
       "kind",
       "pl",
+      "row_revision",
       "version"
     ],
     "buttons": [
@@ -5046,7 +5051,8 @@
     "crate": "content",
     "fields": [
       "_csrf",
-      "body"
+      "body",
+      "submission_id"
     ],
     "buttons": [
       null
@@ -5054,7 +5060,7 @@
   },
   {
     "template": "templates/content/discussion.html",
-    "line": 30,
+    "line": 31,
     "action": "/{lang}/news/{slug}/discussion/{id}/edit",
     "method": "POST",
     "route_pattern": "/{lang}/news/{slug}/discussion/{id}/edit",
@@ -6985,7 +6991,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 4,
+    "line": 5,
     "action": "/{lang}/wiki/search",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/search",
@@ -6999,7 +7005,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/wiki",
     "method": "GET",
     "route_pattern": "/wiki",
@@ -7014,7 +7020,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/wiki/search",
     "method": "GET",
     "route_pattern": "/wiki/search",
@@ -7029,7 +7035,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/{lang}/wiki",
     "method": "GET",
     "route_pattern": "/{lang}/wiki",
@@ -7044,7 +7050,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/{lang}/wiki/search",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/search",

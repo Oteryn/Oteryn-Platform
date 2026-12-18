@@ -1640,14 +1640,17 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:32",
+      "source": "templates/admin/world/index.html:33",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
       "fields": [
         "_csrf",
         "action",
-        "version"
+        "version",
+        "expected_active",
+        "expected_revision",
+        "publication_id"
       ],
       "submits": [
         {
@@ -1658,7 +1661,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:33",
+      "source": "templates/admin/world/index.html:44",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1676,7 +1679,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:36",
+      "source": "templates/admin/world/index.html:47",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1686,6 +1689,7 @@
         "version",
         "kind",
         "key",
+        "row_revision",
         "allowed"
       ],
       "submits": [
@@ -1709,7 +1713,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:39",
+      "source": "templates/admin/world/index.html:50",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1719,6 +1723,7 @@
         "version",
         "kind",
         "key",
+        "row_revision",
         "pl",
         "en"
       ],
@@ -2719,6 +2724,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission_id",
         "body"
       ],
       "submits": [
@@ -2726,7 +2732,7 @@
       ]
     },
     {
-      "source": "templates/content/discussion.html:30",
+      "source": "templates/content/discussion.html:31",
       "ordinal": 1,
       "action": "/{{ lang }}/news/{{ slug }}/discussion/{{ reply.id }}/edit?page={{ page }}",
       "actionVariants": [],
@@ -4773,7 +4779,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:768",
+      "source": "crates/content/src/news.rs:781",
       "ordinal": 1,
       "action": "{action}?lang={lang}",
       "actionVariants": [],
@@ -4810,7 +4816,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:868",
+      "source": "crates/content/src/news.rs:881",
       "ordinal": 1,
       "action": "/admin/news/{id}/delete",
       "actionVariants": [],
@@ -5502,7 +5508,7 @@
       "route": "/admin/news/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:276",
+          "source": "crates/content/src/news.rs:283",
           "handler": "delete"
         }
       ]
@@ -5712,7 +5718,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:693",
+          "source": "crates/admin/src/web.rs:696",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -5722,7 +5728,7 @@
       "route": "/admin/character-cases",
       "sources": [
         {
-          "source": "crates/admin/src/character_cases/web.rs:31",
+          "source": "crates/admin/src/character_cases/web.rs:30",
           "handler": "create::"
         }
       ]
@@ -5732,7 +5738,7 @@
       "route": "/admin/character-cases/review",
       "sources": [
         {
-          "source": "crates/admin/src/character_cases/web.rs:32",
+          "source": "crates/admin/src/character_cases/web.rs:31",
           "handler": "review::"
         }
       ]
@@ -5962,7 +5968,7 @@
       "route": "/admin/events",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:400",
+          "source": "crates/content/src/events/web.rs:428",
           "handler": "save_new::"
         }
       ]
@@ -5972,7 +5978,7 @@
       "route": "/admin/events/{id}",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:407",
+          "source": "crates/content/src/events/web.rs:435",
           "handler": "save_existing::"
         }
       ]
@@ -5982,7 +5988,7 @@
       "route": "/admin/events/{id}/status",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:411",
+          "source": "crates/content/src/events/web.rs:439",
           "handler": "status::"
         }
       ]
@@ -6002,7 +6008,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:697",
+          "source": "crates/admin/src/web.rs:700",
           "handler": "incidents::create::"
         }
       ]
@@ -6012,7 +6018,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:702",
+          "source": "crates/admin/src/web.rs:705",
           "handler": "incidents::assign::"
         }
       ]
@@ -6022,7 +6028,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:666",
+          "source": "crates/admin/src/web.rs:669",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -6032,7 +6038,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:658",
+          "source": "crates/admin/src/web.rs:661",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -6042,7 +6048,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:662",
+          "source": "crates/admin/src/web.rs:665",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -6112,7 +6118,7 @@
       "route": "/admin/news",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:267",
+          "source": "crates/content/src/news.rs:274",
           "handler": "create"
         }
       ]
@@ -6122,7 +6128,7 @@
       "route": "/admin/news/discussions/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news/discussion/web.rs:61",
+          "source": "crates/content/src/news/discussion/web.rs:67",
           "handler": "review"
         }
       ]
@@ -6132,7 +6138,7 @@
       "route": "/admin/news/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:276",
+          "source": "crates/content/src/news.rs:283",
           "handler": "update"
         }
       ]
@@ -6142,7 +6148,7 @@
       "route": "/admin/news/{id}/delete",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:283",
+          "source": "crates/content/src/news.rs:290",
           "handler": "delete"
         }
       ]
@@ -6152,7 +6158,7 @@
       "route": "/admin/news/{id}/revisions/{source}/restore",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:274",
+          "source": "crates/content/src/news.rs:281",
           "handler": "restore"
         }
       ]
@@ -6192,7 +6198,7 @@
       "route": "/admin/operational-mail",
       "sources": [
         {
-          "source": "crates/admin/src/operational_mail/http.rs:25",
+          "source": "crates/admin/src/operational_mail/http.rs:26",
           "handler": "compose::"
         }
       ]
@@ -6202,7 +6208,7 @@
       "route": "/admin/operational-mail/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/operational_mail/http.rs:29",
+          "source": "crates/admin/src/operational_mail/http.rs:30",
           "handler": "decide::"
         }
       ]
@@ -6262,7 +6268,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:678",
+          "source": "crates/admin/src/web.rs:681",
           "handler": "registration_policy::save::"
         }
       ]
@@ -6272,7 +6278,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:682",
+          "source": "crates/admin/src/web.rs:685",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -6282,7 +6288,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:653",
+          "source": "crates/admin/src/web.rs:656",
           "handler": "change::"
         }
       ]
@@ -6292,7 +6298,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:670",
+          "source": "crates/admin/src/web.rs:673",
           "handler": "invitations::create::"
         }
       ]
@@ -6302,7 +6308,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:674",
+          "source": "crates/admin/src/web.rs:677",
           "handler": "invitations::revoke::"
         }
       ]
@@ -6382,7 +6388,7 @@
       "route": "/admin/store-activation",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/panels/catalog.rs:35",
+          "source": "crates/admin/src/commerce/panels/catalog.rs:59",
           "handler": "activate"
         }
       ]
@@ -6392,7 +6398,7 @@
       "route": "/admin/store-catalog",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/panels/catalog.rs:28",
+          "source": "crates/admin/src/commerce/panels/catalog.rs:52",
           "handler": "stage"
         }
       ]
@@ -6952,7 +6958,7 @@
       "route": "/mfa/challenge",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:137",
+          "source": "crates/identity/src/mfa_http.rs:177",
           "handler": "challenge"
         }
       ]
@@ -6962,7 +6968,7 @@
       "route": "/mfa/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:148",
+          "source": "crates/identity/src/mfa_http.rs:188",
           "handler": "confirm"
         }
       ]
@@ -6972,7 +6978,7 @@
       "route": "/mfa/devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:149",
+          "source": "crates/identity/src/mfa_http.rs:189",
           "handler": "remove_device"
         }
       ]
@@ -6982,7 +6988,7 @@
       "route": "/mfa/disable",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:142",
+          "source": "crates/identity/src/mfa_http.rs:182",
           "handler": "disable"
         }
       ]
@@ -6992,7 +6998,7 @@
       "route": "/mfa/email",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:141",
+          "source": "crates/identity/src/mfa_http.rs:181",
           "handler": "email"
         }
       ]
@@ -7002,7 +7008,7 @@
       "route": "/mfa/enroll",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:147",
+          "source": "crates/identity/src/mfa_http.rs:187",
           "handler": "enroll"
         }
       ]
@@ -7012,7 +7018,7 @@
       "route": "/mfa/login",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:133",
+          "source": "crates/identity/src/mfa_http.rs:173",
           "handler": "login"
         }
       ]
@@ -7022,7 +7028,7 @@
       "route": "/mfa/manage",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:150",
+          "source": "crates/identity/src/mfa_http.rs:190",
           "handler": "manage"
         }
       ]
@@ -7032,7 +7038,7 @@
       "route": "/mfa/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:156",
+          "source": "crates/identity/src/mfa_http.rs:196",
           "handler": "revoke_native"
         }
       ]
@@ -7042,7 +7048,7 @@
       "route": "/mfa/oauth",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:159",
+          "source": "crates/identity/src/mfa_http.rs:199",
           "handler": "oauth_step_up"
         }
       ]
@@ -7052,7 +7058,7 @@
       "route": "/mfa/replace/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:151",
+          "source": "crates/identity/src/mfa_http.rs:191",
           "handler": "confirm_replacement"
         }
       ]
@@ -7338,7 +7344,7 @@
       "route": "/{lang}/account/journal/reports/email",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:478",
+          "source": "crates/playerdata/src/reports/http.rs:486",
           "handler": "preference"
         }
       ]
@@ -7348,7 +7354,7 @@
       "route": "/{lang}/account/journal/reports/notes",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:470",
+          "source": "crates/playerdata/src/reports/http.rs:478",
           "handler": "save_note"
         }
       ]
@@ -7358,7 +7364,7 @@
       "route": "/{lang}/account/journal/reports/weekly-note",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:479",
+          "source": "crates/playerdata/src/reports/http.rs:487",
           "handler": "save_weekly_note"
         }
       ]
@@ -7872,7 +7878,7 @@
       "route": "/{lang}/events/calendar/month",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:45",
+          "source": "crates/content/src/events/web.rs:46",
           "handler": "calendar::set_zone"
         }
       ]
@@ -7930,7 +7936,7 @@
       "route": "/{lang}/mfa/challenge",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:137",
+          "source": "crates/identity/src/mfa_http.rs:177",
           "handler": "challenge"
         }
       ]
@@ -7940,7 +7946,7 @@
       "route": "/{lang}/mfa/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:148",
+          "source": "crates/identity/src/mfa_http.rs:188",
           "handler": "confirm"
         }
       ]
@@ -7950,7 +7956,7 @@
       "route": "/{lang}/mfa/devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:149",
+          "source": "crates/identity/src/mfa_http.rs:189",
           "handler": "remove_device"
         }
       ]
@@ -7960,7 +7966,7 @@
       "route": "/{lang}/mfa/disable",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:142",
+          "source": "crates/identity/src/mfa_http.rs:182",
           "handler": "disable"
         }
       ]
@@ -7970,7 +7976,7 @@
       "route": "/{lang}/mfa/email",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:141",
+          "source": "crates/identity/src/mfa_http.rs:181",
           "handler": "email"
         }
       ]
@@ -7980,7 +7986,7 @@
       "route": "/{lang}/mfa/enroll",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:147",
+          "source": "crates/identity/src/mfa_http.rs:187",
           "handler": "enroll"
         }
       ]
@@ -7990,7 +7996,7 @@
       "route": "/{lang}/mfa/login",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:133",
+          "source": "crates/identity/src/mfa_http.rs:173",
           "handler": "login"
         }
       ]
@@ -8000,7 +8006,7 @@
       "route": "/{lang}/mfa/manage",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:150",
+          "source": "crates/identity/src/mfa_http.rs:190",
           "handler": "manage"
         }
       ]
@@ -8010,7 +8016,7 @@
       "route": "/{lang}/mfa/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:156",
+          "source": "crates/identity/src/mfa_http.rs:196",
           "handler": "revoke_native"
         }
       ]
@@ -8020,7 +8026,7 @@
       "route": "/{lang}/mfa/oauth",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:159",
+          "source": "crates/identity/src/mfa_http.rs:199",
           "handler": "oauth_step_up"
         }
       ]
@@ -8030,7 +8036,7 @@
       "route": "/{lang}/mfa/replace/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:151",
+          "source": "crates/identity/src/mfa_http.rs:191",
           "handler": "confirm_replacement"
         }
       ]
@@ -8040,7 +8046,7 @@
       "route": "/{lang}/news/{slug}/discussion",
       "sources": [
         {
-          "source": "crates/content/src/news/discussion/web.rs:47",
+          "source": "crates/content/src/news/discussion/web.rs:50",
           "handler": "submit"
         }
       ]
@@ -8050,7 +8056,7 @@
       "route": "/{lang}/news/{slug}/discussion/{id}/edit",
       "sources": [
         {
-          "source": "crates/content/src/news/discussion/web.rs:48",
+          "source": "crates/content/src/news/discussion/web.rs:51",
           "handler": "edit"
         }
       ]
@@ -8302,7 +8308,7 @@
       "route": "/{lang}/staff-invitation",
       "sources": [
         {
-          "source": "crates/admin/src/staff_web.rs:258",
+          "source": "crates/admin/src/staff_web.rs:255",
           "handler": "accept"
         }
       ]
@@ -8474,7 +8480,7 @@
       "route": "/admin/events/{id}",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:407",
+          "source": "crates/content/src/events/web.rs:435",
           "handler": "save_existing::"
         }
       ]
@@ -8484,7 +8490,7 @@
       "route": "/admin/events/{id}/status",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:411",
+          "source": "crates/content/src/events/web.rs:439",
           "handler": "status::"
         }
       ]
@@ -8494,7 +8500,7 @@
       "route": "/admin/news/{id}",
       "sources": [
         {
-          "source": "crates/content/src/news.rs:276",
+          "source": "crates/content/src/news.rs:283",
           "handler": "update"
         }
       ]
