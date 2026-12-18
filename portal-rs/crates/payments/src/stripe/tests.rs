@@ -10187,3 +10187,71 @@ async fn postgres_stripe_checkout_shows_status_and_only_offers_eligible_payment(
     assert_eq!(h.coins.balance(h.payer).await?.available_coins, 0);
     h.close().await
 }
+
+#[tokio::test]
+async fn postgres_exhausted_native_refund_is_visible_to_the_browser_payer() -> TestResult {
+    let (h, _provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "exhausted",
+            webhook::now()? - 5,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    sqlx::query("UPDATE coin_purchase_orders SET code=$2 WHERE id=$1")
+        .bind(order.order_id)
+        .bind(crate::refund_policy::QUEUED_CODE)
+        .execute(&h.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO outbox (kind,payload,idempotency_key,state,attempts,max_attempts)
+         SELECT 'payments.coin_refund',
+                jsonb_build_object('order',o.id::text,'intent',o.payment_intent_id::text),
+                o.id::text,'pending',0,3
+         FROM coin_purchase_orders o WHERE o.id=$1",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    let codes =
+        |orders: Vec<CoinOrder>| -> Vec<String> { orders.into_iter().map(|o| o.code).collect() };
+    let queued = crate::refund_policy::QUEUED_CODE.to_owned();
+    let exhausted = crate::refund_policy::EXHAUSTED_CODE.to_owned();
+    // A refund still being delivered stays queued everywhere.
+    assert_eq!(
+        codes(h.coins.browser_orders(h.payer).await?),
+        [queued.clone()]
+    );
+    assert_eq!(
+        h.coins
+            .checkout_status(h.payer, order.order_id)
+            .await?
+            .order
+            .code,
+        queued
+    );
+    sqlx::query(
+        "UPDATE outbox SET state='dead',attempts=max_attempts
+         WHERE kind='payments.coin_refund' AND idempotency_key=$1::text",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    let shown = h
+        .coins
+        .checkout_status(h.payer, order.order_id)
+        .await?
+        .order;
+    assert_eq!(shown.code, exhausted);
+    assert_eq!(shown.display_state(), "coin-refund-exhausted");
+    assert_eq!(codes(h.coins.browser_orders(h.payer).await?), [exhausted]);
+    // The native client contract keeps its frozen code set.
+    assert_eq!(codes(h.coins.native_orders(h.payer).await?), [queued]);
+    h.close().await
+}

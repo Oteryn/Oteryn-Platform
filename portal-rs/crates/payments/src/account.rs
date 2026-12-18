@@ -377,8 +377,9 @@ async fn entries(
     locale: Locale,
     refunds: Option<&crate::refund_policy::Dispatch>,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
+    let rows = sqlx::query(concat!("SELECT p.id,p.amount,p.currency,
         CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
+             WHEN ", crate::refund_policy::refund_delivery_exhausted!("o"), " THEN 'coin-refund-exhausted'
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'
              WHEN o.code='COIN_ORDER_PARTIALLY_REFUNDED' THEN 'coin-refund-partial'
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
@@ -389,7 +390,7 @@ async fn entries(
              THEN o.id END AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
-        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
+        LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2"))
         .bind(account).bind(i64::from(page - 1) * 20).bind(crate::coin::OrderState::Paid.code()).fetch_all(pool).await?;
     let refund_orders = if let Some(refunds) = refunds {
         let candidates = rows

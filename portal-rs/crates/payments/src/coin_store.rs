@@ -362,7 +362,13 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment,
+        order_columns!("code")
+    };
+    ($code:expr) => {
+        concat!(
+            "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,",
+            $code,
+            ",sandbox_expired_at IS NOT NULL AS sandbox_expired,environment,
          CASE WHEN checkout_url IS NOT NULL AND environment LIKE 'stripe:%' THEN (
              SELECT q.maturity_policy->>'stripe_merchant'
              FROM coin_purchase_quotes q
@@ -375,6 +381,7 @@ macro_rules! order_columns {
                  )
              )
          ) END AS checkout_merchant"
+        )
     };
 }
 
@@ -981,7 +988,13 @@ impl CoinPurchases {
     ) -> Result<Vec<CoinOrder>, CoinError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(),
+            // Browser reads show an exhausted refund delivery; the native
+            // order wire keeps the stored code.
+            order_columns!(concat!(
+                "CASE WHEN $3 AND ",
+                crate::refund_policy::refund_delivery_exhausted!("coin_purchase_orders"),
+                " THEN 'COIN_ORDER_REFUND_EXHAUSTED' ELSE code END AS code"
+            )),
             " FROM coin_purchase_orders WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL) ORDER BY created_at DESC, id DESC LIMIT $2"
         ))
         .bind(payer)
@@ -1470,7 +1483,20 @@ impl CoinPurchases {
         order: Uuid,
     ) -> Result<CheckoutStatus, CoinError> {
         self.enabled()?;
-        let row = self.find_order(payer, order).await?;
+        let mut row = self.find_order(payer, order).await?;
+        if row.order.code == crate::refund_policy::QUEUED_CODE {
+            let exhausted: bool = sqlx::query_scalar(concat!(
+                "SELECT EXISTS (SELECT FROM coin_purchase_orders o WHERE o.id=$1 AND ",
+                crate::refund_policy::refund_delivery_exhausted!("o"),
+                ")"
+            ))
+            .bind(order)
+            .fetch_one(&self.pool)
+            .await?;
+            if exhausted {
+                crate::refund_policy::EXHAUSTED_CODE.clone_into(&mut row.order.code);
+            }
+        }
         let bound = self.checkout_binding(&row).await?;
         let payment_open = bound
             && row.order.state == OrderState::AwaitingPayment

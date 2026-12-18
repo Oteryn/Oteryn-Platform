@@ -85,6 +85,34 @@ pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
 pub(crate) const REFUSED_CODE: &str = "COIN_ORDER_REFUND_REFUSED";
 pub(crate) const PARTIAL_CODE: &str = "COIN_ORDER_PARTIALLY_REFUNDED";
+/// Payer-facing projection of a queued refund whose delivery is exhausted.
+pub(crate) const EXHAUSTED_CODE: &str = "COIN_ORDER_REFUND_EXHAUSTED";
+
+// Settlement replaces the queued code in the same transaction as the payout
+// disposition, so the outbox supplies the current delivery state of a queued
+// refund, including for orders booked before this projection.
+macro_rules! refund_delivery_exhausted {
+    ($order:literal) => {
+        concat!(
+            $order,
+            ".code='COIN_ORDER_REFUND_QUEUED' AND EXISTS (
+            SELECT FROM outbox j WHERE j.kind='payments.coin_refund'
+                AND j.idempotency_key=",
+            $order,
+            ".id::text
+                AND j.payload->>'order'=",
+            $order,
+            ".id::text
+                AND j.payload->>'intent'=",
+            $order,
+            ".payment_intent_id::text
+                AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
+                                       AND j.leased_until<=statement_timestamp()))
+        )"
+        )
+    };
+}
+pub(crate) use refund_delivery_exhausted;
 
 #[derive(Clone, Debug)]
 pub struct Dispatch {
