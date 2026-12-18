@@ -83,8 +83,8 @@ impl Limits {
     }
 }
 pub type RecoveryFuture<'a> = Pin<Box<dyn Future<Output = Result<u64>> + Send + 'a>>;
-/// Trusted reconciler must lock its nonrollback fence in this transaction. A restore
-/// cannot race proof use. Native session/security generations are not this fence.
+/// Validate the generation under the caller's restore fence. Implementations with
+/// independent recovery state must protect it in the same transaction.
 pub trait RecoveryFence: std::fmt::Debug + Send + Sync {
     fn current<'a>(&'a self, tx: &'a mut Transaction<'_, Postgres>) -> RecoveryFuture<'a>;
 }
@@ -177,15 +177,16 @@ impl GameBoundary {
         let command: Option<(Vec<u8>,Vec<u8>,AccountId)>=sqlx::query_as("SELECT c.intent,c.intent_sha256,w.account_id FROM plat3_closure_commands c JOIN plat3_closure_work w USING(termination_id) WHERE c.operation_id=$1")
             .bind(operation).fetch_optional(&mut *tx).await?;
         let (intent_raw, intent_hash, account) = command.ok_or(Error::NoPending)?;
-        lock(&mut tx, account).await?.ok_or(Error::UnknownState)?;
-        let existing: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts WHERE operation_id=$1")
-                .bind(operation)
-                .fetch_optional(&mut *tx)
-                .await?;
+        // An authenticated exact replay of immutable evidence needs no lifecycle locks.
+        if stored_receipt(&mut tx, operation).await?.as_deref() == Some(raw) {
+            return Ok(());
+        }
+        lock_lifecycle_account(&mut tx, account)
+            .await?
+            .ok_or(Error::UnknownState)?;
+        // Another delivery may have committed while this one waited.
+        let existing = stored_receipt(&mut tx, operation).await?;
         if existing.as_deref() == Some(raw) {
-            // These immutable bytes were validated in the original generation.
-            tx.commit().await?;
             return Ok(());
         }
         let current = self.recovery(&mut tx).await?;
@@ -807,7 +808,7 @@ impl GameBoundary {
         decision: &str,
     ) -> Result<()> {
         let mut tx = crate::account_sweep::begin(pool).await?;
-        lock(&mut tx, termination.account_id)
+        lock_lifecycle_account(&mut tx, termination.account_id)
             .await?
             .ok_or(Error::UnknownState)?;
         self.enqueue(&mut tx, termination, Some(decision)).await?;
@@ -970,6 +971,9 @@ impl Boundary for GameBoundary {
     ) -> BoundaryFuture<'a> {
         Box::pin(async move { self.enqueue(tx, termination, None).await })
     }
+    fn cancellation_uses_restore(&self) -> bool {
+        true
+    }
     fn cancelled<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
@@ -1020,6 +1024,18 @@ fn publication_digest(raw: &[u8]) -> Vec<u8> {
 fn digest(raw: &[u8]) -> Vec<u8> {
     Sha256::digest(raw).to_vec()
 }
+async fn stored_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    Ok(
+        sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts WHERE operation_id=$1")
+            .bind(operation)
+            .fetch_optional(&mut **tx)
+            .await?,
+    )
+}
+
 async fn now(tx: &mut Transaction<'_, Postgres>) -> Result<u64> {
     let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
         .fetch_one(&mut **tx)

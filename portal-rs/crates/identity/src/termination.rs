@@ -130,6 +130,10 @@ pub trait Boundary: std::fmt::Debug + Send + Sync {
     ) -> BoundaryFuture<'a> {
         Box::pin(async { Ok(()) })
     }
+    /// Cancellation needs the restore fence if it can emit a Game resolution.
+    fn cancellation_uses_restore(&self) -> bool {
+        false
+    }
     fn cancelled<'a>(
         &'a self,
         _: &'a mut Transaction<'_, Postgres>,
@@ -291,6 +295,8 @@ impl Terminations {
 
         let mut tx = self.pool.begin().await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        lock_restore(&mut tx).await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         let locked = lock(&mut tx, account).await?.ok_or(Error::Unavailable)?;
         if locked.status != "active" || locked.password_hash != password_hash {
             return Err(Error::Unavailable);
@@ -345,6 +351,10 @@ impl Terminations {
 
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        if self.boundary.cancellation_uses_restore() {
+            lock_restore(&mut tx).await?;
+            oteryn_db::mutation_budget(&mut tx).await?;
+        }
         let locked = lock(&mut tx, account).await?.ok_or(Error::Unavailable)?;
         if !matches!(locked.status.as_str(), "active" | "suspended")
             || locked.password_hash != password_hash
@@ -377,7 +387,7 @@ impl Terminations {
         // delivery is an outbox concern outside both account-lock transactions.
         {
             let mut tx = crate::account_sweep::begin(&self.pool).await?;
-            let Some(locked) = lock_for_sweep(&mut tx, account).await? else {
+            let Some(locked) = lock_lifecycle_for_sweep(&mut tx, account).await? else {
                 return Ok(false);
             };
             if let Some(termination) = pending(&mut tx, account).await? {
@@ -400,7 +410,7 @@ impl Terminations {
         }
         let mut tx = crate::account_sweep::begin(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
-        let Some(locked) = lock_for_sweep(&mut tx, account).await? else {
+        let Some(locked) = lock_lifecycle_for_sweep(&mut tx, account).await? else {
             return Ok(false);
         };
         if locked.status == "closed" {
@@ -559,6 +569,31 @@ async fn verify_password(candidate: &str, hash: String) -> Result<()> {
     }
     Ok(())
 }
+/// Restore dispositions take this row exclusively before locking the actor and RBAC.
+async fn lock_restore(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::UnknownState)?;
+    Ok(())
+}
+
+async fn lock_lifecycle_account(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<Option<Account>> {
+    lock_restore(tx).await?;
+    lock(tx, account).await
+}
+
+async fn lock_lifecycle_for_sweep(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<Option<Account>> {
+    lock_restore(tx).await?;
+    lock_for_sweep(tx, account).await
+}
+
 async fn lock(tx: &mut Transaction<'_, Postgres>, account: AccountId) -> Result<Option<Account>> {
     Ok(
         sqlx::query_as("SELECT * FROM accounts WHERE id=$1 FOR UPDATE")
