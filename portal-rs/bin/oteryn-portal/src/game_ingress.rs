@@ -21,6 +21,7 @@ use tower::ServiceExt;
 
 const CHARACTER_COMMANDS: &str = "/internal/v1/game-auth/character-commands/";
 const CLOSURE: &str = "/internal/v1/game-auth/account-closure";
+pub(crate) const BAZAAR_PREFIX: &str = "/internal/v1/bazaar/";
 const BAZAAR_EVENT: &str = "/internal/v1/game-events";
 const BAZAAR_RECEIPT_BYTES: usize = 270336;
 
@@ -112,6 +113,18 @@ impl GameIngress {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn bazaar_only(router: Router, commands: [u8; 32], receipts: [u8; 32]) -> Self {
+        Self {
+            bazaar: Some(BazaarIngress {
+                router,
+                commands,
+                receipts,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub fn is_configured(&self) -> bool {
         self.closure.is_some() || self.bazaar.is_some() || self.league.is_some()
     }
@@ -188,7 +201,7 @@ impl GameIngress {
         {
             (&closure.router, closure_identity)
         } else if let Some(bazaar) = &self.bazaar
-            && (path.starts_with("/internal/v1/bazaar/")
+            && (path.starts_with(BAZAAR_PREFIX)
                 || path == BAZAAR_EVENT
                 || is_character_command && bazaar_receipt_peer)
         {
