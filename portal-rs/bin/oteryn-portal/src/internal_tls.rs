@@ -214,7 +214,12 @@ pub async fn start(
         return Ok(None);
     };
     let tls = config.server_config()?;
-    let agents = AgentIdentities::configured()?.map(Arc::new);
+    // Admin agents connect only to the container that serves the staff panel.
+    let agents = if oteryn_admin::web::PanelConfig::configured()?.admin_panel {
+        AgentIdentities::configured()?.map(Arc::new)
+    } else {
+        None
+    };
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     tracing::info!(bind = %config.bind, "internal mTLS listener");
     Ok(Some(tokio::spawn(serve(listener, tls, app, agents, game))))
