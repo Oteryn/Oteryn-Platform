@@ -6,14 +6,39 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+pub(super) const WRITE_LOCK_TIMEOUT: &str = "100ms";
+
 /// Bound pool admission and each transaction's database waits.
 pub(super) async fn begin(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
-    begin_with_lock_timeout(pool, "100ms").await
+    begin_with_lock_timeout(pool, WRITE_LOCK_TIMEOUT).await
 }
 
 pub(super) async fn begin_read(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
     // Serving reads can wait briefly for the publisher to commit its projection.
     begin_with_lock_timeout(pool, "300ms").await
+}
+
+/// Take the exclusive League publication fence. The longer wait keeps the
+/// exclusive request queued while brief shared serving reads drain; later
+/// statements return to the ordinary write lock wait.
+pub(super) async fn begin_publication(pool: &PgPool) -> Result<Transaction<'_, Postgres>> {
+    let mut tx = begin_with_lock_timeout(pool, "500ms").await?;
+    sqlx::query("SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)")
+        .execute(&mut *tx)
+        .await?;
+    set_lock_timeout(&mut tx, WRITE_LOCK_TIMEOUT).await?;
+    Ok(tx)
+}
+
+pub(super) async fn set_lock_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    timeout: &str,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(timeout)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn begin_with_lock_timeout(
@@ -128,13 +153,8 @@ impl<A: Authority> League<A> {
         h.update(Sha256::digest(d.payload));
         h.update(Sha256::digest(d.wire));
         let fingerprint = schema::hash(&h.finalize());
-        let mut tx = begin(&self.pool).await?;
         // One lock order for all league writes, receipt identities and final controls.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = begin_publication(&self.pool).await?;
         let fence = self.authority.admission_fence(&mut tx, now).await?;
         if fence.epoch == 0
             || fence.recovery_generation == 0
@@ -303,10 +323,7 @@ impl<A: Authority> League<A> {
     ) -> Result<(Fence, [u64; 2], u64)> {
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
-            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-                .bind(timeout)
-                .execute(&mut **tx)
-                .await?;
+            set_lock_timeout(tx, timeout).await?;
         }
         sqlx::query(
             "SELECT pg_advisory_xact_lock_shared('league_subjects'::regclass::oid::int, 94000003)",
@@ -386,12 +403,7 @@ impl<A: Authority> League<A> {
             return Err(Error::Unavailable);
         }
         let cutoff = i64::try_from(now.saturating_sub(90 * 86400)).map_err(|_| Error::Invalid)?;
-        let mut tx = begin(&self.pool).await?;
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)",
-        )
-        .execute(&mut *tx)
-        .await?;
+        let mut tx = begin_publication(&self.pool).await?;
         sqlx::query("DELETE FROM league_audit WHERE ctid IN (SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 ORDER BY occurred_at_unix_ms / 1000 LIMIT 256)")
             .bind(cutoff)
             .execute(&mut *tx)

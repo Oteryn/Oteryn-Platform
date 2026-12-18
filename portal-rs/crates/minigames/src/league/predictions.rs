@@ -147,8 +147,11 @@ impl<A: Authority> League<A> {
         schema::ensure(schema::key(&form.choice))?;
         self.check_public_policy()?;
         tokio::time::timeout(Duration::from_secs(3), async {
-            let mut tx = store::begin(&self.pool).await?;
+            // Wait like a serving read for the publication fence, then keep the
+            // shorter lock wait for the account and prediction writes.
+            let mut tx = store::begin_read(&self.pool).await?;
             let (fence, [events, _], now) = self.serving_fence(&mut tx).await?;
+            store::set_lock_timeout(&mut tx, store::WRITE_LOCK_TIMEOUT).await?;
             let fence = Fence { complete_through: events, ..fence };
             if !eligible(&mut tx, account, true).await? {
                 return Err(Error::Denied);
