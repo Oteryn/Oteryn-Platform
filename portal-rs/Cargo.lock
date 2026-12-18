@@ -2862,6 +2862,7 @@ dependencies = [
  "tokio",
  "tower",
  "unic-langid",
+ "url",
  "uuid",
  "zune-jpeg",
 ]

@@ -1,0 +1,76 @@
+use super::*;
+
+#[test]
+fn ticket_destinations_resolve_against_the_public_page_origin() -> Result<(), url::ParseError> {
+    let page = Url::parse("https://portal.example.test/en/pages/contact-guide")?;
+    for href in [
+        "/pl/support/tickets?state=open#list",
+        "/en/support/tickets/create",
+        "../support/tickets",
+        "/en/other/%2e%2e/support/tickets",
+        "HTTPS://PORTAL.EXAMPLE.TEST:443/pl/support/tickets",
+        "//portal.example.test/en/support/tickets",
+    ] {
+        assert!(is_ticket_destination(href, Some(&page)), "{href}");
+    }
+
+    for href in [
+        "/pl/support/tickets-guide",
+        "support/tickets",
+        "?next=/en/support/tickets",
+        "#/en/support/tickets",
+        "https://portal.example.test:444/en/support/tickets",
+        "http://portal.example.test/en/support/tickets",
+        "https://portal.example.test@external.example.test/pl/support/tickets",
+        "//external.example.test/en/support/tickets",
+    ] {
+        assert!(!is_ticket_destination(href, Some(&page)), "{href}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unavailable_ticket_links_are_stripped_in_every_spelling() -> Result<(), url::ParseError> {
+    let page = Url::parse("https://portal.example.test/en/pages/contact-guide")?;
+    let ticket_links = [
+        "/en/support/tickets/create?draft=1#form",
+        "https://portal.example.test/en/support/tickets",
+        "//portal.example.test/en/support/tickets#replies",
+        "../support/tickets",
+        "/en/extra/../support/tickets",
+    ];
+    let safe = [
+        "https://external.example.test/en/support/tickets",
+        "/en/support/tickets-guide",
+    ];
+    let markdown = ticket_links
+        .iter()
+        .chain(&safe)
+        .map(|link| format!("[Link]({link})"))
+        .chain([format!("<a href=\"{}\">Inline HTML</a>", ticket_links[4])])
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let fallback = "Tickets unavailable.";
+    for tickets in [false, true] {
+        let actions = PublicActions {
+            tickets,
+            ..PublicActions::default()
+        };
+        for html in [
+            render_markdown_with_tickets(&markdown, tickets, Some(&page)),
+            render_public_markdown(&markdown, actions, fallback, false, Some(&page)),
+        ] {
+            for link in ticket_links {
+                assert_eq!(
+                    html.contains(&format!("href=\"{link}\"")),
+                    tickets,
+                    "{link}"
+                );
+            }
+            for link in safe {
+                assert!(html.contains(&format!("href=\"{link}\"")), "{link}");
+            }
+        }
+    }
+    Ok(())
+}
