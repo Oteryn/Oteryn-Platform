@@ -3243,10 +3243,12 @@ async fn check_report_sanction_links(
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (enabled.clone(), decision, 1, StatusCode::CONFLICT),
-        (enabled.clone(), disabled_profile, 2, StatusCode::NOT_FOUND),
+        // A stored decision resolves whatever the current Game profiles are:
+        // only the stale form version refuses it.
+        (enabled.clone(), disabled_profile, 1, StatusCode::CONFLICT),
         (enabled.clone(), pending, 2, StatusCode::NOT_FOUND),
         (enabled.clone(), Uuid::now_v7(), 2, StatusCode::NOT_FOUND),
-        (disabled, unrelated, 2, StatusCode::NOT_FOUND),
+        (disabled, unrelated, 1, StatusCode::CONFLICT),
     ] {
         assert_eq!(post(app, other_report, link(id, version)).await?, expected);
     }
@@ -3262,6 +3264,56 @@ async fn check_report_sanction_links(
         post(enabled.clone(), other_report, link(legacy, 2)).await?,
         StatusCode::SEE_OTHER
     );
+    // A registered N009 character sanction has no local sanction row.
+    let registered = Uuid::now_v7();
+    sqlx::query(
+        "WITH next AS (
+             UPDATE support_sanction_export_counter SET position=position+1
+             WHERE singleton RETURNING position
+         )
+         INSERT INTO support_sanction_export_revisions
+            (position,sanction_stream_id,decision_revision,account_id,character_id,kind,
+             reason_code,reason_text,starts_at_ms,ends_at_ms,revoked)
+         SELECT position,$1,1,$2,$3,2,7,'Registered conduct',1794000000000,1894000000000,false
+         FROM next",
+    )
+    .bind(registered)
+    .bind(target)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id) VALUES($1,$2)")
+        .bind(registered)
+        .bind(target)
+        .execute(pool)
+        .await?;
+    let registered_report: Uuid = sqlx::query_scalar(
+        "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,
+                                    target_reference,verified_target_account_id)
+         VALUES($1,$2,'player','conduct','Registered report',$3) RETURNING id",
+    )
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .bind(target)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        post(enabled.clone(), registered_report, link(registered, 1)).await?,
+        StatusCode::SEE_OTHER,
+        "a registered N009 sanction for the verified target must link"
+    );
+    let links: (Option<Uuid>, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT sanction_id,enforcement_decision_id,registered_sanction_id
+         FROM player_reports WHERE id=$1",
+    )
+    .bind(registered_report)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(links, (None, None, Some(registered)));
+    let after = audit(registered_report)
+        .await?
+        .ok_or("registered link audit missing")?;
+    assert_eq!(after["sanction_id"], serde_json::json!(registered));
     for (report, id, account) in [(report, decision, target), (other_report, legacy, owner)] {
         let after = audit(report).await?.ok_or("link audit missing")?;
         assert_eq!(after["sanction_id"], serde_json::json!(id));
