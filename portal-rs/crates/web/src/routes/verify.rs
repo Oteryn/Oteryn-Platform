@@ -183,8 +183,11 @@ async fn verification(
     Extension(session): Extension<BrowserSession>,
     (Extension(query), superseded): (Extension<Token>, Option<Extension<SupersededVerification>>),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
-    (method, headers): (axum::http::Method, axum::http::HeaderMap),
-    form: Result<Form<VerificationForm>, FormRejection>,
+    (method, headers, form): (
+        axum::http::Method,
+        axum::http::HeaderMap,
+        Result<Form<VerificationForm>, FormRejection>,
+    ),
 ) -> Result<Response, StatusCode> {
     let Some(Extension(axum::extract::ConnectInfo(peer))) = peer else {
         return Ok(crate::ratelimit::Denial::Unavailable.response(language, false));
