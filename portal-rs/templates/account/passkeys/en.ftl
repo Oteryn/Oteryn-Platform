@@ -8,3 +8,5 @@ passkeys-remove = Remove passkey
 passkeys-login = Sign in with a passkey
 passkeys-username = Account autofill
 passkeys-revoke = Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.
+passkeys-step-up = Authenticator code, recovery code or account recovery key
+passkeys-step-up-help = Needed when your account has an authenticator app or a confirmed recovery key. A code sent by email is not accepted.

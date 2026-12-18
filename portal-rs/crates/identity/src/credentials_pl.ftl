@@ -41,3 +41,5 @@ security-recovery-codes = Kody odzyskiwania
 
 password-changed = Twoje hasło zostało zmienione
 sign-in-unavailable = Logowanie hasłem jest obecnie niedostępne. Spróbuj ponownie później.
+step-up = Kod z aplikacji, kod odzyskiwania lub klucz odzyskiwania konta
+step-up-help = Wymagane, gdy konto ma potwierdzony klucz odzyskiwania. Kod wysłany e-mailem nie jest akceptowany.

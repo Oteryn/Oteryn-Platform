@@ -38,8 +38,8 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     if (invalidFirst) {
       await submit(page, form, { code: 'invalid-code' });
       await expect(main.getByRole('alert')).toHaveText(t(
-        'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.',
-        'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.'));
+        'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji albo nieużytego kodu odzyskiwania.',
+        'The code could not be verified. Try a current authenticator code or an unused recovery code.'));
     }
     await submit(page, form, { code: recoveryCode ?? await freshTotpCode(account) });
     await expect(page).toHaveURL(path(''));

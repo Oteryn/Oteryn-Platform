@@ -14322,19 +14322,6 @@
     },
     {
       "listener": "public",
-      "path": "/en/mfa/email",
-      "method": "POST",
-      "registrations": [
-        {
-          "source": "crates/identity/src/mfa_http.rs:142",
-          "guard": {
-            "kind": "anonymous"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
       "path": "/en/mfa/enroll",
       "method": "POST",
       "registrations": [
@@ -17239,19 +17226,6 @@
     },
     {
       "listener": "public",
-      "path": "/mfa/email",
-      "method": "POST",
-      "registrations": [
-        {
-          "source": "crates/identity/src/mfa_http.rs:142",
-          "guard": {
-            "kind": "anonymous"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
       "path": "/mfa/enroll",
       "method": "POST",
       "registrations": [
@@ -19841,19 +19815,6 @@
       "registrations": [
         {
           "source": "crates/identity/src/mfa_http.rs:143",
-          "guard": {
-            "kind": "anonymous"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/pl/mfa/email",
-      "method": "POST",
-      "registrations": [
-        {
-          "source": "crates/identity/src/mfa_http.rs:142",
           "guard": {
             "kind": "anonymous"
           }

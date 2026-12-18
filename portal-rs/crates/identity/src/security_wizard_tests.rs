@@ -313,14 +313,18 @@ async fn audit02_production_facts_report_four_and_revocations()
         "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
     )
     .bind(id)
-    .bind(crate::password::hash("wizard recovery key")?)
+    .bind(crate::password::hash(&crate::recovery_key::normalize(
+        "wizard recovery key",
+    ))?)
     .execute(&db.pool)
     .await?;
-    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('ab','hex'),true)").bind(id).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,'backup-wizard@example.test',now())").bind(id).execute(&db.pool).await?;
     let mut keys = crate::recovery_key::RecoveryKeys::new(db.pool.clone());
     keys.enabled.0 = true;
-    let pending = keys.generate(id, current).await?;
+    let pending = keys
+        .generate_with_step_up(id, current, "wizard recovery key")
+        .await?;
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('ab','hex'),true)").bind(id).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,'backup-wizard@example.test',now())").bind(id).execute(&db.pool).await?;
     let app = production(db.pool.clone(), true).layer(Extension(Viewer(id)));
     let response = app
         .clone()
@@ -403,6 +407,7 @@ async fn audit02_password_history_includes_reset_and_recovery()
                     current_password: "original test password".into(),
                     password: "changed test password".into(),
                     password_confirmation: "changed test password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,
@@ -435,7 +440,14 @@ async fn audit02_password_history_includes_reset_and_recovery()
         crate::reset::Completion::Completed
     );
     let reset_facts = facts.load(id).await?;
-    assert_eq!(reset_facts.recovery_key, Evidence::Missing);
+    // An e-mailed reset keeps the confirmed recovery key; the wizard reports
+    // the key missing once it is revoked.
+    assert_eq!(reset_facts.recovery_key, Evidence::Complete);
+    sqlx::query("UPDATE account_recovery_keys SET revoked_at=now() WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(facts.load(id).await?.recovery_key, Evidence::Missing);
     let reset_date = reset_facts.password_changed_at.ok_or("reset date")?;
     assert!(reset_date > old);
     let flags: crate::recovery_key::FeatureFlags = [crate::recovery_key::FEATURE.into()].into();

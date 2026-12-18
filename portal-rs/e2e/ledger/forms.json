@@ -1548,37 +1548,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 31,
-    "action": "/{lang}/mfa/email{native_query}",
-    "method": "POST",
-    "route_pattern": null,
-    "crate": "web",
-    "fields": [
-      "_csrf"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
-    "line": 37,
-    "action": "/{lang}/mfa/confirm",
-    "method": "POST",
-    "route_pattern": "/{lang}/mfa/confirm",
-    "crate": "identity",
-    "fields": [
-      "_csrf",
-      "code",
-      "password"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
-    "line": 37,
+    "line": 36,
     "action": "/{lang}/mfa/replace/confirm",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/replace/confirm",
@@ -1594,7 +1564,24 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 48,
+    "line": 41,
+    "action": "/{lang}/mfa/confirm",
+    "method": "POST",
+    "route_pattern": "/{lang}/mfa/confirm",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "code",
+      "password",
+      "step_up"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/account/mfa/page.html",
+    "line": 53,
     "action": "/{lang}/mfa/enroll",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/enroll",
@@ -1609,7 +1596,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 54,
+    "line": 59,
     "action": "/{lang}/mfa/manage",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/manage",
@@ -1626,7 +1613,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 70,
+    "line": 75,
     "action": "/{lang}/mfa/devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/devices",
@@ -1641,7 +1628,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 79,
+    "line": 84,
     "action": "/{lang}/mfa/native-devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/native-devices",
@@ -1686,7 +1673,7 @@
   },
   {
     "template": "templates/account/passkeys/page.html",
-    "line": 18,
+    "line": 19,
     "action": "/{lang}/account/passkeys/{id}/remove",
     "method": "POST",
     "route_pattern": "/{lang}/account/passkeys/{id}/remove",

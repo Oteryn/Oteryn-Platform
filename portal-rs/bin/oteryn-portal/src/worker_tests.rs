@@ -1669,6 +1669,7 @@ async fn credentials_only_delivery() -> TestResult {
                     current_password: "current test password".into(),
                     password: "replacement test password".into(),
                     password_confirmation: "replacement test password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,

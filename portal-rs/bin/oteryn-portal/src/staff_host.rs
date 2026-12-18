@@ -184,7 +184,6 @@ fn auth_path(path: &str) -> bool {
             | "/logout"
             | "/mfa/login"
             | "/mfa/challenge"
-            | "/mfa/email"
             | "/mfa/disable"
             | "/mfa"
             | "/mfa/enroll"

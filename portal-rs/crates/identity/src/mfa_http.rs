@@ -178,7 +178,6 @@ fn compose_with_snapshot(
                 &format!("{prefix}/mfa/challenge"),
                 oteryn_web::html::get(show_challenge).post(challenge),
             )
-            .route(&format!("{prefix}/mfa/email"), post(email))
             .route(
                 &format!("{prefix}{DISABLE_PATH}"),
                 get(show_disable).post(disable),
@@ -1218,6 +1217,7 @@ struct Input {
     code: String,
     remember: Option<String>,
     device: String,
+    step_up: String,
 }
 async fn challenge(
     State(context): State<Context>,
@@ -1335,126 +1335,6 @@ async fn challenge(
         return Ok(response);
     }
     refusal(language, &session, &challenge_path(attempt)).await
-}
-async fn email(
-    State(context): State<Context>,
-    supplied: Option<Extension<RateLimiter>>,
-    Extension(language): Extension<Language>,
-    Extension(session): Extension<BrowserSession>,
-    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-    (headers, OriginalUri(uri), staff): (HeaderMap, OriginalUri, Option<Extension<StaffHost>>),
-) -> Result<Response, StatusCode> {
-    let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
-    if let Some(account) = session.account_id().await {
-        return signed_in_challenge(language, &session, attempt, account).await;
-    }
-    let limiter = supplied
-        .map(|v| v.0)
-        .unwrap_or_else(|| context.limiter.clone());
-    if let Err(r) = charge(
-        &limiter,
-        peer,
-        &headers,
-        language,
-        (None, None, None),
-        &[NamedPolicy::IdentityMfaChallengeSource],
-    )
-    .await
-    {
-        return Ok(*r);
-    }
-    let Some((token, step_up)) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
-    };
-    if step_up {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let id = context
-        .mfa
-        .pending_account(&token)
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if let Err(r) = charge(
-        &limiter,
-        peer,
-        &headers,
-        language,
-        (None, Some(id.to_string()), None),
-        &[
-            NamedPolicy::IdentityMfaChallenge,
-            NamedPolicy::IdentityMfaChallengeIdentity,
-        ],
-    )
-    .await
-    {
-        return Ok(*r);
-    }
-    // SMTP must be configured before creating a fallback code; no browser response contains it.
-    let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some(deadline) = session.usable_until().await.map_err(unavailable)? else {
-        return Err(StatusCode::CONFLICT);
-    };
-    let Some((to, code, deadline)) = context
-        .mfa
-        .email_code_until(&token, Some(deadline))
-        .await
-        .map_err(unavailable)?
-    else {
-        return Ok(redirect(language, &challenge_path(attempt)));
-    };
-    let text = Page::new(language, "", false);
-    let subject = text.text("mfa-email-subject");
-    let deadline = deadline.to_offset(sqlx::types::time::UtcOffset::UTC);
-    let remaining =
-        std::time::Duration::try_from(deadline - sqlx::types::time::OffsetDateTime::now_utc())
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let body = format!(
-        "{}\n{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n\n{code}",
-        text.text("mfa-email-body"),
-        deadline.year(),
-        u8::from(deadline.month()),
-        deadline.day(),
-        deadline.hour(),
-        deadline.minute(),
-        deadline.second(),
-    );
-    tokio::time::timeout(remaining, send_email(&host, &from, &to, subject, body))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    context
-        .mfa
-        .email_delivered(&token, &code)
-        .await
-        .map_err(unavailable)?;
-    Ok(redirect(language, &challenge_path(attempt)))
-}
-
-pub(crate) async fn send_email(
-    host: &str,
-    from: &str,
-    to: &str,
-    subject: String,
-    body: String,
-) -> Result<(), StatusCode> {
-    use lettre::AsyncTransport;
-    let smtp = oteryn_notify::smtp::transport(
-        host,
-        std::env::var("OTERYN_SMTP_USERNAME").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        std::env::var("OTERYN_SMTP_PASSWORD").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-    )
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let message = lettre::Message::builder()
-        .from(from.parse().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
-        .to(to.parse().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
-        .subject(subject)
-        .body(body)
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    smtp.send(message)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(())
 }
 async fn settings_mode(mfa: &Mfa, id: uuid::Uuid) -> Result<&'static str, StatusCode> {
     Ok(if mfa.enrolled(id).await.map_err(unavailable)? {
@@ -1590,7 +1470,7 @@ async fn confirm(
     let input = form.map(|v| v.0).unwrap_or_default();
     if let Some(codes) = context
         .mfa
-        .confirm(
+        .confirm_with_step_up(
             oteryn_identity::mutation_actor::MutationActor::browser(
                 id,
                 session
@@ -1600,6 +1480,7 @@ async fn confirm(
             ),
             &input.password,
             &input.code,
+            &input.step_up,
         )
         .await
         .map_err(unavailable)?

@@ -79,6 +79,14 @@ impl Database {
         self.keys().confirm(id, CURRENT, &key).await?;
         Ok(key)
     }
+    /// Replaces the confirmed `old` key, which is the step-up without TOTP.
+    async fn replace_key(&self, id: AccountId, old: &str) -> Result<String> {
+        let key = self.keys().generate_with_step_up(id, CURRENT, old).await?;
+        self.keys()
+            .confirm_with_step_up(id, CURRENT, &key, old)
+            .await?;
+        Ok(key)
+    }
     fn app(&self) -> Router {
         oteryn_web::router(
             oteryn_web::AppState {
@@ -328,7 +336,7 @@ async fn postgres_pending_replaced_revoked_and_bad_password_refused() -> Result 
         Err(Error::Rejected)
     ));
     db.keys().confirm(id, CURRENT, &old).await?;
-    let key = db.key(id).await?;
+    let key = db.replace_key(id, &old).await?;
     assert_ne!(old, key);
     assert!(matches!(
         db.keys()
@@ -346,7 +354,7 @@ async fn postgres_pending_replaced_revoked_and_bad_password_refused() -> Result 
         db.keys().revoke(id, "wrong").await,
         Err(Error::Rejected)
     ));
-    db.keys().revoke(id, CURRENT).await?;
+    db.keys().revoke_with_step_up(id, CURRENT, &key).await?;
     assert!(matches!(
         db.keys()
             .recover("owner@example.test", &key, NEW, NEW)
@@ -691,9 +699,14 @@ async fn postgres_browser_generate_confirm_and_revoke() -> Result {
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(!html.contains(raw));
+    let revoke = serde_urlencoded::to_string([
+        ("_csrf", "b".repeat(64)),
+        ("current_password", CURRENT.to_owned()),
+        ("step_up", raw.to_owned()),
+    ])?;
     let response = db
         .app()
-        .oneshot(post("/en/account/recovery-key/revoke", &cookie, &form)?)
+        .oneshot(post("/en/account/recovery-key/revoke", &cookie, &revoke)?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
@@ -709,6 +722,7 @@ async fn postgres_browser_generate_confirm_and_revoke() -> Result {
         let delete = serde_urlencoded::to_string([
             ("_csrf", "b".repeat(64)),
             ("current_password", password.to_owned()),
+            ("step_up", replacement.clone()),
         ])?;
         let response = db
             .app()
@@ -741,10 +755,16 @@ async fn postgres_browser_generate_confirm_and_revoke() -> Result {
     db.close().await
 }
 
-async fn browser_candidate(db: &Database, cookie: &str, locale: &str) -> Result<String> {
+async fn browser_candidate(
+    db: &Database,
+    cookie: &str,
+    locale: &str,
+    step_up: &str,
+) -> Result<String> {
     let form = serde_urlencoded::to_string([
         ("_csrf", "b".repeat(64)),
         ("current_password", CURRENT.to_owned()),
+        ("step_up", step_up.to_owned()),
     ])?;
     let response = db
         .app()
@@ -773,11 +793,13 @@ async fn browser_confirm(
     cookie: &str,
     locale: &str,
     key: &str,
+    step_up: &str,
 ) -> Result<StatusCode> {
     let form = serde_urlencoded::to_string([
         ("_csrf", "b".repeat(64)),
         ("current_password", CURRENT.to_owned()),
         ("recovery_key", key.to_owned()),
+        ("step_up", step_up.to_owned()),
     ])?;
     Ok(db
         .app()
@@ -834,7 +856,7 @@ async fn postgres_browser_abandoned_replacement_preserves_saved_key() -> Result 
     .execute(&db.pool)
     .await?;
     let cookie = db.session(Some(id)).await?;
-    let abandoned = browser_candidate(&db, &cookie, "pl").await?;
+    let abandoned = browser_candidate(&db, &cookie, "pl", saved).await?;
     assert!(!browser_recovers(&db, &cookie, "pl", &abandoned).await?);
     assert!(
         browser_recovers(&db, &cookie, "pl", saved).await?,
@@ -862,8 +884,8 @@ async fn postgres_browser_replacement_tabs_promote_only_acknowledged_key() -> Re
     let id = db.account().await?;
     let saved = db.key(id).await?;
     let cookie = db.session(Some(id)).await?;
-    let first = browser_candidate(&db, &cookie, "en").await?;
-    let retry = browser_candidate(&db, &cookie, "pl").await?;
+    let first = browser_candidate(&db, &cookie, "en", &saved).await?;
+    let retry = browser_candidate(&db, &cookie, "pl", &saved).await?;
     assert_ne!(first, retry);
 
     // Discard the original pool. A newly started router can acknowledge the
@@ -903,15 +925,15 @@ async fn postgres_browser_replacement_tabs_promote_only_acknowledged_key() -> Re
     assert!(snapshot.get("account_recovery_key_candidates").is_none());
 
     assert_eq!(
-        browser_confirm(&db, &cookie, "en", "wrong").await?,
+        browser_confirm(&db, &cookie, "en", "wrong", &saved).await?,
         StatusCode::FOUND
     );
     assert_eq!(
-        browser_confirm(&db, &cookie, "en", &first).await?,
+        browser_confirm(&db, &cookie, "en", &first, &saved).await?,
         StatusCode::OK
     );
     assert_eq!(
-        browser_confirm(&db, &cookie, "pl", &retry).await?,
+        browser_confirm(&db, &cookie, "pl", &retry, &first).await?,
         StatusCode::FOUND
     );
     assert!(matches!(
@@ -945,20 +967,20 @@ async fn postgres_browser_replacement_tabs_promote_only_acknowledged_key() -> Re
 async fn postgres_expired_replacement_can_be_retried() -> Result {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let id = db.account().await?;
-    db.key(id).await?;
+    let saved = db.key(id).await?;
     let cookie = db.session(Some(id)).await?;
-    let expired = browser_candidate(&db, &cookie, "en").await?;
+    let expired = browser_candidate(&db, &cookie, "en", &saved).await?;
     sqlx::query("UPDATE account_recovery_key_candidates SET expires_at=clock_timestamp() WHERE account_id=$1")
         .bind(id)
         .execute(&db.pool)
         .await?;
     assert_eq!(
-        browser_confirm(&db, &cookie, "en", &expired).await?,
+        browser_confirm(&db, &cookie, "en", &expired, &saved).await?,
         StatusCode::FOUND
     );
-    let retry = browser_candidate(&db, &cookie, "en").await?;
+    let retry = browser_candidate(&db, &cookie, "en", &saved).await?;
     assert_eq!(
-        browser_confirm(&db, &cookie, "en", &retry).await?,
+        browser_confirm(&db, &cookie, "en", &retry, &saved).await?,
         StatusCode::OK
     );
     db.close().await
@@ -973,7 +995,7 @@ async fn postgres_mfa_uses_saved_key_during_replacement() -> Result {
         .execute(&db.pool)
         .await?;
     let key = db.key(id).await?;
-    let pending = db.keys().generate(id, CURRENT).await?;
+    let pending = db.keys().generate_with_step_up(id, CURRENT, &key).await?;
     let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
     let email = "owner@example.test";
     assert!(!mfa.disable_with_recovery_key(email, &pending).await?);
@@ -1491,5 +1513,363 @@ async fn postgres_recovery_key_generation_rechecks_session_after_key_wait() -> R
         assert_eq!(current, original);
         assert_eq!(candidates, i64::from(!revoke));
     }
+    db.close().await
+}
+
+/// Seeds a live passkey for `id`, as a registration would.
+async fn seed_passkey(db: &Database, id: AccountId) -> Result {
+    sqlx::query(
+        "INSERT INTO account_passkeys(account_id,credential_id,credential) VALUES ($1,uuid_send($1),'{}')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+/// Completes an e-mailed password reset for the fixture owner.
+async fn mailbox_reset(db: &Database, id: AccountId, password: &str) -> Result {
+    let token = "e".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_password_resets(account_id,token_hash,expires_at) VALUES($1,$2,now()+interval '1 hour')",
+    )
+    .bind(id)
+    .bind(token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    crate::breach::tests::allow(&db.pool, password).await?;
+    assert_eq!(
+        crate::reset::complete(
+            &db.pool,
+            crate::reset::Input {
+                email: "owner@example.test".into(),
+                token,
+                password: password.into(),
+                password_confirmation: password.into(),
+            },
+        )
+        .await?,
+        crate::reset::Completion::Completed
+    );
+    Ok(())
+}
+
+async fn passkeys(db: &Database, id: AccountId) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM account_passkeys WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn email_reset_keeps_confirmed_recovery_key_for_recover() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    seed_passkey(&db, id).await?;
+    mailbox_reset(&db, id, "mailbox reset password").await?;
+    // The reset still removes passkeys but keeps the confirmed key usable.
+    assert_eq!(passkeys(&db, id).await?, 0);
+    assert_eq!(
+        db.keys()
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await?,
+        id
+    );
+    let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert!(password::verify(NEW, &stored));
+    db.close().await
+}
+
+#[tokio::test]
+async fn recovery_key_recovers_account_after_mailbox_reset_and_pending_email_change() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    // Whoever controls the mailbox sets a password and a primary address change
+    // waits out its delay.
+    mailbox_reset(&db, id, "attacker chosen password").await?;
+    sqlx::query("INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,confirmed_at,apply_after,expires_at,revert_until) SELECT id,'primary',email,'attacker@example.test',$2,$3,false,now(),now()+interval '7 days',now()+interval '8 days',now()+interval '30 days' FROM accounts WHERE id=$1").bind(id).bind(vec![1u8;32]).bind(vec![2u8;32]).execute(&db.pool).await?;
+    let attacker = "c".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours',(SELECT native_security_generation FROM accounts WHERE id=$2))").bind(token_hash(&attacker)).bind(id).bind("b".repeat(64)).execute(&db.pool).await?;
+    assert_eq!(
+        db.keys()
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await?,
+        id
+    );
+    let (email, cancelled, sessions, stored): (String, bool, i64, String) = sqlx::query_as(
+        "SELECT email,(SELECT cancelled_at IS NOT NULL FROM account_email_changes WHERE account_id=$1),
+                (SELECT count(*) FROM web_sessions WHERE account_id=$1),password_hash
+         FROM accounts WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(email, "owner@example.test");
+    assert!(cancelled, "recovery cancels the pending address change");
+    assert_eq!(sessions, 0);
+    assert!(password::verify(NEW, &stored));
+    db.close().await
+}
+
+fn totp_code(secret: &str, offset: u64) -> Result<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    Ok(totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(secret)?)
+        .build()?
+        .generate(now + offset)
+        .to_string())
+}
+
+#[tokio::test]
+async fn recovery_key_replace_confirm_and_revoke_refuse_password_only() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let keys = db.keys();
+    assert!(matches!(
+        keys.generate(id, CURRENT).await,
+        Err(Error::Rejected)
+    ));
+    assert!(matches!(
+        keys.generate_with_step_up(id, CURRENT, "OTERYN-0000-0000")
+            .await,
+        Err(Error::Rejected)
+    ));
+    let replacement = keys.generate_with_step_up(id, CURRENT, &key).await?;
+    assert!(matches!(
+        keys.confirm(id, CURRENT, &replacement).await,
+        Err(Error::Rejected)
+    ));
+    keys.confirm_with_step_up(id, CURRENT, &replacement, &key)
+        .await?;
+    assert!(matches!(
+        keys.revoke(id, CURRENT).await,
+        Err(Error::Rejected)
+    ));
+    // The replaced key is no longer a valid step-up.
+    assert!(matches!(
+        keys.revoke_with_step_up(id, CURRENT, &key).await,
+        Err(Error::Rejected)
+    ));
+    keys.revoke_with_step_up(id, CURRENT, &replacement).await?;
+    // With no confirmed key left the first key needs only the password.
+    db.key(id).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn recovery_key_changes_accept_totp_or_backup_code_step_up() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
+    let backup = mfa
+        .confirm_with_step_up(id, CURRENT, &totp_code(&enrollment.secret, 0)?, &key)
+        .await?
+        .ok_or("confirm refused")?;
+    let mut keys = db.keys();
+    keys.mfa = Some(mfa);
+    assert!(matches!(
+        keys.generate(id, CURRENT).await,
+        Err(Error::Rejected)
+    ));
+    // The confirmed key stays a valid step-up after an authenticator is enrolled.
+    keys.generate_with_step_up(id, CURRENT, &key).await?;
+    let replacement = keys
+        .generate_with_step_up(id, CURRENT, &totp_code(&enrollment.secret, 30)?)
+        .await?;
+    assert!(matches!(
+        keys.confirm(id, CURRENT, &replacement).await,
+        Err(Error::Rejected)
+    ));
+    keys.confirm_with_step_up(id, CURRENT, &replacement, &backup[0])
+        .await?;
+    assert!(matches!(
+        keys.revoke(id, CURRENT).await,
+        Err(Error::Rejected)
+    ));
+    // A used backup code does not count twice.
+    assert!(matches!(
+        keys.revoke_with_step_up(id, CURRENT, &backup[0]).await,
+        Err(Error::Rejected)
+    ));
+    keys.revoke_with_step_up(id, CURRENT, &backup[1]).await?;
+    assert!(matches!(
+        keys.recover("owner@example.test", &replacement, NEW, NEW)
+            .await,
+        Err(Error::Rejected)
+    ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn totp_enrolment_needs_the_confirmed_recovery_key() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
+    let code = totp_code(&enrollment.secret, 0)?;
+    // A password alone, or a wrong key, does not enrol an authenticator that
+    // would then count as a step-up for the recovery key.
+    assert!(mfa.confirm(id, CURRENT, &code).await?.is_none());
+    assert!(
+        mfa.confirm_with_step_up(id, CURRENT, &code, "OTERYN-0000-0000")
+            .await?
+            .is_none()
+    );
+    assert!(!mfa.enrolled(id).await?);
+    let backup = mfa
+        .confirm_with_step_up(id, CURRENT, &code, &key)
+        .await?
+        .ok_or("confirm refused")?;
+    assert_eq!(backup.len(), 8);
+    assert!(mfa.enrolled(id).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn totp_enrolment_without_a_confirmed_key_needs_only_the_password() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
+    mfa.confirm(id, CURRENT, &totp_code(&enrollment.secret, 0)?)
+        .await?
+        .ok_or("confirm refused")?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn backup_reset_reissue_never_replaces_a_confirmed_key() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let stored = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    let before = stored().await?;
+    let backup = "backup@example.test";
+    let token = "a".repeat(64);
+    sqlx::query(
+        "WITH backup AS (
+             INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES ($1,$2,clock_timestamp()) RETURNING verified_at
+         )
+         INSERT INTO account_password_resets(account_id,recovery_email,token_hash,expires_at,backup_verified_at)
+         SELECT $1,$2,$3,now()+interval '1 hour',verified_at FROM backup",
+    )
+    .bind(id)
+    .bind(backup)
+    .bind(token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    // The backup mailbox is not offered a replacement for a confirmed key,
+    // and the refusal leaves the reset link unused.
+    assert!(matches!(
+        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, b"test browser")
+            .await,
+        Err(Error::Rejected)
+    ));
+    let unused: bool = sqlx::query_scalar(
+        "SELECT used_at IS NULL AND key_reissue_grant_hash IS NULL
+         FROM account_password_resets WHERE account_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(unused);
+    assert_eq!(stored().await?, before);
+    assert_eq!(
+        db.keys()
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await?,
+        id
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn backup_reset_reissue_confirm_refuses_a_key_confirmed_after_issue() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let backup = "backup@example.test";
+    let token = "a".repeat(64);
+    sqlx::query(
+        "WITH backup AS (
+             INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES ($1,$2,clock_timestamp()) RETURNING verified_at
+         )
+         INSERT INTO account_password_resets(account_id,recovery_email,token_hash,expires_at,backup_verified_at)
+         SELECT $1,$2,$3,now()+interval '1 hour',verified_at FROM backup",
+    )
+    .bind(id)
+    .bind(backup)
+    .bind(token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    let browser = b"test browser";
+    let reissue =
+        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, browser).await?;
+    // A key confirmed after the grant was issued, without clearing the grant.
+    let confirmed = password::hash(&normalize("OTERYN-KEPT-0000-0000-0000"))?;
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at,created_at)
+         VALUES ($1,$2,now(),now())
+         ON CONFLICT (account_id) DO UPDATE SET key_hash=$2,confirmed_at=now(),
+           used_at=NULL,revoked_at=NULL",
+    )
+    .bind(id)
+    .bind(&confirmed)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        crate::reset::confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &reissue.grant,
+            &reissue.recovery_key,
+            CURRENT,
+            browser,
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    let stored: String =
+        sqlx::query_scalar("SELECT key_hash FROM account_recovery_keys WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(stored, confirmed);
     db.close().await
 }

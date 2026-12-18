@@ -1543,11 +1543,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
         SessionLayer::new(db.pool.clone()),
         false,
     );
-    for (method, path) in [
-        ("GET", "challenge"),
-        ("POST", "challenge"),
-        ("POST", "email"),
-    ] {
+    for (method, path) in [("GET", "challenge"), ("POST", "challenge")] {
         let response = app
             .clone()
             .oneshot(
@@ -3438,6 +3434,115 @@ async fn configured_mfa_origin_child() -> Result<(), Box<dyn std::error::Error>>
         .oneshot(challenge("https://portal.example.test")?)
         .await?;
     assert_ne!(same.status(), StatusCode::FORBIDDEN);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn totp_login_challenge_offers_no_email_code() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('mailbox@example.test',$1,'active','en',now()) RETURNING id")
+        .bind(oteryn_identity::password::hash("test password")?)
+        .fetch_one(&db.pool)
+        .await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let code = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
+        .build()?
+        .generate(now)
+        .to_string();
+    mfa.confirm(id, "test password", &code)
+        .await?
+        .ok_or("confirm")?;
+    let mut layer = SessionLayer::new(db.pool.clone());
+    layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
+    let app = compose(Router::new(), db.pool.clone(), mfa, layer, false);
+    let first_cookie = |response: &Response| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .rfind(|v| !v.contains("Max-Age=0"))
+            .ok_or("cookie")?
+            .split(';')
+            .next()
+            .ok_or("cookie")?
+            .to_owned())
+    };
+    let csrf_of = |body: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(body
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .ok_or("csrf")?
+            .to_owned())
+    };
+    let post = |path: &str, cookie: &str, body: String| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, "https://portal.example.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().ok()?))
+            .body(axum::body::Body::from(body))
+            .ok()
+    };
+    let login = app
+        .clone()
+        .oneshot(axum::http::Request::get("/en/login").body(axum::body::Body::empty())?)
+        .await?;
+    let cookie = first_cookie(&login)?;
+    let body = String::from_utf8(
+        axum::body::to_bytes(login.into_body(), 32768)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = csrf_of(&body)?;
+    let submitted = app
+        .clone()
+        .oneshot(
+            post(
+                "/en/login",
+                &cookie,
+                format!("_csrf={csrf}&email=mailbox%40example.test&password=test+password"),
+            )
+            .ok_or("login request")?,
+        )
+        .await?;
+    assert_eq!(submitted.headers()[header::LOCATION], "/en/mfa/challenge");
+    let cookie = first_cookie(&submitted)?;
+    let page = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/mfa/challenge")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    let html = String::from_utf8(
+        axum::body::to_bytes(page.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(!html.contains("/mfa/email"));
+    let csrf = csrf_of(&html)?;
+    let email = app
+        .clone()
+        .oneshot(post("/en/mfa/email", &cookie, format!("_csrf={csrf}")).ok_or("email request")?)
+        .await?;
+    // The e-mailed code fallback no longer exists.
+    assert_eq!(email.status(), StatusCode::NOT_FOUND);
+    let issued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM account_mfa_tokens WHERE purpose='email'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(issued, 0, "no e-mailed code is issued for a TOTP account");
     db.close().await?;
     Ok(())
 }

@@ -223,7 +223,6 @@ async fn fixture(name: &str, mode: &str) -> Result {
         for fragment in [
             "/verify-email?token=",
             "/reset-password/",
-            "123456",
             "/staff-invite?token=",
         ] {
             assert!(
@@ -254,7 +253,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
         assert_eq!(count, 1);
     }
     if name == "production_smtp_senders_both_tls_modes" {
-        assert_eq!(count, 5);
+        assert_eq!(count, 4);
     }
     Ok(())
 }
@@ -1275,15 +1274,6 @@ async fn production_smtp_senders_both_tls_modes() -> Result {
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(attempts, 1);
-    crate::mfa_http::send_email(
-        "localhost",
-        "portal@example.test",
-        "smtp@example.test",
-        "MFA code".into(),
-        "123456".into(),
-    )
-    .await
-    .map_err(|_| "MFA send failed")?;
     db.close().await?;
     eprintln!(
         "PG production_smtp_senders_both_tls_modes {} {:.3}s",

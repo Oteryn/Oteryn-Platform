@@ -470,7 +470,8 @@ async fn audit_failure_rolls_back_password_token_and_sessions()
         complete(p, input("reset@example.test", &t)).await?,
         Completion::Completed
     );
-    independent_credentials::assert_revoked(p, id, true).await?;
+    // The e-mailed reset removes passkeys and keeps the confirmed recovery key.
+    independent_credentials::assert_passkeys_and_key(p, id, true, false).await?;
     db.close().await
 }
 
@@ -667,7 +668,8 @@ async fn audit02_password_change_refuses_preexisting_reset_link()
                 crate::credentials::PasswordChange {
                     current_password: "initial password".into(),
                     password: "replacement password".into(),
-                    password_confirmation: "replacement password".into()
+                    password_confirmation: "replacement password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,
@@ -964,8 +966,9 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         .await?;
     let mut keys = recovery_key::RecoveryKeys::new(db.pool.clone());
     keys.enabled = Enabled(true);
-    let saved = keys.generate(id, current).await?;
-    keys.confirm(id, current, &saved).await?;
+    // A reissue never replaces a confirmed key (see
+    // backup_reset_reissue_never_replaces_a_confirmed_key), so the account holds
+    // only an unconfirmed key that the reissued key must not let anyone confirm.
     let replacement = keys.generate(id, current).await?;
     let backup = "backup@example.test";
     let browser = b"owner browser";
@@ -1016,7 +1019,8 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         &stored
     ));
     assert!(matches!(
-        keys.confirm(id, current, &replacement).await,
+        keys.confirm_with_step_up(id, current, &replacement, &grant.recovery_key)
+            .await,
         Err(recovery_key::Error::Rejected)
     ));
     assert!(matches!(

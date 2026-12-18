@@ -4758,36 +4758,6 @@
       ]
     },
     {
-      "route": "/{lang}/mfa/email",
-      "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
-      "methods": [
-        "POST"
-      ],
-      "sources": [
-        "crates/identity/src/mfa_http.rs:142"
-      ]
-    },
-    {
-      "route": "/mfa/email",
-      "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_CREDENTIALS",
-        "OTERYN_ACCOUNT_MFA",
-        "OTERYN_ACCOUNT_RECOVERY_KEYS"
-      ],
-      "methods": [
-        "POST"
-      ],
-      "sources": [
-        "crates/identity/src/mfa_http.rs:prefix alias"
-      ]
-    },
-    {
       "route": "/{lang}/mfa/disable",
       "crate": "identity",
       "flags": [

@@ -41,3 +41,5 @@ security-recovery-codes = Recovery codes
 
 password-changed = Your password has been changed
 sign-in-unavailable = Password sign-in is currently unavailable. Try again later.
+step-up = Authenticator code, recovery code or account recovery key
+step-up-help = Needed when your account has a confirmed recovery key. A code sent by email is not accepted.

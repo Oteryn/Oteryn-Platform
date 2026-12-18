@@ -547,3 +547,26 @@ async fn exercise_optional_dispatch(
     );
     Ok(())
 }
+
+#[test]
+fn password_changed_notice_names_revoked_credentials() {
+    for (locale, revoked) in [
+        (
+            Locale::En,
+            ["other sign-ins were ended", "passkeys", "recovery key"],
+        ),
+        (
+            Locale::Pl,
+            [
+                "Zakończono wszystkie inne logowania",
+                "klucze dostępu",
+                "klucz odzyskiwania",
+            ],
+        ),
+    ] {
+        let rendered = EmailTemplate::PasswordChanged.render(locale).unwrap();
+        for phrase in revoked {
+            assert!(rendered.text.contains(phrase), "{phrase}");
+        }
+    }
+}

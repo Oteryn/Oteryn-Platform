@@ -237,7 +237,7 @@ async fn security_landing(Extension(lang): Extension<Language>) -> Redirect {
 
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}{% include \"account/security_navigation.html\" %}{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p><p><label for=\"step-up\">{{ step_up }}</label><br><input class=\"op-input\" id=\"step-up\" name=\"step_up\" autocomplete=\"off\" spellcheck=\"false\" maxlength=\"160\" aria-describedby=\"step-up-help\"></p><p id=\"step-up-help\">{{ step_up_help }}</p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}{% include \"account/security_navigation.html\" %}{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
     ext = "html",
     config = "../../templates/account/lifecycle/askama.toml"
 )]
@@ -247,6 +247,8 @@ struct Page {
     current: String,
     new: String,
     confirm: String,
+    step_up: String,
+    step_up_help: String,
     submit: String,
     csrf: String,
     change: bool,
@@ -315,6 +317,8 @@ async fn page(
         current: text(lang, "current"),
         new: text(lang, "new"),
         confirm: text(lang, "confirm"),
+        step_up: text(lang, "step-up"),
+        step_up_help: text(lang, "step-up-help"),
         submit: text(lang, "submit"),
         csrf: session
             .csrf_token()
@@ -550,6 +554,8 @@ struct Input {
     password: String,
     #[serde(default)]
     password_confirmation: String,
+    #[serde(default)]
+    step_up: String,
 }
 #[derive(serde::Deserialize)]
 struct SudoInput {
@@ -606,6 +612,7 @@ async fn change(
                 current_password: input.current_password,
                 password: input.password,
                 password_confirmation: input.password_confirmation,
+                step_up: input.step_up,
             },
         )
         .await

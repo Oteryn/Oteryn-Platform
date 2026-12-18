@@ -114,27 +114,6 @@
   {
     "listener": "public",
     "method": "POST",
-    "path": "/mfa/email",
-    "source": "crates/identity/src/mfa_http.rs:634",
-    "reason": "The anonymous browser lacks a pending MFA grant. The handler persists the challenge source charge before refusing the request."
-  },
-  {
-    "listener": "public",
-    "method": "POST",
-    "path": "/pl/mfa/email",
-    "source": "crates/identity/src/mfa_http.rs:634",
-    "reason": "The anonymous browser lacks a pending MFA grant. The handler persists the challenge source charge before refusing the request."
-  },
-  {
-    "listener": "public",
-    "method": "POST",
-    "path": "/en/mfa/email",
-    "source": "crates/identity/src/mfa_http.rs:634",
-    "reason": "The anonymous browser lacks a pending MFA grant. The handler persists the challenge source charge before refusing the request."
-  },
-  {
-    "listener": "public",
-    "method": "POST",
     "path": "/forgot-password",
     "source": "crates/identity/src/reset_http.rs:271",
     "reason": "The handler persists the password recovery rate charge before it refuses signed-in actors. Its refusal therefore changes a non-exempt table."

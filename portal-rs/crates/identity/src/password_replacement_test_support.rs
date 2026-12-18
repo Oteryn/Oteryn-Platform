@@ -34,6 +34,16 @@ pub async fn assert_revoked(
     account: AccountId,
     revoked: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    assert_passkeys_and_key(pool, account, revoked, revoked).await
+}
+
+/// An e-mailed reset removes passkeys but keeps a confirmed recovery key.
+pub async fn assert_passkeys_and_key(
+    pool: &PgPool,
+    account: AccountId,
+    revoked: bool,
+    key_revoked_expected: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let passkeys = Passkeys::new(pool.clone(), "example.test", "https://example.test")
         .map_err(|error| format!("passkey service: {error:?}"))?;
     let listed = passkeys
@@ -52,7 +62,12 @@ pub async fn assert_revoked(
     .await?;
     assert_eq!(
         (ceremony, key_revoked, used, events),
-        (!revoked, revoked, false, i64::from(revoked))
+        (
+            !revoked,
+            key_revoked_expected,
+            false,
+            i64::from(key_revoked_expected)
+        )
     );
     Ok(())
 }

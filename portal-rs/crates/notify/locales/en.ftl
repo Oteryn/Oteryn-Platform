@@ -1,7 +1,7 @@
 new-device = New device
 device-login = Device login
 password-changed = Password changed
-password-body = Your account password has been changed. Your passkeys and your recovery key were revoked; add new passkeys and create a new recovery key.
+password-body = Your account password has been changed. All other sign-ins were ended, and your passkeys and account recovery key were revoked. Sign in and set up a new recovery key in your security settings. If you did not make this change, reset your password and contact support.
 support = Oteryn support
 newsletter-unsubscribe = Unsubscribe from the newsletter
 operational-unsubscribe = Unsubscribe from operational email

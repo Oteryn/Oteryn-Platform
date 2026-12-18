@@ -9,26 +9,22 @@ test('MFA aliases accept a real challenge and revoke its remembered device', asy
   const lang = info.project.metadata.locale;
   const account = await register(page, lang);
   await login(page, lang, account);
-  await enrollMfa(page, lang, account);
+  const [recoveryCode] = await enrollMfa(page, lang, account);
   await login(page, lang, account);
   await expect(page).toHaveURL(/\/mfa\/challenge$/);
-  await submit(page, 'main form[action$="/mfa/email"]');
-  await expect(page).toHaveURL(/\/mfa\/challenge$/);
-
-  const deliveredCode = (await mailLink(page, account.email, /(?:^|\r?\n)[a-f0-9]{64}(?=\r?\n|$)/)).trim();
 
   const origin = new URL(page.url()).origin;
   const csrf = await page.locator('main form[action$="/mfa/challenge"] [name=_csrf]').inputValue();
   const challenged = await page.request.post('/mfa/challenge', {
-    form: {_csrf: csrf, code: deliveredCode, remember: 'yes'},
+    form: {_csrf: csrf, code: recoveryCode.trim(), remember: 'yes'},
     headers: {origin}, maxRedirects: 0,
   });
   expect(challenged.status()).toBe(302);
   expect((await page.request.get(`/${lang}/account/privacy`, {maxRedirects: 0})).status()).toBe(200);
   expect(await query(`
     SELECT a.action FROM audit_log a JOIN accounts u ON u.id=a.actor
-    WHERE u.email=$1 AND a.action='mfa.login.email'
-  `, [account.email])).toEqual([{action: 'mfa.login.email'}]);
+    WHERE u.email=$1 AND a.action='mfa.login.recovery'
+  `, [account.email])).toEqual([{action: 'mfa.login.recovery'}]);
   expect((await page.goto(`/${lang}/mfa`)).status()).toBe(200);
   const device = 'main form[action$="/mfa/devices"]';
   await expect(page.locator(device)).toHaveCount(1);
@@ -244,8 +240,9 @@ for (const localized of [false, true]) {
     expect(confirmed.status()).toBe(200);
     expect(await readState()).toEqual([{confirmed: true, revoked: false}]);
 
+    // Revoking a confirmed key also needs the key itself as the step-up.
     const revoked = await page.request.delete(`${prefix}${manage}`, {
-      form, headers, maxRedirects: 0,
+      form: {...form, step_up: key}, headers, maxRedirects: 0,
     });
     expect(revoked.status()).toBe(303);
     expect(revoked.headers().location).toBe(`/${lang}${manage}`);

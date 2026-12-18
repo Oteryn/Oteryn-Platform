@@ -28,17 +28,22 @@
 <div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" {% if step_up %}inputmode="numeric" pattern="[0-9]{6}" maxlength="6"{% else %}maxlength="64"{% endif %} required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 {% if mode == "challenge" && !step_up %}<label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>{% endif %}
 <button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>
-{% if mode == "challenge" && !step_up %}<form method="post" action="/{{ lang }}/mfa/email{{ native_query }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>{% endif %}
 {% else if mode == "management-refused" %}
 <a class="op-button" href="/{{ lang }}/mfa">{{ self.text("mfa-back-to-settings") }}</a>
 {% else if mode == "enrollment" || mode == "replacement" %}
 {% if !secret.is_empty() %}<p>{{ self.text("mfa-provision") }}</p><p class="op-prose">{{ secret }}</p>{% endif %}
 {% if failed %}<a href="/{{ lang }}/mfa">{{ self.text("mfa-back-to-settings") }}</a>{% endif %}
-<form class="op-stack" method="post" action="/{{ lang }}/mfa/{% if mode == "replacement" %}replace/{% endif %}confirm">
+{% if mode == "replacement" %}<form class="op-stack" method="post" action="/{{ lang }}/mfa/replace/confirm">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required></div>
 <div class="op-field"><label for="code">{{ self.text("mfa-new-authenticator-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></div>
 <button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>
+{% else %}<form class="op-stack" method="post" action="/{{ lang }}/mfa/confirm">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required></div>
+<div class="op-field"><label for="code">{{ self.text("mfa-new-authenticator-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></div>
+<div class="op-field"><label for="step-up">{{ self.text("mfa-step-up") }}</label><input class="op-input" id="step-up" name="step_up" autocomplete="off" spellcheck="false" maxlength="160" aria-describedby="step-up-help"><p id="step-up-help">{{ self.text("mfa-step-up-help") }}</p></div>
+<button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>{% endif %}
 {% else if mode == "codes" %}
 <p>{{ self.text("mfa-save") }}</p>
 {% for code in codes %}<p><textarea class="op-input" readonly aria-label="{{ self.text("mfa-recovery") }}" rows="2">{{ code }}</textarea></p>{% endfor %}
