@@ -1116,6 +1116,16 @@ impl Authority {
             .map_err(domain)
     }
 
+    /// Custody check for paths that do not create a sale (cancellation and
+    /// funding pre-checks).
+    pub(super) async fn settlement_escrow_ready(
+        &self,
+        db: &mut PgConnection,
+        listing: &Listing,
+    ) -> Result<bool, crate::Error> {
+        Ok(self.settlement_escrow(db, listing).await?.is_some())
+    }
+
     pub(super) async fn snapshot_signer_trusted(
         &self,
         db: &mut PgConnection,
