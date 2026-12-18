@@ -10226,7 +10226,7 @@ async fn postgres_exhausted_native_refund_is_visible_to_the_browser_payer() -> T
     // A refund still being delivered stays queued everywhere.
     assert_eq!(
         codes(h.coins.browser_orders(h.payer).await?),
-        [queued.clone()]
+        [queued.as_str()]
     );
     assert_eq!(
         h.coins
