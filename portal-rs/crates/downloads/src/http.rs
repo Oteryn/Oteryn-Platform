@@ -186,6 +186,45 @@ fn document(result: Result<Vec<u8>, Error>, cache: &'static str) -> Response {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fallback_setup_guide_explains_when_login_is_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        let pool = oteryn_db::lazy_pool("postgres://localhost/unused")?;
+        for login in [false, true] {
+            let mut registry = Registry::default();
+            registry.login = login;
+            registry.registration = login;
+            for lang in ["en", "pl"] {
+                let path = format!("/{lang}/start");
+                let chrome = registry.chrome(lang, &path, Account::Anonymous);
+                let response = router(pool.clone(), FeatureFlags::default())
+                    .layer(Extension(chrome))
+                    .oneshot(Request::get(&path).body(Body::empty())?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+                assert_eq!(html.contains(&format!("href=\"/{lang}/login\"")), login);
+                assert_eq!(
+                    html.contains(&oteryn_ui::text(lang, "onboarding-login-paused")),
+                    !login
+                );
+                assert_eq!(
+                    html.contains(&oteryn_ui::text(lang, "onboarding-first-login")),
+                    login
+                );
+                assert!(html.contains(&oteryn_ui::text(lang, "onboarding-check-package")));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn errors_are_unavailable_or_refused_and_never_cached() {
         for (error, status) in [

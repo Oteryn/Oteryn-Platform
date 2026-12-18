@@ -29,6 +29,12 @@ use uuid::Uuid;
 #[path = "staff_web.rs"]
 mod invitations;
 
+/// Staff invitation acceptance without the environment-driven panel router.
+#[cfg(test)]
+pub(crate) fn invitation_acceptance_router(pool: PgPool, config: PanelConfig) -> Router {
+    invitations::acceptance_router(pool, config)
+}
+
 mod public_projections;
 #[path = "registration_policy.rs"]
 mod registration_policy;

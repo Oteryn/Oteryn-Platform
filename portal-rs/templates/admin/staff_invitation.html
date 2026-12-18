@@ -12,7 +12,7 @@
   <main class="op-panel op-stack">
     <h1>{{ self.label("invite-confirm-title") }}</h1>
     <p>{{ self.label(message) }}</p>
-    {% if message == "invite-sign-in" %}
+    {% if message == "invite-sign-in" || message == "invite-sign-in-only" %}
     <div class="op-row">
       <a class="op-button" href="/{{ lang }}/login" target="_blank" rel="noopener noreferrer">{{ self.label("invite-login") }}</a>
       {% if registration_available %}<a class="op-button op-button--secondary" href="/{{ lang }}/register" target="_blank" rel="noopener noreferrer">{{ self.label("invite-register") }}</a>{% endif %}

@@ -138,33 +138,18 @@ impl VerifyPage {
     }
     fn status_text(&self) -> String {
         if self.key == "verify-invalid" && !self.recovery.delivery {
-            return match self.language {
-                Language::En => "This link is invalid or has expired.",
-                Language::Pl => "Ten link jest nieprawidłowy lub wygasł.",
-            }
-            .into();
+            // The usual text asks for a new e-mail, which cannot be sent now.
+            return self.text("verify-invalid-expired");
         }
         self.text(self.key)
     }
 
-    fn delivery_unavailable(&self) -> &'static str {
-        match self.language {
-            Language::En => "Verification emails are currently unavailable. Try again later.",
-            Language::Pl => {
-                "Wysyłanie wiadomości weryfikacyjnych jest obecnie niedostępne. Spróbuj ponownie później."
-            }
-        }
+    fn delivery_unavailable(&self) -> String {
+        self.text("verify-delivery-unavailable")
     }
 
-    fn login_unavailable(&self) -> &'static str {
-        match self.language {
-            Language::En => {
-                "Password sign-in is currently unavailable. Return to the game client and try signing in later."
-            }
-            Language::Pl => {
-                "Logowanie hasłem jest obecnie niedostępne. Wróć do klienta gry i spróbuj zalogować się później."
-            }
-        }
+    fn login_unavailable(&self) -> String {
+        self.text("verify-login-unavailable")
     }
 
     fn correction_title(&self) -> &'static str {
@@ -813,8 +798,8 @@ fn verification_page_offers_only_available_continuations() -> Result<(), askama:
         assert!(!html.contains(&format!("href=\"/{lang}/verify-email/resend\"")));
         assert!(!html.contains(&format!("href=\"/{lang}/verify-email/correct\"")));
         assert!(!html.contains(&format!("href=\"/{lang}/login")));
-        assert!(html.contains(page.delivery_unavailable()));
-        assert!(html.contains(page.login_unavailable()));
+        assert!(html.contains(&page.delivery_unavailable()));
+        assert!(html.contains(&page.login_unavailable()));
         // The expired-link text must not point at a resend that is not offered.
         assert!(html.contains(&page.status_text()));
         assert_ne!(page.status_text(), page.text("verify-invalid"));
@@ -828,8 +813,8 @@ fn verification_page_offers_only_available_continuations() -> Result<(), askama:
         assert!(html.contains(&format!("href=\"/{lang}/verify-email/resend\"")));
         assert!(html.contains(&format!("href=\"/{lang}/verify-email/correct\"")));
         assert!(html.contains(&format!("href=\"/{lang}/login?native_login=x\"")));
-        assert!(!html.contains(page.delivery_unavailable()));
-        assert!(!html.contains(page.login_unavailable()));
+        assert!(!html.contains(&page.delivery_unavailable()));
+        assert!(!html.contains(&page.login_unavailable()));
     }
     Ok(())
 }

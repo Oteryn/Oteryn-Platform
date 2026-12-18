@@ -156,7 +156,8 @@ async fn settings(
         }
         let mut changed = false;
         for edit in edits {
-            changed |= edit.apply(&mut tx, id, &current).await?;
+            // Display settings cannot request verification mail.
+            changed |= edit.apply(&mut tx, id, &current, false).await?;
         }
         if changed {
             current = staff_account::details(&mut tx, id)

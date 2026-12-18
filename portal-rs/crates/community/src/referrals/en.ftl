@@ -28,7 +28,9 @@ invalid = Check the e-mail address and try again.
 denied = This invitation cannot be accepted.
 unavailable = Referrals are unavailable. Please try again later.
 accept = Accept invitation
-accept-hint = Continue to registration or sign in, then open your referrals page. Only eligible new accounts can accept a new-player invitation.
+accept-hint = Accept this invitation to continue to your referrals page.
+accept-hint-returning = Sign in to continue to your referrals page.
+accept-hint-new = Continue to registration. Only eligible new accounts can accept a new-player invitation.
 mail-title = You are invited to Oteryn
 mail-body = A player invited you to Oteryn. Open this link in your browser to continue:
 create-link = Create referral link
@@ -56,3 +58,6 @@ operations-held = Game entitlements on hold
 enabled = Enabled
 disabled = Disabled
 ready = Available
+
+login-paused = Sign-in is temporarily unavailable. Try again later.
+signup-paused = Registration is temporarily unavailable. Try again later.

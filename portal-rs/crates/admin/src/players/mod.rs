@@ -32,6 +32,8 @@ pub enum Error {
     BadInput,
     #[error("not found")]
     NotFound,
+    #[error("verification delivery unavailable")]
+    VerificationDeliveryUnavailable,
     #[error("dependency unavailable")]
     Unavailable,
     #[error("storage unavailable")]

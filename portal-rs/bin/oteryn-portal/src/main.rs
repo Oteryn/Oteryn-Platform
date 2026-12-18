@@ -728,10 +728,10 @@ async fn run_configured(
             ));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
-            navigation.login = oteryn_identity::login::enabled();
+            let login = oteryn_identity::login::enabled();
+            navigation.login = login;
             let delivery = registration_delivery::ready();
-            let signup = navigation.login && delivery;
-            navigation.registration = signup;
+            navigation.registration = login && delivery;
             navigation.account = true; // /account is always mounted.
             use oteryn_ui::panels::{Entry, Panel, Permission};
             for (enabled, route, label) in [
@@ -859,7 +859,7 @@ async fn run_configured(
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
-            let app = registration_delivery::admission(app, delivery, signup);
+            let app = registration_delivery::admission(app, delivery, login);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {
                 Some(verifier) => app.layer(axum::Extension(verifier)),
