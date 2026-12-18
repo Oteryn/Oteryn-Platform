@@ -176,6 +176,7 @@ impl RecoveryKeys {
         &self,
         conn: &mut PgConnection,
         id: AccountId,
+        prepared: &crate::step_up::Prepared,
         proof: &str,
     ) -> Result<(), Error> {
         if crate::step_up::verify(
@@ -183,6 +184,7 @@ impl RecoveryKeys {
             self.mfa.as_ref(),
             id,
             crate::step_up::Action::RecoveryKey,
+            prepared,
             proof,
         )
         .await?
@@ -215,11 +217,12 @@ impl RecoveryKeys {
         validate_current(current)?;
         let argon2 = Argon2Slot::acquire().await?;
         let hash = self.verify_current(id, current, &argon2).await?;
+        let prepared = crate::step_up::prepare(&self.pool, &argon2, id, step_up).await?;
         let (raw, digest) = argon2.generate_candidate().await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, &actor, &hash).await?;
         Self::verified(&mut tx, id).await?;
-        self.step_up(&mut tx, id, step_up).await?;
+        self.step_up(&mut tx, id, &prepared, step_up).await?;
 
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         store_candidate(&mut tx, id, &raw, &digest).await?;
@@ -254,6 +257,7 @@ impl RecoveryKeys {
         validate_current(current)?;
         let argon2 = Argon2Slot::acquire().await?;
         let hash = self.verify_current(id, current, &argon2).await?;
+        let prepared = crate::step_up::prepare(&self.pool, &argon2, id, step_up).await?;
         let fingerprint = candidate_fingerprint(raw);
         let digest = candidate_digest(&self.pool, id, &fingerprint)
             .await?
@@ -272,7 +276,7 @@ impl RecoveryKeys {
         {
             return Err(Error::Rejected);
         }
-        self.step_up(&mut tx, id, step_up).await?;
+        self.step_up(&mut tx, id, &prepared, step_up).await?;
         crate::reset::clear_key_reissue(&mut tx, id).await?;
         mark_confirmed(&mut tx, id, &digest).await?;
         if !actor.live_before_commit(&mut tx).await? {
@@ -303,10 +307,11 @@ impl RecoveryKeys {
         validate_current(current)?;
         let argon2 = Argon2Slot::acquire().await?;
         let hash = self.verify_current(id, current, &argon2).await?;
+        let prepared = crate::step_up::prepare(&self.pool, &argon2, id, step_up).await?;
         drop(argon2);
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, &actor, &hash).await?;
-        self.step_up(&mut tx, id, step_up).await?;
+        self.step_up(&mut tx, id, &prepared, step_up).await?;
 
         if !revoke_key(&mut tx, id).await? {
             return Err(Error::Rejected);

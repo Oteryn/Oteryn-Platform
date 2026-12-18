@@ -14,11 +14,6 @@ test('MFA aliases accept a real challenge and revoke its remembered device', asy
   await expect(page).toHaveURL(/\/mfa\/challenge$/);
   // An account with an authenticator is not offered an e-mailed code.
   await expect(page.locator('main form[action$="/mfa/email"]')).toHaveCount(0);
-  const refused = await page.request.post(`/${lang}/mfa/email`, {
-    form: {_csrf: await page.locator('main form[action$="/mfa/challenge"] [name=_csrf]').inputValue()},
-    headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
-  });
-  expect(refused.status()).toBe(422);
 
   const origin = new URL(page.url()).origin;
   const csrf = await page.locator('main form[action$="/mfa/challenge"] [name=_csrf]').inputValue();

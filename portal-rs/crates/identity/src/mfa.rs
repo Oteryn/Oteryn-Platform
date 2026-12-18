@@ -6,7 +6,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
+use sqlx::{PgPool, Postgres, Transaction};
 use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, Builder};
 use uuid::Uuid;
@@ -381,8 +381,29 @@ impl Mfa {
         password: &str,
         code: &str,
     ) -> Result<Option<Vec<String>>, sqlx::Error> {
+        self.confirm_with_step_up(id, password, code, "").await
+    }
+
+    /// A confirmed authenticator then counts as a step-up for the recovery key,
+    /// so while a confirmed key exists the enrolment also needs that key.
+    pub async fn confirm_with_step_up(
+        &self,
+        id: impl Into<crate::mutation_actor::MutationActor>,
+        password: &str,
+        code: &str,
+        step_up: &str,
+    ) -> Result<Option<Vec<String>>, sqlx::Error> {
         let actor = id.into();
         let id = actor.account;
+        let prepared = {
+            let unavailable = |_| sqlx::Error::Protocol("step-up verification unavailable".into());
+            let argon2 = crate::recovery_key::Argon2Slot::acquire()
+                .await
+                .map_err(unavailable)?;
+            crate::step_up::prepare(&self.pool, &argon2, id, step_up)
+                .await
+                .map_err(unavailable)?
+        };
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let hash = Self::lock(&mut tx, id).await?;
@@ -397,6 +418,15 @@ impl Mfa {
         };
         if hash.is_none()
             || step.is_none()
+            || !crate::step_up::verify(
+                &mut tx,
+                Some(self),
+                id,
+                crate::step_up::Action::Totp,
+                &prepared,
+                step_up,
+            )
+            .await?
             || !Self::password(password, hash.as_deref().unwrap_or("")).await?
         {
             Self::refuse_browser(tx, &actor).await?;
@@ -823,98 +853,6 @@ impl Mfa {
         let mut tx = self.pool.begin().await?;
         Ok(Self::valid(&mut tx, token, "challenge").await?.map(|v| v.0))
     }
-    /// Returns plaintext only to the mail adapter, never to the browser or an audit payload.
-    pub async fn email_code(
-        &self,
-        challenge: &str,
-    ) -> Result<Option<(String, String, OffsetDateTime)>, sqlx::Error> {
-        self.email_code_until(challenge, None).await
-    }
-
-    pub async fn email_code_until(
-        &self,
-        challenge: &str,
-        browser_deadline: Option<sqlx::types::time::OffsetDateTime>,
-    ) -> Result<Option<(String, String, OffsetDateTime)>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
-            Self::refuse(tx, None).await?;
-            return Ok(None);
-        };
-        let parent = digest(challenge);
-        let issuable: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM account_mfa_tokens WHERE token_hash=$1 AND purpose='challenge'
-             AND expires_at>clock_timestamp()
-             AND created_at + interval '5 minutes'>clock_timestamp() FOR UPDATE",
-        )
-        .bind(&parent)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if issuable.is_none() {
-            Self::refuse(tx, Some(id)).await?;
-            return Ok(None);
-        }
-        let token = Self::token(&mut tx, id, &state, &hash, "email", Some(challenge), 300).await?;
-        let deadline: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
-            "UPDATE account_mfa_tokens SET expires_at=LEAST(expires_at,$2,
-               (SELECT expires_at FROM account_mfa_tokens WHERE token_hash=$3))
-             WHERE token_hash=$1 RETURNING expires_at",
-        )
-        .bind(digest(&token))
-        .bind(browser_deadline)
-        .bind(&parent)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !sqlx::query_scalar::<_, bool>("SELECT $1::timestamptz>clock_timestamp()")
-            .bind(deadline)
-            .fetch_one(&mut *tx)
-            .await?
-        {
-            return Ok(None);
-        }
-        sqlx::query(
-            "UPDATE account_mfa_tokens challenge SET expires_at=email.expires_at
-             FROM account_mfa_tokens email
-             WHERE challenge.token_hash=$1 AND email.token_hash=$2",
-        )
-        .bind(parent)
-        .bind(digest(&token))
-        .execute(&mut *tx)
-        .await?;
-        let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-        Self::audit(&mut tx, Some(id), "mfa.email_issued").await?;
-        tx.commit().await?;
-        Ok(Some((email, token, deadline)))
-    }
-    /// Retire older deliveries only if they were acknowledged before this
-    /// replacement was issued. Concurrent sends can arrive in either order.
-    pub async fn email_delivered(&self, challenge: &str, code: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "WITH owner AS (
-                SELECT a.id FROM accounts a JOIN account_mfa_tokens t ON t.account_id=a.id
-                WHERE t.token_hash=$1 AND t.parent_hash=$2 AND t.purpose='email'
-                FOR UPDATE OF a
-             ), sent AS (
-                UPDATE account_mfa_tokens t SET delivered_at=clock_timestamp()
-                FROM owner
-                WHERE t.account_id=owner.id AND t.token_hash=$1 AND t.parent_hash=$2
-                  AND t.purpose='email' AND t.delivered_at IS NULL
-                RETURNING t.account_id,t.parent_hash,t.created_at
-             )
-             DELETE FROM account_mfa_tokens old USING sent
-             WHERE old.account_id=sent.account_id AND old.parent_hash=sent.parent_hash
-               AND old.purpose='email' AND old.created_at<sent.created_at
-               AND old.delivered_at<sent.created_at",
-        )
-        .bind(digest(code))
-        .bind(digest(challenge))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
     pub async fn complete(
         &self,
         challenge: &str,
@@ -983,14 +921,10 @@ impl Mfa {
             .rows_affected();
             if used == 1 {
                 factor = "recovery";
-                true
-            } else {
-                // An e-mailed code proves only control of the mailbox, which can
-                // also reset the password. It never completes the challenge of an
-                // account with an enrolled authenticator.
-                factor = "email";
-                !state.confirmed && sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND parent_hash=$2 AND purpose='email' AND account_id=$3 AND generation=$4 AND credential_hash=$5 AND expires_at>clock_timestamp()").bind(digest(code)).bind(digest(challenge)).bind(id).bind(state.generation).bind(digest(&hash)).execute(&mut **tx).await?.rows_affected()==1
             }
+            // E-mailed codes prove only control of the mailbox, which can also
+            // reset the password, so they never complete a challenge.
+            used == 1
         } else {
             false
         };

@@ -599,6 +599,18 @@ pub async fn confirm_key_reissue(
     {
         return Err(Error::Rejected);
     }
+    // A reissue grant proves only the backup mailbox. It never replaces a
+    // confirmed key; changing that key needs the signed-in step-up.
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_recovery_keys WHERE account_id=$1
+           AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if confirmed {
+        return Err(Error::Rejected);
+    }
     let consumed = sqlx::query(
         "UPDATE account_password_resets SET key_reissue_grant_hash=NULL,
             key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,

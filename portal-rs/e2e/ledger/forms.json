@@ -1555,7 +1555,8 @@
     "fields": [
       "_csrf",
       "code",
-      "password"
+      "password",
+      "step_up"
     ],
     "buttons": [
       null
@@ -1571,7 +1572,8 @@
     "fields": [
       "_csrf",
       "code",
-      "password"
+      "password",
+      "step_up"
     ],
     "buttons": [
       null
@@ -1579,7 +1581,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 48,
+    "line": 49,
     "action": "/{lang}/mfa/enroll",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/enroll",
@@ -1594,7 +1596,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 54,
+    "line": 55,
     "action": "/{lang}/mfa/manage",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/manage",
@@ -1611,7 +1613,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 70,
+    "line": 71,
     "action": "/{lang}/mfa/devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/devices",
@@ -1626,7 +1628,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 79,
+    "line": 80,
     "action": "/{lang}/mfa/native-devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/native-devices",

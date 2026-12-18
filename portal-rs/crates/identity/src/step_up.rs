@@ -1,11 +1,19 @@
 //! Second proof for changing the credentials that can recover a signed-in account.
 //!
 //! A password and a live session are not enough here: whoever controls the
-//! mailbox can set a new password by e-mail. The proof is therefore an
-//! authenticator code or backup code when TOTP is enrolled, otherwise the
-//! current confirmed recovery key. E-mailed codes never count.
-use crate::{AccountId, mfa::Mfa};
-use sqlx::PgConnection;
+//! mailbox can set a new password by e-mail. The proof is the current confirmed
+//! recovery key, or an authenticator code or backup code when TOTP is
+//! enrolled. E-mailed codes never count.
+//!
+//! The key check is Argon2 work, so [`prepare`] runs it before the caller opens
+//! its transaction, and [`verify`] only compares the matched digest with the
+//! key stored under the account lock.
+use crate::{
+    AccountId,
+    mfa::Mfa,
+    recovery_key::{Argon2Slot, Error},
+};
+use sqlx::{PgConnection, PgExecutor};
 
 /// Which action asks for the proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +23,50 @@ pub(crate) enum Action {
     RecoveryKey,
     /// Adding or removing a passkey.
     Passkey,
+    /// Confirming a new authenticator app, which then counts as a step-up.
+    Totp,
+}
+
+/// The confirmed key digest that the proof matched before the transaction.
+#[derive(Debug, Default)]
+pub(crate) struct Prepared {
+    key: Option<String>,
+}
+
+/// Matches `proof` against the confirmed key outside any transaction. Codes
+/// shaped as authenticator or backup codes skip the Argon2 work.
+pub(crate) async fn prepare<'e>(
+    db: impl PgExecutor<'e>,
+    argon2: &Argon2Slot,
+    id: AccountId,
+    proof: &str,
+) -> Result<Prepared, Error> {
+    let proof = proof.trim();
+    if proof.is_empty()
+        || proof.len() > 160
+        || crate::mfa::valid_token(proof)
+        || (proof.len() == 6 && proof.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Ok(Prepared::default());
+    }
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
+           AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(Prepared::default());
+    };
+    let normalized = crate::recovery_key::normalize(proof);
+    let digest = stored.clone();
+    let matched = argon2
+        .run(move || crate::password::verify(&normalized, &digest))
+        .await?;
+    Ok(Prepared {
+        key: matched.then_some(stored),
+    })
 }
 
 /// Call under the account row lock in the mutation transaction. A TOTP step or
@@ -25,6 +77,7 @@ pub(crate) async fn verify(
     mfa: Option<&Mfa>,
     id: AccountId,
     action: Action,
+    prepared: &Prepared,
     proof: &str,
 ) -> Result<bool, sqlx::Error> {
     let (totp, key): (bool, Option<String>) = sqlx::query_as(
@@ -36,34 +89,26 @@ pub(crate) async fn verify(
     .fetch_one(&mut *conn)
     .await?;
     let required = match action {
-        Action::RecoveryKey => key.is_some(),
+        Action::RecoveryKey | Action::Totp => key.is_some(),
         Action::Passkey => totp || key.is_some(),
     };
     if !required {
         return Ok(true);
     }
+    // The key matched before the transaction is still the stored one.
+    if key.is_some() && prepared.key == key {
+        return Ok(true);
+    }
     let proof = proof.trim();
-    if proof.is_empty() || proof.len() > 160 {
+    if !totp || proof.is_empty() || proof.len() > 160 {
         return Ok(false);
     }
-    if totp {
-        if let Some(mfa) = mfa
-            && mfa.verify_totp_in_connection(conn, id, proof).await?
-        {
-            return Ok(true);
-        }
-        return backup_code(conn, id, proof).await;
+    if let Some(mfa) = mfa
+        && mfa.verify_totp_in_connection(conn, id, proof).await?
+    {
+        return Ok(true);
     }
-    let Some(stored) = key else {
-        return Ok(false);
-    };
-    let unavailable = |_| sqlx::Error::Protocol("recovery key verification unavailable".into());
-    crate::recovery_key::Argon2Slot::acquire()
-        .await
-        .map_err(unavailable)?
-        .matches_digest(Some(stored), proof)
-        .await
-        .map_err(unavailable)
+    backup_code(conn, id, proof).await
 }
 
 async fn backup_code(

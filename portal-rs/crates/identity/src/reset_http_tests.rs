@@ -506,6 +506,7 @@ async fn browser_backup_key_reissue() -> TestResult {
     for case in [
         "success",
         "request-during-confirmation",
+        "confirmed-key",
         "primary",
         "removed-before-issue",
         "removed",
@@ -535,7 +536,11 @@ async fn browser_backup_key_reissue() -> TestResult {
         let mut keys = oteryn_identity::recovery_key::RecoveryKeys::new(db.pool.clone());
         keys.enabled.0 = true;
         let old = keys.generate(id, password).await?;
-        keys.confirm(id, password, &old).await?;
+        // A reissue never replaces a confirmed key; the other cases hold an
+        // unconfirmed key that the reissue replaces.
+        if case == "confirmed-key" {
+            keys.confirm(id, password, &old).await?;
+        }
         let email = if case == "primary" {
             "primary@example.test"
         } else {
@@ -604,8 +609,11 @@ async fn browser_backup_key_reissue() -> TestResult {
                 .and_then(|s| s.split("</code>").next())
                 .ok_or("replacement key")?;
             let old_digest: String = sqlx::query_scalar(
-                "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL",
-            ).bind(id).fetch_one(&db.pool).await?;
+                "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
             assert!(oteryn_identity::password::verify(
                 &oteryn_identity::recovery_key::normalize(&old),
                 &old_digest,
@@ -700,14 +708,16 @@ async fn browser_backup_key_reissue() -> TestResult {
                     "{case}"
                 );
             }
-            let (digest, current): (String, String) = sqlx::query_as(
-                "SELECT k.key_hash,a.password_hash FROM account_recovery_keys k JOIN accounts a
-                 ON a.id=k.account_id WHERE a.id=$1 AND k.confirmed_at IS NOT NULL",
+            let (digest, current, confirmed): (String, String, bool) = sqlx::query_as(
+                "SELECT k.key_hash,a.password_hash,k.confirmed_at IS NOT NULL
+                 FROM account_recovery_keys k JOIN accounts a
+                 ON a.id=k.account_id WHERE a.id=$1",
             )
             .bind(id)
             .fetch_one(&db.pool)
             .await?;
             assert_eq!(current, hash);
+            assert_eq!(confirmed, replaced || case == "confirmed-key", "{case}");
             assert_eq!(digest == old_digest, !replaced, "{case}");
             assert_eq!(
                 oteryn_identity::password::verify(

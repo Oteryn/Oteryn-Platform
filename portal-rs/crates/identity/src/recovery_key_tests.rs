@@ -1682,7 +1682,7 @@ async fn recovery_key_changes_accept_totp_or_backup_code_step_up() -> Result {
     let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
     let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
     let backup = mfa
-        .confirm(id, CURRENT, &totp_code(&enrollment.secret, 0)?)
+        .confirm_with_step_up(id, CURRENT, &totp_code(&enrollment.secret, 0)?, &key)
         .await?
         .ok_or("confirm refused")?;
     let mut keys = db.keys();
@@ -1691,11 +1691,8 @@ async fn recovery_key_changes_accept_totp_or_backup_code_step_up() -> Result {
         keys.generate(id, CURRENT).await,
         Err(Error::Rejected)
     ));
-    // With an authenticator enrolled the old key is not the step-up.
-    assert!(matches!(
-        keys.generate_with_step_up(id, CURRENT, &key).await,
-        Err(Error::Rejected)
-    ));
+    // The confirmed key stays a valid step-up after an authenticator is enrolled.
+    keys.generate_with_step_up(id, CURRENT, &key).await?;
     let replacement = keys
         .generate_with_step_up(id, CURRENT, &totp_code(&enrollment.secret, 30)?)
         .await?;
@@ -1720,5 +1717,102 @@ async fn recovery_key_changes_accept_totp_or_backup_code_step_up() -> Result {
             .await,
         Err(Error::Rejected)
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn totp_enrolment_needs_the_confirmed_recovery_key() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
+    let code = totp_code(&enrollment.secret, 0)?;
+    // A password alone, or a wrong key, does not enrol an authenticator that
+    // would then count as a step-up for the recovery key.
+    assert!(mfa.confirm(id, CURRENT, &code).await?.is_none());
+    assert!(
+        mfa.confirm_with_step_up(id, CURRENT, &code, "OTERYN-0000-0000")
+            .await?
+            .is_none()
+    );
+    assert!(!mfa.enrolled(id).await?);
+    let backup = mfa
+        .confirm_with_step_up(id, CURRENT, &code, &key)
+        .await?
+        .ok_or("confirm refused")?;
+    assert_eq!(backup.len(), 8);
+    assert!(mfa.enrolled(id).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn totp_enrolment_without_a_confirmed_key_needs_only_the_password() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
+    mfa.confirm(id, CURRENT, &totp_code(&enrollment.secret, 0)?)
+        .await?
+        .ok_or("confirm refused")?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn backup_reset_reissue_never_replaces_a_confirmed_key() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let stored = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    let before = stored().await?;
+    let backup = "backup@example.test";
+    let token = "a".repeat(64);
+    sqlx::query(
+        "WITH backup AS (
+             INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES ($1,$2,clock_timestamp()) RETURNING verified_at
+         )
+         INSERT INTO account_password_resets(account_id,recovery_email,token_hash,expires_at,backup_verified_at)
+         SELECT $1,$2,$3,now()+interval '1 hour',verified_at FROM backup",
+    )
+    .bind(id)
+    .bind(backup)
+    .bind(token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    let browser = b"test browser";
+    let reissue =
+        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, browser).await?;
+    assert!(matches!(
+        crate::reset::confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &reissue.grant,
+            &reissue.recovery_key,
+            CURRENT,
+            browser,
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    assert_eq!(stored().await?, before);
+    assert_eq!(
+        db.keys()
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await?,
+        id
+    );
     db.close().await
 }

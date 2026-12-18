@@ -965,9 +965,10 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         .await?;
     let mut keys = recovery_key::RecoveryKeys::new(db.pool.clone());
     keys.enabled = Enabled(true);
-    let saved = keys.generate(id, current).await?;
-    keys.confirm(id, current, &saved).await?;
-    let replacement = keys.generate_with_step_up(id, current, &saved).await?;
+    // A reissue never replaces a confirmed key (see
+    // backup_reset_reissue_never_replaces_a_confirmed_key), so the account holds
+    // only an unconfirmed key that the reissued key must not let anyone confirm.
+    let replacement = keys.generate(id, current).await?;
     let backup = "backup@example.test";
     let browser = b"owner browser";
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")

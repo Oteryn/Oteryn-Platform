@@ -203,8 +203,8 @@ async fn postgres_mfa_enrollment_and_refusals() -> Result<(), Box<dyn std::error
     Ok(())
 }
 #[tokio::test]
-async fn postgres_mfa_recovery_email_and_concurrent_consumption()
--> Result<(), Box<dyn std::error::Error>> {
+async fn postgres_mfa_recovery_and_concurrent_consumption() -> Result<(), Box<dyn std::error::Error>>
+{
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
@@ -220,26 +220,6 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
         mfa.complete(&second.token, &codes[0], false)
     );
     assert_eq!(usize::from(a?.is_some()) + usize::from(b?.is_some()), 1);
-    let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, old, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    mfa.email_delivered(&challenge.token, &old).await?;
-    let (_, email, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    mfa.email_delivered(&challenge.token, &email).await?;
-    assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
-    let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    assert!(mfa.complete(&other.token, &email, false).await?.is_none());
-    // A delivered e-mailed code still cannot complete a TOTP account's challenge.
-    assert!(
-        mfa.complete(&challenge.token, &email, false)
-            .await?
-            .is_none()
-    );
-    assert!(
-        mfa.complete(&challenge.token, &email, false)
-            .await?
-            .is_none()
-    );
-    assert!(mfa.email_code("bad").await?.is_none());
     let expired = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     sqlx::query(
         "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE token_hash=$1",
@@ -250,18 +230,6 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     assert!(mfa.pending_account(&expired.token).await?.is_none());
     assert!(
         mfa.complete(&expired.token, &codes[1], false)
-            .await?
-            .is_none()
-    );
-    let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, email, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    sqlx::query(
-        "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE purpose='email'",
-    )
-    .execute(&db.pool)
-    .await?;
-    assert!(
-        mfa.complete(&challenge.token, &email, false)
             .await?
             .is_none()
     );
@@ -384,7 +352,6 @@ async fn postgres_mfa_stale_generation_expiry_and_session_authorization()
         .execute(&db.pool)
         .await?;
     assert!(mfa.pending_account(&challenge.token).await?.is_none());
-    assert!(mfa.email_code(&challenge.token).await?.is_none());
     sqlx::query("UPDATE accounts SET email_verified_at=NULL WHERE id=$1")
         .bind(id)
         .execute(&db.pool)
@@ -727,240 +694,6 @@ async fn trusted_device_removed_while_login_waits_preserves_challenge()
 }
 
 #[tokio::test]
-async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
--> Result<(), Box<dyn std::error::Error>> {
-    let db = database::Database::open()
-        .await?
-        .ok_or("PostgreSQL required")?;
-    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
-    let id = account(&db.pool, "resend@example.test").await?;
-    let backup = ready(&mfa, id).await?;
-    let challenge = mfa
-        .begin_login(&credentials("resend@example.test", "test password"))
-        .await?
-        .ok_or("challenge")?;
-    let (_, delivered, _) = mfa
-        .email_code(&challenge.token)
-        .await?
-        .ok_or("first email")?;
-    mfa.email_delivered(&challenge.token, &delivered).await?;
-    let (_, undelivered, _) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
-    for code in [&delivered, &undelivered] {
-        assert!(mfa.complete(&challenge.token, code, false).await?.is_none());
-    }
-    // The refused e-mailed codes leave the challenge open for a backup code.
-    assert!(
-        mfa.complete(&challenge.token, &backup[0], false)
-            .await?
-            .is_some()
-    );
-    db.close().await
-}
-
-#[tokio::test]
-async fn r2_mfa_email_and_challenge_share_deadline() -> Result<(), Box<dyn std::error::Error>> {
-    let db = database::Database::open()
-        .await?
-        .ok_or("PostgreSQL required")?;
-    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
-    let email = "mfa-deadline@example.test";
-    let id = account(&db.pool, email).await?;
-    ready(&mfa, id).await?;
-    let challenge = mfa
-        .begin_login(&credentials(email, "test password"))
-        .await?
-        .ok_or("challenge")?;
-    let parent = digest(&challenge.token);
-    let original = sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
-        "UPDATE account_mfa_tokens SET created_at=clock_timestamp()-interval '4 minutes',
-         expires_at=clock_timestamp()+interval '1 minute' WHERE token_hash=$1 RETURNING expires_at",
-    )
-    .bind(&parent)
-    .fetch_one(&db.pool)
-    .await?;
-    let (_, email_code, _) = mfa
-        .email_code(&challenge.token)
-        .await?
-        .ok_or("email code")?;
-    let (parent_deadline, code_deadline): (
-        sqlx::types::time::OffsetDateTime,
-        sqlx::types::time::OffsetDateTime,
-    ) = sqlx::query_as(
-        "SELECT p.expires_at,c.expires_at FROM account_mfa_tokens p
-         JOIN account_mfa_tokens c ON c.parent_hash=p.token_hash WHERE p.token_hash=$1",
-    )
-    .bind(&parent)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(parent_deadline, code_deadline);
-    assert!(code_deadline <= original);
-    sqlx::query(
-        "UPDATE account_mfa_tokens SET created_at=clock_timestamp()-interval '6 minutes'
-                 WHERE token_hash=$1",
-    )
-    .bind(parent)
-    .execute(&db.pool)
-    .await?;
-    assert!(
-        mfa.email_code(&challenge.token).await?.is_none(),
-        "no extension after the original request window"
-    );
-    assert!(
-        mfa.complete(&challenge.token, "invalid", false)
-            .await?
-            .is_none()
-    );
-    for _ in 0..2 {
-        assert!(
-            mfa.complete(&challenge.token, &email_code, false)
-                .await?
-                .is_none()
-        );
-    }
-    db.close().await
-}
-
-#[tokio::test]
-async fn postgres_mfa_email_respects_browser_deadline() -> Result<(), Box<dyn std::error::Error>> {
-    let db = database::Database::open()
-        .await?
-        .ok_or("PostgreSQL required")?;
-    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
-    let email = "browser-deadline@example.test";
-    let id = account(&db.pool, email).await?;
-    ready(&mfa, id).await?;
-    let challenge = mfa
-        .begin_login(&credentials(email, "test password"))
-        .await?
-        .ok_or("challenge")?;
-    let (expired, deadline): (
-        sqlx::types::time::OffsetDateTime,
-        sqlx::types::time::OffsetDateTime,
-    ) = sqlx::query_as(
-        "SELECT clock_timestamp()-interval '1 second',clock_timestamp()+interval '40 seconds'",
-    )
-    .fetch_one(&db.pool)
-    .await?;
-    assert!(
-        mfa.email_code_until(&challenge.token, Some(expired))
-            .await?
-            .is_none()
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM account_mfa_tokens WHERE purpose='email'"
-        )
-        .fetch_one(&db.pool)
-        .await?,
-        0
-    );
-    let (_, code, _) = mfa
-        .email_code_until(&challenge.token, Some(deadline))
-        .await?
-        .ok_or("code")?;
-    let (challenge_expiry, code_expiry): (
-        sqlx::types::time::OffsetDateTime,
-        sqlx::types::time::OffsetDateTime,
-    ) = sqlx::query_as(
-        "SELECT p.expires_at,c.expires_at FROM account_mfa_tokens p
-            JOIN account_mfa_tokens c ON c.parent_hash=p.token_hash WHERE p.token_hash=$1",
-    )
-    .bind(digest(&challenge.token))
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!((challenge_expiry, code_expiry), (deadline, deadline));
-    assert!(
-        mfa.complete(&challenge.token, &code, false)
-            .await?
-            .is_none()
-    );
-    db.close().await
-}
-
-#[tokio::test]
-async fn mfa_email_uses_the_challenge_deadline() -> Result<(), Box<dyn std::error::Error>> {
-    use sqlx::types::time::OffsetDateTime;
-
-    let db = database::Database::open()
-        .await?
-        .ok_or("PostgreSQL required")?;
-    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
-    let email = "deadline@example.test";
-    ready(&mfa, account(&db.pool, email).await?).await?;
-    let creds = credentials(email, "test password");
-    for expires in [false, true] {
-        let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-        let parent_expiry: OffsetDateTime = sqlx::query_scalar(
-            "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '30 seconds'
-             WHERE token_hash=$1 RETURNING expires_at",
-        )
-        .bind(digest(&challenge.token))
-        .fetch_one(&db.pool)
-        .await?;
-        let delivery = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-        let child_expiry: OffsetDateTime =
-            sqlx::query_scalar("SELECT expires_at FROM account_mfa_tokens WHERE token_hash=$1")
-                .bind(digest(&delivery.1))
-                .fetch_one(&db.pool)
-                .await?;
-        assert_eq!(child_expiry, parent_expiry);
-
-        if expires {
-            sqlx::query(
-                "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()-interval '1 second'
-                 WHERE token_hash=$1 OR parent_hash=$1",
-            )
-            .bind(digest(&challenge.token))
-            .execute(&db.pool)
-            .await?;
-            assert!(mfa.email_code(&challenge.token).await?.is_none());
-        }
-        assert!(
-            mfa.complete(&challenge.token, &delivery.1, false)
-                .await?
-                .is_none()
-        );
-    }
-    db.close().await
-}
-
-#[tokio::test]
-async fn concurrent_mfa_emails_survive_out_of_order_acceptance()
--> Result<(), Box<dyn std::error::Error>> {
-    let db = database::Database::open()
-        .await?
-        .ok_or("PostgreSQL required")?;
-    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
-    let email = "concurrent@example.test";
-    ready(&mfa, account(&db.pool, email).await?).await?;
-    let creds = credentials(email, "test password");
-    let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let first = mfa.email_code(&challenge.token).await?.ok_or("first")?;
-    let second = mfa.email_code(&challenge.token).await?.ok_or("second")?;
-
-    // The second request's transport returns while the first send is in flight.
-    mfa.email_delivered(&challenge.token, &second.1).await?;
-    mfa.email_delivered(&challenge.token, &first.1).await?;
-    let foreign = mfa.begin_login(&creds).await?.ok_or("foreign challenge")?;
-    assert!(
-        mfa.complete(&foreign.token, &first.1, false)
-            .await?
-            .is_none()
-    );
-    assert!(
-        mfa.complete(&challenge.token, &first.1, false)
-            .await?
-            .is_none()
-    );
-    assert!(
-        mfa.complete(&challenge.token, &second.1, false)
-            .await?
-            .is_none()
-    );
-    db.close().await
-}
-
-#[tokio::test]
 async fn email_code_is_refused_at_login_when_totp_is_enrolled()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
@@ -973,13 +706,25 @@ async fn email_code_is_refused_at_login_when_totp_is_enrolled()
         .begin_login(&credentials(email, "test password"))
         .await?
         .ok_or("challenge")?;
-    let (_, code, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    mfa.email_delivered(&challenge.token, &code).await?;
-    assert!(
-        mfa.complete(&challenge.token, &code, false)
-            .await?
-            .is_none()
-    );
+    // An e-mailed code row left from before the fallback was removed is
+    // bound to this challenge and live, and still does not complete it.
+    let code = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at)
+         SELECT $1,account_id,generation,credential_hash,'email',token_hash,expires_at,clock_timestamp()
+         FROM account_mfa_tokens WHERE token_hash=$2",
+    )
+    .bind(digest(&code))
+    .bind(digest(&challenge.token))
+    .execute(&db.pool)
+    .await?;
+    for _ in 0..2 {
+        assert!(
+            mfa.complete(&challenge.token, &code, false)
+                .await?
+                .is_none()
+        );
+    }
     let email_logins: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='mfa.login.email'")
             .fetch_one(&db.pool)

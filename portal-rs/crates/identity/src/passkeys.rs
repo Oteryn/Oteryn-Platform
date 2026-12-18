@@ -163,10 +163,11 @@ impl Passkeys {
         step_up: &str,
     ) -> Result<Challenge, Error> {
         let account = proof.account;
+        let prepared = self.prepare(account, step_up).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
-        self.step_up(&mut tx, account, step_up).await?;
+        self.step_up(&mut tx, account, &prepared, step_up).await?;
         let rows: Vec<(Value,)> =
             sqlx::query_as("SELECT credential FROM account_passkeys WHERE account_id=$1")
                 .bind(account)
@@ -363,11 +364,12 @@ impl Passkeys {
         step_up: &str,
     ) -> Result<(), Error> {
         let account = proof.account;
+        let prepared = self.prepare(account, step_up).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
-        self.step_up(&mut tx, account, step_up).await?;
+        self.step_up(&mut tx, account, &prepared, step_up).await?;
         let deleted = sqlx::query("DELETE FROM account_passkeys WHERE account_id=$1 AND id=$2")
             .bind(account)
             .bind(id)
@@ -392,11 +394,26 @@ impl Passkeys {
         tx.commit().await?;
         Ok(())
     }
+    // The recovery-key check runs Argon2, so it happens before any lock.
+    async fn prepare(&self, account: Uuid, proof: &str) -> Result<crate::step_up::Prepared, Error> {
+        let unavailable = |_| {
+            Error::Storage(sqlx::Error::Protocol(
+                "step-up verification unavailable".into(),
+            ))
+        };
+        let argon2 = crate::recovery_key::Argon2Slot::acquire()
+            .await
+            .map_err(unavailable)?;
+        crate::step_up::prepare(&self.pool, &argon2, account, proof)
+            .await
+            .map_err(unavailable)
+    }
     // Call under the account lock taken by `eligible`.
     async fn step_up(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
+        prepared: &crate::step_up::Prepared,
         proof: &str,
     ) -> Result<(), Error> {
         if crate::step_up::verify(
@@ -404,6 +421,7 @@ impl Passkeys {
             self.mfa.as_ref(),
             account,
             crate::step_up::Action::Passkey,
+            prepared,
             proof,
         )
         .await?

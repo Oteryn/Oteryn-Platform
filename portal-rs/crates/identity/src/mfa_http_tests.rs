@@ -1077,11 +1077,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
         SessionLayer::new(db.pool.clone()),
         false,
     );
-    for (method, path) in [
-        ("GET", "challenge"),
-        ("POST", "challenge"),
-        ("POST", "email"),
-    ] {
+    for (method, path) in [("GET", "challenge"), ("POST", "challenge")] {
         let response = app
             .clone()
             .oneshot(
@@ -2602,16 +2598,8 @@ async fn totp_login_challenge_refuses_email_code_and_points_to_recovery_codes()
         .clone()
         .oneshot(post("/en/mfa/email", &cookie, format!("_csrf={csrf}")).ok_or("email request")?)
         .await?;
-    assert_eq!(email.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let html = String::from_utf8(
-        axum::body::to_bytes(email.into_body(), 65536)
-            .await?
-            .to_vec(),
-    )?;
-    assert!(html.contains(
-        "class=\"op-error\" role=\"alert\" id=\"mfa-email-refused\">Codes sent by email"
-    ));
-    assert!(html.contains(hint));
+    // The e-mailed code fallback no longer exists.
+    assert_eq!(email.status(), StatusCode::NOT_FOUND);
     let issued: i64 =
         sqlx::query_scalar("SELECT count(*) FROM account_mfa_tokens WHERE purpose='email'")
             .fetch_one(&db.pool)

@@ -1369,14 +1369,6 @@
   },
   {
     "crate": "identity",
-    "route": "/{lang}/mfa/email",
-    "actor": "player",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before mutation"
-  },
-  {
-    "crate": "identity",
     "route": "/{lang}/mfa",
     "actor": "player",
     "method": "GET",
@@ -2938,14 +2930,6 @@
     "method": "GET",
     "status": 200,
     "reason": "page, redirect alias or resource read"
-  },
-  {
-    "crate": "identity",
-    "route": "/mfa/email",
-    "actor": "player",
-    "method": "POST",
-    "status": 403,
-    "reason": "missing CSRF is refused before mutation"
   },
   {
     "crate": "identity",
