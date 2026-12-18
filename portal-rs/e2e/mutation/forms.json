@@ -4278,7 +4278,8 @@
         "action",
         "status",
         "public_outcome",
-        "moderator_notes"
+        "moderator_notes",
+        "clear_moderator_notes"
       ],
       "submits": [
         {

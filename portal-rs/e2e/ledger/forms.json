@@ -7146,6 +7146,7 @@
     "fields": [
       "_csrf",
       "action",
+      "clear_moderator_notes",
       "lock_version",
       "moderator_notes",
       "public_outcome",

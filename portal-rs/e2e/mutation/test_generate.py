@@ -104,6 +104,17 @@ print(perf_counter() - started)
         self.assertNotIn("target", by_action["revoke_sanction"]["fields"])
         self.assertIn({"name": "profile", "value": "JAIL"}, by_action["issue_game_sanction"]["submits"])
 
+    def test_clear_moderator_notes_belongs_only_to_report_moderation(self):
+        forms = [
+            form for form in inventory()["forms"]
+            if "clear_moderator_notes" in form["fields"]
+        ]
+        self.assertEqual(len(forms), 1, "expected exactly one form with the clear-notes checkbox")
+        [form] = forms
+        self.assertEqual(form["actionVariants"], ["/admin/moderation/reports/{id}"])
+        self.assertIn({"name": "action", "value": "moderate"}, form["submits"])
+        self.assertIn({"name": "status", "value": "closed"}, form["submits"])
+
 
 if __name__ == "__main__":
     unittest.main()
