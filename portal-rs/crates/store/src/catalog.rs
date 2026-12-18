@@ -360,17 +360,29 @@ impl CatalogStore {
         let catalog = Catalog::parse(raw)?;
         // Keep historical revisions readable. New imports may only describe
         // Premium units that the account-wide v1 ledger can fulfill.
-        if catalog
-            .offers()
-            .iter()
-            .any(|offer| !offer.has_supported_grants())
-        {
-            return Err(Error::InvalidDocument);
-        }
+        let supported = catalog.offers().iter().all(Offer::has_supported_grants);
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         self.authorize(actor, Action::Import, access, &mut tx)
             .await?;
+        if !supported {
+            // An older tuple is eligible solely for an authorized,
+            // byte-identical replay of an already stored revision.
+            let existing: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT canonical_bytes FROM store_price_list_imports WHERE catalog_revision=$1",
+            )
+            .bind(catalog.revision())
+            .fetch_optional(&mut *tx)
+            .await?;
+            return match existing {
+                Some(bytes) if bytes == catalog.canonical_bytes() => {
+                    tx.commit().await?;
+                    Ok(catalog.revision)
+                }
+                Some(_) => Err(Error::Conflict),
+                None => Err(Error::InvalidDocument),
+            };
+        }
         if insert_revision(&mut tx, &catalog, actor).await? && self.audit_log {
             write_audit(&mut tx, actor, "store.catalog.imported", catalog.revision(),
                 serde_json::json!({"catalog_revision": catalog.revision(), "offers": catalog.offers().len()}),
