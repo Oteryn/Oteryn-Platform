@@ -298,6 +298,8 @@ struct Message<'a> {
 struct Index<'a> {
     lang: &'a str,
     canonical: String,
+    route: &'static str,
+    suffix: String,
     query: String,
     rows: Vec<Translation>,
     next: i64,
@@ -349,7 +351,6 @@ async fn index(
             } else {
                 "wiki"
             };
-            let mut canonical = format!("/{lang}/{route}");
             let mut params = url::form_urlencoded::Serializer::new(String::new());
             if !query.q.is_empty() {
                 params.append_pair("q", &query.q);
@@ -358,18 +359,27 @@ async fn index(
                 params.append_pair("page", &number.to_string());
             }
             let params = params.finish();
-            if !params.is_empty() {
-                canonical.push('?');
-                canonical.push_str(&params);
-            }
-            page(Index {
-                canonical,
-                has_next,
-                lang,
-                query: query.q,
-                rows,
-                next: number + 1,
-            })
+            // The language switch keeps the same search and page as the canonical URL.
+            let suffix = if params.is_empty() {
+                params
+            } else {
+                format!("?{params}")
+            };
+            let canonical = format!("/{lang}/{route}{suffix}");
+            let alternate = format!("/{}/{route}{suffix}", other_language(lang));
+            language_page(
+                Index {
+                    canonical,
+                    route,
+                    suffix,
+                    has_next,
+                    lang,
+                    query: query.q,
+                    rows,
+                    next: number + 1,
+                },
+                alternate,
+            )
         }
         Err(Error::Invalid) => notice(StatusCode::BAD_REQUEST, lang, text(lang, "invalid")),
         Err(e) => failure(e, lang),

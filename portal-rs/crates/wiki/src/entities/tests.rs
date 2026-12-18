@@ -722,6 +722,72 @@ async fn postgres_entity_language_and_search_switch_preserve_browser_context() {
 }
 
 #[tokio::test]
+async fn postgres_wiki_language_switches_keep_kind_and_guide_filters() {
+    use oteryn_web::chrome::{AlternateUrl, Shell, middleware};
+
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    db.entity(
+        "items",
+        "rune",
+        json!({"name":"Rune & stone","category":"magic & gems","classification":"rare"}),
+        true,
+        true,
+    )
+    .await;
+    let request = |path: &str| {
+        Request::get(path)
+            .extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let entity_query = "q=Rune+%26&category=magic+%26+gems&classification=rare&page=1";
+    let guide_query = "q=Rune&page=2";
+    for (enabled, route, query) in [
+        (true, "/wiki/items", entity_query),
+        (true, "/wiki", entity_query),
+        (false, "/wiki", guide_query),
+        (false, "/wiki/search", guide_query),
+    ] {
+        let app = db.app(enabled).layer(axum::middleware::from_fn_with_state(
+            Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+            },
+            middleware,
+        ));
+        for (lang, other, label) in [("en", "pl", "Polski"), ("pl", "en", "English")] {
+            let path = format!("/{lang}{route}?{query}");
+            let response = app.clone().oneshot(request(&path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let alternate = format!("/{other}{route}?{query}");
+            assert_eq!(
+                response.extensions().get::<AlternateUrl>().unwrap().0,
+                alternate,
+                "{path}"
+            );
+            let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let html = std::str::from_utf8(&bytes)
+                .unwrap()
+                .replace("&#38;", "&")
+                .replace("&amp;", "&");
+            assert!(
+                html.contains(&format!(
+                    r#"href="{alternate}" lang="{other}" hreflang="{other}">{label}</a>"#
+                )) || html.contains(&format!(
+                    r#"href="{alternate}" lang="{other}" hreflang="{other}" aria-label="{label}""#
+                )),
+                "{path}"
+            );
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_ambiguous_editorial_binding_denies() {
     let Some(db) = Database::open().await else {
         return;
