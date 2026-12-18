@@ -1233,9 +1233,6 @@ impl CoinPurchases {
             return self.replay(payer, existing, request, session).await;
         }
         self.checkout_configured()?;
-        if let Some(character) = request.character_id {
-            self.owned(payer, character).await?;
-        }
         let row = match self.insert_order(payer, request, session).await? {
             Created::Inserted(row) => row,
             Created::Existing(row) => return self.replay(payer, row, request, session).await,
@@ -1256,6 +1253,10 @@ impl CoinPurchases {
         request: &CoinOrderRequest,
         session: Option<&BrowserSession>,
     ) -> Result<Created, CoinError> {
+        let ownership = match request.character_id {
+            Some(character) => self.owned(payer, character).await,
+            None => Ok(()),
+        };
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         if request.character_id.is_some() {
             // Match Character Authority's lock order before taking the account,
@@ -1263,12 +1264,13 @@ impl CoinPurchases {
             lock_character_issuance(&mut tx).await?;
             lock_character_purchase_account(&mut tx, payer).await?;
         }
-        if let Some(reason) = self.restriction(&mut tx, payer).await? {
-            tx.rollback().await?;
-            self.refused(payer, request.request_id, "order", &reason, session)
-                .await?;
-            return Err(CoinError::Conflict);
-        }
+        // Keep the host's account lock ahead of the payer lock. An eligibility
+        // refusal applies only after checking for an order committed during the wait.
+        let restriction = if ownership.is_ok() {
+            self.restriction(&mut tx, payer).await
+        } else {
+            Ok(None)
+        };
         // Share the payer lock with issuance; replays bypass allocation budgets.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
             .bind(payer)
@@ -1284,7 +1286,15 @@ impl CoinPurchases {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(prior) = prior {
+            tx.rollback().await?;
             return Ok(Created::Existing(order_row(&prior)?));
+        }
+        ownership?;
+        if let Some(reason) = restriction? {
+            tx.rollback().await?;
+            self.refused(payer, request.request_id, "order", &reason, session)
+                .await?;
+            return Err(CoinError::Conflict);
         }
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.
@@ -2452,6 +2462,10 @@ pub(crate) async fn sandbox_receipt_in(
 }
 
 #[cfg(test)]
+#[path = "coin_store_replay_tests.rs"]
+mod replay_tests;
+
+#[cfg(test)]
 pub(super) mod cutover_tests {
     use super::*;
     use crate::{PaymentEvent, coin::parse_packages};
@@ -2498,8 +2512,13 @@ pub(super) mod cutover_tests {
     }
 
     impl CoinHost for Host {
-        fn payer<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
-            Box::pin(async { Err(CoinError::Unauthorized) })
+        fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+            Box::pin(async move {
+                bearer
+                    .strip_prefix("fixture-")
+                    .and_then(crate::coin::canonical_id)
+                    .ok_or(CoinError::Unauthorized)
+            })
         }
 
         fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
@@ -2593,16 +2612,16 @@ pub(super) mod cutover_tests {
         }
     }
 
-    struct Fixture {
+    pub(super) struct Fixture {
         admin: PgPool,
-        pool: PgPool,
+        pub(super) pool: PgPool,
         schema: String,
-        payer: Uuid,
-        service: CoinPurchases,
+        pub(super) payer: Uuid,
+        pub(super) service: CoinPurchases,
     }
 
     impl Fixture {
-        async fn open() -> TestResult<Self> {
+        pub(super) async fn open() -> TestResult<Self> {
             let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
             let admin = PgPool::connect(&url).await?;
             let schema = format!("coin_cutover_{}", Uuid::now_v7().simple());
@@ -2653,7 +2672,7 @@ pub(super) mod cutover_tests {
             })
         }
 
-        async fn close(self) -> TestResult {
+        pub(super) async fn close(self) -> TestResult {
             self.pool.close().await;
             oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
             Ok(())
