@@ -126,6 +126,19 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
           [target.id],
         );
         expect(pending).toEqual({email: target.email, confirmed: true, waiting: true});
+        // Wait for SMTP acceptance to be recorded before advancing the disposable
+        // database clocks. The worker still has to install the verified address.
+        const notice = `FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+          WHERE c.account_id=$1 AND c.owner_approved_at IS NOT NULL
+            AND m.recipient=c.old_email AND m.delivered_at IS NOT NULL`;
+        await expect.poll(async () => {
+          const [receipt] = await query(`SELECT count(*)::int AS count ${notice}`, [target.id]);
+          return receipt.count;
+        }).toBe(1);
+        await query(
+          `UPDATE account_email_change_mail SET delivered_at=now()-interval '168 hours'
+           WHERE id IN (SELECT m.id ${notice})`, [target.id],
+        );
         // Make the change due and queue a sweep in the same statement so the real
         // worker can apply it without waiting for the next recurring slot.
         await query(
