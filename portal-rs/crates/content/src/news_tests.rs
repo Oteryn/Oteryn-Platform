@@ -969,7 +969,17 @@ async fn postgres_news_lifecycle() {
                 .unwrap()
         })
         .collect();
-    assert_eq!(titles, ["First editor", "Browser"]);
+    // The list is newest saved first, independent of revision ID order.
+    let expected: Vec<String> = sqlx::query_scalar(
+        "SELECT snapshot->>'title' FROM editorial_revisions
+         WHERE kind='news' AND object_key=$1 AND locale=''
+         ORDER BY saved_at DESC, id DESC LIMIT 10",
+    )
+    .bind(browser_id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(titles, expected);
     assert_eq!(
         browser_news_submit(
             guarded(),

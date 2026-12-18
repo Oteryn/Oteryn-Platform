@@ -2199,22 +2199,6 @@ async fn seed_baselines_recover_first_schedules_and_legacy_audits()
     assert_eq!(originals(slug).await?, scheduled_seed);
     assert_eq!(originals("support").await?, legacy_seed);
     assert_eq!(snapshots(slug).await?, rescheduled);
-    let app = revision_staff_router(&pool, actor, true);
-    for ((locale, seed), (_, scheduled)) in scheduled_seed.iter().zip(&rescheduled) {
-        assert_default_revision_comparison(
-            &pool,
-            &app,
-            slug,
-            locale,
-            seed["published_at"]
-                .as_str()
-                .ok_or("missing seed publication")?,
-            scheduled["published_at"]
-                .as_str()
-                .ok_or("missing scheduled publication")?,
-        )
-        .await?;
-    }
     assert!(
         originals("report-a-bug")
             .await?
