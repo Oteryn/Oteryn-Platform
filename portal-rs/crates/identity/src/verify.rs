@@ -89,10 +89,15 @@ pub async fn consume(
     };
     let password = password.to_owned();
     let candidate = password_hash.clone();
-    let verified =
-        tokio::task::spawn_blocking(move || crate::password::verify(&password, &candidate))
-            .await
-            .map_err(|_| sqlx::Error::Protocol("password verification unavailable".into()))?;
+    let unavailable = |_| sqlx::Error::Protocol("password verification unavailable".into());
+    let argon2 = crate::recovery_key::Argon2Slot::acquire()
+        .await
+        .map_err(unavailable)?;
+    let verified = argon2
+        .run(move || crate::password::verify(&password, &candidate))
+        .await
+        .map_err(unavailable)?;
+    drop(argon2);
     if !verified {
         return Ok(None);
     }
