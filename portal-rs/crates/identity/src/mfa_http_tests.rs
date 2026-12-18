@@ -2801,6 +2801,83 @@ async fn oauth_selected_attempt_outranks_stale_staff_return_after_mfa() -> OAuth
     Ok(())
 }
 
+/// The shell's anonymous gate still applies to routes that the MFA wrapper
+/// dispatches through its outer fallback service.
+#[tokio::test]
+async fn configured_mfa_keeps_anonymous_gates_for_wrapped_routes() -> OAuthTestResult {
+    let name = "configured_mfa_keeps_anonymous_gates_for_wrapped_routes";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let private = || async { "private page" };
+    let inner = Router::new()
+        .route("/{lang}/account", get(private))
+        .route("/{lang}/account/journal/reports", get(private))
+        .route("/{lang}/account/privacy/export", get(private))
+        .route("/{lang}/atlas/places", get(private));
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    let app = configured(inner, db.pool.clone(), None)
+        .await?
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: SessionLayer::new(db.pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+    let get_page = |path: &str, header: Option<(&'static str, &'static str)>| {
+        let mut request = axum::http::Request::get(path).header(header::ACCEPT, "text/html");
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        request.body(axum::body::Body::empty())
+    };
+    let account = app.clone().oneshot(get_page("/pl/account", None)?).await?;
+    assert_eq!(account.status(), StatusCode::SEE_OTHER);
+    assert_eq!(account.headers()[header::LOCATION], "/pl/login");
+    let now = sqlx::types::time::OffsetDateTime::now_utc();
+    let week = now.unix_timestamp().div_euclid(86400) * 86400
+        - (i64::from(now.weekday().number_days_from_monday()) + 14) * 86400;
+    let report = format!("/en/account/journal/reports?week={week}");
+    let response = app.clone().oneshot(get_page(&report, None)?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!(
+            "/en/login?{}",
+            serde_urlencoded::to_string([("report", report.as_str())])?
+        )
+        .as_str()
+    );
+    let export = app
+        .clone()
+        .oneshot(get_page(
+            "/en/account/privacy/export",
+            Some(("cookie", "__Host-oteryn_session=not-a-session-id")),
+        )?)
+        .await?;
+    assert_eq!(export.status(), StatusCode::BAD_REQUEST);
+    let places = app
+        .clone()
+        .oneshot(get_page(
+            "/en/atlas/places",
+            Some(("x-oteryn-atlas-layer", "hunting-places")),
+        )?)
+        .await?;
+    assert_eq!(places.status(), StatusCode::NO_CONTENT);
+    // An unmounted feature is still answered by the router.
+    let unmounted = app
+        .oneshot(get_page("/en/support/tickets", None)?)
+        .await?;
+    assert_eq!(unmounted.status(), StatusCode::NOT_FOUND);
+    db.close().await?;
+    Ok(())
+}
+
 /// A configured public origin written with a trailing slash or default port
 /// still matches the Origin header browsers send on MFA forms.
 #[test]
