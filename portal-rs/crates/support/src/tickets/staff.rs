@@ -808,7 +808,13 @@ impl StaffSupport {
             let version = row
                 .try_get("lock_version")
                 .map_err(|_| StaffError::Unavailable)?;
-            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, version).await?
+            crate::sanctions::enforcement::staff_appeal_state(
+                &self.pool,
+                id,
+                version,
+                self.sanctions.staff_enforcement,
+            )
+            .await?
         } else {
             None
         };

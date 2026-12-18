@@ -759,10 +759,22 @@ async fn gm_appeal(
         ).bind(operation).fetch_one(pool).await
     };
     assert_eq!(timer().await?, Some(ends));
+    let game_appeal = || async {
+        let (_, game) = backend(pool, true)?.load_enforcement(stream, None).await?;
+        Ok::<_, Box<dyn std::error::Error>>(
+            game.ok_or("character enforcement missing")?.game_appeal,
+        )
+    };
+    let awaiting = Some(oteryn_admin::support::GameAppeal::AwaitingResult);
+    assert_eq!(game_appeal().await?, awaiting);
+    assert_eq!(timer().await?, Some(ends));
     for (revision, state, code, stream_state) in [
         (1, "ACCEPTED_PENDING", "PENDING_RUNTIME", "PENDING"),
         (2, "APPLIED", "OK", "ACTIVE"),
     ] {
+        if revision == 2 {
+            assert_eq!(game_appeal().await?, awaiting);
+        }
         let receipt = format!(
             concat!(
                 r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
@@ -883,9 +895,23 @@ async fn gm_appeal(
         .await,
         Err(Error::Unavailable)
     );
+    // The staff page offers acceptance only when the Game transaction can accept it.
+    let (_, disabled_game) = inactive.load_enforcement(stream, None).await?;
+    assert_eq!(
+        disabled_game
+            .ok_or("character enforcement missing")?
+            .game_appeal,
+        Some(oteryn_admin::support::GameAppeal::ProfileDisabled)
+    );
     let (pending, pending_game) = active.load_enforcement(stream, None).await?;
     assert_eq!(pending.appeal_status.as_deref(), Some("requested"));
     assert_eq!(pending.status, "active");
+    let pending_game = pending_game.ok_or("character enforcement missing")?;
+    assert_eq!(
+        pending_game.game_appeal,
+        Some(oteryn_admin::support::GameAppeal::Ready)
+    );
+    let pending_game = Some(pending_game);
     assert!(matches!(
         pending_game.ok_or("character enforcement missing")?.outcome,
         oteryn_admin::support::EnforcementOutcome::StoredResult(receipt)

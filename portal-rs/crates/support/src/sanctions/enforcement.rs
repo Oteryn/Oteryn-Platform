@@ -178,6 +178,11 @@ pub struct Settings {
     pub profiles: Profiles,
     pub requests_per_minute: u32,
 }
+impl Settings {
+    pub(super) fn allows_profile(self, profile: Profile) -> bool {
+        self.reader_enabled && self.profiles.enabled(profile)
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1552,6 +1557,7 @@ pub(crate) async fn staff_appeal_state(
     pool: &PgPool,
     id: Uuid,
     version: i64,
+    settings: Settings,
 ) -> Result<Option<CharacterEnforcement>, StaffError> {
     let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -1570,7 +1576,8 @@ pub(crate) async fn staff_appeal_state(
         "SELECT q.lock_version,q.account_id,coalesce(s.enforcement_character_id,q.character_id),
                 coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL,
                 d.id IS NOT NULL,d.command_revision
-         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         FROM support_staff_sanction_queue q
+         LEFT JOIN sanctions s ON s.id=q.id AND s.account_id=q.account_id
          LEFT JOIN support_enforcement_decisions d ON d.id=q.id
          WHERE q.id=$1",
     )
@@ -1609,6 +1616,26 @@ pub(crate) async fn staff_appeal_state(
     .await
     .map_err(|_| StaffError::Unavailable)?;
     tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+    // Mirror the acceptance checks of the GM appeal revocation.
+    let game_appeal = managed_by_console.then(|| {
+        use oteryn_admin::support::GameAppeal;
+        let profile = match profile {
+            EnforcementProfile::Mute => Profile::Mute,
+            EnforcementProfile::Jail => Profile::Jail,
+        };
+        if !settings.allows_profile(profile) {
+            GameAppeal::ProfileDisabled
+        } else if head.as_ref().is_some_and(|head| {
+            head.state
+                .as_deref()
+                .is_some_and(|state| state != "ACCEPTED_PENDING")
+                && game_appeal_prior(head.stream_state.as_deref(), head.accepted_revision).is_ok()
+        }) {
+            GameAppeal::Ready
+        } else {
+            GameAppeal::AwaitingResult
+        }
+    });
     let confirmed = head
         .as_ref()
         .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
@@ -1623,8 +1650,21 @@ pub(crate) async fn staff_appeal_state(
         outcome,
         confirmed,
         managed_by_console,
+        game_appeal,
         typed,
     }))
+}
+
+/// The Game revision a GM appeal revokes; `None` when Game holds nothing.
+pub(super) fn game_appeal_prior(
+    state: Option<&str>,
+    revision: Option<i64>,
+) -> Result<Option<i64>, StaffError> {
+    match (state, revision) {
+        (Some("ACTIVE"), Some(prior)) => Ok(Some(prior)),
+        (Some("REVOKED" | "EXPIRED" | "NONE"), _) => Ok(None),
+        _ => Err(StaffError::Conflict),
+    }
 }
 
 impl Latest {
