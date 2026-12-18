@@ -73,8 +73,7 @@ pub async fn configured(
     }
     let mfa = Mfa::configured(pool.clone())?;
     let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
+    sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
     let native_enabled = oteryn_gameauth::devices::owner_panel_enabled()

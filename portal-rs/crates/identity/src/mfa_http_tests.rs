@@ -2711,3 +2711,104 @@ async fn oauth_first_use_tabs_complete_mfa_to_their_own_attempt() -> OAuthTestRe
     db.close().await?;
     Ok(())
 }
+
+/// A configured public origin written with a trailing slash or default port
+/// still matches the Origin header browsers send on MFA forms.
+#[test]
+fn postgres_configured_mfa_accepts_browser_serialized_origin()
+-> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PORTAL_MFA_ORIGIN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return Ok(());
+    }
+    if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+        eprintln!("SKIPPED MFA origin PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+        return Ok(());
+    }
+    for configured in [
+        "https://portal.example.test/",
+        "https://PORTAL.example.test:443/",
+    ] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "mfa_http::tests::configured_mfa_origin_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", configured)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{configured}\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn configured_mfa_origin_child() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::var_os("PORTAL_MFA_ORIGIN_CHILD").is_none() {
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = configured(
+        crate::login_http::configured_router(db.pool.clone()),
+        db.pool.clone(),
+        None,
+    )
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/login")
+                .header(header::HOST, "portal.example.test")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?
+        .to_owned();
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = body
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|v| v.split('"').next())
+        .ok_or("csrf")?
+        .to_owned();
+    let challenge = |origin: &'static str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(axum::http::Request::builder()
+            .method("POST")
+            .uri("/en/mfa/challenge")
+            .header(header::HOST, "portal.example.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+            .body(axum::body::Body::from(format!("_csrf={csrf}&code=000000")))?)
+    };
+    let foreign = app
+        .clone()
+        .oneshot(challenge("https://other.example.test")?)
+        .await?;
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let same = app
+        .oneshot(challenge("https://portal.example.test")?)
+        .await?;
+    assert_ne!(same.status(), StatusCode::FORBIDDEN);
+    db.close().await?;
+    Ok(())
+}
