@@ -958,6 +958,7 @@ async fn capture_dispute_blocks_refund(
     crate::stripe::lock_financial_evidence(tx, &intent).await?;
     // Before credit, every capture's latest dispute revision counts, and an
     // open capture reversal counts as open until a later revision closes it.
+    // An unapplied dispute event counts while it is pending or set aside for review.
     sqlx::query_scalar(
         "WITH revisions AS (
              SELECT dispute_id,capture_id,status,provider_time,event_id
@@ -971,7 +972,7 @@ async fn capture_dispute_blocks_refund(
                     to_timestamp((d->>'timestamp')::double precision),e.event_id
              FROM stripe_verified_events e
              CROSS JOIN LATERAL (SELECT e.effect->'action'->'Dispute' AS d) effect
-             WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome='pending'
+             WHERE e.environment=$3 AND e.merchant=$4 AND e.outcome IN ('pending','review')
                AND e.effect->>'payment_intent'=$5 AND d->>'capture'=$2
                AND (d->>'status' IN ('open','inquiry') OR ($8 AND d->>'status'='lost'))
                AND e.effect->'amount'->>'currency'=$6
