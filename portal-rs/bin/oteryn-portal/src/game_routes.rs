@@ -542,8 +542,11 @@ impl Routes {
                 .as_ref()
                 .is_some_and(|exchange| exchange.available);
         }
-        let store_settings =
-            store_settings(values, environment, valid && has_dns_binding(STORE_IDENTITY));
+        let store_settings = store_settings(
+            values,
+            environment,
+            valid && has_dns_binding(STORE_IDENTITY),
+        );
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>

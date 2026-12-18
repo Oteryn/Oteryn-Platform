@@ -706,7 +706,7 @@ async fn run_configured(
                 db.clone(),
             ));
             let app =
-                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
+                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var_os(key))?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(
@@ -1436,7 +1436,9 @@ mod browser_configuration_tests {
         let (serve, _) = serve
             .split_once("\ntype ListenerCompletion")
             .ok_or("missing listener boundary")?;
-        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        assert!(serve.contains(
+            "operator_routes::mount_configured(app, db.clone(), &|key| std::env::var_os(key))"
+        ));
         let routes = include_str!("operator_routes.rs");
         assert!(routes.contains("mount(app, pool, puzzles, fixed_sets, lookup)"));
         for (factory, permission) in [
