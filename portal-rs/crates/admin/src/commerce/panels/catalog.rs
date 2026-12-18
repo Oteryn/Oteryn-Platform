@@ -30,7 +30,8 @@ pub fn staging(pool: PgPool, get_config: impl Fn(&str) -> Option<String>) -> Rou
     let settings = oteryn_store::purchase::Settings::from_lookup(&get_config);
     // The Store only mounts purchases when the LCFA roster authority can check targets.
     let roster_available = enabled("OTERYN_LCFA_ENABLED")
-        && get_config("OTERYN_LCFA_SOURCE_AUTHORITY").is_some_and(|authority| !authority.is_empty());
+        && get_config("OTERYN_LCFA_SOURCE_AUTHORITY")
+            .is_some_and(|authority| !authority.is_empty());
     let premium_enabled = enabled("OTERYN_PREMIUM_ENABLED");
     // Mirrors the Store's unit-kind gate: items always, Premium Time only with Premium enabled.
     let unit_kinds = settings

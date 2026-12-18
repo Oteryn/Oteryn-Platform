@@ -422,8 +422,13 @@ async fn reads_success_and_bad_input() -> TestResult {
     // Rolling staff player searches record their denial once per saturated window.
     for _ in 0..30 {
         assert!(
-            oteryn_db::ingest_budget::admit(&pool, staff_actor.as_bytes(), "staff.players.search", 30)
-                .await?
+            oteryn_db::ingest_budget::admit(
+                &pool,
+                staff_actor.as_bytes(),
+                "staff.players.search",
+                30
+            )
+            .await?
         );
     }
     let mut budget = pool.begin().await?;
@@ -445,7 +450,11 @@ async fn reads_success_and_bad_input() -> TestResult {
     .execute(&pool)
     .await?;
     let without_players = rate_rows(&pool, false).await.map_err(|s| s.to_string())?;
-    assert!(!without_players.iter().any(|row| row[0].starts_with("staff.players.")));
+    assert!(
+        !without_players
+            .iter()
+            .any(|row| row[0].starts_with("staff.players."))
+    );
     sqlx::query(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
          VALUES('editorial-media-upload',sha256(uuid_send(uuidv7())),
@@ -466,7 +475,10 @@ async fn reads_success_and_bad_input() -> TestResult {
         ["staff.players.search", "30", "60", "1"],
         ["staff.players.contact", "6", "60", "0"],
     ] {
-        assert!(inventory.contains(&row.map(str::to_owned).to_vec()), "{row:?}");
+        assert!(
+            inventory.contains(&row.map(str::to_owned).to_vec()),
+            "{row:?}"
+        );
     }
     let app = Router::new()
         .route(ROUTES[0].0, get(statistics))

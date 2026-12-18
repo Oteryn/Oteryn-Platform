@@ -163,11 +163,7 @@ async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
             "/admin",
             StatusCode::NOT_FOUND,
         ),
-        (
-            "ftp://staff.example.test",
-            "/admin",
-            StatusCode::NOT_FOUND,
-        ),
+        ("ftp://staff.example.test", "/admin", StatusCode::NOT_FOUND),
     ] {
         let app = layer(routes.clone(), panel(true), Some(origin));
         let response = app
@@ -970,7 +966,10 @@ async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
     assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
     let pending = session_cookie(&response)?;
     assert_ne!(pending, cookie);
-    let response = app.clone().oneshot(get("/en/mfa/challenge", &pending)?).await?;
+    let response = app
+        .clone()
+        .oneshot(get("/en/mfa/challenge", &pending)?)
+        .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
     let data = serde_urlencoded::to_string([("_csrf", csrf_token(&html)?), ("code", &codes[1])])?;

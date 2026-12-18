@@ -1724,11 +1724,18 @@ async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std:
             )))
     };
     assert_eq!(
-        reads.clone().oneshot(retry_request(epoch_two)?).await?.status(),
+        reads
+            .clone()
+            .oneshot(retry_request(epoch_two)?)
+            .await?
+            .status(),
         StatusCode::CONFLICT
     );
     assert!(poll_epoch(&internal, 3).await?.is_empty());
-    let response = reads.clone().oneshot(retry_request(old.request_id)?).await?;
+    let response = reads
+        .clone()
+        .oneshot(retry_request(old.request_id)?)
+        .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let mut requests = poll_epoch(&internal, 3).await?;
     assert_eq!(requests.len(), 1);

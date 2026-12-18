@@ -448,9 +448,15 @@ mod origin_tests {
     #[test]
     fn invitation_csrf_trusts_the_browser_serialized_public_origin() {
         for (configured, browser) in [
-            ("https://PORTAL.example.test:443/", "https://portal.example.test"),
+            (
+                "https://PORTAL.example.test:443/",
+                "https://portal.example.test",
+            ),
             ("https://portal.example.test", "https://portal.example.test"),
-            ("https://portal.example.test:8443/", "https://portal.example.test:8443"),
+            (
+                "https://portal.example.test:8443/",
+                "https://portal.example.test:8443",
+            ),
             ("http://localhost:80/", "http://localhost"),
         ] {
             assert_eq!(trusted_origins(Some(configured)), [browser], "{configured}");
