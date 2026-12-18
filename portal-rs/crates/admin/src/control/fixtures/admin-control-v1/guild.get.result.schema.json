@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GuildDisbandImpact",
+  "type": "object",
+  "properties": {
+    "guild_gold": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "guild_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "invitations": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "members": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "pending_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "previous_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "guild_id",
+    "previous_revision",
+    "pending_revision",
+    "members",
+    "invitations",
+    "guild_gold"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    }
+  }
+}

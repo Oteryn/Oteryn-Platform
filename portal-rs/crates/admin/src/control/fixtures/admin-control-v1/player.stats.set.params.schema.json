@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StatsSetParams",
+  "type": "object",
+  "properties": {
+    "changes": {
+      "$ref": "#/$defs/StatChanges"
+    },
+    "expected_character_revision": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "preview_digest": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "expected_character_revision",
+    "changes"
+  ],
+  "$defs": {
+    "StatChanges": {
+      "type": "object",
+      "properties": {
+        "blessings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "capacity_centi_ounces": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "health": {
+          "type": "integer",
+          "format": "int32",
+          "minimum": 1
+        },
+        "magic": {
+          "$ref": "#/$defs/StatMagic"
+        },
+        "mana": {
+          "type": "integer",
+          "format": "int32",
+          "minimum": 0
+        },
+        "progression": {
+          "$ref": "#/$defs/StatProgression"
+        },
+        "skills": {
+          "$ref": "#/$defs/StatSkills"
+        },
+        "stamina_minutes": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 2520,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "StatMagic": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 1000,
+          "minimum": 0
+        },
+        "mana_spent": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "mana_spent"
+      ]
+    },
+    "StatProgression": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "total_experience": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "total_experience"
+      ]
+    },
+    "StatSkill": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 1000,
+          "minimum": 10
+        },
+        "tries": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "level",
+        "tries"
+      ]
+    },
+    "StatSkills": {
+      "type": "object",
+      "properties": {
+        "axe": {
+          "$ref": "#/$defs/StatSkill"
+        },
+        "club": {
+          "$ref": "#/$defs/StatSkill"
+        },
+        "distance": {
+          "$ref": "#/$defs/StatSkill"
+        },
+        "fishing": {
+          "$ref": "#/$defs/StatSkill"
+        },
+        "fist": {
+          "$ref": "#/$defs/StatSkill"
+        },
+        "shielding": {
+          "$ref": "#/$defs/StatSkill"
+        },
+        "sword": {
+          "$ref": "#/$defs/StatSkill"
+        }
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    }
+  }
+}

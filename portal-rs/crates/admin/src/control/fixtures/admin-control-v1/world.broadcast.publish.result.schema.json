@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BroadcastPublishResult",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "const": "preview"
+        },
+        "preview": {
+          "$ref": "#/$defs/BroadcastPreview"
+        },
+        "preview_digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "preview",
+        "preview_digest"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "broadcast_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "kind": {
+          "type": "string",
+          "const": "scheduled"
+        },
+        "message_digest": {
+          "type": "string"
+        },
+        "schedule": {
+          "$ref": "#/$defs/BroadcastSchedule"
+        },
+        "scope": {
+          "$ref": "#/$defs/BroadcastScope"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "broadcast_id",
+        "scope",
+        "message_digest",
+        "schedule"
+      ]
+    }
+  ],
+  "$defs": {
+    "BroadcastPreview": {
+      "type": "object",
+      "properties": {
+        "locale": {
+          "type": "string"
+        },
+        "message_digest": {
+          "type": "string"
+        },
+        "rendered_message": {
+          "type": "string"
+        },
+        "schedule": {
+          "$ref": "#/$defs/BroadcastSchedule"
+        },
+        "scope": {
+          "$ref": "#/$defs/BroadcastScope"
+        },
+        "template": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BroadcastTemplateRevision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "scope",
+        "schedule",
+        "locale",
+        "rendered_message",
+        "message_digest"
+      ]
+    },
+    "BroadcastRisk": {
+      "type": "string",
+      "enum": [
+        "R3",
+        "R4"
+      ]
+    },
+    "BroadcastSchedule": {
+      "type": "object",
+      "properties": {
+        "broadcast_expires_at": {
+          "type": "string"
+        },
+        "starts_at": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "starts_at",
+        "broadcast_expires_at"
+      ]
+    },
+    "BroadcastScope": {
+      "type": "object",
+      "properties": {
+        "channel_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EnforcementId"
+          }
+        },
+        "effective_risk": {
+          "$ref": "#/$defs/BroadcastRisk"
+        },
+        "reaches_whole_world": {
+          "type": "boolean"
+        },
+        "topology_revision": {
+          "type": "string"
+        },
+        "world_id": {
+          "$ref": "#/$defs/EnforcementId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "world_id",
+        "channel_ids",
+        "reaches_whole_world",
+        "effective_risk",
+        "topology_revision"
+      ]
+    },
+    "BroadcastTemplateRevision": {
+      "type": "object",
+      "properties": {
+        "template_id": {
+          "type": "string"
+        },
+        "template_revision": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "template_id",
+        "template_revision"
+      ]
+    },
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

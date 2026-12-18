@@ -1506,7 +1506,10 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
         return Err(Error::InvalidInput);
     }
     let canonical::Json(params) = serde_json::from_str(raw).map_err(|_| Error::InvalidInput)?;
-    if op.name == "sanction.revoke" && params["profile"] == "ban_account" {
+    // The pinned schema also admits `namelock`, a phase-3 sanction.
+    if op.name == "sanction.revoke"
+        && (params["profile"] == "ban_account" || params["profile"] == "namelock")
+    {
         return Err(Error::Disabled);
     }
     if !result_schema::valid_phase2_params(op.name, &params)

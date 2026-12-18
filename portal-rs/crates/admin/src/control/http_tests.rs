@@ -3931,3 +3931,148 @@ async fn disposition_endpoint_flag_off_hello_revokes_persisted_negotiation() {
     .await;
     db.close().await;
 }
+
+fn phase3_hello_operations() -> Vec<Value> {
+    catalog::GAME_OPERATIONS
+        .iter()
+        .filter(|op| op.phase == 3)
+        .map(|op| json!({"operation":op.name,"version":catalog::PHASE3_VERSION}))
+        .collect()
+}
+
+#[test]
+fn phase3_hello_skips_unless_allowlisted() {
+    let operations = || {
+        catalog::GAME_OPERATIONS
+            .iter()
+            .filter(|op| op.phase == 3)
+            .flat_map(|op| {
+                [1, 2].map(|version| HelloOperation {
+                    operation: op.name.into(),
+                    version,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(!operations().is_empty());
+    assert!(
+        advertised(operations(), &Phase2Allowlist::default(), false)
+            .unwrap()
+            .is_empty()
+    );
+    for op in catalog::GAME_OPERATIONS.iter().filter(|op| op.phase == 3) {
+        let allowlist = Phase2Allowlist::new(vec![op.name.into()]).unwrap();
+        let accepted = advertised(operations(), &allowlist, false).unwrap();
+        assert_eq!(accepted.len(), 1, "{}", op.name);
+        assert_eq!(accepted[0].operation, op.name);
+        assert_eq!(accepted[0].operation_version, catalog::PHASE3_VERSION);
+        let kind = match op.kind {
+            signer::Kind::Command => Kind::Command,
+            signer::Kind::Query => Kind::Query,
+        };
+        assert_eq!(accepted[0].kind, kind, "{}", op.name);
+    }
+    // Game phase-4 operations stay unknown to Platform.
+    assert!(
+        advertised(
+            vec![HelloOperation {
+                operation: "db.restore".into(),
+                version: 1,
+            }],
+            &Phase2Allowlist::default(),
+            false,
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn postgres_phase3_hello_registers_only_allowlisted_operations() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let advertised = || async {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT advertised_operations FROM admin_control_agents WHERE agent_id='agent-a'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let mut operations = phase3_hello_operations();
+    operations.push(json!({"operation":"admin.policy.get","version":1}));
+    let response = post(
+        app(db.pool.clone(), true),
+        "hello",
+        game_hello(2, json!(operations)),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        advertised().await,
+        json!([{"operation":"admin.policy.get","operation_version":1,"kind":"query"}])
+    );
+
+    let command = catalog::GAME_OPERATIONS
+        .iter()
+        .find(|op| op.phase == 3 && op.kind == signer::Kind::Command)
+        .unwrap();
+    let query = catalog::GAME_OPERATIONS
+        .iter()
+        .find(|op| op.phase == 3 && op.kind == signer::Kind::Query)
+        .unwrap();
+    let allowlisted = router_with_phase2(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec!["world-a".into()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        Phase2Allowlist::new(vec![command.name.into(), query.name.into()]).unwrap(),
+    )
+    .unwrap();
+    let response = post(
+        allowlisted.clone(),
+        "hello",
+        game_hello(3, json!(phase3_hello_operations())),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let expected: Vec<_> = catalog::GAME_OPERATIONS
+        .iter()
+        .filter(|op| op.name == command.name || op.name == query.name)
+        .map(|op| {
+            let kind = if op.kind == signer::Kind::Command {
+                "command"
+            } else {
+                "query"
+            };
+            json!({"operation":op.name,"operation_version":catalog::PHASE3_VERSION,"kind":kind})
+        })
+        .collect();
+    assert_eq!(advertised().await, json!(expected));
+    // An advertised phase-3 query is never delivered.
+    let read = request_for_target(query.name, Kind::Query, Some("world-a".into()));
+    db.store().enqueue(&read).await.unwrap();
+    let response = post(allowlisted.clone(), "channel", game_poll(3, 0), true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!([]));
+
+    let phase4 = game_hello(4, json!([{"operation":"db.restore","version":1}]));
+    assert_eq!(
+        post(allowlisted, "hello", phase4, true).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let epoch: i64 = sqlx::query_scalar("SELECT owner_epoch FROM admin_control_agents")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(epoch, 3);
+    db.close().await;
+}

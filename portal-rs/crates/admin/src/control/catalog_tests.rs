@@ -322,3 +322,24 @@ fn game_catalog_preserves_agent_advertisement_scope() {
         );
     }
 }
+
+#[test]
+fn phase3_operations_are_pinned_known_and_not_advertised() {
+    let phase_3: Vec<_> = GAME_OPERATIONS.iter().filter(|op| op.phase == 3).collect();
+    assert!(!phase_3.is_empty());
+    assert!(super::super::result_schema::initialize());
+    for op in phase_3 {
+        assert_eq!(phase3_operation(op.name).map(|op| op.name), Some(op.name));
+        assert!(phase2_operation(op.name).is_none(), "{}", op.name);
+        assert_eq!(advertised_kind(op.name, 1), None, "{}", op.name);
+        assert!(
+            super::super::result_schema::has_phase2_schemas(op.name),
+            "{}",
+            op.name
+        );
+    }
+    for op in GAME_OPERATIONS.iter().filter(|op| op.phase != 3) {
+        assert!(phase3_operation(op.name).is_none(), "{}", op.name);
+    }
+    assert!(phase3_operation("unknown.operation").is_none());
+}

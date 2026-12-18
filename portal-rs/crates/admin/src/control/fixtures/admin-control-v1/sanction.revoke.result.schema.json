@@ -10,7 +10,7 @@
       "$ref": "#/$defs/EnforcementId"
     },
     "profile": {
-      "$ref": "#/$defs/BanProfile"
+      "$ref": "#/$defs/RevokeProfile"
     },
     "runtime_effect": {
       "$ref": "#/$defs/RestrictionEffect"
@@ -32,13 +32,6 @@
     "runtime_effect"
   ],
   "$defs": {
-    "BanProfile": {
-      "type": "string",
-      "enum": [
-        "ban_character",
-        "ban_account"
-      ]
-    },
     "DecisionRevision": {
       "type": "integer",
       "format": "uint64",
@@ -55,6 +48,14 @@
         "online_applied",
         "on_next_admission",
         "none"
+      ]
+    },
+    "RevokeProfile": {
+      "type": "string",
+      "enum": [
+        "ban_character",
+        "ban_account",
+        "namelock"
       ]
     },
     "RevokedState": {

@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CompensationResult",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/CompensationEffect"
+    },
+    {
+      "$ref": "#/$defs/CompensationPreview"
+    }
+  ],
+  "$defs": {
+    "CompensationEffect": {
+      "type": "object",
+      "properties": {
+        "custody_revision": {
+          "type": "string"
+        },
+        "inventory_revision": {
+          "type": "string"
+        },
+        "item_instance_id": {
+          "type": "string"
+        },
+        "loss_revision": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "remaining_quantity": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "item_instance_id",
+        "quantity",
+        "inventory_revision",
+        "custody_revision",
+        "loss_revision",
+        "remaining_quantity"
+      ]
+    },
+    "CompensationPreview": {
+      "type": "object",
+      "properties": {
+        "definition_key": {
+          "type": "string"
+        },
+        "definition_revision": {
+          "type": "string"
+        },
+        "inventory_revision": {
+          "type": "string"
+        },
+        "loss_id": {
+          "type": "string"
+        },
+        "loss_revision": {
+          "type": "string"
+        },
+        "preview": {
+          "$ref": "#/$defs/Preview"
+        },
+        "provenance_ref": {
+          "type": "string"
+        },
+        "quantity": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "remaining_quantity": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "loss_id",
+        "provenance_ref",
+        "definition_key",
+        "definition_revision",
+        "quantity",
+        "remaining_quantity",
+        "inventory_revision",
+        "loss_revision",
+        "preview"
+      ]
+    },
+    "Effect": {
+      "type": "object",
+      "properties": {
+        "after_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "aggregate": {
+          "type": "string"
+        },
+        "before_revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "aggregate",
+        "id"
+      ]
+    },
+    "Preview": {
+      "type": "object",
+      "properties": {
+        "digest": {
+          "type": "string"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Effect"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "effects",
+        "digest"
+      ]
+    }
+  }
+}

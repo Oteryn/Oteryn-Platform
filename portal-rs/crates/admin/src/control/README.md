@@ -1,7 +1,7 @@
 # Agent HTTP transport
 
 ADM-01 `oteryn.admin-control.v1`, pinned Game contract commit
-`3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa`. Platform only accepts incoming
+`9f29a9a713b27f00e40d2c274f8c59e8f8e05a74` (`origin/staging`). Platform only accepts incoming
 agent requests; it never connects to Game. No operation is emulated.
 The pin includes the Game ADM-G3 read contract. Portal agent transport and
 console query submission require their existing opt-in flags, which default
@@ -133,6 +133,11 @@ operation names, for example `["analytics.query","world.broadcast"]`. The
 default is empty. This setting requires the existing transport flag and does
 not change the console flag or Game-side policy. Unknown names fail startup.
 Hello omits disabled phase-2 entries and entries for unsupported versions.
+The array may also name a pinned phase-3 operation. Hello then records the
+agent's advertisement of it, but no phase-3 operation executes: commands,
+replay and recovery select phase-2 operations only, and the console
+capabilities page lists every phase-3 operation as unavailable. Hello omits
+phase-3 entries that are not in the array.
 The pinned phase-2 vectors use wire operation version 1, including
 `analytics.query`. The signed `query_id` selects its named params and result
 schemas.

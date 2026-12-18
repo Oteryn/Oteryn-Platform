@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BroadcastPublishParams",
+  "type": "object",
+  "properties": {
+    "audience": {
+      "$ref": "#/$defs/BroadcastAudience"
+    },
+    "broadcast_expires_at": {
+      "type": "string"
+    },
+    "expected_topology_revision": {
+      "type": "string"
+    },
+    "locale": {
+      "type": "string"
+    },
+    "message": {
+      "$ref": "#/$defs/BroadcastMessage"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "starts_at": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "audience",
+    "locale",
+    "message",
+    "starts_at",
+    "broadcast_expires_at",
+    "expected_topology_revision"
+  ],
+  "$defs": {
+    "BroadcastAudience": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "channel_id": {
+              "$ref": "#/$defs/EnforcementId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "CHANNEL"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "channel_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "WORLD"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "BroadcastMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "TEXT"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "TEMPLATE"
+            },
+            "substitutions": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "template_id": {
+              "type": "string"
+            },
+            "template_revision": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "template_id",
+            "template_revision",
+            "substitutions"
+          ]
+        }
+      ]
+    },
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

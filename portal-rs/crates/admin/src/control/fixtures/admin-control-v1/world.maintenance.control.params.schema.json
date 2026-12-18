@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MaintenanceParams",
+  "type": "object",
+  "properties": {
+    "action": {
+      "$ref": "#/$defs/MaintenanceAction"
+    },
+    "expected_build_revision": {
+      "type": "string"
+    },
+    "expected_owner_epoch": {
+      "type": "string"
+    },
+    "expected_runtime_revision": {
+      "type": "string"
+    },
+    "maintenance_window_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "readiness_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "action",
+    "maintenance_window_id",
+    "expected_runtime_revision",
+    "expected_owner_epoch",
+    "expected_build_revision"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "MaintenanceAction": {
+      "type": "string",
+      "enum": [
+        "ENTER_MAINTENANCE",
+        "EXIT_MAINTENANCE",
+        "DRAIN",
+        "RESTART"
+      ]
+    }
+  }
+}

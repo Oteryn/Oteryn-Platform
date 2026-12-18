@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BazaarCustodyParams",
+  "type": "object",
+  "properties": {
+    "funding": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BazaarFundingSelector"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "item_instance_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "listing_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "sale_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "listing_id"
+  ],
+  "$defs": {
+    "BazaarFundingSelector": {
+      "type": "object",
+      "properties": {
+        "buyer_account_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "currency": {
+          "$ref": "#/$defs/BazaarGameCurrency"
+        },
+        "hold_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "payout_operation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EnforcementId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "hold_id",
+        "buyer_account_id"
+      ]
+    },
+    "BazaarGameCurrency": {
+      "type": "string",
+      "enum": [
+        "GOLD"
+      ]
+    },
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    }
+  }
+}

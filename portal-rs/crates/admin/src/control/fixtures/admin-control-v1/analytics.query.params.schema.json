@@ -22,9 +22,21 @@
     },
     {
       "$ref": "#/$defs/TopWealthParams"
+    },
+    {
+      "$ref": "#/$defs/HouseOccupancyParams"
+    },
+    {
+      "$ref": "#/$defs/KillsByCreatureParams"
     }
   ],
   "$defs": {
+    "CreatureTypeId": {
+      "type": "string",
+      "maxLength": 255,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9:._/-]+$"
+    },
     "GoldSourcesSinksFilters": {
       "type": "object",
       "properties": {
@@ -117,6 +129,50 @@
         "day"
       ]
     },
+    "HouseGrain": {
+      "type": "string",
+      "enum": [
+        "day"
+      ]
+    },
+    "HouseOccupancyFilters": {
+      "type": "object",
+      "additionalProperties": false
+    },
+    "HouseOccupancyId": {
+      "type": "string",
+      "enum": [
+        "house_occupancy"
+      ]
+    },
+    "HouseOccupancyParams": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "grain": {
+          "$ref": "#/$defs/HouseGrain"
+        },
+        "params": {
+          "$ref": "#/$defs/HouseOccupancyFilters"
+        },
+        "query_id": {
+          "$ref": "#/$defs/HouseOccupancyId"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "query_id",
+        "params",
+        "from",
+        "to",
+        "grain"
+      ]
+    },
     "ItemSupplyByTypeFilters": {
       "type": "object",
       "properties": {
@@ -151,6 +207,62 @@
         },
         "query_id": {
           "$ref": "#/$defs/ItemSupplyByTypeId"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "query_id",
+        "params",
+        "from",
+        "to",
+        "grain"
+      ]
+    },
+    "KillGrain": {
+      "type": "string",
+      "enum": [
+        "day"
+      ]
+    },
+    "KillsByCreatureFilters": {
+      "type": "object",
+      "properties": {
+        "creature_type_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreatureTypeId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "KillsByCreatureId": {
+      "type": "string",
+      "enum": [
+        "kills_by_creature"
+      ]
+    },
+    "KillsByCreatureParams": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "grain": {
+          "$ref": "#/$defs/KillGrain"
+        },
+        "params": {
+          "$ref": "#/$defs/KillsByCreatureFilters"
+        },
+        "query_id": {
+          "$ref": "#/$defs/KillsByCreatureId"
         },
         "to": {
           "type": "string"

@@ -388,7 +388,7 @@ impl History {
 fn operation(work: &store::Request) -> Result<&'static catalog::GameOperation, Error> {
     let op = catalog::GAME_OPERATIONS
         .iter()
-        .find(|op| op.name == work.operation && op.kind == signer::Kind::Command)
+        .find(|op| op.name == work.operation && op.phase == 2 && op.kind == signer::Kind::Command)
         .filter(|_| {
             work.operation_version == catalog::PHASE2_VERSION && work.kind == store::Kind::Command
         })

@@ -82,14 +82,17 @@ impl Config {
     }
 }
 
-/// Explicit opt-in for pinned phase-2 operation names.
+/// Explicit opt-in for pinned phase-2 and phase-3 operation names. A phase-3
+/// entry only lets hello register the agent's advertisement; `operation`
+/// returns phase-2 operations alone, so no phase-3 operation executes.
 #[derive(Debug, Clone, Default)]
 pub struct Phase2Allowlist(Vec<String>);
 
 impl Phase2Allowlist {
     pub fn new(operations: Vec<String>) -> Result<Self, Error> {
         if operations.iter().any(|name| {
-            super::catalog::phase2_operation(name).is_none()
+            (super::catalog::phase2_operation(name).is_none()
+                && super::catalog::phase3_operation(name).is_none())
                 || !super::result_schema::has_phase2_schemas(name)
         }) {
             return Err(Error::InvalidInput);
@@ -112,6 +115,18 @@ impl Phase2Allowlist {
     ) -> Option<&'static super::catalog::GameOperation> {
         if version == super::catalog::PHASE2_VERSION && self.0.iter().any(|op| op == name) {
             super::catalog::phase2_operation(name)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn phase3_operation(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static super::catalog::GameOperation> {
+        if version == super::catalog::PHASE3_VERSION && self.0.iter().any(|op| op == name) {
+            super::catalog::phase3_operation(name)
         } else {
             None
         }

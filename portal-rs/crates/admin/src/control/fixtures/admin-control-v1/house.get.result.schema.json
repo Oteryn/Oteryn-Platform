@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HouseModerationImpact",
+  "type": "object",
+  "properties": {
+    "acl_revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "bound_to_other": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "contents_digest": {
+      "type": "string"
+    },
+    "drain_batches": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0
+    },
+    "house_key": {
+      "type": "string"
+    },
+    "item_count": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "owner_character_id": {
+      "$ref": "#/$defs/EnforcementId"
+    },
+    "ownership_generation": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "revision": {
+      "$ref": "#/$defs/SessionGeneration"
+    },
+    "sale": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HouseSaleImpact"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "world_id": {
+      "$ref": "#/$defs/EnforcementId"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "world_id",
+    "house_key",
+    "owner_character_id",
+    "revision",
+    "ownership_generation",
+    "acl_revision",
+    "item_count",
+    "bound_to_other",
+    "contents_digest",
+    "drain_batches"
+  ],
+  "$defs": {
+    "EnforcementId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "HouseSaleImpact": {
+      "type": "object",
+      "properties": {
+        "due_at_unix_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "offer_id": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "price": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "recipient": {
+          "$ref": "#/$defs/EnforcementId"
+        },
+        "rent": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "offer_id",
+        "recipient",
+        "price",
+        "rent",
+        "due_at_unix_ms"
+      ]
+    },
+    "SessionGeneration": {
+      "description": "A positive session generation, represented as a string to cover the full u64 range.",
+      "type": "string",
+      "maxLength": 20,
+      "pattern": "^[1-9][0-9]*$"
+    }
+  }
+}

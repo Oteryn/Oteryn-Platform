@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OutfitCorrectionParams",
+  "type": "object",
+  "properties": {
+    "addons": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0
+    },
+    "colours": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint16",
+        "maximum": 65535,
+        "minimum": 0
+      },
+      "maxItems": 4,
+      "minItems": 4
+    },
+    "content_revision": {
+      "type": "string"
+    },
+    "evidence_ref": {
+      "type": "string"
+    },
+    "expected_appearance_revision": {
+      "type": "string"
+    },
+    "expected_entitlement_revision": {
+      "type": "string"
+    },
+    "mount_key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "outfit_key": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "outfit_key",
+    "colours",
+    "addons",
+    "content_revision",
+    "expected_appearance_revision",
+    "expected_entitlement_revision",
+    "evidence_ref"
+  ]
+}

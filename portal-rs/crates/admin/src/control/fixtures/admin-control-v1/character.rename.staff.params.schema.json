@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StaffRenameParams",
+  "type": "object",
+  "properties": {
+    "evidence_ref": {
+      "type": "string"
+    },
+    "expected_character_revision": {
+      "type": "string"
+    },
+    "namelock_ref": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NamelockRef"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "preview_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "requested_name": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "expected_character_revision",
+    "requested_name",
+    "evidence_ref"
+  ],
+  "$defs": {
+    "NamelockRef": {
+      "type": "object",
+      "properties": {
+        "decision_revision": {
+          "type": "string"
+        },
+        "sanction_stream_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sanction_stream_id",
+        "decision_revision"
+      ]
+    }
+  }
+}
