@@ -2713,6 +2713,94 @@ async fn oauth_first_use_tabs_complete_mfa_to_their_own_attempt() -> OAuthTestRe
     Ok(())
 }
 
+#[tokio::test]
+async fn oauth_selected_attempt_outranks_stale_staff_return_after_mfa() -> OAuthTestResult {
+    let name = "oauth_selected_attempt_outranks_stale_staff_return_after_mfa";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = oauth_account(&db).await?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa
+        .enroll(account, OAUTH_PASSWORD)
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
+    let codes = mfa
+        .confirm(
+            account,
+            OAUTH_PASSWORD,
+            &totp.generate_current().to_string(),
+        )
+        .await?
+        .ok_or("confirmation")?;
+    let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
+    let target = format!(
+        "/oauth/authorize?{}",
+        oauth_query_for("state-from-selected-tab")?
+    );
+    let mut jar = OAuthJar::default();
+    let first = app
+        .clone()
+        .oneshot(oauth_request("GET", &target, "", String::new())?)
+        .await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    jar.apply(&first);
+    let login = first.headers()[header::LOCATION].to_str()?.to_owned();
+    let (action, csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request("GET", &login, &jar.header(), String::new())?)
+            .await?,
+    )
+    .await?;
+    let staged = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &jar.header(),
+            format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(staged.status(), StatusCode::FOUND);
+    jar.apply(&staged);
+    let challenge = staged.headers()[header::LOCATION].to_str()?.to_owned();
+    // Another tab on the shared staff host left a role confirmation return.
+    sqlx::query(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('identity.staff_return',
+             '/en/admin/roles/confirm'::text) WHERE data ? 'mfa_pending'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let (action, csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request(
+                "GET",
+                &challenge,
+                &jar.header(),
+                String::new(),
+            )?)
+            .await?,
+    )
+    .await?;
+    let complete = app
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &jar.header(),
+            format!("_csrf={csrf}&code={}", codes[0]),
+        )?)
+        .await?;
+    assert_eq!(complete.status(), StatusCode::FOUND);
+    assert_eq!(complete.headers()[header::LOCATION], target.as_str());
+    db.close().await?;
+    Ok(())
+}
+
 /// A configured public origin written with a trailing slash or default port
 /// still matches the Origin header browsers send on MFA forms.
 #[test]
