@@ -573,7 +573,7 @@ async fn run_outbox_until(
                     {
                         return Ok(connection);
                     }
-                    weekly::register_worker(&pool).await
+                    weekly::register_worker(pool).await
                 };
                 match tokio::time::timeout(Duration::from_secs(5), refresh).await {
                     Ok(Ok(connection)) => weekly_presence = Some(connection),

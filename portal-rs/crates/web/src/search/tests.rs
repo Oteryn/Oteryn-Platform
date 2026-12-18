@@ -921,17 +921,35 @@ async fn postgres_world_visible_pagination() -> TestResult {
 #[tokio::test]
 async fn postgres_search_locale_link_replays_validated_provider_filters() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
-    let provider: Provider = Arc::new(|lang, q, page| {
-        Box::pin(async move {
-            assert_eq!(q, "żółć & ogień");
-            assert_eq!(page, 3);
-            Ok(vec![Hit {
-                title: format!("{lang} result"),
-                href: format!("/{lang}/wiki/items/visible"),
-                kind: "world".into(),
-            }])
-        })
-    });
+    // World search reads the published catalogue, so page 3 holds only the
+    // 41st match and proves the replayed query and page reach the source.
+    sqlx::raw_sql(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES ('00000000-0000-0000-0000-000000000051',repeat('a',40),'ready');
+         UPDATE world_active_version SET version_id='00000000-0000-0000-0000-000000000051';
+         INSERT INTO world_entities(version_id,kind,key,data,publishable)
+         SELECT '00000000-0000-0000-0000-000000000051','Item','item-' || lpad(n::text,2,'0'),
+                jsonb_build_object('name','żółć ogień ' || n),true
+         FROM generate_series(1,41) n;
+         INSERT INTO world_visibility(kind,key,allowed) SELECT kind,key,true FROM world_entities",
+    )
+    .execute(&db.pool)
+    .await?;
+    let selection_pool = db.pool.clone();
+    let provider = WorldProvider {
+        selection: Arc::new(move || {
+            let pool = selection_pool.clone();
+            Box::pin(async move {
+                sqlx::query_scalar("SELECT version_id::text FROM world_active_version")
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                    .map(Option::flatten)
+            })
+        }),
+        reader: Arc::new(|lang, _, key| {
+            Box::pin(async move { Ok(Some(format!("{lang} result {key} żółć ogień"))) })
+        }),
+    };
     let app = routes(SearchState {
         pool: db.pool.clone(),
         world: Some(provider),
@@ -950,7 +968,8 @@ async fn postgres_search_locale_link_replays_validated_provider_filters() -> Tes
         );
         let (status, body) = get(app.clone(), &url).await?;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains(&format!("{lang} result")));
+        assert!(body.contains(&format!("{lang} result item-41")), "{body}");
+        assert!(!body.contains("item-01"), "{body}");
         let link =
             format!("/{other}/search?q=%C5%BC%C3%B3%C5%82%C4%87+%26+ogie%C5%84&kind=world&page=3");
         let footer = body
@@ -966,7 +985,8 @@ async fn postgres_search_locale_link_replays_validated_provider_filters() -> Tes
         );
         let (status, body) = get(app.clone(), &link).await?;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains(&format!("{other} result")));
+        assert!(body.contains(&format!("{other} result item-41")), "{body}");
+        assert!(!body.contains("item-01"), "{body}");
     }
     db.close().await
 }

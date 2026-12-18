@@ -2147,10 +2147,22 @@ async fn postgres_retention_redacts_expired_staff_invite_for_later_verified_reci
         .await?;
         oteryn_db::migrate(&db.pool).await?;
 
-        assert_eq!(verify::consume(&db.pool, "bad").await?, None);
-        assert_eq!(verify::consume(&db.pool, &"0".repeat(64)).await?, None);
-        assert_eq!(verify::consume(&db.pool, &token).await?, Some(subject));
-        assert_eq!(verify::consume(&db.pool, &token).await?, None);
+        assert_eq!(
+            verify::consume(&db.pool, "bad", "termination test password").await?,
+            None
+        );
+        assert_eq!(
+            verify::consume(&db.pool, &"0".repeat(64), "termination test password").await?,
+            None
+        );
+        assert_eq!(
+            verify::consume(&db.pool, &token, "termination test password").await?,
+            Some(subject)
+        );
+        assert_eq!(
+            verify::consume(&db.pool, &token, "termination test password").await?,
+            None
+        );
         let state = |id| {
             sqlx::query_as::<_, (String, Option<Uuid>, Option<Uuid>, bool)>(
                 "SELECT i.email,i.recipient_at_issuance,i.request_key,
