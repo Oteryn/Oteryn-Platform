@@ -38,3 +38,6 @@ security-privacy = Bezpieczeństwo i prywatność
 security-browser-devices = Zapamiętane przeglądarki
 security-password-reset = Zresetuj hasło po wylogowaniu
 security-recovery-codes = Kody odzyskiwania
+
+password-changed = Twoje hasło zostało zmienione
+sign-in-unavailable = Logowanie hasłem jest obecnie niedostępne. Spróbuj ponownie później.

@@ -343,7 +343,18 @@ async fn end_register(
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
     let lang = path.get("lang").ok_or(Error::Refused)?;
-    Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
+    Ok(
+        serde_json::json!({"ok":true, "location":sign_in_path(lang, oteryn_identity::login::enabled())}),
+    )
+}
+/// Where a browser goes once its passkey state changed: password sign-in when
+/// that route exists, otherwise back to the passkey page it came from.
+fn sign_in_path(lang: &str, login_enabled: bool) -> String {
+    if login_enabled {
+        format!("/{lang}/login")
+    } else {
+        format!("/{lang}/account/passkeys")
+    }
 }
 async fn begin_authenticate(
     service: &Passkeys,
@@ -463,7 +474,11 @@ async fn remove(
     }
     .await;
     if result.is_ok() && browser_form {
-        return Redirect::to(&format!("/{}/login", lang.code())).into_response();
+        return Redirect::to(&sign_in_path(
+            lang.code(),
+            oteryn_identity::login::enabled(),
+        ))
+        .into_response();
     }
     refused(&service, &session, result).await
 }

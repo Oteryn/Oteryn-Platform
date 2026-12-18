@@ -59,21 +59,22 @@ fn localized_accessible_document_and_invalid_language() -> Result<(), StatusCode
         ("pl", "Bezpieczeństwo konta", "Niedostępne"),
         ("en", "Account security", "Unavailable"),
     ] {
-        let html = render(lang, &assessment, None, true)?;
+        let html = render(lang, &assessment, None, true, true)?;
         assert!(html.contains(title));
         assert!(html.contains(unknown));
         assert!(html.contains("0/4"));
         assert!(html.contains("op-shell"));
         assert!(html.contains("data-theme=\"dark\""));
         assert!(html.contains(&format!("href=\"/{lang}/account/recovery-key\"")));
-        let disabled = render(lang, &assessment, None, false)?;
+        let disabled = render(lang, &assessment, None, false, false)?;
         assert!(!disabled.contains(&format!("href=\"/{lang}/account/recovery-key\"")));
         assert!(disabled.contains(unknown));
+        assert!(!disabled.contains(&format!("href=\"/{lang}/account/security\"")));
         assert!(html.contains("width=device-width"));
         assert!(html.contains(&format!("href=\"/{lang}/account/security\"")));
     }
     assert_eq!(
-        render("<script>", &assessment, None, false),
+        render("<script>", &assessment, None, false, false),
         Err(StatusCode::NOT_FOUND)
     );
     assert_eq!(escape("<>&\"'"), "&lt;&gt;&amp;&quot;&#39;");
@@ -154,6 +155,32 @@ async fn postgres_owner_assessment_and_refusal() -> Result<(), Box<dyn std::erro
     assert!(body.contains("Unavailable"));
     assert!(!body.contains(&id.to_string()));
     assert!(!body.contains("@example.test"));
+    for enabled in [false, true] {
+        let app = router_with_credentials(
+            Wizard {
+                pool: pool.clone(),
+                enabled: true,
+                facts: Arc::new(UnavailableFacts),
+            },
+            enabled,
+        )
+        .layer(Extension(Viewer(id)));
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/account/security/wizard")).body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/account/security\"")),
+                enabled
+            );
+            assert!(html.contains("1/4"));
+        }
+    }
     #[derive(Debug)]
     struct VerifiedFacts;
     impl FactsSource for VerifiedFacts {

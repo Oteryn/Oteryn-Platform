@@ -1210,7 +1210,11 @@ mod deletion_tests {
                 )?
             };
             let app = router(pool.clone(), termination, intake, intake)
-                .merge(crate::credentials_http::router(service.clone(), intake))
+                .merge(crate::credentials_http::router(
+                    service.clone(),
+                    intake,
+                    true,
+                ))
                 .layer(Extension(Language::En));
             let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
             let peer: SocketAddr = "192.0.2.7:12345".parse()?;
