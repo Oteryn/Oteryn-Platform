@@ -275,7 +275,6 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
             .envs([
                 (SCHEMA, db.schema.as_str()),
                 ("OTERYN_ENV", "testing"),
-                ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
                 ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
                 ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
                 ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
@@ -290,8 +289,13 @@ async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> Te
                 "PORTAL_TEST_DATABASE_URL",
                 std::env::var("PORTAL_TEST_DATABASE_URL")?,
             );
+        // The qualified worker runs without the internal TLS listener: the
+        // exchange may live in a separate serve process, and a partial TLS
+        // configuration must not stop the worker registry.
         if qualified {
             child.env(RESTORE_IDENTITY, "restore.example.invalid");
+        } else {
+            child.env("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0");
         }
         let output = child.output()?;
         let stdout = String::from_utf8_lossy(&output.stdout);

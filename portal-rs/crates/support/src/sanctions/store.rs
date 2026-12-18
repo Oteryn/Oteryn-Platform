@@ -60,7 +60,7 @@ pub struct Service {
     pool: PgPool,
     features: Features,
     enforcement_profiles: super::enforcement::Profiles,
-    staff_enforcement: enforcement::Settings,
+    pub(crate) staff_enforcement: enforcement::Settings,
 }
 impl Service {
     pub fn new(pool: PgPool, features: Features) -> Self {
@@ -907,6 +907,15 @@ impl Service {
                 let workflow = workflow.as_ref().ok_or(StaffError::NotFound)?;
                 let gm_accept = row.enforcement_profile.is_some() && appeal_status == "accepted";
                 if gm_accept {
+                    // Refuse before authorization when Game cannot take the revocation.
+                    let profile = row
+                        .enforcement_profile
+                        .as_deref()
+                        .and_then(enforcement::Profile::parse)
+                        .ok_or(StaffError::Unavailable)?;
+                    if !self.staff_enforcement.allows_profile(profile) {
+                        return Err(StaffError::Unavailable);
+                    }
                     let game_authorizer = authorizer.with_game_flags(rbac::GamePermissionFlags {
                         enabled: true,
                         deploy: false,
@@ -957,8 +966,7 @@ impl Service {
             };
             notify(tx, notifications, target, |locale| {
                 if let Command::Appeal { appeal_status, .. } = command {
-                    let locale = crate::reports::web::Locale::from(locale);
-                    format!("{}: {}", locale.text(appeal_status), body)
+                    crate::appeals::decision_notice(locale, appeal_status, &body)
                 } else {
                     body
                 }
@@ -1107,9 +1115,12 @@ impl Service {
             self.issue_staff_revocation(tx, context, (id, target), &next)
                 .await?;
         }
-        notify(tx, notifications, target, |locale| {
-            let locale = crate::reports::web::Locale::from(locale);
-            format!("{}: {}", locale.text(label), body)
+        notify(tx, notifications, target, |locale| match command {
+            Command::Appeal { .. } => crate::appeals::decision_notice(locale, label, body),
+            _ => {
+                let locale = crate::reports::web::Locale::from(locale);
+                format!("{}: {}", locale.text(label), body)
+            }
         })
         .await?;
         Ok((
@@ -1131,9 +1142,8 @@ impl Service {
             .await
             .map_err(|_| StaffError::Unavailable)?;
         let before = StaffCharacterSanction::latest(tx, id, owner).await?;
-        let head: (i64, Option<String>, Option<i64>) = sqlx::query_as(
-            "SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint,
-                    convert_from(r.result,'UTF8')::jsonb->>'stream_state',
+        let head: (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT convert_from(r.result,'UTF8')::jsonb->>'stream_state',
                     (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
              FROM support_enforcement_commands c
              LEFT JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id AND r.terminal
@@ -1144,18 +1154,18 @@ impl Service {
         .await
         .map_err(|_| StaffError::Unavailable)?
         .ok_or(StaffError::Conflict)?;
-        let prior = match (head.1.as_deref(), head.2) {
-            (Some("ACTIVE"), Some(prior)) => Some(prior),
-            (Some("REVOKED" | "EXPIRED" | "NONE"), _) => None,
-            _ => return Err(StaffError::Conflict),
-        };
+        let prior = enforcement::game_appeal_prior(head.0.as_deref(), head.1)?;
         // The accepted appeal's trigger has already published the revoked
         // N009 revision. Use that exact revision for the Game command.
         if !before.revoked {
             return Err(StaffError::Unavailable);
         }
         if let Some(prior) = prior {
-            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, head.0), true)
+            // The head may be a refused correction: keep the accepted decision's policy.
+            let policy = enforcement::decision_policy(tx, id, prior)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, policy), true)
                 .await?;
         }
         Ok(())
@@ -1205,7 +1215,7 @@ impl Service {
         use enforcement::Intent;
         let profile = decision.profile()?;
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+        if !settings.allows_profile(profile) {
             return Err(StaffError::Unavailable);
         }
         let operation_id = Uuid::now_v7();

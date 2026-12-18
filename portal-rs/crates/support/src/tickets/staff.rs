@@ -129,8 +129,7 @@ impl StaffSupport {
                     pending_limit,
                     unjustified_limit,
                 },
-            )
-            .with_enforcement_profiles(enforcement_profiles),
+            ),
             sanctions: crate::sanctions::Service::new(
                 pool.clone(),
                 crate::sanctions::Features {
@@ -497,7 +496,7 @@ impl Backend for StaffSupport {
                 "SELECT assigned_to,NULL::uuid,false FROM tickets WHERE id=$1 AND lock_version=$2"
             }
             Area::Reports => {
-                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id),p.verified_target_account_id,q.report_type='player'
+                "SELECT coalesce(p.sanction_id,p.enforcement_decision_id,p.registered_sanction_id),p.verified_target_account_id,q.report_type='player'
                  FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas'
                  WHERE q.id=$1 AND q.lock_version=$2"
             }
@@ -687,8 +686,7 @@ impl Backend for StaffSupport {
                         .map_err(crate::sanctions::staff_error)?
                 {
                     notify(tx, notifications, owner, |locale| {
-                        let locale = crate::reports::web::Locale::from(locale);
-                        format!("{}: {}", locale.text(appeal_status), appeal_outcome.trim())
+                        crate::appeals::decision_notice(locale, appeal_status, appeal_outcome)
                     })
                     .await?;
                     return Ok((before, after));
@@ -809,7 +807,13 @@ impl StaffSupport {
             let version = row
                 .try_get("lock_version")
                 .map_err(|_| StaffError::Unavailable)?;
-            crate::sanctions::enforcement::staff_appeal_state(&self.pool, id, version).await?
+            crate::sanctions::enforcement::staff_appeal_state(
+                &self.pool,
+                id,
+                version,
+                self.sanctions.staff_enforcement,
+            )
+            .await?
         } else {
             None
         };

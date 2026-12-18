@@ -464,9 +464,10 @@ impl Service {
             None => Ok(false),
             Some(false) => Err(Error::Conflict),
             Some(true) => {
+                // The original issuance verified character ownership before committing.
+                // A replay acknowledges that commit under current authorization.
                 self.authorize_enforcement(tx, context, request, sanction.target)
                     .await?;
-                require_character(tx, sanction.target, sanction.character).await?;
                 self.staff(tx, context, request).await?;
                 Ok(true)
             }
@@ -530,9 +531,10 @@ impl Service {
         .fetch_optional(&mut **tx)
         .await?;
         if let Some(previous) = previous {
+            // The committed request verified character ownership; a replay only
+            // acknowledges it under current authorization.
             self.authorize_enforcement(tx, context, request, sanction.target)
                 .await?;
-            require_character(tx, sanction.target, sanction.character).await?;
             self.staff(tx, context, request).await?;
             return if previous.as_slice() == &digest[..] {
                 Ok(false)
@@ -843,16 +845,24 @@ impl Service {
         let mut state = Decision::lock(tx, id).await?;
         let appeal = change_appeal(tx, &state, version, Action::Decide { status, outcome }).await?;
         let before = state.audit();
-        let revoke = status == Status::Accepted && !state.revoked;
+        let profiles = self.enforcement_profiles;
+        let confirmed_active = if status == Status::Accepted
+            && state.command_revision.is_some()
+            && Profile::parse(&state.profile).is_some_and(|profile| profiles.enabled(profile))
+        {
+            enforcement::refused_correction_active_revision(tx, id).await?
+        } else {
+            None
+        };
+        // A refused revoke can leave Game active after the Platform has marked it revoked.
+        let revoke = status == Status::Accepted && (!state.revoked || confirmed_active.is_some());
         if revoke {
             state.revoked = true;
         }
         let decided_at_ms = decision_time(tx).await?;
-        let publication = Publication::staff(
-            self.enforcement_profiles,
-            revoke.then_some(Intent::Revoke),
-            &state,
-        );
+        let mut publication =
+            Publication::staff(profiles, revoke.then_some(Intent::Revoke), &state);
+        publication.prior_revision = confirmed_active.or(publication.prior_revision);
         Self::record_enforcement(
             tx,
             &mut state,
