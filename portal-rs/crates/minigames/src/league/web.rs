@@ -39,6 +39,7 @@ struct Page {
     message: String,
     outcomes: String,
     standings: String,
+    sample_standings: String,
     world: String,
     result: String,
     rank: String,
@@ -75,6 +76,7 @@ struct PredictionForm {
     options: Vec<String>,
 }
 struct SeasonRow {
+    sample: bool,
     subject: String,
     world: String,
     state: String,
@@ -118,6 +120,7 @@ impl Page {
             message: text(lang, "unavailable"),
             outcomes: text(lang, "outcomes"),
             standings: text(lang, "standings"),
+            sample_standings: text(lang, "sample-standings"),
             world: text(lang, "world"),
             result: text(lang, "result"),
             rank: text(lang, "rank"),
@@ -152,20 +155,7 @@ impl Page {
                     p.events
                         .extend(Self::event(lang, &overview, s, offer_sign_in));
                 }
-                schema::Snapshot::Season(s) => {
-                    for e in &s.season {
-                        p.seasons.push(SeasonRow {
-                            subject: s.season_id.clone(),
-                            world: s.world_id.clone(),
-                            state: text(lang, &e.state.to_lowercase()),
-                            guilds: if e.state == "VOID" {
-                                vec![]
-                            } else {
-                                e.standings.clone()
-                            },
-                        });
-                    }
-                }
+                schema::Snapshot::Season(s) => p.add_season(s, false),
             }
         }
         p.message = text(
@@ -242,10 +232,20 @@ impl Page {
         }
     }
 
-    fn missing_game_data(lang: &str) -> Response {
-        let mut page = Self::new(lang, None, None, false);
-        page.title = text(lang, "title");
-        oteryn_ui::missing_game_data(page.response(StatusCode::SERVICE_UNAVAILABLE))
+    fn add_season(&mut self, season: &schema::SeasonSnapshot, sample: bool) {
+        for entry in &season.season {
+            self.seasons.push(SeasonRow {
+                sample,
+                subject: season.season_id.clone(),
+                world: season.world_id.clone(),
+                state: text(&self.lang, &entry.state.to_lowercase()),
+                guilds: if entry.state == "VOID" {
+                    vec![]
+                } else {
+                    entry.standings.clone()
+                },
+            });
+        }
     }
 }
 
@@ -390,13 +390,14 @@ async fn page<A: Authority>(
         Err(status) => return Page::new(&lang, None, None, false).response(status),
     }
     let session = signed_in.map(|Extension(value)| value);
-    let mut overview = state
+    let overview = state
         .league
         .overview_before(session.as_ref().map(|s| s.account_id), deadline)
         .await;
     // A stale fence reports Unavailable. In staging, independently stored
-    // samples can still be shown while authoritative results stay gated.
-    if state.sample
+    // samples can still be shown, labeled, while the status keeps reporting
+    // the authoritative feed's readiness.
+    let samples = if state.sample
         && matches!(
             &overview,
             Ok(_) | Err(Error::MissingGameData | Error::Unavailable)
@@ -405,32 +406,33 @@ async fn page<A: Authority>(
         && let Ok(Ok(samples)) =
             tokio::time::timeout_at(deadline, read_samples(&state.league.pool, now)).await
     {
-        match &mut overview {
-            Ok(overview) => overview.decisions.extend(samples),
-            Err(Error::MissingGameData | Error::Unavailable) if !samples.is_empty() => {
-                overview = Ok(Overview {
-                    decisions: samples,
-                    active: Vec::new(),
-                    choices: Default::default(),
-                    eligible: false,
-                    now,
-                    generation: 0,
-                });
-            }
-            Err(_) => {}
-        }
+        samples
+    } else {
+        Vec::new()
+    };
+    let (status, mut page, missing) = match overview {
+        Ok(overview) => (
+            StatusCode::OK,
+            Page::new(&lang, Some(overview), session, state.login_available),
+            false,
+        ),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Page::new(&lang, None, None, false),
+            matches!(error, Error::MissingGameData),
+        ),
+    };
+    for sample in &samples {
+        page.add_season(sample, true);
     }
-    match overview {
-        Ok(overview) => {
-            let mut page = Page::new(&lang, Some(overview), session, state.login_available);
-            if state.sample {
-                page.title = text(&lang, "title");
-            }
-            page.response(StatusCode::OK)
-        }
-        Err(Error::MissingGameData) => Page::missing_game_data(&lang),
-        Err(_) => Page::new(&lang, None, None, false).response(StatusCode::SERVICE_UNAVAILABLE),
+    if missing {
+        page.title = text(&lang, "title");
+        return oteryn_ui::missing_game_data(page.response(status));
     }
+    if state.sample && (status == StatusCode::OK || !page.seasons.is_empty()) {
+        page.title = text(&lang, "title");
+    }
+    page.response(status)
 }
 
 async fn submit<A: Authority>(
@@ -471,7 +473,7 @@ async fn submit<A: Authority>(
 }
 // Sample results do not attest to a live Game feed. They cannot use its
 // recovery witness or verified audit path.
-async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::Snapshot>> {
+async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::SeasonSnapshot>> {
     let rows: Vec<Vec<u8>> = tokio::time::timeout(
         Duration::from_secs(2),
         sqlx::query_scalar(
@@ -488,7 +490,10 @@ async fn read_samples(pool: &PgPool, now: u64) -> Result<Vec<schema::Snapshot>> 
             let season: schema::SeasonSnapshot =
                 serde_json::from_slice(&wire).map_err(|_| Error::Invalid)?;
             let canonical = serde_json::to_vec(&season).map_err(|_| Error::Invalid)?;
-            schema::Snapshot::decode(&canonical, true, now)
+            match schema::Snapshot::decode(&canonical, true, now)? {
+                schema::Snapshot::Season(season) => Ok(season),
+                schema::Snapshot::Event(_) => Err(Error::Invalid),
+            }
         })
         .collect()
 }

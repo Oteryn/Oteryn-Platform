@@ -2342,9 +2342,14 @@ async fn postgres_league_empty_samples_preserve_stale_feed_unavailable() -> Test
     assert_eq!(fresh.status(), StatusCode::OK);
     assert_eq!(empty.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(populated.status(), StatusCode::OK);
+    // Samples stay visible and labeled, but never report the stale feed as ready.
+    assert_eq!(populated.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = to_bytes(populated.into_body(), 64 * 1024).await?;
-    assert!(std::str::from_utf8(&body)?.contains("Aldric Guild"));
+    let body = std::str::from_utf8(&body)?;
+    assert!(body.contains("Aldric Guild"));
+    assert!(body.contains("Sample standings"));
+    assert!(body.contains("Authoritative results are currently unavailable."));
+    assert!(!body.contains("data-event="));
     Ok(())
 }
 

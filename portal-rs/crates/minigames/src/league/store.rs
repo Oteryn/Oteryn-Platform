@@ -337,10 +337,12 @@ impl<A: Authority> League<A> {
             return Err(Error::Unavailable);
         }
         // Check feed-wide completeness independently of the serving bound.
+        // Staging previews have their own read path and no Game audit evidence.
         let incomplete: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM league_subjects s
                 WHERE ($6::text IS NULL OR s.authority=$6)
+                  AND s.authority<>'staging-sample'
                   AND (s.finalized_at IS NULL OR s.finalized_at>$1)
                   AND NOT EXISTS(
                       SELECT 1 FROM league_feed_withdrawals w
@@ -392,6 +394,7 @@ impl<A: Authority> League<A> {
                     ) AS audit_available
              FROM league_subjects s
              WHERE ($3::text IS NULL OR s.authority=$3)
+               AND s.authority<>'staging-sample'
                AND (s.finalized_at IS NULL OR s.finalized_at>$1)
                AND NOT EXISTS(
                    SELECT 1 FROM league_feed_withdrawals w
