@@ -202,6 +202,21 @@ pub async fn with_chrome(
         .extensions()
         .get::<PasskeySignInAvailable>()
         .is_some();
+    // The Atlas viewer can omit this optional layer when there is no session.
+    if anonymous_read
+        && local == "atlas/places"
+        && request
+            .headers()
+            .get("x-oteryn-atlas-layer")
+            .is_some_and(|value| value == "hunting-places")
+    {
+        return (
+            axum::http::StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "private, no-store")],
+        )
+            .into_response();
+    }
+    // The Places page redirects guests itself, so a disabled page keeps its 503.
     if anonymous_read
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
@@ -209,25 +224,12 @@ pub async fn with_chrome(
             || local.starts_with("account/")
             || local.starts_with("panel/")
             || local.starts_with("support/reports")
-            || matches!(local, "pass" | "atlas/places"))
+            || local == "pass")
     {
         if local == "account/privacy/export"
             && crate::session::cookie_id(request.headers()).is_err()
         {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
-        }
-        // The Atlas viewer can omit this optional layer when there is no session.
-        if local == "atlas/places"
-            && request
-                .headers()
-                .get("x-oteryn-atlas-layer")
-                .is_some_and(|value| value == "hunting-places")
-        {
-            return (
-                axum::http::StatusCode::NO_CONTENT,
-                [(header::CACHE_CONTROL, "private, no-store")],
-            )
-                .into_response();
         }
         let mut login = format!("/{lang}/login");
         if let Some(target) = request.uri().path_and_query()
@@ -314,6 +316,9 @@ pub async fn with_chrome(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
         if !html {
+            if let Some(alternate) = response.extensions().get::<AlternateUrl>() {
+                chrome.alternate_url.clone_from(&alternate.0);
+            }
             let status = response.status();
             let mut replacement = match (status, ticket_conflict) {
                 (

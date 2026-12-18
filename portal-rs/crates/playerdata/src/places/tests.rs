@@ -7,7 +7,10 @@ use axum::{
     middleware,
     routing::get,
 };
-use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
+use oteryn_web::{
+    chrome::{self, Shell},
+    session::{BrowserSession, PrivilegeChange, SessionLayer},
+};
 use sqlx::{PgConnection, PgPool};
 use std::{
     future::Future,
@@ -575,6 +578,198 @@ async fn postgres_http_owner_form_csrf_and_localization() {
     assert!(html.contains("name=\"participating\""));
     assert!(!html.contains("place:cave"));
     eprintln!("PostgreSQL T81: HTTP owner/CSRF/Polish page passed");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn postgres_disabled_places_pages_are_unavailable_and_enabled_pages_redirect_guests() {
+    let Some(pool) = database().await else { return };
+    let id = account(&pool).await;
+    let store = store(&pool, Arc::new(Source::default()));
+    opt_in(&store, id).await;
+    let login = Router::new()
+        .route(
+            "/test-login",
+            get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    oteryn_web::session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, 1))
+                        .await
+                        .unwrap();
+                    StatusCode::OK
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            oteryn_web::session::middleware,
+        ));
+    let csrf = Extension(oteryn_web::csrf::CsrfConfig {
+        trusted_origins: vec!["https://portal.example.invalid".into()],
+        ..Default::default()
+    });
+    let shell = |registry| {
+        middleware::from_fn_with_state(
+            Shell {
+                registry,
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            chrome::middleware,
+        )
+    };
+    let mut navigation = oteryn_ui::Registry::default();
+    navigation.section(
+        true,
+        "places",
+        "shell-places",
+        "atlas/places",
+        oteryn_ui::Group::World,
+        false,
+    );
+    let enabled = router(store.clone())
+        .merge(login)
+        .layer(csrf.clone())
+        .layer(shell(navigation));
+    let disabled = router(PlacesStore::new(
+        pool.clone(),
+        Flags::default(),
+        Arc::new(UnresolvedSource),
+    ))
+    .layer(csrf)
+    .layer(shell(oteryn_ui::Registry::default()));
+    let login = enabled
+        .clone()
+        .oneshot(Request::get("/test-login").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    for lang in ["pl", "en"] {
+        let page = enabled
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/places"))
+                    .header(header::ACCEPT, "text/html")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK, "{lang}");
+        let html = to_bytes(page.into_body(), 262_144).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("name=\"participating\""), "{lang}");
+        assert!(
+            html.contains(&format!("href=\"/{lang}/atlas/places\"")),
+            "{lang}"
+        );
+    }
+    let csrf_token = {
+        let page = enabled
+            .clone()
+            .oneshot(
+                Request::get("/en/atlas/places")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = to_bytes(page.into_body(), 262_144).await.unwrap();
+        std::str::from_utf8(&html)
+            .unwrap()
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    // A disabled participation route refuses even a valid owner and form.
+    let response = disabled
+        .clone()
+        .oneshot(
+            Request::post("/en/atlas/places/participation")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "https://portal.example.invalid")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf_token}&revision=1&participating=false"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(store.preference(id, id).await.unwrap());
+
+    // Keep the browser cookie after its database session expires, as on an old Atlas link.
+    let expired =
+        sqlx::query("UPDATE web_sessions SET idle_expires_at = now() WHERE account_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    for lang in ["pl", "en"] {
+        let other = if lang == "pl" { "en" } else { "pl" };
+        let path = format!("/{lang}/atlas/places");
+        for accept in ["text/html", "*/*"] {
+            let request = || {
+                Request::get(&path)
+                    .header(header::ACCEPT, accept)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let case = format!("{lang} {accept}");
+            let response = disabled.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+            assert!(
+                response.headers()[header::CACHE_CONTROL]
+                    .to_str()
+                    .unwrap()
+                    .contains("no-store"),
+                "{case}"
+            );
+            let browser = accept == "text/html";
+            let body = to_bytes(response.into_body(), 262_144).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(!body.contains("/atlas/places"), "{case}");
+            assert_eq!(
+                body.contains(&format!("href=\"/language/{other}\"")),
+                browser,
+                "{case}"
+            );
+            let response = enabled.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{case}");
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/{lang}/login"),
+                "{case}"
+            );
+        }
+        // The Atlas viewer still omits the optional layer without a session.
+        let layer = disabled
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("x-oteryn-atlas-layer", "hunting-places")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(layer.status(), StatusCode::NO_CONTENT, "{lang} layer");
+    }
     pool.close().await;
 }
 
