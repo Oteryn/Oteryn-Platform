@@ -833,3 +833,367 @@ async fn postgres_passkey_session_can_sign_out_with_password_login_off()
     db.close().await?;
     Ok(())
 }
+
+async fn browser_assertion(
+    db: &database::Database,
+    lang: &str,
+) -> (Uuid, Router, serde_json::Value) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES ('passkey@example.test','unused','active',now(),'en') RETURNING id")
+        .fetch_one(&db.pool).await.unwrap();
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let public = pair.public_key_raw();
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(
+        &rustls::pki_types::PrivatePkcs8KeyDer::from(pair.serialize_der()).into(),
+    )
+    .unwrap()
+    .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+    .unwrap();
+    let id = account.as_bytes();
+    let registered = json!({"cred": {
+        "cred_id": b64.encode(id), "cred": {"type_":"ES256","key":{"EC_EC2":{
+            "curve":"SECP256R1","x":b64.encode(&public[1..33]),"y":b64.encode(&public[33..])}}},
+        "counter":0,"user_verified":true,"backup_eligible":false,"backup_state":false,
+        "registration_policy":"required","extensions":{},"attestation":{"data":"None","metadata":"None"},
+        "attestation_format":"none"
+    }});
+    sqlx::query(
+        "INSERT INTO account_passkeys(account_id,credential_id,credential) VALUES ($1,$2,$3)",
+    )
+    .bind(account)
+    .bind(id.as_slice())
+    .bind(registered)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = app(db, None).await;
+    sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
+        .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
+    let mut start = request("authenticate/start", "{}", CSRF, true);
+    *start.uri_mut() = format!("/{lang}/account/passkeys/authenticate/start")
+        .parse()
+        .unwrap();
+    let start = app.clone().oneshot(start).await.unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let start: serde_json::Value =
+        serde_json::from_slice(&to_bytes(start.into_body(), 65536).await.unwrap()).unwrap();
+    let client = json!({"type":"webauthn.get","origin":"https://example.test",
+        "challenge":start["options"]["publicKey"]["challenge"]})
+    .to_string();
+    let mut data = Sha256::digest(b"example.test").to_vec();
+    data.extend([5, 0, 0, 0, 1]); // User present and verified, signature counter 1.
+    let mut signed = data.clone();
+    signed.extend(Sha256::digest(client.as_bytes()));
+    let finish = json!({"token":start["token"],"credential":{
+        "type":"public-key","id":b64.encode(id),"rawId":b64.encode(id),"extensions":{},
+        "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
+        "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
+    }});
+    (account, app, finish)
+}
+
+#[tokio::test]
+async fn passkey_finish_survives_concurrent_email_verification() {
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+
+    const CHILD: &str = "OTERYN_TEST_PASSKEY_VERIFICATION_RACE";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "passkeys_http::tests::passkey_finish_survives_concurrent_email_verification"
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ACCOUNT_PASSKEYS", "true")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://example.test")
+                .env("OTERYN_WEBAUTHN_RP_ID", "example.test")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    for lang in ["pl", "en"] {
+        let db = database::Database::open()
+            .await
+            .unwrap()
+            .expect("PostgreSQL required");
+        let (account, _, assertion) = browser_assertion(&db, lang).await;
+        let finish_request = || {
+            let mut request = request("authenticate/finish", &assertion.to_string(), CSRF, true);
+            *request.uri_mut() = format!("/{lang}/account/passkeys/authenticate/finish")
+                .parse()
+                .unwrap();
+            request
+        };
+        let pending: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale)
+             VALUES('verify-passkey@example.test','unused',$1) RETURNING id",
+        )
+        .bind(lang)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let verification_token = "c".repeat(64);
+        sqlx::query(
+            "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+             VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+        )
+        .bind(pending)
+        .bind(Sha256::digest(verification_token.as_bytes()).to_vec())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let mut blocker = db.pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        // Hold the ceremony row: the finish request has resolved its guest
+        // session and waits before it takes the delivery authority prefix,
+        // which verification also needs.
+        sqlx::query(
+            "SELECT 1 FROM passkey_ceremonies p JOIN accounts a ON a.id=$1
+             WHERE p.purpose='authenticate' FOR UPDATE OF p",
+        )
+        .bind(account)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        // Rebuild the passkey router after start. Finish must use the stored ceremony.
+        let app = configured_router(db.pool.clone()).unwrap();
+        let finishing = tokio::spawn(app.clone().oneshot(finish_request()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let verification = oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        );
+        let mut verify = request("", "", CSRF, true);
+        *verify.uri_mut() = format!("/{lang}/verify-email?token={verification_token}")
+            .parse()
+            .unwrap();
+        verify.headers_mut().remove(header::ORIGIN);
+        let verified = verification.oneshot(verify).await.unwrap();
+        blocker.rollback().await.unwrap();
+        assert_eq!(verified.status(), StatusCode::OK);
+
+        let response = finishing.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let token = cookie
+            .strip_prefix(&format!("{}=", session::COOKIE_NAME))
+            .unwrap();
+        assert_ne!(token, COOKIE);
+        let (csrf, data): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT csrf_token,data FROM web_sessions
+             WHERE id_hash=$1 AND account_id=$2 AND authorization_generation=
+                (SELECT native_security_generation FROM accounts WHERE id=$2)",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_ne!(csrf, CSRF);
+        assert_eq!(data, serde_json::json!({}));
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/account/passkeys"))
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let page = to_bytes(page.into_body(), 65536).await.unwrap();
+        assert!(std::str::from_utf8(&page).unwrap().contains("/remove"));
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)"
+            )
+            .bind(Sha256::digest(COOKIE.as_bytes()).to_vec())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            app.oneshot(finish_request()).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let (counter, ceremonies, audits, events): (i32, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT (credential #>> '{cred,counter}')::int FROM account_passkeys WHERE account_id=$1),
+                    (SELECT count(*) FROM passkey_ceremonies),
+                    (SELECT count(*) FROM audit_log WHERE actor=$1 AND action='passkey.authenticated'),
+                    (SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded')",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!((counter, ceremonies, audits, events), (1, 0, 1, 1));
+        db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn passkey_finish_burns_invalid_assertion() {
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let (account, app, assertion) = browser_assertion(&db, "en").await;
+    let state = || async {
+        sqlx::query_as::<_, (i32, i64, i64)>(
+            "SELECT (SELECT (credential #>> '{cred,counter}')::int FROM account_passkeys WHERE account_id=$1),
+                    (SELECT count(*) FROM passkey_ceremonies),
+                    (SELECT count(*) FROM web_sessions WHERE account_id=$1)",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let finish = |assertion: &serde_json::Value| {
+        app.clone().oneshot(request(
+            "authenticate/finish",
+            &assertion.to_string(),
+            CSRF,
+            true,
+        ))
+    };
+    let mut invalid = assertion.clone();
+    invalid["credential"]["response"]["signature"] = "AA".into();
+    let refused = finish(&invalid).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(state().await, (0, 0, 0));
+    assert_eq!(
+        finish(&assertion).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn passkey_finish_retries_after_login_recording_failure() {
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let (account, app, assertion) = browser_assertion(&db, "en").await;
+    sqlx::query(
+        "ALTER TABLE security_events ADD CONSTRAINT deny_login_recording CHECK (kind <> 'login_succeeded')",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let finish = || request("authenticate/finish", &assertion.to_string(), CSRF, true);
+    let failed = app.clone().oneshot(finish()).await.unwrap();
+    assert_eq!(failed.status(), StatusCode::FORBIDDEN);
+    assert!(!failed.headers().contains_key(header::SET_COOKIE));
+    let state = || async {
+        sqlx::query_as::<_, (i32, i64, i64, i64)>(
+            "SELECT (SELECT (credential #>> '{cred,counter}')::int FROM account_passkeys WHERE account_id=$1),
+                    (SELECT count(*) FROM passkey_ceremonies),
+                    (SELECT count(*) FROM web_sessions WHERE account_id=$1),
+                    (SELECT count(*) FROM audit_log WHERE actor=$1 AND action='passkey.authenticated')",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(state().await, (0, 1, 0, 0));
+    sqlx::query("ALTER TABLE security_events DROP CONSTRAINT deny_login_recording")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let retried = app.oneshot(finish()).await.unwrap();
+    assert_eq!(retried.status(), StatusCode::OK);
+    assert!(retried.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(state().await, (1, 0, 1, 1));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn passkey_flag_off_hides_links_and_refuses_routes() {
+    const CHILD: &str = "OTERYN_TEST_PASSKEY_FLAG_OFF";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "passkeys_http::tests::passkey_flag_off_hides_links_and_refuses_routes"
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_PASSKEYS", "false")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://example.test")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let app = configured_router(db.pool.clone())
+        .unwrap()
+        .merge(crate::login_http::configured_router(db.pool.clone()));
+    for lang in ["pl", "en"] {
+        let login = app
+            .clone()
+            .oneshot(
+                Request::get(format!("https://example.test/{lang}/login"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let body = to_bytes(login.into_body(), 1024 * 1024).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("name=\"password\""));
+        assert!(!body.contains("/account/passkeys"));
+        let mut finish = request("authenticate/finish", "{}", CSRF, true);
+        *finish.uri_mut() = format!("/{lang}/account/passkeys/authenticate/finish")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(finish).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    db.close().await.unwrap();
+}
