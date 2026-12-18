@@ -79,6 +79,8 @@ tower = { version = "0.5.3", features = ["util"] }
 rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 ed25519-dalek.workspace = true
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", features = ["process"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 [dependencies.totp-rs]

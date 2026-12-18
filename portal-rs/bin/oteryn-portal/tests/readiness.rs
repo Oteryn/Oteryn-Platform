@@ -447,6 +447,7 @@ async fn wait_for_gateway(gateway: &mut Role, address: SocketAddr) -> std::io::R
 #[tokio::test]
 async fn gateway_sigterm_drains_an_in_flight_login() -> Result<(), Box<dyn std::error::Error>> {
     use axum::{Router, http::StatusCode, routing::post};
+    use rustix::process::{Pid, Signal, kill_process};
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -524,12 +525,7 @@ async fn gateway_sigterm_drains_an_in_flight_login() -> Result<(), Box<dyn std::
         )
         .await?;
     timeout(Duration::from_secs(2), entered.notified()).await?;
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &gateway.0.id().to_string()])
-            .status()?
-            .success()
-    );
+    kill_process(Pid::from_child(&gateway.0), Signal::TERM)?;
     timeout(Duration::from_secs(2), async {
         while tokio::net::TcpStream::connect(address).await.is_ok() {
             sleep(Duration::from_millis(10)).await;
