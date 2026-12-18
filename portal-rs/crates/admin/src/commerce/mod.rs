@@ -130,6 +130,8 @@ pub struct Request {
 pub struct Outcome {
     pub id: Uuid,
     pub pending: bool,
+    /// A submission retry found the same request already cancelled.
+    pub cancelled: bool,
     pub replayed: bool,
 }
 #[derive(Debug, thiserror::Error)]
@@ -142,6 +144,8 @@ pub enum Error {
     Denied,
     #[error("commerce request conflicts with existing state")]
     Conflict,
+    #[error("commerce request was cancelled")]
+    Cancelled,
     #[error(transparent)]
     RefundPolicy(#[from] oteryn_payments::refund_policy::Refusal),
     #[error("commerce dependency unavailable")]
@@ -313,8 +317,8 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let submission = self
             .submit_locked(&mut tx, context, &request, &hash)
             .await?;
-        let (pending, replayed) = match submission {
-            Submission::Replay { pending } => (pending, true),
+        let (pending, cancelled, replayed) = match submission {
+            Submission::Replay { pending, cancelled } => (pending, cancelled, true),
             Submission::Created {
                 pending,
                 review,
@@ -329,13 +333,14 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
                     json!({"pending": pending, "review": review, "result": result}),
                 )
                 .await?;
-                (pending, false)
+                (pending, false, false)
             }
         };
         tx.commit().await?;
         Ok(Outcome {
             id: request.request_id,
             pending,
+            cancelled,
             replayed,
         })
     }
@@ -360,8 +365,13 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             {
                 return Err(Error::Conflict);
             }
-            let pending = row.try_get::<Option<Value>, _>("result")?.is_none();
-            return Ok(Submission::Replay { pending });
+            let result: Option<Value> = row.try_get("result")?;
+            return Ok(Submission::Replay {
+                pending: result.is_none(),
+                cancelled: result.is_some_and(|result| {
+                    result.get("status").and_then(Value::as_str) == Some("cancelled")
+                }),
+            });
         }
         let review = self.effects.inspect(tx, request).await?;
         self.authorize_in(tx, context, &request.command).await?;
@@ -438,6 +448,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         Ok(Outcome {
             id,
             pending: false,
+            cancelled: false,
             replayed,
         })
     }
@@ -583,6 +594,7 @@ pub mod panels;
 enum Submission {
     Replay {
         pending: bool,
+        cancelled: bool,
     },
     Created {
         pending: bool,

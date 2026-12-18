@@ -15,6 +15,7 @@ approve = Zatwierdź jako druga osoba z zespołu
 invalid = Nieprawidłowe dane. Sprawdź identyfikatory, kwotę i powód.
 denied = Brak uprawnień do tej czynności.
 conflict = Żądanie jest sprzeczne z bieżącym stanem.
+request-cancelled = Wniosek został anulowany i nie można go już zatwierdzić.
 unavailable = Handel jest chwilowo niedostępny.
 approvals = Oczekujące zatwierdzenia
 empty = Brak oczekujących żądań.

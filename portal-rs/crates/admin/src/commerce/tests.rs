@@ -3906,6 +3906,278 @@ async fn login(app: axum::Router) -> (String, String) {
     (cookie, csrf)
 }
 
+fn localized_post(path: &str, cookie: &str, lang: &str, form: String) -> HttpRequest<Body> {
+    HttpRequest::post(path)
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", cookie)
+        .header("accept-language", lang)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form))
+        .unwrap()
+}
+
+async fn localized_page(app: &axum::Router, path: &str, cookie: &str, lang: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            HttpRequest::get(path)
+                .header("host", "staff.test")
+                .header("cookie", cookie)
+                .header("accept-language", lang)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        to_bytes(response.into_body(), 200_000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_cancelled_proposals_report_recorded_result_in_both_locales() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (coin_intent, _) = paid_coin_purchase(&h).await.unwrap();
+    let legacy_intent = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES ($1,$2,'test',$1::uuid::text,100,'PLN','succeeded')",
+    )
+    .bind(legacy_intent)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // Legacy refunds of test-provider intents require a browser checkout binding.
+    sqlx::query(
+        "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+         VALUES($1,$2,'fixture',100,100,'PLN',$1)",
+    )
+    .bind(legacy_intent)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    // Legacy refunds use the payment ledger fixture; the rest use the configured domain.
+    let app_for = |actor, flags, legacy: bool| {
+        if legacy {
+            return commerce_app(&h, actor, h.effects(), flags);
+        }
+        let mut effects = domain_effects(h.pool.clone(), flags, Some(h.effects().payments));
+        effects.payments.coin_refunds =
+            Some(native_refund_dispatch(&h).expect("coin refund fixture must be enabled"));
+        commerce_app(&h, actor, effects, flags)
+    };
+    let (proposer_cookie, proposer_csrf) = login(app_for(h.actor, flags(), false)).await;
+    let (reviewer_cookie, reviewer_csrf) = login(app_for(h.second, flags(), false)).await;
+
+    for (action, target, amount, off_flags) in [
+        (
+            "grant",
+            h.target,
+            "&days=7",
+            Flags {
+                premium: false,
+                ..flags()
+            },
+        ),
+        (
+            "adjust",
+            h.target,
+            "&amount=10",
+            Flags {
+                wallet: false,
+                ..flags()
+            },
+        ),
+        (
+            "refund",
+            legacy_intent,
+            "",
+            Flags {
+                refunds: false,
+                ..flags()
+            },
+        ),
+        (
+            "refund-coins",
+            coin_intent,
+            "&amount=10",
+            Flags {
+                refunds: false,
+                ..flags()
+            },
+        ),
+    ] {
+        let id = Uuid::now_v7();
+        let path = format!("/admin/commerce/{action}");
+        let cancel = format!("/admin/commerce/cancellations/{id}");
+        let legacy_refund = action == "refund";
+        let app = |actor, flags| app_for(actor, flags, legacy_refund);
+        let proposer = app(h.actor, flags());
+        let reviewer = app(h.second, flags());
+        let reason = if legacy_refund {
+            "refund_requested"
+        } else {
+            "Reviewed+support+request"
+        };
+        let form = |csrf: &str, reason: &str| {
+            format!("_csrf={csrf}&request_id={id}&target={target}&reason={reason}{amount}")
+        };
+        let submit = async |app: &axum::Router, lang, csrf, reason| {
+            app.clone()
+                .oneshot(localized_post(
+                    &path,
+                    &proposer_cookie,
+                    lang,
+                    form(csrf, reason),
+                ))
+                .await
+                .unwrap()
+        };
+        for _ in 0..2 {
+            let response = submit(&proposer, "en", &proposer_csrf, reason).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{action}");
+            assert_eq!(response.headers()["location"], "/admin/commerce");
+        }
+
+        let off = app(h.actor, off_flags);
+        for lang in ["en", "pl"] {
+            let html = localized_page(&off, "/admin/commerce", &proposer_cookie, lang).await;
+            assert!(!html.contains(&format!("action=\"{path}\"")));
+            assert!(!html.contains(&id.to_string()));
+            assert!(html.contains(if action == "grant" {
+                "action=\"/admin/commerce/adjust\""
+            } else {
+                "action=\"/admin/commerce/grant\""
+            }));
+        }
+        let html = localized_page(&reviewer, "/admin/commerce", &reviewer_cookie, "en").await;
+        assert!(html.contains(&cancel));
+        let withdrawn = if action.starts_with("refund") {
+            "refund_withdrawn"
+        } else {
+            "value_withdrawn"
+        };
+        let response = reviewer
+            .clone()
+            .oneshot(localized_post(
+                &cancel,
+                &reviewer_cookie,
+                "en",
+                format!("_csrf={reviewer_csrf}&reason={withdrawn}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        // A new router handles the retry using the original form and the stored result.
+        let restarted = app(h.actor, flags());
+        for (lang, message) in [
+            (
+                "en",
+                "This request was cancelled and can no longer be approved.",
+            ),
+            (
+                "pl",
+                "Wniosek został anulowany i nie można go już zatwierdzić.",
+            ),
+        ] {
+            assert_eq!(
+                submit(&off, lang, &proposer_csrf, reason).await.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                submit(&restarted, lang, "bad", reason).await.status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                submit(&restarted, lang, &proposer_csrf, "short")
+                    .await
+                    .status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let response = submit(
+                &restarted,
+                lang,
+                &proposer_csrf,
+                "A+different+support+request",
+            )
+            .await;
+            // Legacy refunds accept only their reason code, so free text is invalid.
+            let changed = if legacy_refund {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(response.status(), changed);
+            let body = to_bytes(response.into_body(), 10_000).await.unwrap();
+            assert!(!std::str::from_utf8(&body).unwrap().contains(message));
+
+            let response = submit(&restarted, lang, &proposer_csrf, reason).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::CONFLICT,
+                "{action} in {lang}"
+            );
+            assert!(!response.headers().contains_key("location"));
+            let body = to_bytes(response.into_body(), 10_000).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(html.contains(message));
+            assert!(html.contains("href=\"/admin/commerce\""));
+            let queue = localized_page(&restarted, "/admin/commerce", &proposer_cookie, lang).await;
+            assert!(!queue.contains(&id.to_string()));
+        }
+        let response = reviewer
+            .clone()
+            .oneshot(localized_post(
+                &path,
+                &reviewer_cookie,
+                "en",
+                form(&reviewer_csrf, reason),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 10_000).await.unwrap();
+        assert!(
+            !std::str::from_utf8(&body)
+                .unwrap()
+                .contains("was cancelled")
+        );
+
+        let saved: (Uuid, Value) =
+            sqlx::query_as("SELECT approved_by,result FROM commerce_operations WHERE id=$1")
+                .bind(id)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(saved, (h.second, json!({"status":"cancelled"})));
+        let actions: Vec<String> =
+            sqlx::query_scalar("SELECT action FROM audit_log WHERE request_id=$1 ORDER BY action")
+                .bind(id)
+                .fetch_all(&h.pool)
+                .await
+                .unwrap();
+        assert_eq!(actions, ["commerce.cancelled", "commerce.requested"]);
+        assert_eq!(grant_entitlements(&h, id).await, 0);
+    }
+    assert_eq!(h.count("commerce_operations").await, 4);
+    assert_eq!(h.count("wallet_operations").await, 1); // The fixture credit only.
+    assert_eq!(h.count("commerce_refunds").await, 0);
+    assert_eq!(h.count("outbox").await, 0);
+    h.close().await;
+}
+
 fn commerce_app(
     h: &Harness,
     actor: Uuid,
