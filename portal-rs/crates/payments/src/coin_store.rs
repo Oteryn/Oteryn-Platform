@@ -1461,7 +1461,6 @@ impl CoinPurchases {
         &self,
         payer: Uuid,
         order: Uuid,
-        session: &BrowserSession,
     ) -> Result<CheckoutStatus, CoinError> {
         self.enabled()?;
         let row = self.find_order(payer, order).await?;
@@ -1471,11 +1470,11 @@ impl CoinPurchases {
             && crate::order_expiry::payment_admission_time(&self.pool, order)
                 .await?
                 .is_some();
-        let sandbox_actions = payment_open && self.sandbox_enabled();
-        if sandbox_actions {
-            self.payable(payer, order, "checkout", Some(session))
-                .await?;
-        }
+        // A held or restricted payer can still read the status; only the
+        // sandbox actions depend on current payment eligibility.
+        let sandbox_actions = payment_open
+            && self.sandbox_enabled()
+            && matches!(self.payment_eligibility(payer, order).await?, (None, _));
         // A hosted checkout offers the retry only for a verified settlement
         // that a credit retry can still complete.
         let retry_credit = bound
@@ -3342,18 +3341,20 @@ pub(super) mod cutover_tests {
         .bind(row.order.order_id)
         .execute(&fixture.pool)
         .await?;
-        let mut statuses = Vec::new();
-        for method in ["GET", "HEAD", "POST"] {
+        for (method, expected) in [
+            ("GET", StatusCode::OK),
+            ("HEAD", StatusCode::OK),
+            ("POST", StatusCode::CONFLICT),
+        ] {
             let request = if method == "POST" {
                 post(&csrf, "pay")?
             } else {
                 read(method)?
             };
             let response = app.clone().oneshot(request).await?;
-            statuses.push(response.status());
+            assert_eq!(response.status(), expected, "{method}");
             assert!(!has_intent().await?);
         }
-        assert_eq!(statuses, [StatusCode::CONFLICT; 3], "GET, HEAD, POST");
         sqlx::query("DELETE FROM coin_purchase_holds WHERE account_id=$1")
             .bind(payer)
             .execute(&fixture.pool)
@@ -3408,8 +3409,8 @@ pub(super) mod cutover_tests {
             Arc::new(Host(fixture.pool.clone())),
         );
         let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
-        let get = async || -> TestResult<String> {
-            let request = Request::get(&path)
+        let get = async |lang: &str| -> TestResult<String> {
+            let request = Request::get(format!("{path}?lang={lang}"))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())?;
             let response = app.clone().oneshot(request).await?;
@@ -3446,7 +3447,7 @@ pub(super) mod cutover_tests {
             .fetch_one(&fixture.pool)
         };
 
-        assert_actions(&get().await?, true);
+        assert_actions(&get("en").await?, true);
         assert!(!has_intent().await?);
         let hold = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO coin_purchase_holds(account_id,order_id,reason)
@@ -3457,25 +3458,26 @@ pub(super) mod cutover_tests {
         .fetch_one(&fixture.pool)
         .await?;
 
-        let held = Request::get(&path)
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())?;
-        let response = app.clone().oneshot(held).await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let html = String::from_utf8(to_bytes(response.into_body(), 16 * 1024).await?.to_vec())?;
-        assert_actions(&html, false);
+        // A held payer can still read the status; only the actions are hidden.
+        for (lang, state) in [("en", "Awaiting payment"), ("pl", "Oczekuje na płatność")] {
+            let html = get(lang).await?;
+            assert!(html.contains(&format!("<dd data-payment-state>{state}</dd>")));
+            assert!(html.contains(&row.order.order_id.to_string()));
+            assert_actions(&html, false);
+        }
         assert!(!has_intent().await?);
-        assert_eq!(refusal_count().await?, 1);
+        assert_eq!(refusal_count().await?, 0);
         for action in ["pay", "fail"] {
             let response = app.clone().oneshot(post(&csrf, action)?).await?;
             assert_eq!(response.status(), StatusCode::CONFLICT);
         }
-        assert_eq!(refusal_count().await?, 3);
+        assert_eq!(refusal_count().await?, 2);
         assert_eq!(
             fixture.service.order(payer, request.request_id).await?,
             row.order
         );
         assert!(!has_intent().await?);
+        assert_eq!(fixture.service.balance(payer).await?.available_coins, 0);
 
         let mut tx = fixture.pool.begin().await?;
         assert!(
@@ -3484,7 +3486,7 @@ pub(super) mod cutover_tests {
                 .is_some()
         );
         tx.commit().await?;
-        assert_actions(&get().await?, true);
+        assert_actions(&get("pl").await?, true);
         assert!(!has_intent().await?);
         for (token, action, status) in [
             ("bad", "pay", StatusCode::FORBIDDEN),
