@@ -1934,9 +1934,18 @@ mod pinned_import_tests {
                 .await?;
         assert_eq!(ready, 1);
 
+        // The reviewed form carries the legacy head it was rendered against.
+        let head = legacy_head(&pool)
+            .await
+            .map_err(|status| status.to_string())?;
+        let publication_id = Uuid::now_v7();
         let publish = || ChangeForm {
             action: "publish".into(),
             version: report.version_id,
+            expected_active: Some(head.version.map(|v| v.to_string()).unwrap_or_default()),
+            expected_revision: Some(head.revision),
+            publication_id: Some(publication_id),
+            row_revision: None,
             kind: None,
             key: None,
             allowed: None,

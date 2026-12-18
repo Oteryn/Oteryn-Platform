@@ -88,8 +88,13 @@ impl Fixture {
                         INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
                         VALUES(uuidv7(),'verified-admin@example.test','test-only','active',now(),'en')
                         RETURNING id
-                     ) INSERT INTO account_roles(account_id,role_id)
-                     SELECT survivor.id,roles.id FROM survivor CROSS JOIN roles WHERE roles.key='platform_admin'")
+                     ), membership AS (
+                        INSERT INTO account_roles(account_id,role_id)
+                        SELECT survivor.id,roles.id FROM survivor CROSS JOIN roles WHERE roles.key='platform_admin'
+                     ) INSERT INTO account_mfa_totp(account_id,secret,confirmed)
+                     SELECT id,$1,true FROM survivor")
+            // A protected-role survivor needs confirmed staff TOTP.
+            .bind([0u8; 32].as_slice())
             .execute(&self.pool).await?;
         Ok(())
     }
