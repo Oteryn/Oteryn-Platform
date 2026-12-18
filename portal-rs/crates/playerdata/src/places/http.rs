@@ -11,7 +11,7 @@ use axum::{
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_ui::Chrome;
-use oteryn_web::chrome::AlternateUrl;
+use oteryn_web::chrome::{AlternateUrl, PasskeySignInAvailable};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -78,16 +78,31 @@ async fn disabled_page(chrome: Option<Extension<Chrome>>) -> Response {
     response
 }
 
-// Only the enabled browser page offers sign-in. Session middleware still guards the handlers.
+// Only the enabled browser page offers sign-in, through whichever sign-in is
+// mounted. Session middleware still guards the handlers.
 async fn redirect_guest(Path(lang): Path<String>, request: Request, next: Next) -> Response {
     if matches!(*request.method(), Method::GET | Method::HEAD)
         && matches!(lang.as_str(), "pl" | "en")
-        && request
+        && let Some(chrome) = request
             .extensions()
             .get::<Chrome>()
-            .is_some_and(|chrome| !chrome.signed_in())
+            .filter(|chrome| !chrome.signed_in())
     {
-        return Redirect::to(&format!("/{lang}/login")).into_response();
+        if chrome.login_mounted {
+            return Redirect::to(&format!("/{lang}/login")).into_response();
+        }
+        if request
+            .extensions()
+            .get::<PasskeySignInAvailable>()
+            .is_some()
+        {
+            return Redirect::to(&format!("/{lang}/account/passkeys")).into_response();
+        }
+        return oteryn_ui::error_with_message(
+            chrome,
+            StatusCode::FORBIDDEN,
+            &chrome.text("error-403-places-sign-in-unavailable"),
+        );
     }
     next.run(request).await
 }

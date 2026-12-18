@@ -507,6 +507,7 @@ error-409-open-form = Open current form
 error-409-stale-description = The form is out of date. Open the current page and try again.
 error-409-ticket-state-description = This action is unavailable in the current ticket state.
 error-403-ticket-sign-in-unavailable = Support tickets require a signed-in account. Sign-in is currently unavailable.
+error-403-places-sign-in-unavailable = Hunting places require a signed-in account. Sign-in is currently unavailable.
 
 panel-identity-profile = Account profile
 panel-identity-mfa = Two-factor authentication

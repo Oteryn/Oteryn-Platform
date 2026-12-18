@@ -625,6 +625,25 @@ async fn postgres_disabled_places_pages_are_unavailable_and_enabled_pages_redire
         oteryn_ui::Group::World,
         false,
     );
+    // Without password login, guests go to passkey sign-in or get a localized refusal.
+    let without_login = |passkey: bool| {
+        router(store.clone())
+            .layer(csrf.clone())
+            .layer(shell(navigation.clone()))
+            .layer(middleware::from_fn(
+                move |mut request: Request<Body>, next: middleware::Next| async move {
+                    if passkey {
+                        request
+                            .extensions_mut()
+                            .insert(chrome::PasskeySignInAvailable);
+                    }
+                    next.run(request).await
+                },
+            ))
+    };
+    let passkey_only = without_login(true);
+    let no_sign_in = without_login(false);
+    navigation.login = true;
     let enabled = router(store.clone())
         .merge(login)
         .layer(csrf.clone())
@@ -755,6 +774,33 @@ async fn postgres_disabled_places_pages_are_unavailable_and_enabled_pages_redire
                 format!("/{lang}/login"),
                 "{case}"
             );
+            let response = passkey_only.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER, "{case}");
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/{lang}/account/passkeys"),
+                "{case}"
+            );
+            let response = no_sign_in.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+            assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+            assert!(
+                response.headers()[header::CACHE_CONTROL]
+                    .to_str()
+                    .unwrap()
+                    .contains("no-store"),
+                "{case}"
+            );
+            let body = to_bytes(response.into_body(), 262_144).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert!(
+                body.contains(&oteryn_ui::text(
+                    lang,
+                    "error-403-places-sign-in-unavailable"
+                )),
+                "{case}"
+            );
+            assert!(!body.contains(&format!("/{lang}/login")), "{case}");
         }
         // The Atlas viewer still omits the optional layer without a session.
         let layer = disabled

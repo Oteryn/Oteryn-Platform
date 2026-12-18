@@ -609,9 +609,11 @@ async fn change(
         Outcome::Changed if login.0 => Ok(redirect("/login")),
         Outcome::Changed => {
             // No login page to land on: render the outcome and drop the cookie here.
-            session::rotate(&session, PrivilegeChange::Logout)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            // The password change is already committed, so a failed rotation is
+            // logged rather than reported as a failed change.
+            if let Err(error) = session::rotate(&session, PrivilegeChange::Logout).await {
+                tracing::error!(%error, "session rotation failed after password change");
+            }
             signed_out(lang, false, true)
         }
         Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
