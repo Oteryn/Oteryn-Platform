@@ -1,5 +1,5 @@
 import { expect, test } from '../fixtures.mjs';
-import { login, submit } from '../helpers.mjs';
+import { csrfRejected, login, submit } from '../helpers.mjs';
 import { otherBrowser, seedAccount } from '../security/auth-fixtures.mjs';
 import { query, seededStaff } from '../staff-rbac-helpers.mjs';
 import { actionForm, coins, ledgerEntry, sandboxTopUp, value, walletBalances } from './helpers.mjs';
@@ -89,14 +89,28 @@ test('player checkout refuses spent purchase coins and refunds an unspent fracti
   const { payment, player } = await purchaseWithSpend(page, lang);
   await page.goto(payment.url);
   const selector = actionForm('refund');
-  const request = () => page.locator(selector).locator('[name=refund_request]').inputValue();
-  const refused = await request();
-  await submit(page, selector, { coins: String(coins) });
-  await expect(page.locator('body')).toHaveText(spentMessage[lang]);
-  await expectRefused(payment.order, refused);
+  const form = page.locator(selector);
+  const quantity = form.locator('[name=coins]');
+  await expect(quantity).toHaveAttribute('max', String(coins - spent));
+  await quantity.fill(String(coins));
+  expect(await quantity.evaluate(input => input.validity.rangeOverflow)).toBe(true);
+  await form.getByRole('button').click();
+  await expect(form.locator('[name=coins]:user-invalid')).toBeVisible();
+  await expect(page).toHaveURL(payment.url);
+
+  // Send the same form data directly so the server checks the over-limit amount.
+  const target = new URL(await form.getAttribute('action') || page.url(), page.url());
+  const fields = await form.evaluate(form => Object.fromEntries(new FormData(form)));
+  await csrfRejected(page, target.href, fields);
+  const refused = await page.request.post(target.href, {
+    form: fields, headers: { origin: target.origin }, maxRedirects: 0,
+  });
+  expect(refused.status()).toBe(409);
+  expect(await refused.text()).toBe(spentMessage[lang]);
+  await expectRefused(payment.order, fields.refund_request);
 
   await page.goto(payment.url);
-  const accepted = await request();
+  const accepted = await form.locator('[name=refund_request]').inputValue();
   await submit(page, selector, { coins: String(partial) });
   await expectRefund(page, lang, player, payment, accepted);
 });
