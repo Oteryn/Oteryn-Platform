@@ -369,6 +369,7 @@ async fn page(
         order,
         bound,
         sandbox_actions,
+        retry_credit,
     } = match service.checkout_status(account, order, &session).await {
         Ok(status) => status,
         Err(CoinError::Unauthorized) if login.0 => {
@@ -400,10 +401,7 @@ async fn page(
         explicit_language: query.lang.is_some(),
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
-        retry_credit: sandbox
-            && order.state == OrderState::Processing
-            && order.review_required
-            && order.receipt_id.is_none(),
+        retry_credit,
         csrf,
         order_id: order.order_id,
         coins: order.coins,
@@ -504,7 +502,7 @@ async fn act(
             .sandbox_complete_with_session(account, order, decision.action == "pay", Some(&session))
             .await
             .map(|_| ()),
-        "retry_credit" => service.sandbox_reconcile(account, order, &session).await,
+        "retry_credit" => service.reconcile_checkout(account, order, &session).await,
         _ => return invalid_checkout_action(chrome, &headers),
     };
     match result {
