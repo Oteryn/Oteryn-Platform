@@ -462,6 +462,13 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     .execute(pool)
     .await
     .unwrap();
+    let foreign_invites = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM staff_invitations WHERE email='foreign@example.invalid'",
+        )
+        .fetch_one(pool)
+    };
+    let foreign_before = foreign_invites().await.unwrap();
     assert!(matches!(
         staff::create(
             pool,
@@ -473,6 +480,18 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         .await,
         Err(InviteError::Limit)
     ));
+    // The rolling issuance denial reaches the rate-limit inventory once per hour.
+    let denials: Vec<(i64, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT count, limit_threshold, denied FROM web_rate_limits
+         WHERE limiter_name='staff-invitation-issuance' AND key_hash=sha256(uuid_send($1))",
+    )
+    .bind(admin)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(denials, [(51, Some(50), true)]);
+    // The denied request leaves no invitation behind.
+    assert_eq!(foreign_invites().await.unwrap(), foreign_before);
 
     let (first, second) = tokio::join!(
         staff::accept(pool, recipient, &proof.session_hash, &token),

@@ -94,7 +94,7 @@ pub struct LedgerRow {
     pub ledger_id: String,
     pub admin: String,
     pub operation: String,
-    pub target: String,
+    pub target: Option<String>,
     pub status: String,
     pub observed_at: String,
 }
@@ -664,24 +664,35 @@ pub(crate) async fn page<B: Backend>(
         });
     }
     let ledger = if game && state.backend.advertised("admin.ledger.query").await {
-        state
-            .backend
-            .for_navigation(session, &headers)
-            .ledger(actor, &filter)
-            .await?
+        let result = async {
+            let ledger = state
+                .backend
+                .for_navigation(session, &headers)
+                .ledger(actor, &filter)
+                .await?;
+            if let Some(snapshot) = &ledger {
+                super::players::record_read(
+                    &state.pool,
+                    actor,
+                    snapshot.query_id,
+                    "ledger",
+                    "admin.ledger.query",
+                )
+                .await?;
+            }
+            Ok(ledger)
+        }
+        .await;
+        match result {
+            Ok(ledger) => ledger,
+            // The Game ledger and its read audit fail independently of the
+            // Platform log, which is still shown to a viewer allowed to read it.
+            Err(_) if platform => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
-    if let Some(snapshot) = &ledger {
-        super::players::record_read(
-            &state.pool,
-            actor,
-            snapshot.query_id,
-            "ledger",
-            "admin.ledger.query",
-        )
-        .await?;
-    }
     let ledger_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
     page.game_section(
         "game-source",
@@ -699,7 +710,7 @@ pub(crate) async fn page<B: Backend>(
                         && filter
                             .target
                             .as_ref()
-                            .is_none_or(|target| target == &r.target)
+                            .is_none_or(|target| r.target.as_ref() == Some(target))
                 })
                 .take(100)
                 .map(|r| {
@@ -709,7 +720,7 @@ pub(crate) async fn page<B: Backend>(
                         r.ledger_id,
                         r.admin,
                         r.operation,
-                        r.target,
+                        r.target.as_deref().unwrap_or("—"),
                         r.status,
                         r.observed_at
                     )

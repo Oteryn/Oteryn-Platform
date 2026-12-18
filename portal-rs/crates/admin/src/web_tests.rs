@@ -364,6 +364,10 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/admin/items/caf%C3%A9",
         "/pl/admin/roles/confirm",
         "/en/admin/roles/confirm?view=active",
+        "/console/dashboard?lang=en&agent=edge-1",
+        "/console/worlds?lang=pl&agent=edge-1&target=world-1",
+        "/console/nodes?lang=en&agent=edge-1&target=node-1",
+        "/console/database?lang=pl&agent=edge-1",
     ] {
         assert_eq!(admin_return_path(target), Some(target), "{target}");
     }
@@ -388,6 +392,18 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "//outside.example.test/pl/admin/roles/confirm",
         "/en/admin/roles/../roles/confirm",
         "/pl/admin/roles/%2e%2e/roles/confirm",
+        "https://staff.example.test/console/worlds",
+        "//outside.example.test/console/worlds",
+        r"/\outside.example.test/console/worlds",
+        "/console",
+        "/console/worlds-extra",
+        "/console/worlds/../login",
+        "/console/%2e%2e/login",
+        "/console/worlds%2f..",
+        "/console/worlds%5c..",
+        "/console/worlds%252f..",
+        "/console/worlds#fragment",
+        "/console/worlds?lang=pl\r\n",
     ] {
         assert_eq!(admin_return_path(target), None, "{target}");
     }
@@ -457,6 +473,7 @@ fn localized_responsive_labelled_template() {
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
+            permission_revisions: "<unsafe-revision>".into(),
             manage: true,
             next: None,
             invitations_label: None,
@@ -537,6 +554,7 @@ fn localized_responsive_labelled_template() {
             text(lang, "cms-news")
         )));
         assert!(!html.contains("<unsafe>"));
+        assert!(!html.contains("<unsafe-revision>"));
         assert!(html.contains("href=\"/admin/news\""));
         page.pages_link = None;
         let html = page.render().unwrap();

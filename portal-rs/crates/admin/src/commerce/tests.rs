@@ -629,27 +629,40 @@ async fn staff_exact_lot_refund(dead: bool) -> Result<(), Box<dyn std::error::Er
 }
 
 async fn paid_coin_purchase(h: &Harness) -> Result<(Uuid, Uuid), sqlx::Error> {
+    paid_coin_purchase_in(h, 499, "PLN", 2).await
+}
+
+async fn paid_coin_purchase_in(
+    h: &Harness,
+    minor_units: i64,
+    currency: &str,
+    exponent: i16,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
     let intent = Uuid::now_v7();
     let order = Uuid::now_v7();
     let invoice = Uuid::now_v7();
     sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
-                 VALUES($1,$2,'test',$1::uuid::text,499,'PLN','succeeded')")
-        .bind(intent).bind(h.target).execute(&h.pool).await?;
+                 VALUES($1,$2,'test',$1::uuid::text,$3,$4,'succeeded')")
+        .bind(intent).bind(h.target).bind(minor_units).bind(currency).execute(&h.pool).await?;
     sqlx::query(
-        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,499,'PLN')",
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(invoice)
     .bind(intent)
     .bind(h.target)
+    .bind(minor_units)
+    .bind(currency)
     .execute(&h.pool)
     .await?;
     sqlx::query("WITH quote AS (
         INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
-        VALUES(uuidv7(),$1,uuidv7(),100,499,'PLN',2,'testing',now()) RETURNING id,package_id
+        VALUES(uuidv7(),$1,uuidv7(),100,$5,$6,$7,'testing',now())
+        RETURNING id,package_id,minor_units,currency,exponent
     ) INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,
               minor_units,currency,exponent,environment,payment_intent_id,state,code,receipt_id)
-      SELECT $2,$1,uuidv7(),id,package_id,100,499,'PLN',2,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
-        .bind(h.target).bind(order).bind(intent).bind(invoice).execute(&h.pool).await?;
+      SELECT $2,$1,uuidv7(),id,package_id,100,minor_units,currency,exponent,'testing',$3,'paid','COIN_ORDER_PAID',$4 FROM quote")
+        .bind(h.target).bind(order).bind(intent).bind(invoice)
+        .bind(minor_units).bind(currency).bind(exponent).execute(&h.pool).await?;
     let mut tx = h.pool.begin().await?;
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
         .bind(h.target)
@@ -670,6 +683,75 @@ async fn paid_coin_purchase(h: &Harness) -> Result<(Uuid, Uuid), sqlx::Error> {
         .bind(order).bind(h.target).bind(intent).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok((intent, order))
+}
+
+#[tokio::test]
+async fn postgres_native_refund_approval_displays_stored_exponent() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (intent, _) = paid_coin_purchase_in(&h, 250, "EUR", 3).await.unwrap();
+    let app = |actor| {
+        let mut effects = domain_effects(h.pool.clone(), flags(), None);
+        effects.payments.coin_refunds = Some(native_refund_dispatch(&h).unwrap());
+        router(
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(actor, h.pool.clone()),
+            Authority(h.pool.clone()),
+            effects,
+            flags(),
+        )
+    };
+    let proposer = app(h.actor);
+    let (cookie, csrf) = login(proposer.clone()).await;
+    let id = Uuid::now_v7();
+    let response = proposer
+        .oneshot(
+            HttpRequest::post("/admin/commerce/refund-coins")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&target={intent}&request_id={id}&amount=100&reason=refund_requested"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let form = format!(r#"action="/admin/commerce/approvals/{id}""#);
+    let reviewer = app(h.second);
+    for (language, label) in [("en", "Refund amount"), ("pl", "Kwota zwrotu")] {
+        let response = reviewer
+            .clone()
+            .oneshot(
+                HttpRequest::get("/admin/commerce")
+                    .header("host", "staff.test")
+                    .header("accept-language", language)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = payment_review_html(response).await;
+        let approval_form = html
+            .split_once(&form)
+            .expect("approval form")
+            .1
+            .split_once("</form>")
+            .expect("approval form end")
+            .0;
+        // The EUR order was stored with three minor-unit digits.
+        assert!(
+            approval_form.contains(&format!("<p>{label}: 0.250 EUR</p>")),
+            "{language}: {approval_form}"
+        );
+    }
+    h.close().await;
 }
 
 fn payment_review_app(h: &Harness) -> axum::Router {
@@ -3892,17 +3974,21 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
             .body(Body::empty())
             .unwrap()
     };
-    let app_for = |actor, disabled_setting| {
+    let app_for = |actor, override_setting: Option<(&str, Option<&str>)>| {
         let routes = panels::catalog::staging(h.pool.clone(), |key| {
-            if Some(key) == disabled_setting {
-                return None;
+            if let Some((name, value)) = override_setting
+                && key == name
+            {
+                return value.map(str::to_owned);
             }
             match key {
                 "OTERYN_SHOP_ENABLED"
                 | "OTERYN_PREMIUM_ENABLED"
+                | "OTERYN_LCFA_ENABLED"
                 | "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"
                 | "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => Some("true".into()),
                 "OTERYN_ENV" => Some("testing".into()),
+                "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("roster.game.test".into()),
                 "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS" => {
                     Some(r#"["PREMIUM_TIME"]"#.into())
                 }
@@ -3926,14 +4012,23 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
         )
     };
     let path = "/admin/store-catalog?lang=en";
-    for disabled_setting in [
-        Some("OTERYN_SHOP_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED"),
-        Some("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY"),
+    for override_setting in [
+        Some(("OTERYN_SHOP_ENABLED", None)),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED", None)),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", None)),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY", None)),
+        Some(("OTERYN_PREMIUM_ENABLED", Some("false"))),
+        Some((
+            "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+            Some(r#"["ITEM"]"#),
+        )),
+        Some(("PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS", Some("[]"))),
+        Some(("OTERYN_LCFA_ENABLED", Some("false"))),
+        Some(("OTERYN_LCFA_SOURCE_AUTHORITY", None)),
+        Some(("OTERYN_LCFA_SOURCE_AUTHORITY", Some(""))),
         None,
     ] {
-        let response = app_for(h.actor, disabled_setting)
+        let response = app_for(h.actor, override_setting)
             .oneshot(request(path))
             .await
             .unwrap();
@@ -3946,12 +4041,12 @@ async fn postgres_catalog_displays_browser_checkout_availability() {
         )
         .unwrap();
         assert!(html.contains("<p>Catalog purchase flag · Available for purchase</p>"));
-        let expected = if disabled_setting.is_none() {
+        let expected = if override_setting.is_none() {
             "<p>Browser Store checkout · Available for purchase</p>"
         } else {
             "<p>Browser Store checkout · Unavailable for purchase</p>"
         };
-        assert!(html.contains(expected), "{disabled_setting:?}: {html}");
+        assert!(html.contains(expected), "{override_setting:?}: {html}");
     }
     let mut sessions = Vec::new();
     for account in [h.actor, h.target] {

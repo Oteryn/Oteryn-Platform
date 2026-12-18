@@ -412,6 +412,8 @@ struct Row {
     publishable: bool,
     pl: String,
     en: String,
+    visibility_revision: String,
+    names_revision: String,
 }
 #[derive(sqlx::FromRow)]
 struct Difference {
@@ -420,6 +422,22 @@ struct Difference {
     before: String,
     after: String,
 }
+#[derive(PartialEq, serde::Serialize, sqlx::FromRow)]
+struct LegacyHead {
+    version: Option<Uuid>,
+    revision: i64,
+}
+
+async fn legacy_head<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<LegacyHead, StatusCode> {
+    sqlx::query_as(
+        "SELECT version_id AS version, (extract(epoch FROM updated_at) * 1000000)::bigint AS revision
+         FROM world_active_version WHERE singleton",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(unavailable)
+}
+
 #[derive(Template)]
 #[template(path = "admin/world/index.html", config = "src/admin_askama.toml")]
 struct Page {
@@ -428,8 +446,10 @@ struct Page {
     csrf: String,
     versions: Vec<Version>,
     candidates: Vec<Candidate>,
-    can_publish: bool,
     import_link: Option<&'static str>,
+    publication_id: Option<Uuid>,
+    legacy_active: String,
+    legacy_revision: i64,
     rollback_target: Option<String>,
     rollback_paused: bool,
     can_change_visibility: bool,
@@ -450,6 +470,7 @@ struct Labels {
     compare: String,
     inspect: String,
     active: String,
+    legacy_active: String,
     publish: String,
     rollback: String,
     rollback_paused: String,
@@ -675,10 +696,8 @@ async fn load_page<A: AccountStateReader>(
     }
     let offset = i64::from(number - 1) * 200;
     let store = WorldStore::new(s.pool.clone(), WorldOptions { enabled: s.enabled });
-    let legacy_active = store
-        .active_version_id()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let legacy_head = legacy_head(&s.pool).await?;
+    let legacy_active = legacy_head.version;
     let (catalog_active, rollback_paused): (Option<Uuid>, bool) = sqlx::query_as(
         "SELECT v.version_id,p.rollback_selected AND p.snapshot_id IS NOT NULL
          FROM world_catalog_publication p LEFT JOIN world_catalog_versions v USING(snapshot_id)
@@ -738,7 +757,22 @@ async fn load_page<A: AccountStateReader>(
         import_ready = diagnostic.status == crate::VersionStatus::Ready;
         report = serde_json::to_string_pretty(&diagnostic)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        rows = sqlx::query_as("SELECT e.kind,e.key,COALESCE(v.allowed,false) AS allowed,e.publishable,COALESCE(n.pl,'') AS pl,COALESCE(n.en,'') AS en FROM world_entities e LEFT JOIN world_visibility v USING(kind,key) LEFT JOIN world_admin_names n USING(kind,key) WHERE e.version_id=$1 AND e.kind=world_canonical_kind(e.kind) ORDER BY e.kind,e.key LIMIT 200 OFFSET $2").bind(id).bind(offset).fetch_all(&s.pool).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?;
+        rows = sqlx::query_as(
+            "SELECT e.kind,e.key,COALESCE(v.allowed,false) AS allowed,e.publishable,
+                    COALESCE(n.pl,'') AS pl,COALESCE(n.en,'') AS en,
+                    COALESCE(v.revision::text,'absent') AS visibility_revision,
+                    COALESCE(n.revision::text,'absent') AS names_revision
+             FROM world_entities e
+             LEFT JOIN world_visibility v USING(kind,key)
+             LEFT JOIN world_admin_names n USING(kind,key)
+             WHERE e.version_id=$1 AND e.kind=world_canonical_kind(e.kind)
+             ORDER BY e.kind,e.key LIMIT 200 OFFSET $2",
+        )
+        .bind(id)
+        .bind(offset)
+        .fetch_all(&s.pool)
+        .await
+        .map_err(unavailable)?;
         if let Some(other) = q.compare {
             let comparison = store
                 .import_report(other)
@@ -802,6 +836,7 @@ async fn load_page<A: AccountStateReader>(
             compare,
             inspect,
             active,
+            legacy_active,
             publish,
             rollback,
             rollback_paused,
@@ -856,12 +891,14 @@ async fn load_page<A: AccountStateReader>(
         },
         versions,
         candidates,
-        can_publish,
         import_link: if s.pinned_directory.is_some() && has_permission(IMPORT_PERMISSION).await? {
             Some(import_title(lang))
         } else {
             None
         },
+        publication_id: can_publish.then(Uuid::now_v7),
+        legacy_active: legacy_active.map(|v| v.to_string()).unwrap_or_default(),
+        legacy_revision: legacy_head.revision,
         rollback_target,
         rollback_paused: rollback_paused && rollback_source.is_some(),
         can_change_visibility,
@@ -879,12 +916,27 @@ async fn load_page<A: AccountStateReader>(
 struct ChangeForm {
     action: String,
     version: Uuid,
+    expected_active: Option<String>,
+    expected_revision: Option<i64>,
+    publication_id: Option<Uuid>,
     kind: Option<String>,
     key: Option<String>,
     allowed: Option<String>,
     pl: Option<String>,
     en: Option<String>,
+    row_revision: Option<String>,
 }
+
+fn reviewed_revision(value: Option<&str>) -> Result<Option<Uuid>, StatusCode> {
+    match value {
+        Some("absent") => Ok(None),
+        Some(value) => Uuid::parse_str(value)
+            .map(Some)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY),
+        None => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
+}
+
 async fn change<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
     Extension(context): Extension<CheckContext>,
@@ -1188,11 +1240,9 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         None
     };
     let mut tx = begin_mutation(s, context, permission).await?;
-    let (active,): (Option<Uuid>,) =
-        sqlx::query_as("SELECT version_id FROM world_active_version WHERE singleton FOR UPDATE")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+    // begin_mutation holds the singleton lock through the head check and audit append.
+    let head = legacy_head(&mut *tx).await?;
+    let active = head.version;
     let version: Option<(String, String)> =
         sqlx::query_as("SELECT status,source_commit FROM world_versions WHERE id=$1")
             .bind(form.version)
@@ -1256,7 +1306,46 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         let after = json!({"snapshot_id":target});
         (target, json!({"snapshot_id":catalog_active}), after)
     } else if form.action == "publish" {
-        if active == Some(form.version) {
+        let publication_id = form
+            .publication_id
+            .filter(|id| !id.is_nil())
+            .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let version = match form.expected_active.as_deref() {
+            Some("") => None,
+            Some(version) => Some(
+                version
+                    .parse()
+                    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?,
+            ),
+            None => return Err(StatusCode::UNPROCESSABLE_ENTITY),
+        };
+        let expected = LegacyHead {
+            version,
+            revision: form
+                .expected_revision
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+        };
+        let before = json!(expected);
+        let target = form.version.to_string();
+
+        // The audit receipt commits with the switch and survives later switches.
+        let receipt: Option<(Option<Uuid>, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT actor, target, before FROM audit_log
+             WHERE action='world.publish' AND after ? 'publication_id'
+               AND after->>'publication_id'=$1",
+        )
+        .bind(publication_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if let Some(receipt) = receipt {
+            if receipt != (Some(context.account), target, before) {
+                return Err(StatusCode::CONFLICT);
+            }
+            recheck_mutation(s, &mut tx, context, permission).await?;
+            return tx.commit().await.map_err(unavailable);
+        }
+        if head != expected || active == Some(form.version) {
             return Err(StatusCode::CONFLICT);
         }
         crate::store::switch_active(&mut tx, form.version, active)
@@ -1266,9 +1355,9 @@ async fn mutate_with_rollback<A: AccountStateReader>(
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             })?;
         (
-            form.version.to_string(),
-            json!({"version":active}),
-            json!({"version":form.version}),
+            target,
+            before,
+            json!({"version":form.version,"publication_id":publication_id}),
         )
     } else {
         let current_catalog = catalog_snapshot.is_some() && catalog_snapshot == catalog_active;
@@ -1298,6 +1387,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         let Some(publishable) = publishable else {
             return Err(StatusCode::NOT_FOUND);
         };
+        let revision = reviewed_revision(form.row_revision.as_deref())?;
         let (before, after) = if form.action == "visibility" {
             let allowed = match form.allowed.as_deref() {
                 Some("true") => true,
@@ -1307,15 +1397,34 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             if allowed && !publishable {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let before: Option<bool> =
-                sqlx::query_scalar("SELECT allowed FROM world_visibility WHERE kind=$1 AND key=$2")
-                    .bind(kind)
-                    .bind(key)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(unavailable)?;
-            sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,$3) ON CONFLICT(kind,key) DO UPDATE SET allowed=EXCLUDED.allowed,updated_at=now()").bind(kind).bind(key).bind(allowed).execute(&mut *tx).await.map_err(unavailable)?;
-            (json!(before), json!(allowed))
+            let before: Option<(Uuid, bool)> = sqlx::query_as(
+                "SELECT revision,allowed FROM world_visibility WHERE kind=$1 AND key=$2 FOR UPDATE",
+            )
+            .bind(kind)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if before.map(|(revision, _)| revision) != revision {
+                return Err(StatusCode::CONFLICT);
+            }
+            // A missing row cannot be locked. Refuse a concurrent first insert.
+            let result = sqlx::query(
+                "INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,$3)
+                 ON CONFLICT(kind,key) DO UPDATE SET allowed=EXCLUDED.allowed,updated_at=now()
+                 WHERE world_visibility.revision=$4",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(allowed)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if result.rows_affected() == 0 {
+                return Err(StatusCode::CONFLICT);
+            }
+            (json!(before.map(|(_, allowed)| allowed)), json!(allowed))
         } else {
             let pl = form.pl.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
             let en = form.en.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
@@ -1326,15 +1435,37 @@ async fn mutate_with_rollback<A: AccountStateReader>(
                     return Err(StatusCode::UNPROCESSABLE_ENTITY);
                 }
             }
-            let before: Option<(String, String)> =
-                sqlx::query_as("SELECT pl,en FROM world_admin_names WHERE kind=$1 AND key=$2")
-                    .bind(kind)
-                    .bind(key)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(unavailable)?;
-            sqlx::query("INSERT INTO world_admin_names(kind,key,pl,en) VALUES($1,$2,$3,$4) ON CONFLICT(kind,key) DO UPDATE SET pl=EXCLUDED.pl,en=EXCLUDED.en,updated_at=now()").bind(kind).bind(key).bind(pl).bind(en).execute(&mut *tx).await.map_err(unavailable)?;
-            (json!(before), json!({"pl":pl,"en":en}))
+            let before: Option<(Uuid, String, String)> = sqlx::query_as(
+                "SELECT revision,pl,en FROM world_admin_names WHERE kind=$1 AND key=$2 FOR UPDATE",
+            )
+            .bind(kind)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if before.as_ref().map(|(revision, _, _)| *revision) != revision {
+                return Err(StatusCode::CONFLICT);
+            }
+            let result = sqlx::query(
+                "INSERT INTO world_admin_names(kind,key,pl,en) VALUES($1,$2,$3,$4)
+                 ON CONFLICT(kind,key) DO UPDATE SET pl=EXCLUDED.pl,en=EXCLUDED.en,updated_at=now()
+                 WHERE world_admin_names.revision=$5",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(pl)
+            .bind(en)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if result.rows_affected() == 0 {
+                return Err(StatusCode::CONFLICT);
+            }
+            (
+                json!(before.map(|(_, pl, en)| (pl, en))),
+                json!({"pl":pl,"en":en}),
+            )
         };
         (
             form.version.to_string(),
@@ -1803,9 +1934,18 @@ mod pinned_import_tests {
                 .await?;
         assert_eq!(ready, 1);
 
+        // The reviewed form carries the legacy head it was rendered against.
+        let head = legacy_head(&pool)
+            .await
+            .map_err(|status| status.to_string())?;
+        let publication_id = Uuid::now_v7();
         let publish = || ChangeForm {
             action: "publish".into(),
             version: report.version_id,
+            expected_active: Some(head.version.map(|v| v.to_string()).unwrap_or_default()),
+            expected_revision: Some(head.revision),
+            publication_id: Some(publication_id),
+            row_revision: None,
             kind: None,
             key: None,
             allowed: None,

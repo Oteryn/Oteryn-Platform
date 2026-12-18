@@ -1,7 +1,9 @@
 use super::{AccountState, AccountStateReader, Authorizer, CheckContext, Error, Permission};
 use crate::audit::{self, AuditContext, Entry};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Changes require `admin.roles.manage`. Protected panel grants use the
@@ -55,6 +57,16 @@ impl Change<'_> {
     }
 }
 
+/// How a role change was requested.
+#[derive(Clone, Copy)]
+struct Origin<'a> {
+    panel: bool,
+    grant_confirmation: bool,
+    reason: Option<&'static str>,
+    /// The permission revision a panel form was rendered from.
+    expected_revision: Option<&'a str>,
+}
+
 impl<A: AccountStateReader> Authorizer<A> {
     /// Commits the role change and its audit together. A no-op writes no audit entry.
     /// All role writers serialize, including the authorization check, preventing a
@@ -69,9 +81,12 @@ impl<A: AccountStateReader> Authorizer<A> {
             context,
             request_id,
             change,
-            false,
-            true,
-            Some("role_maintenance"),
+            Origin {
+                panel: false,
+                grant_confirmation: true,
+                reason: Some("role_maintenance"),
+                expected_revision: None,
+            },
         )
         .await
     }
@@ -90,10 +105,13 @@ impl<A: AccountStateReader> Authorizer<A> {
             change,
             Some(crate::staff_actions::ROLE_REASON),
             false,
+            None,
         )
         .await
     }
 
+    /// With `expected_revision`, a permission replacement is refused with
+    /// [`Error::Conflict`] when the role changed after the form was rendered.
     pub(crate) async fn change_from_panel_with_reason(
         &self,
         context: CheckContext,
@@ -101,14 +119,18 @@ impl<A: AccountStateReader> Authorizer<A> {
         change: Change<'_>,
         reason: Option<&'static str>,
         grant_confirmation: bool,
+        expected_revision: Option<&str>,
     ) -> Result<Option<Uuid>, Error> {
         self.change_impl(
             context,
             request_id,
             change,
-            true,
-            grant_confirmation,
-            reason,
+            Origin {
+                panel: true,
+                grant_confirmation,
+                reason,
+                expected_revision,
+            },
         )
         .await
     }
@@ -132,10 +154,14 @@ impl<A: AccountStateReader> Authorizer<A> {
         context: CheckContext,
         request_id: Uuid,
         change: Change<'_>,
-        panel: bool,
-        grant_confirmation: bool,
-        reason: Option<&'static str>,
+        origin: Origin<'_>,
     ) -> Result<Option<Uuid>, Error> {
+        let Origin {
+            panel,
+            grant_confirmation,
+            reason,
+            expected_revision,
+        } = origin;
         if request_id.is_nil() {
             return Err(Error::InvalidInput);
         }
@@ -238,6 +264,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                     role,
                     permissions,
                     grant_confirmation,
+                    expected_revision,
                 )
                 .await?
                 else {
@@ -284,12 +311,18 @@ impl<A: AccountStateReader> Authorizer<A> {
                     if !oteryn_db::protected_role_survives(&mut tx, account, Some(role)).await? {
                         return Err(Error::Denied);
                     }
-                    sqlx::query("DELETE FROM account_roles WHERE account_id = $1 AND role_id = $2")
-                        .bind(account)
-                        .bind(role)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected()
+                    let affected = sqlx::query(
+                        "DELETE FROM account_roles WHERE account_id = $1 AND role_id = $2",
+                    )
+                    .bind(account)
+                    .bind(role)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if affected != 0 {
+                        revoke_pending_invitations(&mut tx, account, role).await?;
+                    }
+                    affected
                 };
                 if affected == 0 {
                     self.check_in(&mut tx, context, Permission::ManageRoles)
@@ -386,6 +419,41 @@ pub(super) async fn grant(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// Called in the transaction that removed the account's membership of `role`,
+/// which holds the account and RBAC mutation locks through commit. Pending
+/// invitations for the role addressed to the account's current email are
+/// revoked with the membership, matching how redemption finds them.
+pub(crate) async fn revoke_pending_invitations(
+    connection: &mut sqlx::PgConnection,
+    account: Uuid,
+    role: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH recipient AS (
+             SELECT $2::uuid AS role_id, lower(a.email) AS email
+             FROM accounts a WHERE a.id=$1
+         ), legacy AS (
+             UPDATE staff_invitations i SET revoked_at=clock_timestamp()
+             FROM recipient r
+             WHERE i.role_id=r.role_id AND i.email=r.email
+               AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+               AND i.expires_at>clock_timestamp()
+         ), invites AS (
+             UPDATE staff_invites i SET revoked_at=clock_timestamp()
+             FROM recipient r
+             WHERE r.role_id=ANY(i.role_ids) AND i.email=r.email
+               AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+               AND i.expires_at>clock_timestamp()
+         )
+         SELECT 1",
+    )
+    .bind(account)
+    .bind(role)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 pub(super) fn validate_key(key: &str) -> Result<(), Error> {
@@ -533,21 +601,26 @@ async fn set_role_permissions<A: AccountStateReader>(
     role: Uuid,
     permissions: &[Permission],
     may_grant_permissions: bool,
+    expected_revision: Option<&str>,
 ) -> Result<Option<(Vec<String>, bool)>, Error> {
     validate_permissions(permissions)?;
     require_role(connection, role).await?;
-    let (key, built_in): (String, bool) =
-        sqlx::query_as("SELECT key,built_in FROM roles WHERE id=$1")
-            .bind(role)
-            .fetch_one(&mut *connection)
-            .await?;
+    let (key, built_in, updated_at, before): (String, bool, OffsetDateTime, Vec<String>) =
+        sqlx::query_as(
+            "SELECT key, built_in, updated_at,
+                    ARRAY(SELECT permission FROM role_permissions
+                          WHERE role_id = roles.id ORDER BY permission)
+             FROM roles WHERE id = $1",
+        )
+        .bind(role)
+        .fetch_one(&mut *connection)
+        .await?;
     restrict_analytics(&key, built_in, permissions)?;
-    let before: Vec<String> = sqlx::query_scalar(
-        "SELECT permission FROM role_permissions WHERE role_id = $1 ORDER BY permission",
-    )
-    .bind(role)
-    .fetch_all(&mut *connection)
-    .await?;
+    if expected_revision
+        .is_some_and(|expected| expected != permission_revision(role, updated_at, &before))
+    {
+        return Err(Error::Conflict);
+    }
     let after = permission_ids(permissions);
     if before == after {
         return Ok(None);
@@ -584,11 +657,32 @@ async fn set_role_permissions<A: AccountStateReader>(
         .execute(&mut *connection)
         .await?;
     write_permissions(connection, role, permissions).await?;
-    sqlx::query("UPDATE roles SET updated_at = now() WHERE id = $1")
-        .bind(role)
-        .execute(connection)
-        .await?;
+    // Advance even if the clock stalls or an older transaction takes the fence later.
+    sqlx::query(
+        "UPDATE roles SET updated_at =
+             GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') WHERE id = $1",
+    )
+    .bind(role)
+    .execute(connection)
+    .await?;
     Ok(Some((before, escalates_grant)))
+}
+
+/// The revision a role edit form was rendered from. The permission set also
+/// detects changes made by migrations that leave `updated_at` alone.
+pub(crate) fn permission_revision(
+    role: Uuid,
+    updated_at: OffsetDateTime,
+    permissions: &[String],
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(role.as_bytes());
+    hash.update(updated_at.unix_timestamp_nanos().to_be_bytes());
+    for permission in permissions {
+        hash.update(permission.as_bytes());
+        hash.update([0]);
+    }
+    hex::encode(hash.finalize())
 }
 
 macro_rules! protected_role_sql {

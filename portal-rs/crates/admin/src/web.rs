@@ -336,6 +336,9 @@ const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
     Permission::GameSanctionEnforce,
 ];
 
+/// Successful editorial uploads allowed per editor in a rolling minute.
+pub const EDITORIAL_MEDIA_UPLOAD_QUOTA: (&str, i64) = ("editorial-media-upload", 10);
+
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
 #[derive(Clone)]
@@ -794,7 +797,8 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept origin-relative paths under `/admin` and localized staff role confirmation routes.
+/// Accept origin-relative paths under `/admin`, localized staff role confirmation routes
+/// and the console pages that send staff to sign-in.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -810,7 +814,13 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
         || !(path.starts_with("/admin/")
             || matches!(
                 path,
-                "/admin" | "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
+                "/admin"
+                    | "/en/admin/roles/confirm"
+                    | "/pl/admin/roles/confirm"
+                    | "/console/dashboard"
+                    | "/console/worlds"
+                    | "/console/nodes"
+                    | "/console/database"
             ))
     {
         return None;
@@ -1107,8 +1117,7 @@ fn language_for(requested: Option<&str>, headers: &axum::http::HeaderMap) -> &'s
 pub(crate) async fn charge_staff_quota(
     pool: &PgPool,
     actor: Uuid,
-    name: &str,
-    limit: i64,
+    (name, limit): crate::staff_quotas::MinuteQuota,
 ) -> Result<Option<i64>, sqlx::Error> {
     let (count, retry_after): (i64, i64) = sqlx::query_as(
         "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count)
@@ -1228,6 +1237,7 @@ struct Page {
     revoke: String,
     csrf: String,
     roles: Vec<(Uuid, String)>,
+    permission_revisions: String,
     manage: bool,
     invitations_label: Option<String>,
     next: Option<Uuid>,
@@ -1282,6 +1292,51 @@ pub(crate) async fn role_page(
     .bind(ROLE_PAGE_SIZE)
     .fetch_all(pool)
     .await
+}
+/// `role:revision` pairs for the edit form, so a replacement made from a page
+/// rendered before another change to that role is refused.
+async fn role_revisions(pool: &PgPool, roles: &[(Uuid, String)]) -> Result<String, sqlx::Error> {
+    let ids: Vec<Uuid> = roles.iter().map(|(id, _)| *id).collect();
+    let rows: Vec<(Uuid, time::OffsetDateTime, Vec<String>)> = sqlx::query_as(
+        "SELECT id, updated_at, ARRAY(SELECT permission FROM role_permissions
+                                      WHERE role_id = roles.id ORDER BY permission)
+         FROM roles WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|(id, updated_at, permissions)| {
+            format!(
+                "{id}:{}",
+                crate::rbac::permission_revision(*id, *updated_at, permissions)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// The revision submitted for `role`. An absent list leaves the replacement
+/// unconditional; a list without a well-formed entry for `role` is invalid.
+fn submitted_revision(revisions: &str, role: Uuid) -> Result<Option<&str>, ()> {
+    if revisions.is_empty() {
+        return Ok(None);
+    }
+    for entry in revisions.split(' ') {
+        let (id, revision) = entry.split_once(':').ok_or(())?;
+        if revision.len() != 64
+            || !revision
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(());
+        }
+        if id.parse::<Uuid>().map_err(|_| ())? == role {
+            return Ok(Some(revision));
+        }
+    }
+    Err(())
 }
 pub(crate) async fn holder_batch(
     pool: &PgPool,
@@ -1339,6 +1394,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         }
     } else {
         vec![]
+    };
+    let permission_revisions = match role_revisions(&s.pool, &roles).await {
+        Ok(revisions) => revisions,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let privileged_grants = if manage && uri.path() == "/admin/roles" {
         match privileged_grants::pending(
@@ -1696,6 +1755,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
             .then(|| roles.last().map(|r| r.0))
             .flatten(),
         roles,
+        permission_revisions,
         manage,
         invitations_label,
         hireling_status,
@@ -1774,6 +1834,8 @@ struct RoleForm {
     key: String,
     #[serde(default)]
     permissions: String,
+    #[serde(default)]
+    permission_revisions: String,
     #[serde(default)]
     reason: String,
     #[serde(default)]
@@ -1894,30 +1956,42 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            let change = if form.action == "set-permissions" {
+            if form.action == "set-permissions" {
                 if form.role.is_nil() {
                     return invalid();
                 }
-                Change::SetPermissions {
-                    role: form.role,
-                    permissions: &permissions,
-                }
+                let Ok(revision) = submitted_revision(&form.permission_revisions, form.role) else {
+                    return invalid();
+                };
+                s.auth
+                    .change_from_panel_with_reason(
+                        context,
+                        Uuid::now_v7(),
+                        Change::SetPermissions {
+                            role: form.role,
+                            permissions: &permissions,
+                        },
+                        reason,
+                        s.grant_confirmation,
+                        revision,
+                    )
+                    .await
             } else {
-                Change::CreateRole {
-                    key: &form.key,
-                    permissions: &permissions,
-                }
-            };
-            s.auth
-                .change_from_panel_with_reason(
-                    context,
-                    Uuid::now_v7(),
-                    change,
-                    reason,
-                    s.grant_confirmation,
-                )
-                .await
-                .map(|_| ())
+                s.auth
+                    .change_from_panel_with_reason(
+                        context,
+                        Uuid::now_v7(),
+                        Change::CreateRole {
+                            key: &form.key,
+                            permissions: &permissions,
+                        },
+                        reason,
+                        s.grant_confirmation,
+                        None,
+                    )
+                    .await
+            }
+            .map(|_| ())
         }
         "grant" => {
             if !s.grant_confirmation {
@@ -1985,6 +2059,7 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         Err(Error::InvalidInput | Error::RoleNotFound) => invalid(),
+        Err(Error::Conflict) if form.action == "set-permissions" => localized(StatusCode::CONFLICT),
         Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
         Err(Error::ReasonRequired) => staff_actions::Error::Reason.response(chrome),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -2066,12 +2141,16 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     if assigned && !oteryn_db::protected_role_survives(&mut tx, account, Some(role)).await? {
         return Err(Error::Denied);
     }
-    if assigned {
-        sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+    let removed = assigned
+        && sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
             .bind(account)
             .bind(role)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected()
+            == 1;
+    if removed {
+        crate::rbac::revoke_pending_invitations(&mut tx, account, role).await?;
         audit::append_with_reason(
             &mut tx,
             Entry {
@@ -2088,7 +2167,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
         )
         .await?;
     }
-    if assigned && account == context.account {
+    if removed && account == context.account {
         // Self-revocation removed the actor's grant; the retained RBAC fence
         // keeps roles fixed, so only time-bound session state can change.
         s.auth.session_in(&mut tx, context).await?;
@@ -2097,7 +2176,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
             s.auth.check_in(&mut tx, context, permission).await?;
         }
     }
-    if assigned {
+    if removed {
         Change::Revoke { account, role }
             .revoke_browser_credentials(&mut tx, context)
             .await?;

@@ -371,7 +371,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         .bind(digest(&bearer))
         .bind(&csrf)
         .bind(actor)
-        .bind(grant)
+        .bind(&grant)
         .execute(&pool)
         .await?;
         let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
@@ -517,6 +517,74 @@ async fn postgres_operator_contributions_require_staff_guards()
         sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT test_reject_puzzle_audit")
             .execute(&pool)
             .await?;
+
+        // Use the database clock to expire the actual grant during the audit
+        // insert. The sequence survives rollback and rules out an early denial.
+        sqlx::raw_sql(
+            "CREATE SEQUENCE puzzle_audit_waits;
+             CREATE FUNCTION wait_for_puzzle_grant_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+             DECLARE remaining interval;
+             BEGIN
+                 SELECT expires_at - clock_timestamp() INTO STRICT remaining
+                 FROM account_mfa_tokens WHERE account_id=NEW.actor AND purpose='grant';
+                 IF remaining <= interval '0' THEN
+                     RAISE EXCEPTION 'MFA grant already expired on audit insert';
+                 END IF;
+                 PERFORM pg_sleep_for(remaining + interval '10 milliseconds');
+                 PERFORM nextval('puzzle_audit_waits');
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER wait_for_puzzle_grant_expiry AFTER INSERT ON audit_log
+             FOR EACH ROW WHEN (NEW.action='puzzles.daily.published')
+             EXECUTE FUNCTION wait_for_puzzle_grant_expiry()",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '1.2 seconds'
+             WHERE token_hash=$1",
+        )
+        .bind(digest(&grant))
+        .execute(&pool)
+        .await?;
+        let expired = submit(&csrf, payload.clone()).await?;
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT is_called FROM puzzle_audit_waits")
+                .fetch_one(&pool)
+                .await?
+        );
+        let writes: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM puzzles_daily),
+                    (SELECT count(*) FROM audit_log WHERE action='puzzles.daily.published')",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            expired.status(),
+            StatusCode::FORBIDDEN,
+            "durable puzzle and audit row counts: {writes:?}"
+        );
+        assert_eq!(writes, (0, 0));
+        assert_eq!(submit(&csrf, payload.clone()).await?.status(), StatusCode::FORBIDDEN);
+        sqlx::query("DROP TRIGGER wait_for_puzzle_grant_expiry ON audit_log")
+            .execute(&pool)
+            .await?;
+        let renewed_grant = random_token()?;
+        sqlx::query(
+            "WITH renewed AS (
+                INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+                SELECT $1,account_id,generation,credential_hash,purpose,clock_timestamp()+interval '1 hour'
+                FROM account_mfa_tokens WHERE token_hash=$2 RETURNING account_id
+             )
+             UPDATE web_sessions s SET data=jsonb_build_object('mfa_grant',$3::text)
+             FROM renewed WHERE s.id_hash=$4 AND s.account_id=renewed.account_id",
+        )
+        .bind(digest(&renewed_grant))
+        .bind(digest(&grant))
+        .bind(renewed_grant)
+        .bind(digest(&bearer))
+        .execute(&pool)
+        .await?;
         let response = submit(&csrf, payload.clone()).await?;
         assert_eq!(response.status(), StatusCode::CREATED);
         let json: serde_json::Value =

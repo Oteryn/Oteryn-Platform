@@ -617,13 +617,16 @@ async fn lock_active(
 /// share lock on that same row before inserting its immutable definition.
 /// Check against the destination so older rows still pin their world even
 /// when it is no longer active. Read the UTC cutoff once, after the lock wait.
+/// The admin form uses updated_at as its revision, including when a previous version becomes active again.
 pub(crate) async fn switch_active(
     tx: &mut Transaction<'_, Postgres>,
     version: Uuid,
     active: Option<Uuid>,
 ) -> Result<(), WorldError> {
     let result = sqlx::query(
-        "UPDATE world_active_version SET version_id=$1,previous_version_id=$2,updated_at=now()
+        "UPDATE world_active_version
+         SET version_id=$1, previous_version_id=$2,
+             updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
          WHERE singleton AND NOT EXISTS (
             SELECT 1 FROM puzzles_daily
             WHERE day >= (SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date)

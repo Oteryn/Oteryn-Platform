@@ -7,7 +7,9 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_admin::web::PanelConfig;
-use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig, staff_host::canonical_authority};
+use oteryn_web::{
+    Language, chrome::Shell, csrf::CsrfConfig, staff_host::canonical_authority_for_scheme,
+};
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -81,13 +83,17 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
     else {
         return false;
     };
-    matches!(origin.scheme_str(), Some("https" | "http"))
-        && origin.path() == "/"
+    let Some(scheme) = origin.scheme() else {
+        return false;
+    };
+    // The panel host names an authority; read its default port in the public
+    // origin's scheme so both sides normalize the same way.
+    origin.path() == "/"
         && origin.query().is_none()
         && origin
             .authority()
-            .and_then(|authority| canonical_authority(authority.as_str()))
-            .zip(canonical_authority(host))
+            .and_then(|authority| canonical_authority_for_scheme(authority.as_str(), scheme))
+            .zip(canonical_authority_for_scheme(host, scheme))
             .is_some_and(|(public, staff)| public == staff)
 }
 
@@ -109,6 +115,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path)
+        || matches!(path, "/en/pass/operator" | "/pl/pass/operator")
         || (unlocalized(path) == "/account/sudo"
             && crate::credentials_http::is_sanction_confirmation(request.uri()))
     {

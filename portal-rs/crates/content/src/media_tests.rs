@@ -955,6 +955,16 @@ async fn browser_lifecycle(pool: &PgPool) {
             .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+    // The denial is recorded once per editor and minute for the staff inventory.
+    let denials: Vec<(i64, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT count, limit_threshold, denied FROM web_rate_limits
+         WHERE limiter_name='editorial-media-upload' AND key_hash=sha256(uuid_send($1))",
+    )
+    .bind(actor)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(denials, [(11, Some(10), true)]);
 
     let response = app
         .clone()

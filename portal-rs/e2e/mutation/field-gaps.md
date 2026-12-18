@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 605 | 592 |
+| admin | 607 | 594 |
 | content | 148 | 148 |
 | forum | 91 | 91 |
 | web | 89 | 89 |
@@ -76,15 +76,15 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `crates/admin/src/players/page.html:25` · `GET /admin/players` · `field`, `match`, `q`
 - `crates/admin/src/players/page.html:60` · `POST /admin/players/{id}` · `action`, `reason`, `value`
 - `crates/admin/src/players/page.html:92` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:106` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:116` · `POST /admin/players/{id}` · `action`, `body`
-- `crates/admin/src/players/page.html:129` · `POST /admin/players/{id}` · `action`, `body`, `submission`
-- `crates/admin/src/players/page.html:130` · `POST /admin/players/{id}` · `action`, `reason`
-- `crates/admin/src/players/page.html:140` · `POST /admin/players/{id}` · `action`, `reason`, `request`
-- `crates/admin/src/players/page.html:143` · `POST /admin/players/{id}` · `action`, `ticket`
-- `crates/admin/src/players/page.html:144` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
-- `crates/admin/src/players/page.html:145` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
-- `crates/admin/src/players/page.html:147` · `POST /admin/players/{id}` · `action`, `request`
+- `crates/admin/src/players/page.html:106` · `POST /admin/players/{id}` · `action`, `body`, `submission`
+- `crates/admin/src/players/page.html:117` · `POST /admin/players/{id}` · `action`, `body`
+- `crates/admin/src/players/page.html:130` · `POST /admin/players/{id}` · `action`, `body`, `submission`
+- `crates/admin/src/players/page.html:131` · `POST /admin/players/{id}` · `action`, `reason`
+- `crates/admin/src/players/page.html:141` · `POST /admin/players/{id}` · `action`, `reason`, `request`
+- `crates/admin/src/players/page.html:144` · `POST /admin/players/{id}` · `action`, `ticket`
+- `crates/admin/src/players/page.html:145` · `POST /admin/players/{id}` · `action`, `evidence`, `reason`
+- `crates/admin/src/players/page.html:146` · `POST /admin/players/{id}` · `action`, `hold`, `reason`
+- `crates/admin/src/players/page.html:148` · `POST /admin/players/{id}` · `action`, `request`
 - `crates/admin/templates/support_queue.html:6` · `GET /admin/support/tickets` · `category`, `status`
 - `templates/admin/alert_triage.html:21` · `POST /console/monitoring/alerts` · `lang`, `scope`
 - `templates/admin/alert_triage.html:69` · `POST /console/monitoring/alerts/ack` · `alert_id`, `lang`, `request`
@@ -156,10 +156,10 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/registration_policy.html:19` · `POST /admin/registration-policy` · `attempt_limit`, `challenge_limit`, `enabled`, `rate_window_seconds`, `reason_en`, `reason_pl`, `revision`, `work_bits`, `work_ttl_seconds`
 - `templates/admin/registration_policy.html:71` · `POST /admin/registration-policy/confirm` · `current_password`, `totp`
 - `templates/admin/roles.html:56` · `POST /admin/roles` · `account`, `action`, `request_key`, `role`
-- `templates/admin/roles.html:82` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
-- `templates/admin/roles.html:100` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:111` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:121` · `POST /admin/roles` · `action`, `permissions`, `role`
+- `templates/admin/roles.html:83` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
+- `templates/admin/roles.html:101` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:112` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:122` · `POST /admin/roles` · `action`, `permission_revisions`, `permissions`, `role`
 - `templates/admin/staff-invite.html:28` · `POST /{lang}/staff-invite` · `token`
 - `templates/admin/staff-invites.html:19` · `POST /admin/staff-invites` · `approve`, `reason`
 - `templates/admin/staff-invites.html:29` · `POST /admin/staff-invites` · `email`, `reason`, `request_key`, `role`
