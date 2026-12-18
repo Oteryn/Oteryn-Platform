@@ -1803,6 +1803,35 @@ async fn typed_issuance_and_appeals(
     assert_eq!(post(csrf, &legacy).await?, StatusCode::NOT_FOUND);
     assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
     assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through-60 WHERE id=1",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        post(csrf, &valid).await?,
+        StatusCode::SEE_OTHER,
+        "acknowledging a committed issuance must work after the feed watermark goes stale"
+    );
+    assert_eq!(
+        staff_post(
+            app.clone(),
+            host,
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            Uuid::now_v7(),
+            &valid,
+        )
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a new issuance still needs a fresh ownership snapshot"
+    );
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through+60 WHERE id=1",
+    )
+    .execute(pool)
+    .await?;
     assert_eq!(post("invalid", &valid).await?, StatusCode::FORBIDDEN);
     assert_eq!(
         post(csrf, &valid.replace("Private+evidence", "Changed+evidence")).await?,

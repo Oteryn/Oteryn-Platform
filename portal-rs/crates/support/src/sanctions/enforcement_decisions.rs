@@ -464,9 +464,10 @@ impl Service {
             None => Ok(false),
             Some(false) => Err(Error::Conflict),
             Some(true) => {
+                // The original issuance verified character ownership before committing.
+                // A replay acknowledges that commit under current authorization.
                 self.authorize_enforcement(tx, context, request, sanction.target)
                     .await?;
-                require_character(tx, sanction.target, sanction.character).await?;
                 self.staff(tx, context, request).await?;
                 Ok(true)
             }
@@ -530,9 +531,10 @@ impl Service {
         .fetch_optional(&mut **tx)
         .await?;
         if let Some(previous) = previous {
+            // The committed request verified character ownership; a replay only
+            // acknowledges it under current authorization.
             self.authorize_enforcement(tx, context, request, sanction.target)
                 .await?;
-            require_character(tx, sanction.target, sanction.character).await?;
             self.staff(tx, context, request).await?;
             return if previous.as_slice() == &digest[..] {
                 Ok(false)
