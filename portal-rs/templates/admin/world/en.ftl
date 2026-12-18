@@ -3,6 +3,7 @@ version = Version
 compare = Compare with version (optional)
 inspect = Inspect
 active = Active version
+legacy_active = Active legacy version
 publish = Publish this version
 entities = Entities
 allowed = Allowed
