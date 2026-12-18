@@ -1718,7 +1718,7 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
         staff_invite_for_disposal(&db, "recipient@example.test", subject, None, 32).await?;
     let accepted =
         staff_invite_for_disposal(&db, &former_address, survivor, Some(subject), 32).await?;
-    let ambiguous = staff_invite_for_disposal(&db, &former_address, survivor, None, 32).await?;
+    let addressed = staff_invite_for_disposal(&db, &former_address, survivor, None, 32).await?;
     let same_address =
         staff_invite_for_disposal(&db, &former_address, other_issuer, Some(survivor), 32).await?;
     let jobless = staff_invite_for_disposal(&db, "pruned@example.test", subject, None, 32).await?;
@@ -1772,7 +1772,7 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
         .fetch_one(&db.pool)
     };
     let disposed = marker().await?;
-    assert_staff_invites(&db, &[issued, accepted, ambiguous, same_address], true).await?;
+    assert_staff_invites(&db, &[issued, accepted, addressed, same_address], true).await?;
 
     let token = "a".repeat(64);
     sqlx::query(
@@ -1817,7 +1817,9 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
     .execute(&mut *lock)
     .await?;
     worker.clean().await?;
-    assert_staff_invites(&db, &[issued, accepted, ambiguous, same_address], true).await?;
+    assert_staff_invites(&db, &[issued, accepted, same_address], true).await?;
+    // The subject held the address at issuance and never accepted elsewhere.
+    assert_staff_invites(&db, &[addressed], false).await?;
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM staff_invites WHERE id=$1)")
             .bind(jobless)
@@ -1836,7 +1838,7 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
 
     worker.clean().await?;
     assert_staff_invites(&db, &[accepted], false).await?;
-    assert_staff_invites(&db, &[issued, ambiguous, same_address], true).await?;
+    assert_staff_invites(&db, &[issued, same_address], true).await?;
     assert!(!export_has_accepted().await?);
     worker.0.close().await;
     assert!(outbox::finish(&db.pool, &claims[0], None, false).await?);
@@ -1845,7 +1847,7 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
     restarted.clean().await?;
     restarted.clean().await?;
     assert_staff_invites(&db, &[accepted, issued], false).await?;
-    assert_staff_invites(&db, &[ambiguous, same_address], true).await?;
+    assert_staff_invites(&db, &[same_address], true).await?;
     assert_eq!(marker().await?, disposed);
     let audits: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM audit_log WHERE action='identity.account_disposed'")
@@ -1853,6 +1855,89 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
             .await?;
     assert_eq!(audits, [disposed.1]);
     restarted.0.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_finalization_cutoff_follows_the_issuance_fence() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recipient = db.account().await?;
+    let issuer = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&service, recipient).await?;
+    db.due(closure.id).await?;
+
+    // Hold a lock only the closing transaction takes, after it has started.
+    let mut issuance = db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('admin-control-http',0))")
+        .execute(&mut *issuance)
+        .await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *issuance)
+        .await?;
+    let (finalized, issued) = tokio::join!(service.run_worker(1), async {
+        // Wait until the closing transaction is blocked behind this issuance.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                     WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+
+        // Same INSERT timestamp and ownership trigger as the admin producer.
+        let (invite, owner): (Uuid, Option<Uuid>) = sqlx::query_as(
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+             SELECT $1,email,ARRAY[uuidv7()],$2,sha256(uuid_send($1)),'pl',
+                    statement_timestamp(),statement_timestamp()+interval '48 hours'
+             FROM accounts WHERE id=$3 RETURNING id,recipient_at_issuance",
+        )
+        .bind(Uuid::now_v7())
+        .bind(issuer)
+        .bind(recipient)
+        .fetch_one(&mut *issuance)
+        .await?;
+        assert_eq!(owner, Some(recipient));
+        issuance.commit().await?;
+        Ok::<_, Box<dyn std::error::Error>>(invite)
+    });
+    let invite = issued?;
+    assert_eq!(finalized?.finalized, 1);
+    let ordered: bool = sqlx::query_scalar(
+        "SELECT i.created_at <= t.finalized_at FROM staff_invites i
+         JOIN account_terminations t ON t.account_id=i.recipient_at_issuance WHERE i.id=$1",
+    )
+    .bind(invite)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(ordered, "closure cutoff predates the serialized issuance");
+    let mut age = db.pool.begin().await?;
+    sqlx::query(
+        "UPDATE staff_invites SET created_at=created_at-interval '31 days',
+         expires_at=expires_at-interval '31 days' WHERE id=$1",
+    )
+    .bind(invite)
+    .execute(&mut *age)
+    .await?;
+    sqlx::query(
+        "UPDATE account_terminations SET finalized_at=finalized_at-interval '31 days' WHERE id=$1",
+    )
+    .bind(closure.id)
+    .execute(&mut *age)
+    .await?;
+    age.commit().await?;
+    retention::Retention(db.pool.clone()).run(1).await?;
+    assert_staff_invites(&db, &[invite], false).await?;
     db.close().await
 }
 
