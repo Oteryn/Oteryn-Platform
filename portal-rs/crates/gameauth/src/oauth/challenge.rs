@@ -378,6 +378,11 @@ pub(crate) async fn exchange(
                 || challenge.client_id != input.client_id
                 || challenge.redirect_uri != input.redirect_uri
                 || !same(&challenge.credential_hash, &code.stamp)
+                // The bound browser callback must still be registered for the client.
+                || !challenge
+                    .return_uri
+                    .as_deref()
+                    .is_some_and(|uri| callback_valid(oauth, &input.client_id, uri))
                 || !same(
                     URL_SAFE_NO_PAD
                         .encode(hash(&input.code_verifier))
