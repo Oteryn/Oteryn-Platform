@@ -6053,7 +6053,7 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
 
     let mut keys = recovery_key::RecoveryKeys::new(h.pool.clone());
     keys.enabled = recovery_key::Enabled(true);
-    let key = keys.generate(h.target, original_password).await?;
+    let mut key = keys.generate(h.target, original_password).await?;
     keys.confirm(h.target, original_password, &key).await?;
     ledger
         .transfer(Uuid::now_v7(), h.target, h.second, 1)
@@ -6105,6 +6105,10 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             );
         }
         if stage == "recovery key" {
+            // The password reset revoked the earlier key, so the owner creates
+            // a new one before using it.
+            key = keys.generate(h.target, reset_password).await?;
+            keys.confirm(h.target, reset_password, &key).await?;
             assert_eq!(
                 keys.recover(
                     "player@example.test",
@@ -6182,15 +6186,21 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
     .await?;
     tx.commit().await?;
 
-    // The confirmed request is due. Identity applies the address and records
+    // The confirmed request is due: SMTP accepted the old-address notice a
+    // full cancellation window ago. Identity applies the address and records
     // the timestamp in the same transaction.
     sqlx::query(
-        "INSERT INTO account_email_changes
-        (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
-         confirmed_at,apply_after,expires_at,revert_until)
-         VALUES ($1,'primary','player@example.test','updated@example.test',
-                 sha256(uuid_send(uuidv7())),sha256(uuid_send(uuidv7())),false,
-                 now(),now(),now()+interval '1 day',now()+interval '2 days')",
+        "WITH change AS (
+           INSERT INTO account_email_changes
+           (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
+            confirmed_at,apply_after,expires_at,revert_until,created_at)
+            VALUES ($1,'primary','player@example.test','updated@example.test',
+                    sha256(uuid_send(uuidv7())),sha256(uuid_send(uuidv7())),false,
+                    now(),now(),now()+interval '1 day',now()+interval '2 days',
+                    now()-interval '169 hours')
+            RETURNING id,old_email)
+         INSERT INTO account_email_change_mail(change_id,recipient,subject,body,delivered_at)
+         SELECT id,old_email,'Email change requested','',now()-interval '169 hours' FROM change",
     )
     .bind(h.target)
     .execute(&h.pool)
