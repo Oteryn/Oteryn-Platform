@@ -503,13 +503,22 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
                  if key.split('/', 1)[0] in roots}
     now = dt.datetime.now(UTC)
     groups = {}
-    missing_checksums = set()
+    missing_checksums = {}
+
+    def require_wal_receipt(identity):
+        # Without a checksum the R2 receipt is the only proof. Its absence fails
+        # this cluster's inventory, not the other cluster's sync.
+        previous = receipts.get(identity)
+        missing_checksums[identity] = previous
+        if previous is None:
+            raise BackupError(f'missing checksum for {identity} and no R2 receipt')
+
     inventory_errors = {}
     for cluster, root in roots.items():
         try:
             if root is None:
                 root = cluster_spool(cluster)
-            groups.update(local_groups(cluster, root, on_missing_checksum=missing_checksums.add))
+            groups.update(local_groups(cluster, root, on_missing_checksum=require_wal_receipt))
         except BackupError as error:
             inventory_errors[cluster] = str(error)
         except (OSError, ValueError, OverflowError) as error:
@@ -531,14 +540,13 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
     for group in groups.values():
         if group.identity in expired:
             continue
-        previous = receipts.get(group.identity)
         if group.identity in missing_checksums:
-            if previous is None:
-                raise BackupError(f'missing checksum for {group.identity} and no R2 receipt')
             # A receipt is recorded before upload, so also check the remote bytes.
+            previous = missing_checksums[group.identity]
             item = receipts.verify(group.identity, previous.plain, inventory)
             remote.verify(item, scratch)
             continue
+        previous = receipts.get(group.identity)
         # Published spool groups are immutable. Avoid re-reading every base
         # and dump on every minute's WAL copy. The drill checks recovered bytes.
         if not verify_local_existing and previous and group.identity in inventory:
