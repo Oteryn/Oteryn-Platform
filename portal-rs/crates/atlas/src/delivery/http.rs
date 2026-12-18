@@ -10,7 +10,11 @@ use axum::{
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
 use oteryn_world::{WorldOptions, WorldStore, catalog::CatalogStore};
 use sqlx::PgPool;
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Debug, Clone)]
 struct Service {
@@ -97,11 +101,12 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-async fn viewer_bounds(service: &Service, data: &Delivery) -> BTreeMap<u8, Bounds> {
+async fn viewer_bounds(
+    store: &WorldStore,
+    directory: &FsPath,
+    data: &Delivery,
+) -> BTreeMap<u8, Bounds> {
     let mut bounds = BTreeMap::new();
-    let Some(directory) = &service.atlas_directory else {
-        return bounds;
-    };
     let floors: BTreeSet<_> = data
         .sources
         .iter()
@@ -109,7 +114,7 @@ async fn viewer_bounds(service: &Service, data: &Delivery) -> BTreeMap<u8, Bound
         .filter_map(|spawn| u8::try_from(spawn.floor).ok())
         .collect();
     if !floors.is_empty()
-        && let Ok((version, commit)) = web::active_world(&service.store).await
+        && let Ok((version, commit)) = web::active_world(store).await
         && version == data.version
     {
         for floor in floors {
@@ -396,23 +401,33 @@ async fn page(
         } else {
             body += &format!("<p>{}: {}</p>", t.text("sprite"), t.text("unavailable"));
         }
-        if let Some(directory) = &service.atlas_directory
+        let bounds = if let Some(directory) = &service.atlas_directory
             && data.sources.iter().any(|source| !source.spawns.is_empty())
         {
-            match overlay::render(
+            let mut map = overlay::render(
                 &service.store,
                 directory,
                 &data,
                 &t.message("source-map"),
                 &t.message("floor"),
             )
-            .await
+            .await;
+            let mut bounds = viewer_bounds(&service.store, directory, &data).await;
+            // Both outputs must still refer to the active publication after the last asset read.
+            if (map.is_some() || !bounds.is_empty())
+                && service.store.active_version_id().await.ok().flatten() != Some(data.version)
             {
+                map = None;
+                bounds.clear();
+            }
+            match map {
                 Some(map) => body += &map,
                 None => body += &format!("<p>{}</p>", t.text("source-map-unavailable")),
             }
-        }
-        let bounds = viewer_bounds(&service, &data).await;
+            bounds
+        } else {
+            BTreeMap::new()
+        };
         if !creature_only {
             body += &format!("<section><h2>{}</h2>", t.text("shops"));
             if data.shops.is_empty() {

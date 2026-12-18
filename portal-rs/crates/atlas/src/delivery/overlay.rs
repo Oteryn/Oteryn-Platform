@@ -112,7 +112,10 @@ pub(super) async fn render(
         if !markers.is_empty() {
             floors.push(Floor {
                 number: floor,
-                tile: format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp"),
+                tile: format!(
+                    "/atlas/tiles/{commit}/{floor}/0/0/0.webp?publication={}",
+                    delivery.version
+                ),
                 width: overview.width,
                 height: overview.height,
                 markers,

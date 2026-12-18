@@ -1126,7 +1126,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     assert!(!body.contains("<circle cx=\"50\" cy=\"60\""));
     assert!(body.find(">creature:rat</a>").unwrap() < body.find(">creature:weaker</a>").unwrap());
     for (url, status) in tiles {
-        assert!(body.contains(&url));
+        assert!(body.contains(&format!("{url}?publication={version}")));
         assert_eq!(status, 200);
     }
     assert_eq!(filtered.matches("class=\"delivery-map\"").count(), 1);
