@@ -62,5 +62,4 @@ enabled = Włączono
 disabled = Wyłączono
 ready = Dostępne
 
-login-paused = Logowanie jest chwilowo niedostępne. Spróbuj ponownie później.
-signup-paused = Rejestracja jest chwilowo niedostępna. Spróbuj ponownie później.
+account-login-paused = Logowanie jest chwilowo niedostępne. Spróbuj ponownie później.

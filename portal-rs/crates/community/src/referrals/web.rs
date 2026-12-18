@@ -265,7 +265,11 @@ fn sign_in(lang: &str, login: bool) -> Response {
     if login {
         Redirect::to(&format!("/{lang}/login")).into_response()
     } else {
-        message(lang, StatusCode::SERVICE_UNAVAILABLE, "login-paused")
+        message(
+            lang,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "account-login-paused",
+        )
     }
 }
 

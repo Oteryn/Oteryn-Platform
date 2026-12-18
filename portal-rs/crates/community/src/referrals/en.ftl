@@ -62,5 +62,4 @@ enabled = Enabled
 disabled = Disabled
 ready = Available
 
-login-paused = Sign-in is temporarily unavailable. Try again later.
-signup-paused = Registration is temporarily unavailable. Try again later.
+account-login-paused = Sign-in is temporarily unavailable. Try again later.
