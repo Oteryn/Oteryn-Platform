@@ -941,7 +941,14 @@ async fn postgres_league_sample_lookup_qualifies_only_confirmed_absence() -> Tes
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(lengths.first(), Some(&0));
-    page(app(true), StatusCode::OK, false).await?;
+    // Readable samples are shown, labeled, while the status keeps reporting
+    // the confirmed absence of the live feed.
+    page(app(true), unavailable, true).await?;
+    let response = app(true)
+        .oneshot(Request::get("/en/league").body(Body::empty())?)
+        .await?;
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+    assert!(std::str::from_utf8(&body)?.contains("Sample standings"));
     db.close().await
 }
 
