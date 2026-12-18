@@ -299,6 +299,7 @@ impl<A: AccountStateReader> Authorizer<A> {
             {
                 return Err(Error::Denied);
             }
+            super::storage::revoke_pending_invitations(&mut tx, target, role).await?;
             Change::Revoke {
                 account: target,
                 role,

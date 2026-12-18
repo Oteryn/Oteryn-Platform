@@ -457,6 +457,7 @@ fn localized_responsive_labelled_template() {
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
+            permission_revisions: "<unsafe-revision>".into(),
             manage: true,
             next: None,
             invitations_label: None,
@@ -537,6 +538,7 @@ fn localized_responsive_labelled_template() {
             text(lang, "cms-news")
         )));
         assert!(!html.contains("<unsafe>"));
+        assert!(!html.contains("<unsafe-revision>"));
         assert!(html.contains("href=\"/admin/news\""));
         page.pages_link = None;
         let html = page.render().unwrap();

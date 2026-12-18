@@ -1190,6 +1190,220 @@ async fn generic_role_revocation_requires_a_nonterminating_survivor() -> TestRes
 }
 
 #[tokio::test]
+async fn role_revocation_invalidates_pending_invitations_for_that_role() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(3).await?;
+    let manager = db.actor.account;
+    let target = Uuid::now_v7();
+    insert_account(&db, manager, "active").await?;
+    insert_account(&db, target, "active").await?;
+    let role = |key: &'static str| {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM roles WHERE key=$1")
+            .bind(key)
+            .fetch_one(&db.pool)
+    };
+    let (support, moderator) = (role("support").await?, role("moderator").await?);
+    let assign = || {
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+            .bind(target)
+            .bind(support)
+            .execute(&db.pool)
+    };
+    let target_email = format!("{target}@local.test");
+    // Pending invitations of both kinds: for the revoked role and recipient, for
+    // another role, and for another recipient.
+    let invitation = |email: String, role: Uuid| {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+             VALUES($1,$2,$3,'en',sha256(uuid_send(uuidv7())),now()+interval '1 day') RETURNING id",
+        )
+        .bind(manager)
+        .bind(email)
+        .bind(role)
+        .fetch_one(&db.pool)
+    };
+    let invite = |email: String, role: Uuid| {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+             VALUES(uuidv7(),$1,ARRAY[$2::uuid],$3,sha256(uuid_send(uuidv7())),'en',now(),now()+interval '1 day')
+             RETURNING id",
+        )
+        .bind(email)
+        .bind(role)
+        .bind(manager)
+        .fetch_one(&db.pool)
+    };
+    let pool = &db.pool;
+    let revoked = |ids: Vec<Uuid>| async move {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT revoked_at IS NOT NULL FROM (
+                 SELECT id, revoked_at FROM staff_invitations
+                 UNION ALL SELECT id, revoked_at FROM staff_invites
+             ) i JOIN unnest($1::uuid[]) WITH ORDINALITY AS wanted(id, n) USING (id) ORDER BY n",
+        )
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+    };
+    let fixture = || async {
+        Ok::<_, sqlx::Error>(vec![
+            invitation(target_email.clone(), support).await?,
+            invite(target_email.clone(), support).await?,
+            invitation(target_email.clone(), moderator).await?,
+            invite(target_email.clone(), moderator).await?,
+            invitation("other@local.test".into(), support).await?,
+            invite("other@local.test".into(), support).await?,
+        ])
+    };
+
+    // Panel revocation of an ordinary role.
+    assign().await?;
+    let pending = fixture().await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let revoke = format!("action=revoke&account={target}&role={support}&reason=role_assignment");
+    assert_eq!(
+        post(&db, &cookie, "invalid", revoke.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(revoked(pending.clone()).await?, [false; 6]);
+    assert_eq!(
+        post(&db, &cookie, &csrf, revoke.clone()).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        revoked(pending).await?,
+        [true, true, false, false, false, false]
+    );
+    // Revoking a role that is no longer held changes no invitation.
+    let unheld = fixture().await?;
+    assert_eq!(
+        post(&db, &cookie, &csrf, revoke).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(revoked(unheld).await?, [false; 6]);
+    sqlx::query("UPDATE staff_invitations SET revoked_at=now() WHERE revoked_at IS NULL")
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE staff_invites SET revoked_at=now() WHERE revoked_at IS NULL")
+        .execute(&db.pool)
+        .await?;
+
+    // The role-change service applies the same rule.
+    assign().await?;
+    let pending = fixture().await?;
+    let context = CheckContext {
+        session_proof: Some(crate::test_staff::proof(&db.pool, manager).await?),
+        ..db.actor
+    };
+    Authorizer::new(db.pool.clone(), PortalIdentity::configured(db.pool.clone()))
+        .change(
+            context,
+            Uuid::now_v7(),
+            super::Change::Revoke {
+                account: target,
+                role: support,
+            },
+        )
+        .await?;
+    assert_eq!(
+        revoked(pending).await?,
+        [true, true, false, false, false, false]
+    );
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='rbac.role.revoked' AND target=$1",
+    )
+    .bind(target.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audited, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn panel_permission_replacement_refuses_a_stale_form() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(3).await?;
+    insert_account(&db, db.actor.account, "active").await?;
+    let role: Uuid = sqlx::query_scalar(
+        "WITH r AS (INSERT INTO roles(key) VALUES('stale_form_role') RETURNING id)
+         INSERT INTO role_permissions(role_id,permission) SELECT id,'admin.access' FROM r
+         RETURNING role_id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let revisions = |html: &str| -> TestResult<String> {
+        Ok(html
+            .split("name=\"permission_revisions\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .ok_or("missing permission revisions")?
+            .to_owned())
+    };
+    let (cookie, csrf, html) = role_page(&db, app(&db), db.actor.account).await?;
+    let first = revisions(&html)?;
+    assert!(first.contains(&format!("{role}:")));
+    let permissions = || async {
+        sqlx::query_scalar::<_, Vec<String>>(
+            "SELECT ARRAY(SELECT permission FROM role_permissions WHERE role_id=$1 ORDER BY permission)",
+        )
+        .bind(role)
+        .fetch_one(&db.pool)
+        .await
+    };
+    let edit = |revisions: &str, permissions: &str| {
+        format!(
+            "action=set-permissions&role={role}&permissions={permissions}&reason=role_assignment&permission_revisions={}",
+            revisions.replace(' ', "+").replace(':', "%3A")
+        )
+    };
+    // A malformed or unrelated revision list is refused before any change.
+    for bad in [
+        "x",
+        &format!("{role}:abc"),
+        &format!("{}:{}", Uuid::now_v7(), "0".repeat(64)),
+    ] {
+        assert_eq!(
+            post(&db, &cookie, &csrf, edit(bad, "")).await?,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(permissions().await?, ["admin.access"]);
+    // The form rendered with the current revision applies once.
+    assert_eq!(
+        post(&db, &cookie, &csrf, edit(&first, "")).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert!(permissions().await?.is_empty());
+    // Submitting the same rendered form again is stale and changes nothing.
+    assert_eq!(
+        post(&db, &cookie, &csrf, edit(&first, "admin.access")).await?,
+        StatusCode::CONFLICT
+    );
+    assert!(permissions().await?.is_empty());
+    // A change outside the panel also invalidates the rendered form.
+    let (cookie, csrf, html) = role_page(&db, app(&db), db.actor.account).await?;
+    let second = revisions(&html)?;
+    assert_ne!(first, second);
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.access')")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        post(&db, &cookie, &csrf, edit(&second, "")).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(permissions().await?, ["admin.access"]);
+    let changes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='rbac.role.permissions_changed' AND target=$1",
+    )
+    .bind(role.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(changes, 1);
+    db.close().await
+}
+
+#[tokio::test]
 async fn incident_index_uses_staff_session_boundary() -> TestResult {
     let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
     let app = router(
@@ -1496,6 +1710,15 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
         .execute(&db.pool)
         .await?;
     crate::test_staff::proof(&db.pool, target).await?;
+    let invitation: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+         VALUES($1,$2,$3,'en',sha256(uuid_send(uuidv7())),now()+interval '1 day') RETURNING id",
+    )
+    .bind(approver)
+    .bind(format!("{target}@local.test"))
+    .bind(role)
+    .fetch_one(&db.pool)
+    .await?;
     for decision in ["expire", "decline-revoke", "reassigned", "approve-revoke"] {
         assert_eq!(
             post_role(
@@ -1596,6 +1819,12 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
         .await?;
         let retained = decision != "approve-revoke";
         assert_eq!(credentials, (retained, retained));
+        let invitation_revoked: bool =
+            sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM staff_invitations WHERE id=$1")
+                .bind(invitation)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(invitation_revoked, !retained);
     }
     db.close().await
 }

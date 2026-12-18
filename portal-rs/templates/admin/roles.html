@@ -120,6 +120,7 @@
 {% endif %}
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="permission_revisions" value="{{ permission_revisions }}">
 <label for="edit-role">{{ role_label }}</label>
 <select class="op-input" id="edit-role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select>
 <label for="edit-permissions">{% if lang == "pl" %}Nowy zestaw uprawnień (oddzielone spacjami){% else %}Replacement permissions (separated by spaces){% endif %}</label>
