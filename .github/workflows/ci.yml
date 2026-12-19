@@ -161,64 +161,6 @@ jobs:
           echo "$summary"
           echo "### $summary" >> "$GITHUB_STEP_SUMMARY"
 
-  platform_postgres:
-    name: platform-postgres (${{ matrix.postgres }})
-    # The Laravel PostgreSQL suite this job ran was removed from the repository (owner
-    # decision 2026-11-11). The job keeps the required "platform-postgres (17)" and
-    # "platform-postgres (16)" check names; portal-rs runs its PostgreSQL 18.6 tests in
-    # Portal RS CI. Its matrix must match `platform_postgres_not_required` exactly
-    # (tests/ci/test_workflow_trigger_economy.py).
-    needs: classify_changes
-    if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.ci == 'true' }}
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        postgres: ['17', '16']
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Record retired Laravel PostgreSQL validation
-        env:
-          POSTGRES_MAJOR: ${{ matrix.postgres }}
-        run: |
-          summary="PostgreSQL ${POSTGRES_MAJOR}: Laravel validation retired; the Laravel app was removed (owner decision 2026-11-11)."
-          echo "$summary"
-          echo "### $summary" >> "$GITHUB_STEP_SUMMARY"
-
-  platform_postgres_not_required:
-    name: platform-postgres (${{ matrix.postgres }})
-    # Reports the required "platform-postgres (17)" and "platform-postgres (16)" checks when
-    # classify-changes proves the change needs no CI (ci == 'false', e.g. a docs-only PR).
-    # A skipped matrix job reports only its unrendered name, so without this job those
-    # required checks never report and the PR stays blocked. It runs only on an explicit
-    # 'false': a failed classification or ci == 'true' leaves it skipped, and then
-    # `platform_postgres` above is the only job that reports these names. Its matrix must
-    # match `platform_postgres` exactly (tests/ci/test_workflow_trigger_economy.py).
-    needs: classify_changes
-    if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.ci == 'false' }}
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        postgres: ['17', '16']
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
-    steps:
-      - name: Record that PostgreSQL validation is not required
-        env:
-          POSTGRES_MAJOR: ${{ matrix.postgres }}
-          CI_REQUIRED: ${{ needs.classify_changes.outputs.ci }}
-          CHANGE_CLASSES: ${{ needs.classify_changes.outputs.classes }}
-        run: |
-          set -euo pipefail
-          test "$CI_REQUIRED" = false
-          summary="PostgreSQL ${POSTGRES_MAJOR}: not required; classify-changes reported ci=false (classes: ${CHANGE_CLASSES:-none})."
-          echo "$summary"
-          echo "### $summary" >> "$GITHUB_STEP_SUMMARY"
-
   php_coverage:
     name: php-coverage-report
     # The Laravel coverage this job measured was removed from the repository (owner
@@ -341,7 +283,6 @@ jobs:
     needs:
       - classify_changes
       - test
-      - platform_postgres
       - php_coverage
       - portal_rs
       - portal_rs_unit
@@ -354,7 +295,6 @@ jobs:
         env:
           CLASSIFY_CHANGES_RESULT: ${{ needs.classify_changes.result }}
           TEST_RESULT: ${{ needs.test.result }}
-          PLATFORM_POSTGRES_RESULT: ${{ needs.platform_postgres.result }}
           PORTAL_RS_UNIT_RESULT: ${{ needs.portal_rs_unit.result }}
           PHP_COVERAGE_RESULT: ${{ needs.php_coverage.result }}
           PORTAL_RS_RESULT: ${{ needs.portal_rs.result }}
@@ -362,7 +302,6 @@ jobs:
           set -euo pipefail
           test "$CLASSIFY_CHANGES_RESULT" = success
           test "$TEST_RESULT" = success
-          test "$PLATFORM_POSTGRES_RESULT" = success -o "$PLATFORM_POSTGRES_RESULT" = skipped
           test "$PORTAL_RS_UNIT_RESULT" = success
           test "$PHP_COVERAGE_RESULT" = success -o "$PHP_COVERAGE_RESULT" = skipped
           test "$PORTAL_RS_RESULT" = success
