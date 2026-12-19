@@ -493,7 +493,10 @@ the full incident recovery time.
    volume at `/var/lib/oteryn-postgres-backup`. If it has a different name, put
    the name in `/etc/oteryn/offsite/platform-volume` with mode 0600. The Platform
    spool uses `wal/`, `base/<stamp>/`, and `dump/<stamp>/`. The Game spool uses
-   `wal/` and `daily/<stamp>/`.
+   `wal/` and `daily/<stamp>/`. A different PostgreSQL system can reuse WAL
+   names. When changing systems, stop both jobs, preserve the old bucket and
+   its receipt database for recovery, and seed a separate bucket with a fresh
+   receipt database.
 
    The Platform drill counts `public.accounts` and `public.account_characters`.
    The default Game probe counts `admin_read.characters`. Both default to the
@@ -551,9 +554,12 @@ scratch volumes. It downloads and hashes the encrypted base and every archived
 WAL object used, comparing them with root-owned upload receipts and with
 checksums of the local artifacts used for recovery. If the local standalone
 timeline history has been pruned, the drill can use history from the streamed
-WAL of a base whose upload receipt and encrypted bytes it verifies. It runs
-`pg_verifybackup`, requires promotion at the configured target, and records the
-table counts and latest migration versions before removing the scratch resources. Recovery
+WAL of a base whose upload receipt and encrypted bytes it verifies. The drill
+skips segments before the selected base's start WAL. A lost checksum file on an
+unused segment does not fail it; each replayed segment still needs its checksum.
+It runs `pg_verifybackup`, requires promotion at the configured target, and
+records the table counts and latest migration versions before removing the
+scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
 archiving or upload is delayed, the job can fail until sufficient WAL arrives
 and is copied. The Platform probe connects to `portal` as `oteryn_portal`.

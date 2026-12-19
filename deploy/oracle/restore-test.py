@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -94,6 +95,12 @@ def start_wal(group):
     return match[1].decode('ascii')
 
 
+def wal_archive(cluster, root):
+    # A lost checksum fails only a segment that replay or the lineage uses: both
+    # fingerprint it, and restore-wal.sh refuses a requested gzip without one.
+    return {group.name: group for group in backup.wal_groups(cluster, root, on_missing_checksum=lambda _: None)}
+
+
 def stage_wal(archive, scratch, first):
     wal = scratch / 'wal'
     wal.mkdir()
@@ -101,8 +108,12 @@ def stage_wal(archive, scratch, first):
     for group in archive.values():
         if not group.name.endswith('.history.gz') and group.name[8:24] < first[8:]:
             continue
-        for name in group.names:
-            shutil.copyfile(group.directory / name, wal / name)
+        data, checksum = group.names
+        shutil.copyfile(group.directory / data, wal / data)
+        # PostgreSQL decides which segments and histories it needs. Keep the gzip
+        # visible so restore_command fails if PostgreSQL requests a missing checksum.
+        if (group.directory / checksum).is_file():
+            shutil.copyfile(group.directory / checksum, wal / checksum)
         staged[group.name] = group._replace(directory=wal)
     return staged
 
@@ -236,7 +247,7 @@ def drill_lineage(cluster, root, timeline, archive, remote, inventory, receipts,
 
 
 def drill_cluster(cluster, root, target, inventory, remote, scratch, receipts):
-    archive = {group.name: group for group in backup.wal_groups(cluster, root)}
+    archive = wal_archive(cluster, root)
     # Discover the tip independently of the candidate base, even when
     # standalone history or newer WAL has been pruned from the local spool.
     prefix = f'{cluster}/wal/'
