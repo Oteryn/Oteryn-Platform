@@ -371,7 +371,43 @@ async fn begin_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    serde_json::to_value(service.begin_authentication(binding).await?).map_err(|_| Error::Refused)
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let deadline = session
+        .anonymous_deadline_in(&mut tx)
+        .await?
+        .ok_or(Error::Refused)?;
+    // A ceremony must not outlive the browser binding that finishes it.
+    let enough: bool = sqlx::query_scalar("SELECT $1>=clock_timestamp()+interval '5 minutes'")
+        .bind(deadline)
+        .fetch_one(&mut *tx)
+        .await?;
+    let rotation = if enough {
+        None
+    } else {
+        Some(
+            session
+                .renew_anonymous_in(&mut tx)
+                .await?
+                .ok_or(Error::Refused)?,
+        )
+    };
+    let (binding, deadline) = rotation
+        .as_ref()
+        .map_or((binding, deadline), |(rotation, deadline)| {
+            (rotation.csrf(), *deadline)
+        });
+    let challenge = service
+        .begin_authentication_in(&mut tx, binding, deadline)
+        .await?;
+    let mut response = serde_json::to_value(challenge).map_err(|_| Error::Refused)?;
+    if rotation.is_some() {
+        response["csrf"] = binding.into();
+    }
+    tx.commit().await?;
+    if let Some((rotation, _)) = rotation {
+        session::apply_rotation(session, rotation).await;
+    }
+    Ok(response)
 }
 async fn end_authenticate(
     service: &Passkeys,
