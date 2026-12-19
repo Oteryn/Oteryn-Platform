@@ -2,11 +2,10 @@ name: Full-stack Game gate
 
 # Runs Oteryn-Game's full-stack portal suite (tools/qualification/full_stack/portal) against the
 # Platform image built from the PR head, so a portal-rs or deploy change that breaks the real
-# connection to Game goes red before it merges. Game is built from one pinned commit (GAME_SHA
-# below), the same way Game's own .github/workflows/full-stack-e2e.yml builds it.
-# The main push run (this file only) seeds the Game image cache after a pin bump.
-# Review/retirement: review when Game publishes a pinned full-stack image this gate can pull
-# instead of building, or when Game's full-stack portal suite moves; retire with that suite.
+# connection to Game goes red before it merges. Game runs from the image Game's staging CI
+# publishes to GHCR for one pinned commit (GAME_SHA below); the suite comes from that same commit.
+# Review/retirement: review when Game's full-stack portal suite or its image name moves; retire
+# with that suite.
 
 on:
   pull_request:
@@ -27,10 +26,11 @@ permissions:
   contents: read
 
 env:
-  # Oteryn-Game commit under test. It tracks Game's `staging` branch. Bump it by editing this one
-  # line to the new full SHA, e.g. from:
-  #   gh api repos/Oteryn/Oteryn-Game/commits/staging --jq .sha
-  GAME_SHA: 16ef2789457bd13ac43ae8115940fc41268dafce
+  # Oteryn-Game commit under test. It tracks Game's `staging` branch and must name a commit whose
+  # staging run published ghcr.io/oteryn/oteryn-full-stack-game:<sha>. Bump it by editing this one
+  # line to the new full SHA.
+  GAME_SHA: 330b9067c6649ed6865e68719f73c66c0be6dd06
+  GAME_IMAGE: ghcr.io/oteryn/oteryn-full-stack-game
 
 concurrency:
   group: full-stack-gate-${{ github.event.pull_request.number || github.sha }}
@@ -42,6 +42,9 @@ jobs:
     name: Full-stack / portal
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Check out Platform at the exact head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,21 +80,23 @@ jobs:
 
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
-      - name: Build Game runtime
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
-          context: game
-          file: game/deploy/oracle/game.Dockerfile
-          target: runtime
-          build-args: GAME_SOURCE_SHA=${{ env.GAME_SHA }}
-          tags: oteryn-full-stack-game:${{ env.GAME_SHA }}
-          labels: |
-            org.opencontainers.image.revision=${{ env.GAME_SHA }}
-            org.opencontainers.image.source=https://github.com/Oteryn/Oteryn-Game
-          load: true
-          push: false
-          cache-from: type=gha,scope=full-stack-gate-game
-          cache-to: type=gha,scope=full-stack-gate-game,mode=max
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the pinned Game runtime image
+        run: |
+          set -euo pipefail
+          docker pull "$GAME_IMAGE:$GAME_SHA"
+          revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$GAME_IMAGE:$GAME_SHA")"
+          if [ -n "$revision" ] && [ "$revision" != "$GAME_SHA" ]; then
+            echo "Image revision $revision does not match GAME_SHA $GAME_SHA" >&2
+            exit 1
+          fi
+          docker tag "$GAME_IMAGE:$GAME_SHA" "oteryn-full-stack-game:$GAME_SHA"
 
       - name: Build Platform runtime
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
@@ -108,7 +113,7 @@ jobs:
           push: false
           cache-from: type=gha,scope=full-stack-gate-portal
           # Every PR head changes the build layer, so only main and manual runs write this cache;
-          # that keeps the repository cache quota for the reusable Game layers above.
+          # that keeps the repository cache quota small.
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=full-stack-gate-portal,mode=max' || '' }}
 
       - name: Free the build cache before the Compose run
