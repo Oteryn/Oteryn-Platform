@@ -43,6 +43,12 @@ pub fn staff_router<I: StaffSession, A: AccountStateReader + 'static>(
         Permission::ManagePages,
     )
 }
+#[derive(Clone)]
+struct PreviewTickets {
+    enabled: bool,
+    origin: Option<Url>,
+}
+
 fn admin_routes(pool: PgPool) -> Router {
     Router::new()
         .route("/admin/pages", get(index))
@@ -57,6 +63,10 @@ fn admin_routes(pool: PgPool) -> Router {
             get(preview),
         )
         .with_state(pool)
+        .layer(Extension(PreviewTickets {
+            enabled: tickets_enabled(),
+            origin: configured_origin(),
+        }))
 }
 #[derive(Template)]
 #[template(path = "admin/pages/edit.html", config = "src/pages/askama.toml")]
@@ -459,7 +469,9 @@ async fn edit(
 async fn preview(
     State(pool): State<PgPool>,
     Extension(_): Extension<CheckContext>,
+    Extension(tickets): Extension<PreviewTickets>,
     Path((slug, lang, revision)): Path<(String, String, i64)>,
+    uri: Uri,
 ) -> Result<Response, StatusCode> {
     preview::locale(&lang)?;
     if !valid_slug(&slug) {
@@ -479,9 +491,20 @@ async fn preview(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let draft_notice = legal_notice(&lang, &slug, &version, &title, &markdown);
+    let page_url = tickets.origin.map(|mut origin| {
+        origin.set_path(uri.path());
+        origin
+    });
+    let (body, removed) =
+        render_markdown_with_tickets(&markdown, tickets.enabled, page_url.as_ref());
     let page = Page {
         title,
-        body: render_markdown(&markdown),
+        body,
+        ticket_notice: if removed {
+            text(&lang, "faq-tickets-unavailable")
+        } else {
+            String::new()
+        },
         version: edition_line(&version, &effective),
         draft_notice,
         preview_notice: preview::notice(&lang),

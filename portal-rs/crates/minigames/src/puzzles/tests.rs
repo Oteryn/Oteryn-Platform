@@ -2434,3 +2434,145 @@ async fn postgres_configured_puzzle_reads_honor_world_flags() -> TestResult {
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_puzzle_routes_use_one_source_snapshot() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.publish(Kind::Monster).await?;
+    let replacement = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions (id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(replacement)
+        .bind("b".repeat(40))
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO world_entities (version_id,kind,key,data,publishable)
+         SELECT $1,kind,key,data,publishable FROM world_entities WHERE version_id=$2",
+    )
+    .bind(replacement)
+    .bind(db.version)
+    .execute(&db.pool)
+    .await?;
+
+    // Pause the read of fox after PostgreSQL has acquired the statement snapshot.
+    // A separate writer can then commit without blocking the reader's MVCC scan.
+    sqlx::raw_sql(
+        "ALTER TABLE world_visibility RENAME TO puzzle_test_visibility;
+         CREATE FUNCTION puzzle_test_source_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock('puzzle_test_visibility'::regclass::oid::bigint);
+             RETURN true;
+         END;
+         $$;
+         CREATE VIEW world_visibility AS
+             SELECT * FROM puzzle_test_visibility
+             WHERE CASE WHEN key='fox' THEN puzzle_test_source_gate() ELSE true END;",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let (cookie, csrf) = db.login().await?;
+    for (swap_approvals, lang) in [(true, "en"), (true, "pl"), (false, "en"), (false, "pl")] {
+        // Landing holds the active pointer while it builds the page.
+        let routes: &[_] = if swap_approvals {
+            &["page", "image", "answer"]
+        } else {
+            &["image", "answer"]
+        };
+        for &route in routes {
+            sqlx::query("UPDATE puzzle_test_visibility SET allowed=(key='fox' OR $1)")
+                .bind(!swap_approvals)
+                .execute(&db.pool)
+                .await?;
+            let mut writer = db.pool.begin().await?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock('puzzle_test_visibility'::regclass::oid::bigint)",
+            )
+            .execute(&mut *writer)
+            .await?;
+
+            let page = format!("/{lang}/puzzles");
+            let request = match route {
+                "page" => Request::get(&page)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+                "image" => Request::get(format!("{page}/{id}/image"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+                _ => Request::post(format!("{page}/{id}/answer"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("choice=1&_csrf={csrf}")))?,
+            };
+            let response = tokio::spawn(db.router().oneshot(request));
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                         AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                         AND classid=0 AND objid='puzzle_test_visibility'::regclass::oid
+                         AND objsubid=1 AND NOT granted)",
+                    )
+                    .fetch_one(&db.pool)
+                    .await?;
+                    if waiting {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, sqlx::Error>(())
+            })
+            .await??;
+            if swap_approvals {
+                sqlx::query("UPDATE puzzle_test_visibility SET allowed=(key='wolf')")
+                    .execute(&mut *writer)
+                    .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE world_active_version SET previous_version_id=version_id,
+                     version_id=CASE WHEN version_id=$1 THEN $2 ELSE $1 END WHERE singleton",
+                )
+                .bind(db.version)
+                .bind(replacement)
+                .execute(&mut *writer)
+                .await?;
+            }
+            writer.commit().await?;
+            let response = response.await??;
+            let expected = match (swap_approvals, route) {
+                (true, "page") => StatusCode::OK,
+                (true, _) => StatusCode::SERVICE_UNAVAILABLE,
+                (false, "answer") => StatusCode::SEE_OTHER,
+                (false, _) => StatusCode::OK,
+            };
+            assert_eq!(
+                response.status(),
+                expected,
+                "{lang} {route}, swap approvals: {swap_approvals}"
+            );
+            if route == "page" {
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                assert!(!html.contains(&format!("{page}/{id}/image")));
+                assert!(!html.contains(&format!("{page}/{id}/answer")));
+            } else if !swap_approvals && route == "image" {
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+                assert_eq!(to_bytes(response.into_body(), 1_048_576).await?, webp());
+            }
+        }
+        let answers: Vec<(i16, bool)> = sqlx::query_as(
+            "SELECT choice,correct FROM puzzles_answers WHERE puzzle_id=$1 AND account_id=$2",
+        )
+        .bind(id)
+        .bind(db.account)
+        .fetch_all(&db.pool)
+        .await?;
+        if swap_approvals {
+            assert!(answers.is_empty());
+        } else {
+            assert_eq!(answers, [(1, true)]);
+        }
+    }
+    db.close().await
+}
