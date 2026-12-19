@@ -2,7 +2,7 @@
 
 use sqlx::{
     Connection, PgConnection, Postgres, Transaction,
-    migrate::{Migrate, MigrateError, Migrator},
+    migrate::{Migrate, MigrateError, Migration, Migrator},
     pool::PoolConnection,
     postgres::{PgConnectOptions, PgPool, PgPoolOptions},
 };
@@ -13,7 +13,80 @@ mod display_name_cutover;
 
 /// Embedded migrations from `portal-rs/migrations`. Use [`migrate`] to apply
 /// them with the upgrade guards on an existing database.
-pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+pub static MIGRATOR: PortalMigrator = PortalMigrator(sqlx::migrate!("../../migrations"));
+
+/// Runs the embedded SQLx migrations under the same advisory locks as
+/// [`migrate`], waiting for them without holding a statement snapshot.
+#[derive(Debug)]
+pub struct PortalMigrator(Migrator);
+
+impl PortalMigrator {
+    pub fn iter(&self) -> std::slice::Iter<'_, Migration> {
+        self.0.iter()
+    }
+
+    /// The receipt table the migrations are recorded in.
+    pub fn table_name(&self) -> &str {
+        &self.0.table_name
+    }
+
+    pub async fn run(&self, pool: &PgPool) -> Result<(), MigrateError> {
+        self.run_on(pool.acquire().await?).await
+    }
+
+    /// Applies pending migrations on a session configured by the caller.
+    pub async fn run_on(&self, connection: PoolConnection<Postgres>) -> Result<(), MigrateError> {
+        self.locked(connection, Plan::Up(None)).await
+    }
+
+    pub async fn run_to(&self, target: i64, pool: &PgPool) -> Result<(), MigrateError> {
+        self.locked(pool.acquire().await?, Plan::Up(Some(target)))
+            .await
+    }
+
+    pub async fn undo(&self, pool: &PgPool, target: i64) -> Result<(), MigrateError> {
+        self.locked(pool.acquire().await?, Plan::Undo(target)).await
+    }
+
+    fn without_locking(&self) -> Migrator {
+        Migrator {
+            migrations: self.0.migrations.clone(),
+            locking: false,
+            ..Migrator::DEFAULT
+        }
+    }
+
+    async fn locked(
+        &self,
+        mut connection: PoolConnection<Postgres>,
+        plan: Plan,
+    ) -> Result<(), MigrateError> {
+        // Closing on failure or cancellation releases the session-level migration locks.
+        let mut guard = MigrationConnection {
+            connection: &mut connection,
+            unlocked: false,
+        };
+        let connection: &mut PgConnection = guard.connection;
+        wait_for_migration_lock(connection, TRY_PORTAL_MIGRATION_LOCK).await?;
+        wait_for_migration_lock(connection, TRY_SQLX_MIGRATION_LOCK).await?;
+        let migrator = self.without_locking();
+        match plan {
+            Plan::Up(target) => migrator.run_direct(target, connection, false).await?,
+            Plan::Undo(target) => migrator.undo(&mut *connection, target).await?,
+        }
+        connection.unlock().await?;
+        sqlx::query(RELEASE_PORTAL_MIGRATION_LOCK)
+            .execute(connection)
+            .await?;
+        guard.unlocked = true;
+        Ok(())
+    }
+}
+
+enum Plan {
+    Up(Option<i64>),
+    Undo(i64),
+}
 
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -186,11 +259,7 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     // migrators across the periods where online DDL needs the SQLx lock free.
     wait_for_migration_lock(connection, TRY_PORTAL_MIGRATION_LOCK).await?;
     wait_for_migration_lock(connection, TRY_SQLX_MIGRATION_LOCK).await?;
-    let migrator = Migrator {
-        migrations: MIGRATOR.migrations.clone(),
-        locking: false,
-        ..Migrator::DEFAULT
-    };
+    let migrator = MIGRATOR.without_locking();
     connection
         .ensure_migrations_table(&migrator.table_name)
         .await?;

@@ -146,7 +146,7 @@ async fn display_name_cutover_gates_reversed_transaction_starts() -> TestResult 
         .find(|entry| entry.version == 20261202102900)
         .ok_or("canonical migration missing")?;
     let mut direct = pool.acquire().await?;
-    let Err(direct_error) = direct.apply(&MIGRATOR.table_name, canonical).await else {
+    let Err(direct_error) = direct.apply(MIGRATOR.table_name(), canonical).await else {
         return Err("the freeze must reject the original migration".into());
     };
     assert!(
