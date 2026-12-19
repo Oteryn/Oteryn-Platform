@@ -16,6 +16,15 @@ struct Database {
 }
 impl Database {
     async fn new() -> Result<Option<Self>> {
+        let Some(db) = Self::unmigrated().await? else {
+            return Ok(None);
+        };
+        oteryn_db::migrate(&db.pool).await?;
+        // The fixture replacement password has a cached complete, clean range.
+        crate::breach::tests::allow(&db.pool, NEW).await?;
+        Ok(Some(db))
+    }
+    async fn unmigrated() -> Result<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED recovery-key PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -40,9 +49,6 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
-        // The fixture replacement password has a cached complete, clean range.
-        crate::breach::tests::allow(&pool, NEW).await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -1719,6 +1725,74 @@ async fn confirming_key_or_totp_queues_a_security_notice() -> Result {
     .fetch_one(&db.pool)
     .await?;
     assert!(confirmed);
+    db.close().await
+}
+
+#[tokio::test]
+async fn totp_confirmation_time_backfill_uses_the_latest_enrolment() -> Result<()> {
+    let Some(db) = Database::unmigrated().await? else {
+        return Ok(());
+    };
+    let before = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            oteryn_db::MIGRATOR
+                .iter()
+                .filter(|migration| migration.version < 20261219100000)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    before.run(&db.pool).await?;
+    let mut accounts = Vec::new();
+    for email in ["a@example.test", "b@example.test", "c@example.test"] {
+        let mut conn = db.pool.acquire().await?;
+        let account = crate::accounts::Accounts::create(&mut conn, email, "unused", "en")
+            .await?
+            .ok_or("missing account")?;
+        accounts.push(account.id);
+    }
+    for (id, confirmed) in [
+        (accounts[0], true),
+        (accounts[1], true),
+        (accounts[2], false),
+    ] {
+        sqlx::query(
+            "INSERT INTO account_mfa_totp(account_id,secret,confirmed,created_at,updated_at)
+             VALUES($1,decode(repeat('01',40),'hex'),$2,now()-interval '20 days',now())",
+        )
+        .bind(id)
+        .bind(confirmed)
+        .execute(&db.pool)
+        .await?;
+    }
+    // The second authenticator was replaced in place after it was created.
+    for (action, age) in [("mfa.enrolled", "20 days"), ("mfa.replaced", "2 days")] {
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+             VALUES($1,$2,'mfa','{}','{}',uuidv7(),now()-$3::interval)",
+        )
+        .bind(accounts[1])
+        .bind(action)
+        .bind(age)
+        .execute(&db.pool)
+        .await?;
+    }
+
+    oteryn_db::migrate(&db.pool).await?;
+    let mut ages = Vec::new();
+    for id in &accounts {
+        ages.push(
+            sqlx::query_scalar::<_, Option<f64>>(
+                "SELECT round(extract(epoch FROM now()-confirmed_at)/86400)::float8
+                 FROM account_mfa_totp WHERE account_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?,
+        );
+    }
+    assert_eq!(ages, [Some(20.0), Some(2.0), None]);
     db.close().await
 }
 
