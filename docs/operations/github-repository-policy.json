@@ -16,7 +16,8 @@
     "required_status_checks": {
       "strict": false,
       "contexts": [
-        "platform-gate"
+        "platform-gate",
+        "platform-heavy-gate"
       ]
     },
     "enforce_admins": true,

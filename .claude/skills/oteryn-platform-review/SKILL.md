@@ -26,7 +26,8 @@ head, that head has:
   `docs/contracts/fixtures/`. Where the session has no PostgreSQL, the
   coordinator runs them on a scratch PostgreSQL 18.6, or, only on a
   ready (non-draft) PR whose head is current with `main` (the PR run tests
-  the merge commit), adds the `heavy-tests` label, whose PostgreSQL test
+  the merge commit), relies on the heavy run (automatic when the PR changes
+  `portal-rs/`, otherwise the `heavy-tests` label), whose PostgreSQL test
   shards count with the test names taken from the job log; the fast PR lane ("Unit tests without
   PostgreSQL") never counts;
 - one frozen head: only the final head SHA is reviewed; a later push makes

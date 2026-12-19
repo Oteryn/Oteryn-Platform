@@ -79,7 +79,8 @@ LEGACY_TOOLCHAIN_MARKERS = (
 GLOBAL_PULL_REQUEST_WORKFLOWS = {
     "ci.yml",
     # platform-heavy-gate must report for every PR, including docs-only PRs.
-    # The database and browser jobs are admitted by the heavy-tests label.
+    # The database and browser jobs run for PRs that change portal-rs and for
+    # any PR with the heavy-tests label.
     "portal-rs-e2e.yml",
     # This housekeeping workflow has a tiny trusted PR observation job and a
     # separately trusted pull_request_target closeout job. It is intentionally
@@ -280,6 +281,14 @@ scope = portal_heavy.split("\n  scope:\n", 1)[1].split("\n  rust_heavy:\n", 1)[0
 assert "!github.event.pull_request.draft" in scope
 assert "contains(github.event.pull_request.labels.*.name, 'heavy-tests')" in scope
 assert "(github.event.action != 'labeled' || github.event.label.name == 'heavy-tests')" in scope
+# A ready PR that changes portal-rs runs the database and browser suites without the label.
+assert "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" in scope
+assert "^(portal-rs/|\\.github/workflows/portal-rs-(ci|e2e)\\.yml$)" in scope
+assert "steps.files.outputs.portal == 'true'" in scope
+assert "pull-requests: read" in scope
+assert '($portal == "true" or any(.labels[]; .name == "heavy-tests"))' in portal_heavy
+assert ".filename, (.previous_filename // empty)" in scope
+assert 'if [[ "$PORTAL_CHANGED" == true ]]; then' in portal_heavy
 assert "needs: [scope, rust_heavy, build, e2e]" in portal_heavy
 for job in ("rust_heavy", "build"):
     assert f"\n  {job}:\n" in portal_heavy
