@@ -562,6 +562,29 @@ impl<'a> Scan<'a> {
         if payout.livemode != self.provider.live || payout.status != "paid" {
             return Err(Error::Unavailable);
         }
+        let payout = if payout.automatic && payout.reconciliation_status == "in_progress" {
+            // A saved page preserves pagination, but Stripe can finish the
+            // statement before the scan uses this payout. Recheck on every attempt.
+            let refreshed: Payout = match self
+                .provider
+                .request_with_status("GET", &format!("payouts/{}", payout.id), None, String::new())
+                .await
+            {
+                Ok(refreshed) => refreshed,
+                Err(Error::NotFound) => return Err(Error::Unavailable),
+                Err(error) => return Err(error),
+            };
+            if refreshed.id != payout.id
+                || refreshed.livemode != self.provider.live
+                || refreshed.status != "paid"
+                || !refreshed.automatic
+            {
+                return Err(Error::Unavailable);
+            }
+            refreshed
+        } else {
+            payout
+        };
         let status = match (payout.automatic, payout.reconciliation_status.as_str()) {
             (false, _) => "manual",
             (true, "completed") => "completed",
