@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {test, expect} from '../fixtures.mjs';
 import * as OTPAuth from 'otpauth';
 import {csrfRejected, login, password, submit, pool, waitForLoginBudget} from '../helpers.mjs';
-import {query, seededAccount, seededLogin, seededMfaAccount} from '../staff-rbac-helpers.mjs';
+import {query, seededAccount, seededLogin, seededMfaAccount, sudoFields} from '../staff-rbac-helpers.mjs';
 
 for (const localized of [true, false]) {
   test(`password confirmation persists through the ${localized ? 'localized' : 'unprefixed'} account sudo route`, async ({page}, info) => {
@@ -75,7 +75,8 @@ test('staff role confirmation requires grant access and persists sudo', async ({
   expect(wrong.status()).toBe(302);
   expect(wrong.headers().location).toBe(route);
   expect(await confirmations()).toEqual([]);
-  const confirmed = await write(page, {_csrf, current_password: staff.password});
+  // Staff accounts have a confirmed authenticator, so sudo also needs a fresh TOTP code.
+  const confirmed = await write(page, {_csrf, ...await sudoFields(staff)});
   expect(confirmed.status()).toBe(302);
   expect(confirmed.headers().location).toBe('/admin/roles');
   expect(await confirmations()).toEqual([{confirmed: 1}]);
