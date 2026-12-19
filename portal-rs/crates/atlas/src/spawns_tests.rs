@@ -772,6 +772,8 @@ struct BrowserWikiLinks;
 impl crate::web::WikiLinks for BrowserWikiLinks {
     fn visible_keys<'a>(
         &'a self,
+        _lang: &'a str,
+        _version: Uuid,
         kind: &'a str,
         keys: &'a [&'a str],
     ) -> std::pin::Pin<Box<dyn Future<Output = std::collections::HashSet<String>> + Send + 'a>>

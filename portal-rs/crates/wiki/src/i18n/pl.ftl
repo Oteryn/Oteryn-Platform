@@ -41,3 +41,5 @@ confirm-historical-binding = Potwierdź wybrane powiązanie.
 
 game-evidence = Stan danych z gry
 invalid-entity-key = Powiązanie musi zawierać typ encji z wiki i poprawny klucz, na przykład items:100.
+
+binding-conflict = Dla tej encji opublikowano już poradnik. Wycofaj jego publikację lub zarchiwizuj go albo zmień powiązanie tego artykułu i ponownie przekaż go do przeglądu.

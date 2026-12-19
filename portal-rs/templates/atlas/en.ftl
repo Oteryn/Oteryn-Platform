@@ -17,3 +17,5 @@ unavailable = World data is currently unavailable.
 search-label = Find an NPC on the map
 search-button = Search
 search-empty = No matching NPC markers.
+
+version-stale = This Atlas link is for a world publication that is no longer active.

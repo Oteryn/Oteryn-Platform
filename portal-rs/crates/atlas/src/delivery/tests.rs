@@ -2,6 +2,60 @@
 
 use super::*;
 use serde_json::json;
+enum WikiCreatures {
+    Disabled,
+    Legacy,
+    Catalog(std::sync::Arc<oteryn_world::catalog::CatalogStore>),
+}
+
+enum WikiFixture {
+    Legacy(WorldStore),
+    Catalog(std::sync::Arc<oteryn_world::catalog::CatalogStore>),
+}
+
+impl crate::web::WikiLinks for WikiFixture {
+    fn visible_keys<'a>(
+        &'a self,
+        _lang: &'a str,
+        publication: Uuid,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::collections::HashSet<String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            assert_eq!(kind, "creatures");
+            let entities = match self {
+                Self::Legacy(store) => store.get_entities("Creature", keys).await.unwrap(),
+                Self::Catalog(catalog) => catalog.get_entities("Creature", keys).await.unwrap(),
+            };
+            entities
+                .into_iter()
+                .filter(|entity| entity.version_id == publication)
+                .map(|entity| entity.key)
+                .collect()
+        })
+    }
+}
+
+fn delivery_with_wiki(
+    pool: sqlx::PgPool,
+    options: Options,
+    world: oteryn_world::WorldOptions,
+    static_dir: std::path::PathBuf,
+    atlas_directory: Option<std::path::PathBuf>,
+    wiki: WikiCreatures,
+) -> axum::Router {
+    let app = http::with_static(pool.clone(), options, world, static_dir, atlas_directory);
+    let fixture = match wiki {
+        WikiCreatures::Disabled => return app,
+        WikiCreatures::Legacy => WikiFixture::Legacy(WorldStore::new(pool, world)),
+        WikiCreatures::Catalog(catalog) => WikiFixture::Catalog(catalog),
+    };
+    let resolver: std::sync::Arc<dyn crate::web::WikiLinks> = std::sync::Arc::new(fixture);
+    app.layer(axum::Extension(resolver))
+}
+
 pub(super) fn snapshot() -> Snapshot {
     let version = Uuid::now_v7();
     let records = vec![
@@ -428,13 +482,13 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     )
     .await
     .unwrap();
-    let linked = http::with_static(
+    let linked = delivery_with_wiki(
         pool.clone(),
         Options { enabled: true },
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        http::WikiCreatures::Legacy,
+        WikiCreatures::Legacy,
     )
     .oneshot(
         Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
@@ -446,7 +500,14 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     assert_eq!(linked.status(), 200);
     let linked = to_bytes(linked.into_body(), 1_000_000).await.unwrap();
     let linked = std::str::from_utf8(&linked).unwrap();
-    assert!(linked.contains(r#"<h2><a href="/en/wiki/creatures/creature%3Arat">creature:rat</a>"#));
+    let version = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
+        .active_version_id()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(linked.contains(&format!(
+        r#"<h2><a href="/en/wiki/creatures/creature%3Arat?version={version}">creature:rat</a>"#
+    )));
     cleanup(pool, schema).await;
 
     assert_eq!(response.status(), 200);
@@ -495,7 +556,7 @@ async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
     store.allow("Creature", "creature:mouse").await.unwrap();
 
     let make_app = |pool, enabled, wiki| {
-        http::with_static(
+        delivery_with_wiki(
             pool,
             Options { enabled },
             world,
@@ -516,15 +577,15 @@ async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
     let mut raced_pages = Vec::new();
     for lang in ["en", "pl"] {
         let uri = format!("/{lang}/atlas/delivery?item=item%3Aore&version={version}");
-        let rat_href = format!(r#"href="/{lang}/wiki/creatures/creature%3Arat""#);
-        let legacy = make_app(pool.clone(), true, http::WikiCreatures::Legacy);
+        let rat_href = format!(r#"href="/{lang}/wiki/creatures/creature%3Arat?version={version}""#);
+        let legacy = make_app(pool.clone(), true, WikiCreatures::Legacy);
         store.allow("Creature", "creature:rat").await.unwrap();
         let (status, visible) = request(legacy.clone(), uri.clone()).await;
         assert_eq!(status, 200);
         assert!(visible.contains(&rat_href));
 
         let (status, wiki_off) = request(
-            make_app(pool.clone(), true, http::WikiCreatures::Disabled),
+            make_app(pool.clone(), true, WikiCreatures::Disabled),
             uri.clone(),
         )
         .await;
@@ -533,7 +594,7 @@ async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
         assert!(!wiki_off.contains("/wiki/creatures/"));
 
         let (status, delivery_off) = request(
-            make_app(pool.clone(), false, http::WikiCreatures::Legacy),
+            make_app(pool.clone(), false, WikiCreatures::Legacy),
             uri.clone(),
         )
         .await;
@@ -568,7 +629,7 @@ async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
                     .options([("search_path", schema.as_str())]),
             );
         let (status, raced) = request(
-            make_app(reader.clone(), true, http::WikiCreatures::Legacy),
+            make_app(reader.clone(), true, WikiCreatures::Legacy),
             uri.clone(),
         )
         .await;
@@ -596,13 +657,13 @@ async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
         );
         assert!(html.contains("<h2>creature:rat</h2>"));
         assert!(html.contains(&format!(
-            r#"href="/{lang}/wiki/creatures/creature%3Amouse""#
+            r#"href="/{lang}/wiki/creatures/creature%3Amouse?version={version}""#
         )));
     }
 }
 
 #[tokio::test]
-async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
+async fn postgres_http_delivery_refuses_links_to_another_wiki_publication() {
     use axum::{body::Body, body::to_bytes, http::Request};
     use oteryn_world::catalog::{CatalogStore, Fence, Source};
     use tower::ServiceExt;
@@ -670,13 +731,13 @@ async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
         pool.clone(),
         Some(Source::local("unused.json".into(), fence, digest)),
     );
-    let app = http::with_static(
+    let app = delivery_with_wiki(
         pool.clone(),
         Options { enabled: true },
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         None,
-        http::WikiCreatures::Catalog(std::sync::Arc::new(catalog.clone())),
+        WikiCreatures::Catalog(std::sync::Arc::new(catalog.clone())),
     );
     for publishable in [None, Some(false), Some(true)] {
         if let Some(publishable) = publishable {
@@ -713,10 +774,7 @@ async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
         let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("creature:rat</"));
-        assert_eq!(
-            html.contains(r#"href="/en/wiki/creatures/creature%3Arat""#),
-            expected_link,
-        );
+        assert!(!html.contains(r#"href="/en/wiki/creatures/creature%3Arat"#));
     }
     cleanup(pool, schema).await;
 }
@@ -815,13 +873,13 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     )
     .unwrap();
     // Use the same route registrations merged by production dispatch.
-    let app = http::with_static(
+    let app = delivery_with_wiki(
         pool.clone(),
         Options { enabled: true },
         oteryn_world::WorldOptions { enabled: true },
         "static".into(),
         Some(directory.path().into()),
-        http::WikiCreatures::Disabled,
+        WikiCreatures::Disabled,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -1045,13 +1103,13 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         write_manifest(floor, &commit);
     }
 
-    let app = http::with_static(
+    let app = delivery_with_wiki(
         pool.clone(),
         Options { enabled: true },
         world,
         "static".into(),
         Some(directory.path().into()),
-        http::WikiCreatures::Legacy,
+        WikiCreatures::Legacy,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,

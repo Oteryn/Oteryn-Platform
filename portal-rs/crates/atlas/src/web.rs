@@ -30,9 +30,18 @@ use uuid::Uuid;
 pub trait WikiLinks: Send + Sync {
     fn visible_keys<'a>(
         &'a self,
+        lang: &'a str,
+        version: Uuid,
         kind: &'a str,
         keys: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = HashSet<String>> + Send + 'a>>;
+}
+
+pub(crate) fn wiki_entity_href(lang: &str, kind: &str, key: &str, version: Uuid) -> String {
+    format!(
+        "/{lang}/wiki/{kind}/{}?version={version}",
+        crate::delivery::encode(key)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +96,10 @@ pub fn router(viewer: Viewer) -> Router {
         .route("/{lang}/atlas/{floor}/{x}/{y}", get(coordinate_page))
         .route("/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}", get(tile))
         .route_layer(map_response(|mut response: Response| async {
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            if matches!(
+                response.status(),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
+            ) {
                 response
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -287,6 +299,7 @@ struct MapData {
     markers: Vec<NpcMarker>,
     npc_thumbnails: HashMap<String, String>,
     wiki_npcs: HashSet<String>,
+    npc_wiki_links: HashMap<String, String>,
     x: u32,
     y: u32,
     floor: u8,
@@ -338,15 +351,19 @@ struct Unavailable<'a> {
 }
 
 fn unavailable(lang: &str) -> Result<Response, StatusCode> {
+    notice(lang, StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+}
+
+fn notice(lang: &str, status: StatusCode, key: &str) -> Result<Response, StatusCode> {
     let template = Unavailable {
         lang,
         title: translate(lang, "title"),
-        message: translate(lang, "unavailable"),
+        message: translate(lang, key),
     };
     let html = template
         .render()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((StatusCode::SERVICE_UNAVAILABLE, Html(html)).into_response())
+    Ok((status, Html(html)).into_response())
 }
 
 async fn page(
@@ -395,7 +412,7 @@ async fn render_page(
         return unavailable(lang);
     };
     if coords.version.is_some_and(|requested| requested != id) {
-        return unavailable(lang);
+        return notice(lang, StatusCode::CONFLICT, "version-stale");
     }
     let mut manifests = Vec::new();
     for floor in 0..=u8::MAX {
@@ -456,7 +473,7 @@ async fn render_page(
             .iter()
             .map(|marker| marker.entity_key.as_str())
             .collect();
-        wiki.visible_keys("npcs", &keys.into_iter().collect::<Vec<_>>())
+        wiki.visible_keys(lang, id, "npcs", &keys.into_iter().collect::<Vec<_>>())
             .await
     } else {
         HashSet::new()
@@ -501,6 +518,10 @@ async fn render_page(
         manifests,
         markers,
         npc_thumbnails,
+        npc_wiki_links: wiki_npcs
+            .iter()
+            .map(|key| (key.clone(), wiki_entity_href(lang, "npcs", key, id)))
+            .collect(),
         wiki_npcs,
         x,
         y,

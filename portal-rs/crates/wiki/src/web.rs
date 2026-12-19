@@ -278,6 +278,7 @@ fn failure_message(error: Error) -> (StatusCode, &'static str) {
             (StatusCode::UNPROCESSABLE_ENTITY, "binding-choice-required")
         }
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+        Error::BindingConflict => (StatusCode::CONFLICT, "binding-conflict"),
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Denied | Error::Authorization(oteryn_admin::rbac::Error::Denied) => {
             (StatusCode::FORBIDDEN, "denied")
@@ -470,9 +471,11 @@ async fn article(
         Err(e) => return failure(e, "en"),
     };
     let slug = uri.path().rsplit('/').next().unwrap_or_default();
-    match repo.article_with_alternate(lang, slug).await {
+    let alias = uri.path().starts_with("/wiki/articles/");
+    match repo.article_with_alternate(lang, slug, alias).await {
         Ok((value, alternate_slug)) => {
             let rendered = domain::render(&value.markdown);
+            let lang = if value.locale == "pl" { "pl" } else { "en" };
             let other = other_language(lang);
             let alternate = match alternate_slug.filter(|slug| domain::slug(slug)) {
                 Some(slug) => format!("/{other}/wiki/articles/{slug}"),

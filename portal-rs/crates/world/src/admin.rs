@@ -450,7 +450,7 @@ struct Page {
     publication_id: Option<Uuid>,
     legacy_active: String,
     legacy_revision: i64,
-    rollback_target: Option<String>,
+    rollback_target: Option<crate::catalog::RollbackTarget>,
     rollback_paused: bool,
     can_change_visibility: bool,
     can_change_names: bool,
@@ -473,6 +473,7 @@ struct Labels {
     legacy_active: String,
     publish: String,
     rollback: String,
+    restore_configured: String,
     rollback_paused: String,
     entities: String,
     allowed: String,
@@ -635,6 +636,7 @@ struct ReviewPage {
     lang: &'static str,
     review: review::Review,
     csrf: String,
+    restore_version: Option<Uuid>,
 }
 impl ReviewPage {
     fn label(&self, key: &str) -> String {
@@ -654,29 +656,46 @@ async fn load_review<A: AccountStateReader>(
         .map_err(unavailable)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let eligible = native.publication
-        && !review.authorized
         && !review.candidate.retired
-        && (review.cut.rollback_selected || review.cut.active.as_deref() != Some(id))
         && native
             .source
             .as_ref()
             .is_some_and(|source| review::Pin::from(source) == review.candidate.pin);
-    let csrf = if eligible {
+    let can_authorize = eligible
+        && !review.authorized
+        && (review.cut.rollback_selected || review.cut.active.as_deref() != Some(id));
+    let mut restore_version =
+        if eligible && review.cut.rollback_selected && review.cut.configured.as_deref() == Some(id)
+        {
+            review.candidate.version_id
+        } else {
+            None
+        };
+    let csrf = if can_authorize || restore_version.is_some() {
         match s
             .auth
             .check(context, Permission::ActivateGameCatalogSnapshots)
             .await
         {
-            Ok(()) => session.csrf_token().await.map_err(unavailable)?,
+            Ok(()) if can_authorize => session.csrf_token().await.map_err(unavailable)?,
+            Ok(()) => String::new(),
             Err(oteryn_admin::rbac::Error::Storage(_)) => {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
-            Err(_) => String::new(),
+            Err(_) => {
+                restore_version = None;
+                String::new()
+            }
         }
     } else {
         String::new()
     };
-    Ok(ReviewPage { lang, review, csrf })
+    Ok(ReviewPage {
+        lang,
+        review,
+        csrf,
+        restore_version,
+    })
 }
 async fn load_page<A: AccountStateReader>(
     s: &Panel<A>,
@@ -805,7 +824,6 @@ async fn load_page<A: AccountStateReader>(
         (Some(Extension(source)), Some(version))
             if import_ready
                 && catalog
-                && !current_catalog
                 && has_permission(Permission::ActivateGameCatalogSnapshots).await? =>
         {
             CatalogStore::rollback_target(&s.pool, source, version)
@@ -839,6 +857,7 @@ async fn load_page<A: AccountStateReader>(
             legacy_active,
             publish,
             rollback,
+            restore_configured,
             rollback_paused,
             entities,
             allowed,
@@ -917,6 +936,7 @@ struct ChangeForm {
     action: String,
     version: Uuid,
     expected_active: Option<String>,
+    expected_rollback_token: Option<String>,
     expected_revision: Option<i64>,
     publication_id: Option<Uuid>,
     kind: Option<String>,
@@ -1205,7 +1225,10 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             .await
             .map_err(catalog_error)?
             .ok_or(StatusCode::CONFLICT)?;
-        CatalogStore::validate_retained(&s.pool, &target)
+        if reviewed_revision(form.expected_rollback_token.as_deref())? != target.rollback_token {
+            return Err(StatusCode::CONFLICT);
+        }
+        CatalogStore::validate_retained(&s.pool, &target.snapshot_id)
             .await
             .map_err(catalog_error)?;
         Some((source, target))
@@ -1284,27 +1307,36 @@ async fn mutate_with_rollback<A: AccountStateReader>(
     if catalog_snapshot.is_some() && !matches!(form.action.as_str(), "visibility" | "rollback") {
         return Err(StatusCode::CONFLICT);
     }
+    let mut audit_action = format!("world.{}", form.action);
     let (target, before, after) = if let Some((source, target)) = rollback {
         // Recheck against the source high-water mark under the publication lock.
         if CatalogStore::rollback_target(&mut *tx, source, form.version)
             .await
             .map_err(catalog_error)?
-            .as_deref()
-            != Some(target.as_str())
+            .as_ref()
+            != Some(&target)
         {
             return Err(StatusCode::CONFLICT);
         }
         sqlx::query(
             "UPDATE world_catalog_publication
              SET configured_snapshot_id=COALESCE(configured_snapshot_id,snapshot_id),
-                 snapshot_id=$1,rollback_selected=true,rollback_token=uuidv7() WHERE singleton",
+                 snapshot_id=$1,rollback_selected=$2,rollback_token=uuidv7() WHERE singleton",
         )
-        .bind(&target)
+        .bind(&target.snapshot_id)
+        .bind(!target.restores_configured)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
-        let after = json!({"snapshot_id":target});
-        (target, json!({"snapshot_id":catalog_active}), after)
+        if target.restores_configured {
+            audit_action = "world.catalog.restored".into();
+        }
+        let after = json!({"snapshot_id":target.snapshot_id});
+        (
+            target.snapshot_id,
+            json!({"snapshot_id":catalog_active}),
+            after,
+        )
     } else if form.action == "publish" {
         let publication_id = form
             .publication_id
@@ -1480,7 +1512,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
                 actor: Some(context.account),
                 request_id: Uuid::now_v7(),
             },
-            action: &format!("world.{}", form.action),
+            action: &audit_action,
             target: &target,
             before,
             after,
@@ -1942,6 +1974,7 @@ mod pinned_import_tests {
         let publish = || ChangeForm {
             action: "publish".into(),
             version: report.version_id,
+            expected_rollback_token: None,
             expected_active: Some(head.version.map(|v| v.to_string()).unwrap_or_default()),
             expected_revision: Some(head.revision),
             publication_id: Some(publication_id),

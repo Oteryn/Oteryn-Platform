@@ -1369,12 +1369,12 @@ async fn exact_snapshot_rollback(
     assert_eq!(inspect.status(), StatusCode::OK);
     let html = axum::body::to_bytes(inspect.into_body(), 200000).await?;
     assert!(std::str::from_utf8(&html)?.contains("name=\"action\" value=\"rollback\""));
-    let request = |staff, version, proof, enabled| {
+    let request = |staff, version, proof, enabled, token: &str| {
         post(
             rollback_app(staff, enabled),
             cookie,
             proof,
-            format!("action=rollback&version={version}"),
+            format!("action=rollback&version={version}&expected_rollback_token={token}"),
         )
     };
     let no_mfa = Identity {
@@ -1386,13 +1386,18 @@ async fn exact_snapshot_rollback(
         (no_mfa, csrf, true, StatusCode::FORBIDDEN),
         (identity.clone(), "wrong", true, StatusCode::FORBIDDEN),
     ] {
-        assert_eq!(request(actor, av, proof, enabled).await.status(), status);
+        assert_eq!(
+            request(actor, av, proof, enabled, "absent").await.status(),
+            status
+        );
         assert_eq!(active().await?, Some(bv));
     }
     sqlx::query("DELETE FROM role_permissions WHERE permission='game_catalog.snapshots.activate' AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
         .execute(pool).await?;
     assert_eq!(
-        request(identity.clone(), av, csrf, true).await.status(),
+        request(identity.clone(), av, csrf, true, "absent")
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(active().await?, Some(bv));
@@ -1400,7 +1405,7 @@ async fn exact_snapshot_rollback(
         .execute(pool).await?;
     for version in [incompatible, retired] {
         assert_eq!(
-            request(identity.clone(), version, csrf, true)
+            request(identity.clone(), version, csrf, true, "absent")
                 .await
                 .status(),
             StatusCode::CONFLICT
@@ -1411,7 +1416,9 @@ async fn exact_snapshot_rollback(
     sqlx::query("CREATE TRIGGER fail_world_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_world_audit()")
         .execute(pool).await?;
     assert_eq!(
-        request(identity.clone(), av, csrf, true).await.status(),
+        request(identity.clone(), av, csrf, true, "absent")
+            .await
+            .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(active().await?, Some(bv));
@@ -1448,7 +1455,9 @@ async fn exact_snapshot_rollback(
     authorize_current_cut(pool, identity, &c_source).await?;
 
     assert_eq!(
-        request(identity.clone(), av, csrf, true).await.status(),
+        request(identity.clone(), av, csrf, true, "absent")
+            .await
+            .status(),
         StatusCode::SEE_OTHER
     );
     assert_eq!(active().await?, Some(av));
@@ -1516,6 +1525,72 @@ async fn exact_snapshot_rollback(
             json!({"snapshot_id":a.fence.snapshot_id})
         )]
     );
+    let review_page = get(
+        native_app(pool, identity, b.clone(), true),
+        &format!("/admin/world?candidate={}", b.fence.snapshot_id),
+    )
+    .await;
+    assert_eq!(review_page.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(review_page.into_body(), 200000).await?;
+    assert!(std::str::from_utf8(&html)?.contains(&format!(
+        r#"href="/admin/world?version={bv}">Restore configured catalog</a>"#
+    )));
+    let paused = catalog::review::cut(pool, false).await?;
+    let token = paused.rollback_token.unwrap().to_string();
+    let restore = get(
+        rollback_app(identity.clone(), true),
+        &format!("/admin/world?version={bv}"),
+    )
+    .await;
+    assert_eq!(restore.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(restore.into_body(), 200000).await?;
+    let html = std::str::from_utf8(&html)?;
+    assert!(html.contains("Restore configured catalog"));
+    assert!(html.contains(&format!(
+        r#"name="expected_rollback_token" value="{token}""#
+    )));
+
+    for (proof, submitted, expected) in [
+        ("wrong", token.as_str(), StatusCode::FORBIDDEN),
+        (csrf, "malformed", StatusCode::UNPROCESSABLE_ENTITY),
+        (csrf, "absent", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            request(identity.clone(), bv, proof, true, submitted)
+                .await
+                .status(),
+            expected
+        );
+        assert_eq!(active().await?, Some(av));
+    }
+    assert_eq!(
+        request(identity.clone(), bv, csrf, true, &token)
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(active().await?, Some(bv));
+    let restored = catalog::review::cut(pool, false).await?;
+    assert!(!restored.rollback_selected);
+    let restored_token = restored.rollback_token.unwrap().to_string();
+    assert_ne!(restored_token, token);
+    assert_eq!(
+        request(identity.clone(), bv, csrf, true, &token)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE action='world.catalog.restored' AND actor=$1 AND target=$2)"
+    ).bind(identity.account).bind(&b.fence.snapshot_id).fetch_one(pool).await?);
+    assert_eq!(
+        request(identity.clone(), av, csrf, true, &restored_token)
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(active().await?, Some(av));
+
     let resume_path = "/admin/world/catalog/authorize";
     let review = |pin| {
         reviewed_authorization_form(
@@ -1549,8 +1624,15 @@ async fn exact_snapshot_rollback(
     )
     .await??;
     assert_eq!(active().await?, Some(bv));
+    let token = catalog::review::cut(pool, false)
+        .await?
+        .rollback_token
+        .unwrap()
+        .to_string();
     assert_eq!(
-        request(identity.clone(), av, csrf, true).await.status(),
+        request(identity.clone(), av, csrf, true, &token)
+            .await
+            .status(),
         StatusCode::SEE_OTHER
     );
     assert_eq!(active().await?, Some(av));
