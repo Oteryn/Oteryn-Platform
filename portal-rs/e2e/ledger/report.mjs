@@ -6,8 +6,15 @@ import { inventoryDigest, ledgerInventory, sameCapture, validateCapture } from '
 
 const inventory = ledgerInventory();
 const forms = JSON.parse(readFileSync(new URL('./forms.json', import.meta.url)));
-const hitDirectory = process.env.PORTAL_E2E_LEDGER_HITS ??
-  fileURLToPath(new URL('../test-results/ledger/', import.meta.url));
+// `--results-dir` replays a saved Playwright output directory (results.json and ledger/).
+const resultsOption = process.argv.indexOf('--results-dir');
+const suppliedDirectory = process.argv[resultsOption + 1];
+if (resultsOption >= 0 && (!suppliedDirectory || suppliedDirectory.startsWith('--'))) {
+  throw new Error('Supply the Playwright output directory after --results-dir.');
+}
+const resultsDirectory = resultsOption >= 0 ? resolve(suppliedDirectory)
+  : fileURLToPath(new URL('../test-results/', import.meta.url));
+const hitDirectory = process.env.PORTAL_E2E_LEDGER_HITS ?? join(resultsDirectory, 'ledger');
 const reportDirectory = process.env.PORTAL_E2E_LEDGER_REPORT_DIR ??
   fileURLToPath(new URL('./', import.meta.url));
 const selectedClientErrors = new Set([400, 401, 403, 404, 422]);
@@ -16,8 +23,8 @@ const ids = new Set();
 const key = (...parts) => JSON.stringify(parts);
 
 const evidenceRules = 3;
-const resultsFile = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE ||
-  fileURLToPath(new URL('../test-results/results.json', import.meta.url));
+const resultsFile = resultsOption < 0 && process.env.PLAYWRIGHT_JSON_OUTPUT_FILE ||
+  join(resultsDirectory, 'results.json');
 let results;
 try {
   results = JSON.parse(readFileSync(resultsFile, 'utf8'));
