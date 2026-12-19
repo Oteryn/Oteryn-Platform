@@ -5,15 +5,18 @@ An uncertain registration without its receipt stops for explicit reconciliation.
 No spent launch authorization is replayed by Docker or systemd.
 """
 from contextlib import contextmanager
+import errno
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -33,6 +36,7 @@ UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
 CERTIFICATE_PENDING = 'gameplay-tls-restart-pending'
 CERTIFICATES = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
+GAME_HOST = 'game.oteryn.com'
 PROBE_TIMEOUT = 5
 RECEIPT_TIMEOUT = 180
 
@@ -204,31 +208,99 @@ def certificate_refresh_state():
         return None
 
 
-def copy_certificate():
-    """Reconcile both files under the certificate lock and return any pending generation."""
-    certificates = list(CERTIFICATES.glob('*/game.oteryn.com/game.oteryn.com.crt'))
+class RetryableGameError(RuntimeError):
+    pass
+
+
+def read_certificate_file(path):
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise RetryableGameError('certificate symlink refused') from None
+            raise
+        with os.fdopen(fd, 'rb') as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise RetryableGameError('certificate file must be regular')
+            return source.read()
+    finally:
+        os.close(parent)
+
+
+def caddy_pair():
+    certificates = list(CERTIFICATES.glob(f'*/{GAME_HOST}/{GAME_HOST}.crt'))
     if len(certificates) != 1:
-        raise RuntimeError('expected one managed game.oteryn.com certificate')
+        raise RetryableGameError('expected one managed game.oteryn.com certificate')
     cert = certificates[0]
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkhost', 'game.oteryn.com'], timeout=10)
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkend', '0'], timeout=10)
-    updates = []
-    for source, target in [(cert, BASE / 'node/secrets/gameplay.crt'),
-                           (cert.with_suffix('.key'), BASE / 'node/secrets/gameplay.key')]:
-        if source.is_symlink() or target.is_symlink():
-            raise RuntimeError('certificate symlink refused')
-        data = source.read_bytes()
-        if not target.exists() or target.read_bytes() != data:
-            updates.append((target, data))
-    refresh = certificate_refresh_state()
-    if updates or refresh is None or (ROOT / CERTIFICATE_PENDING).exists():
-        # Persist the restart intent before touching either file. The first run
-        # also establishes what legacy installations are actually serving.
-        refresh = dict(generation=uuid.uuid4().hex, pending=True)
-        atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
-        (ROOT / CERTIFICATE_PENDING).unlink(missing_ok=True)
-    for target, data in updates:
-        atomic(target, data, 1001)
+    return read_certificate_file(cert), read_certificate_file(cert.with_suffix('.key'))
+
+
+def certificate_paths():
+    return BASE / 'node/secrets/gameplay.crt', BASE / 'node/secrets/gameplay.key'
+
+
+def installed_pair():
+    pair = []
+    for path in certificate_paths():
+        try:
+            pair.append(read_certificate_file(path))
+        except FileNotFoundError:
+            pair.append(None)
+    return tuple(pair)
+
+
+def validate_pair(pair):
+    if not all(pair):
+        raise RetryableGameError('Game certificate pair is incomplete')
+    # OpenSSL and the TLS context see only the exact captured bytes. Caddy
+    # can replace either source pathname independently during renewal.
+    with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        cert, key = Path(directory) / 'tls.crt', Path(directory) / 'tls.key'
+        cert.write_bytes(pair[0])
+        key.write_bytes(pair[1])
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key, password='')
+        except ssl.SSLError:
+            raise RetryableGameError('Game certificate and key could not be loaded together') from None
+        verify = invoke(['openssl', 'verify', '-partial_chain', '-trusted', str(cert),
+                         '-verify_hostname', GAME_HOST, str(cert)], check=False, timeout=10)
+        if verify.returncode:
+            raise RetryableGameError('Game certificate hostname or validity check failed')
+
+
+def copy_certificate(*, launch=False):
+    """Reconcile both files under the certificate lock and return any pending generation.
+
+    A launch may fall back to the installed pair while Caddy's files are unusable.
+    """
+    try:
+        pair = caddy_pair()
+        validate_pair(pair)
+    except (RetryableGameError, OSError, subprocess.SubprocessError) as error:
+        if not launch:
+            raise RetryableGameError('Caddy certificate unavailable: ' + str(error)) from None
+        try:
+            pair = installed_pair()
+            validate_pair(pair)
+        except (RetryableGameError, OSError, subprocess.SubprocessError) as installed_error:
+            raise RetryableGameError('no usable Game certificate: ' + str(installed_error)) from None
+        print('oracle_game_using_installed_certificate: ' + str(error), file=sys.stderr, flush=True)
+    try:
+        updates = [(target, data) for target, old, data in zip(certificate_paths(), installed_pair(), pair)
+                   if old != data]
+        refresh = certificate_refresh_state()
+        if updates or refresh is None or (ROOT / CERTIFICATE_PENDING).exists():
+            # Persist the restart intent before touching either file. The first run
+            # also establishes what legacy installations are actually serving.
+            refresh = dict(generation=uuid.uuid4().hex, pending=True)
+            atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
+            (ROOT / CERTIFICATE_PENDING).unlink(missing_ok=True)
+        for target, data in updates:
+            atomic(target, data, 1001)
+    except OSError as error:
+        raise RetryableGameError('could not publish Game certificate: ' + str(error)) from None
     return refresh['generation'] if refresh['pending'] else None
 
 
@@ -280,7 +352,7 @@ def check_shutdown():
         raise ShutdownRequested
 
 
-class RetryableStopError(RuntimeError):
+class RetryableStopError(RetryableGameError):
     pass
 
 
@@ -536,7 +608,7 @@ def supervise():
             try:
                 # Keep the timer from changing either file while Game loads them.
                 with certificate_lock():
-                    generation = copy_certificate()
+                    generation = copy_certificate(launch=True)
                     if not STOP:
                         start(state, baseline, generation)
             except GameInspectionError as error:
@@ -576,6 +648,9 @@ def exit_status():
         main()
     except RetryableStopError as error:
         print('oracle_game_supervisor_stop_retry: ' + str(error), file=sys.stderr, flush=True)
+        return 1
+    except RetryableGameError as error:
+        print('oracle_game_supervisor_retry: ' + str(error), file=sys.stderr, flush=True)
         return 1
     except Exception as error:
         print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)

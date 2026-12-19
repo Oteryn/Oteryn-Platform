@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 SPEC = importlib.util.spec_from_file_location('oracle_supervisor', Path(__file__).with_name('game-supervisor.py'))
 SUP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUP)
+REAL_INVOKE = SUP.invoke
 
 
 DB_SPEC = importlib.util.spec_from_file_location('oracle_game_db', Path(__file__).with_name('prepare-game-db.py'))
@@ -177,23 +178,53 @@ class CustodyTests(unittest.TestCase):
     def result(self, text='', code=0):
         return subprocess.CompletedProcess([], code, text)
 
+    def issue_gameplay_pair(self, name, hostname='game.oteryn.com', days=1):
+        cert = self.root / (name + '.crt')
+        key = cert.with_suffix('.key')
+        request = cert.with_suffix('.csr')
+        subprocess.run(
+            ['openssl', 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+             '-subj', '/CN=' + hostname, '-addext', 'subjectAltName=DNS:' + hostname,
+             '-keyout', str(key), '-out', str(request)], check=True, capture_output=True)
+        subprocess.run(
+            ['openssl', 'x509', '-req', '-in', str(request), '-signkey', str(key),
+             '-days', str(days), '-copy_extensions', 'copy', '-out', str(cert)],
+            check=True, capture_output=True)
+        return cert
+
+    def pair(self, cert):
+        return cert.read_bytes(), cert.with_suffix('.key').read_bytes()
+
+    def installed(self):
+        return tuple(path.read_bytes() for path in self.targets)
+
+    def install_pair(self, pair):
+        for path, data in zip(self.targets, pair):
+            path.write_bytes(data)
+
     def gameplay_certificates(self):
-        cert = self.root / 'game.oteryn.com.crt'
-        cert.write_bytes(b'renewed certificate')
-        cert.with_suffix('.key').write_bytes(b'renewed key')
+        self.cert = self.issue_gameplay_pair('renewed')
+        self.previous = self.pair(self.issue_gameplay_pair('previous'))
         secrets = self.base / 'node/secrets'
         secrets.mkdir()
-        (secrets / 'gameplay.crt').write_bytes(b'old certificate')
-        (secrets / 'gameplay.key').write_bytes(b'old key')
-        return cert, secrets
+        self.targets = secrets / 'gameplay.crt', secrets / 'gameplay.key'
+        self.install_pair(self.previous)
+        return self.cert, secrets
 
     def refresh_entry_point(self, cert, invoke):
         previous_umask = os.umask(0o077)
         self.addCleanup(os.umask, previous_umask)
+
+        def command(args, **kwargs):
+            # Certificate validation runs real OpenSSL on the exact pair.
+            if args[0] == 'openssl':
+                return REAL_INVOKE(args, **kwargs)
+            return invoke(args, **kwargs)
+
         self.enterContext(patch.object(SUP.os, 'geteuid', return_value=0))
         self.enterContext(patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--refresh-certificate']))
         self.enterContext(patch.object(Path, 'glob', return_value=[cert]))
-        self.enterContext(patch.object(SUP, 'invoke', side_effect=invoke))
+        self.enterContext(patch.object(SUP, 'invoke', side_effect=command))
 
     def test_certificate_refresh_retries_an_interrupted_restart(self):
         cert, secrets = self.gameplay_certificates()
@@ -233,7 +264,7 @@ class CustodyTests(unittest.TestCase):
             SUP.main()
         self.assertTrue(SUP.certificate_refresh_state()['pending'])
         self.assertEqual((secrets / 'gameplay.crt').read_bytes(), cert.read_bytes())
-        self.assertEqual(key.read_bytes(), b'old key')
+        self.assertEqual(key.read_bytes(), self.previous[1])
         self.assertFalse(any(args[0] == 'systemctl' for args in commands))
         SUP.main()
         self.assertEqual(key.read_bytes(), cert.with_suffix('.key').read_bytes())
@@ -248,10 +279,9 @@ class CustodyTests(unittest.TestCase):
         self.refresh_entry_point(cert, lambda args, **_: commands.append(args))
         with self.assertRaisesRegex(RuntimeError, 'certificate symlink refused'):
             SUP.main()
-        self.assertEqual((secrets / 'gameplay.crt').read_bytes(), b'old certificate')
-        self.assertEqual((secrets / 'gameplay.key').read_bytes(), b'old key')
+        self.assertEqual(self.installed(), self.previous)
         self.assertIsNone(SUP.certificate_refresh_state())
-        self.assertTrue(all(args[0] == 'openssl' for args in commands))
+        self.assertEqual(commands, [])
 
     def test_certificate_refresh_acknowledges_the_ready_launch_generation(self):
         cert, secrets = self.gameplay_certificates()
@@ -1178,25 +1208,150 @@ class CustodyTests(unittest.TestCase):
                 SUP.stop_game()
         self.assertEqual(now, SUP.SHUTDOWN_BUDGET)
 
+    def simulate_service(self, state, current=None):
+        """Run the supervisor service against a fake Docker that launches with the installed pair."""
+        identity = state['previous']
+        (self.root / 'migration-baseline.json').write_text(
+            json.dumps(dict(previous=identity, world_id=identity, channel_id=identity, node_identity='test')))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n'
+                             '[launch]\nauthorization_file = "old"\n')
+        SUP.save(state)
+        self.current = current
+        self.commands = []
+        self.started_pairs = []
+        actual_run = subprocess.run
+
+        def container(cycle, running):
+            return {'Id': 'game-' + cycle, 'Config': {'Labels': {'io.oteryn.launch-cycle': cycle}},
+                    'State': {'Running': running, 'Status': 'running' if running else 'exited'}}
+
+        def docker(args, **kwargs):
+            if args[0] != 'docker':
+                return actual_run(args, **kwargs)
+            self.commands.append(args)
+            running = bool(self.current and self.current['State']['Running'])
+            if args[:3] == ['docker', 'container', 'inspect']:
+                if self.current is None:
+                    return self.result(code=1)
+                return self.result(json.dumps([self.current]))
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if args[:3] == ['docker', 'container', 'ls']:
+                game = args[-1] == f'name=^/{SUP.CONTAINER}$'
+                listed = game and self.current is not None and ('--all' in args or running)
+                return self.result(self.current['Id'] if listed else '')
+            if args[:2] == ['docker', 'logs']:
+                if running:
+                    return self.result(f'event=registered node_id={identity} registration_revision=1\n'
+                                       'readiness ready=true')
+                return self.result()
+            if args[:2] == ['docker', 'stop']:
+                if running:
+                    self.current = container(self.current['Config']['Labels']['io.oteryn.launch-cycle'], False)
+                return self.result()
+            if args[:2] == ['docker', 'compose'] and 'up' in args:
+                self.started_pairs.append(self.installed())
+                self.current = container(SUP.os.environ['OTERYN_GAME_CYCLE'], True)
+            return self.result()
+
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+             patch.object(Path, 'glob', return_value=[self.cert]), \
+             patch.object(SUP.subprocess, 'run', side_effect=docker), \
+             patch.object(SUP.signal, 'signal'), patch.dict(SUP.os.environ), \
+             patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop), \
+             patch.multiple(SUP, STOP=False, STOP_DEADLINE=None), \
+             redirect_stderr(io.StringIO()):
+            return SUP.exit_status()
+
+    def exited(self, state):
+        return {'Id': 'game-' + state['cycle'], 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                'State': {'Running': False, 'Status': 'exited'}}
+
+    def ready_state(self):
+        state = self.state('ready')
+        state['node_id'] = state['previous']
+        return state
+
+    def retained(self):
+        return json.loads((self.root / 'current.json').read_text())
+
+    def test_timer_refuses_mixed_pair_and_accepts_completed_caddy_renewal(self):
+        cert, _ = self.gameplay_certificates()
+        renewed = self.pair(cert)
+        cert.write_bytes(self.previous[0])
+        restarts = []
+        self.refresh_entry_point(cert, lambda args, **_: restarts.append(args))
+        with self.assertRaisesRegex(RuntimeError, 'could not be loaded together'):
+            SUP.main()
+        self.assertEqual(self.installed(), self.previous)
+        self.assertIsNone(SUP.certificate_refresh_state())
+        self.assertEqual(restarts, [])
+
+        cert.write_bytes(renewed[0])
+        SUP.main()
+        self.assertEqual(self.installed(), renewed)
+        self.assertTrue(SUP.certificate_refresh_state()['pending'])
+
+    def test_timer_refuses_a_matched_pair_for_the_wrong_hostname(self):
+        self.gameplay_certificates()
+        wrong = self.issue_gameplay_pair('wrong', hostname='other.example')
+        restarts = []
+        self.refresh_entry_point(wrong, lambda args, **_: restarts.append(args))
+        with self.assertRaisesRegex(RuntimeError, 'hostname or validity'):
+            SUP.main()
+        self.assertEqual(self.installed(), self.previous)
+        self.assertIsNone(SUP.certificate_refresh_state())
+        self.assertEqual(restarts, [])
+
+    def test_launch_uses_installed_pair_when_caddy_key_is_missing_or_mixed(self):
+        cert, _ = self.gameplay_certificates()
+        renewed = self.pair(cert)
+        cert.with_suffix('.key').unlink()
+        state = self.ready_state()
+        for invalid_key in (None, self.previous[1]):
+            with self.subTest(invalid_key_present=invalid_key is not None):
+                if invalid_key:
+                    cert.with_suffix('.key').write_bytes(invalid_key)
+                self.assertEqual(self.simulate_service(state, self.exited(state)), 0)
+                self.assertEqual(self.started_pairs, [self.previous])
+                self.assertEqual(self.installed(), self.previous)
+                self.assertEqual(self.retained()['phase'], 'ready')
+                self.assertFalse(SUP.certificate_refresh_state()['pending'])
+        cert.with_suffix('.key').write_bytes(renewed[1])
+        self.assertEqual(self.simulate_service(state, self.exited(state)), 0)
+        self.assertEqual(self.started_pairs, [renewed])
+
+    def test_launch_retries_without_minting_when_both_sources_are_unusable(self):
+        cert, _ = self.gameplay_certificates()
+        renewed = self.pair(cert)
+        cert.with_suffix('.key').unlink()
+        self.install_pair(self.pair(self.issue_gameplay_pair('expired', days=0)))
+        state = self.ready_state()
+        self.assertEqual(self.simulate_service(state, self.exited(state)), 1)
+        retained = self.retained()
+        self.assertEqual(retained['phase'], 'authorizing')
+        self.assertFalse(any('authorization' in args for args in self.commands))
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+        self.assertIsNone(SUP.certificate_refresh_state())
+        cert.with_suffix('.key').write_bytes(renewed[1])
+        self.assertEqual(self.simulate_service(retained, self.current), 0)
+        self.assertEqual(self.retained()['cycle'], retained['cycle'])
+        self.assertEqual(self.started_pairs, [renewed])
+
     def test_certificate_restart_retries_until_renewed_incarnation_is_ready(self):
-        certificates = self.root / 'certificates'
-        source = certificates / 'issuer/game.oteryn.com/game.oteryn.com.crt'
-        source.parent.mkdir(parents=True)
-        source.write_bytes(b'renewed certificate')
-        source.with_suffix('.key').write_bytes(b'renewed key')
-        targets = self.node.parent / 'secrets'
-        targets.mkdir()
-        (targets / 'gameplay.crt').write_bytes(b'old certificate')
-        (targets / 'gameplay.key').write_bytes(b'old key')
+        source, _ = self.gameplay_certificates()
+        renewed = self.pair(source)
         restarts = 0
 
-        def invoke(args, **_):
+        def invoke(args, **kwargs):
             nonlocal restarts
+            if args[0] == 'openssl':
+                return REAL_INVOKE(args, **kwargs)
             if args[0] == 'systemctl':
                 self.assertEqual(args, ['systemctl', 'try-restart', 'oteryn-game.service'])
                 restarts += 1
-                self.assertEqual((targets / 'gameplay.crt').read_bytes(), b'renewed certificate')
-                self.assertEqual((targets / 'gameplay.key').read_bytes(), b'renewed key')
+                self.assertEqual(self.installed(), renewed)
                 if restarts == 1:
                     raise RuntimeError('restart failed')
             return self.result('readiness ready=true')

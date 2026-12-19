@@ -274,8 +274,13 @@ or roll back by writing or removing the marker and then
 
 The certificate timer checks Caddy's renewed `game.oteryn.com` certificate daily,
 installs its private pair as UID 1001 mode 0600 and restarts through that same
-durable controller only when bytes changed. A refresh failure retains the serving
-node and reports failure. Focused controller custody tests:
+durable controller only when bytes changed. The certificate and key are read
+without following symlinks and validated together, for the hostname and current
+validity, from the exact captured bytes. A refresh failure retains the serving
+node and reports failure. A new launch can use a valid installed pair when
+Caddy's files are temporarily unusable. With neither pair usable, the supervisor
+exits for a systemd retry before it issues a launch authorization. Focused
+controller custody tests:
 `python3 deploy/oracle/test_game_supervisor.py`. Real launch/restart acceptance is
 separate from those unit tests and must be recorded against the target host.
 
