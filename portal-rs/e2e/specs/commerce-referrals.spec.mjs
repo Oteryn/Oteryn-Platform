@@ -25,7 +25,7 @@ const messages = {
     "invalid": "Check the e-mail address and try again.",
     "denied": "This invitation cannot be accepted.",
     "accept": "Accept invitation",
-    "accept-hint": "Continue to registration or sign in, then open your referrals page. Only eligible new accounts can accept a new-player invitation.",
+    "accept-hint": "Accept this invitation to continue to your referrals page.",
     "create-link": "Create referral link"
   },
   "pl": {
@@ -48,7 +48,7 @@ const messages = {
     "invalid": "Sprawdź adres e-mail i spróbuj ponownie.",
     "denied": "Nie można przyjąć tego zaproszenia.",
     "accept": "Przyjmij zaproszenie",
-    "accept-hint": "Przejdź do rejestracji lub zaloguj się, a następnie otwórz stronę poleceń. Zaproszenie nowego gracza mogą przyjąć tylko uprawnione nowe konta.",
+    "accept-hint": "Przyjmij zaproszenie, aby przejść do strony poleceń.",
     "create-link": "Utwórz link polecający"
   }
 };

@@ -2667,7 +2667,6 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "jsonschema",
- "lettre",
  "oteryn-bazaar",
  "oteryn-characters",
  "oteryn-core",

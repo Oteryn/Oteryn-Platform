@@ -180,7 +180,7 @@ for file, source in sources.items():
                 paths = [localized_paths[expression]]
             else:
                 paths = [json.loads(expression)]
-            methods = ["GET", "POST"] if ".post(" in handler else ["GET"]
+            methods = router_methods(source, handler, position)
             for path in paths:
                 rows[crate, path] = dict(
                     route=path, crate=crate, methods=methods,

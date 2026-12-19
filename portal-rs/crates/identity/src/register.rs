@@ -30,8 +30,11 @@ pub enum Error {
 }
 
 /// Validate a normalized address before writing a verification destination.
+/// Address literals are refused here, not left to the mail library's parser.
 pub fn valid_verification_email(email: &str) -> bool {
-    let options = email_address::Options::default().without_display_text();
+    let options = email_address::Options::default()
+        .without_display_text()
+        .without_domain_literal();
     email.len() <= 254
         && email.is_ascii()
         && email_address::EmailAddress::parse_with_options(email, options).is_ok()

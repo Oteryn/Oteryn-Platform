@@ -133,8 +133,9 @@ test.describe('with login disabled', () => {
     const target = `/${lang}/account/characters/new`;
     expect((await page.goto(`/${lang}/`)).status()).toBe(200);
     const creation = await page.request.get(target, { maxRedirects: 0 });
-    expect(creation.status()).toBe(303);
-    expect(creation.headers().location).toBe(`/${lang}/login`);
+    // Without a mounted sign-in page the gate refuses instead of redirecting.
+    expect(creation.status()).toBe(401);
+    expect(creation.headers().location).toBeUndefined();
     expect((await page.request.get(`/${lang}/login`, { maxRedirects: 0 })).status()).toBe(404);
     await expect(page.locator(`a[href="${target}"]`)).toHaveCount(0);
     await expect(page.locator('#jak-zaczac').getByText(lang === 'pl'

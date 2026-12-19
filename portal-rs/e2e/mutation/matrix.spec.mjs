@@ -3305,12 +3305,12 @@ test('wiki editorial forms persist bilingual revisions and each review action un
       archived: lang === 'pl' ? 'Zarchiwizowany' : 'Archived',
     };
     const article = `/${lang}/wiki/articles/${slug}`;
-    const create = 'main form[action="/admin/wiki/articles"]';
+    const create = `main form[action="/admin/wiki/articles?lang=${lang}"]`;
     expect((await page.goto('/admin/wiki/articles/create')).status()).toBe(200);
     await check(create, content, draftSamples);
     expect(await snapshot()).toEqual([]);
     await submit(page, create, content);
-    await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
+    await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit\?lang=(?:en|pl)$/);
     await expect(page.locator('main h1 + p')).toContainText(phase.draft);
     const edit = new URL(page.url()).pathname;
     const id = edit.split('/').at(-2);
@@ -3322,7 +3322,7 @@ test('wiki editorial forms persist bilingual revisions and each review action un
     expect(await snapshot()).toEqual([row]);
     expect((await page.request.get(article)).status()).toBe(404);
 
-    const update = `main form[action="/admin/wiki/articles/${id}"]`;
+    const update = `main form[action="/admin/wiki/articles/${id}?lang=${lang}"]`;
     const title = 'Revised editorial guide';
     const changed = await check(update, { note: 'Edit matrix guide', en_title: title }, draftSamples);
     await submit(page, update, { note: 'Edit matrix guide', en_title: title });
@@ -3334,7 +3334,7 @@ test('wiki editorial forms persist bilingual revisions and each review action un
     expect(await snapshot()).toEqual([row]);
 
     expect((await page.goto(edit.replace(/\/edit$/, '/revisions'))).status()).toBe(200);
-    const restore = 'main form[action$="/revisions/1/restore"]';
+    const restore = `main form[action$="/revisions/1/restore?lang=${lang}"]`;
     const first = `main article:has(h2:text-is("${content.en_title} (en) · 1")) ${restore.replace('main ', '')}`;
     const wikiReason = { reason: 'Exercise guide restoration and review' };
     const restoring = await check(first, wikiReason, versionSamples);
@@ -3350,7 +3350,7 @@ test('wiki editorial forms persist bilingual revisions and each review action un
       ['submit-review', 'in_review'], ['return-draft', 'draft'], ['submit-review', 'in_review'],
       ['publish', 'published'], ['unpublish', 'draft'], ['archive', 'archived'],
     ]) {
-      const selector = `main form[action$="/${action}"]`;
+      const selector = `main form[action$="/${action}?lang=${lang}"]`;
       const transition = await check(selector, wikiReason, versionSamples);
       await submit(page, selector, wikiReason);
       await expect(page.locator('main h1 + p')).toContainText(phase[status]);

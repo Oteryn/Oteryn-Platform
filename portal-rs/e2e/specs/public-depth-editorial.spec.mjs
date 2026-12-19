@@ -358,16 +358,16 @@ test('wiki editorial article link renders only the reviewed publication', async 
       pl_markdown: `[${link.pl}](/pl/wiki/calculators)`,
       note: 'Public depth coverage',
     });
-    await expect(editor.page).toHaveURL(/\/admin\/wiki\/articles\/[\da-f-]+\/edit$/);
+    await expect(editor.page).toHaveURL(/\/admin\/wiki\/articles\/[\da-f-]+\/edit\?lang=(?:en|pl)$/);
     await visit(page, article, 404, { noStore: false });
-    await submit(editor.page, 'main form[action$="/submit-review"]', { reason: 'Exercise wiki review workflow' });
+    await submit(editor.page, 'main form[action*="/submit-review?lang="]', { reason: 'Exercise wiki review workflow' });
     await visit(page, article, 404, { noStore: false });
-    await submit(editor.page, 'main form[action$="/publish"]', { reason: 'Exercise wiki review workflow' });
+    await submit(editor.page, 'main form[action*="/publish?lang="]', { reason: 'Exercise wiki review workflow' });
     await visit(page, article, 200, { lang, noStore: false });
     await expect(page.locator('main h1')).toHaveText(title[lang]);
     await page.locator('main').getByRole('link', { name: link[lang], exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/${lang}/wiki/calculators$`));
-    await submit(editor.page, 'main form[action$="/unpublish"]', { reason: 'Exercise wiki review workflow' });
+    await submit(editor.page, 'main form[action*="/unpublish?lang="]', { reason: 'Exercise wiki review workflow' });
     await visit(page, article, 404, { noStore: false });
   } finally {
     await editor.context.close();
