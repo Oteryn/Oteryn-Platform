@@ -287,6 +287,8 @@ assert "^(portal-rs/|\\.github/workflows/portal-rs-(ci|e2e)\\.yml$)" in scope
 assert "steps.files.outputs.portal == 'true'" in scope
 assert "pull-requests: read" in scope
 assert '($portal == "true" or any(.labels[]; .name == "heavy-tests"))' in portal_heavy
+assert ".filename, (.previous_filename // empty)" in scope
+assert 'if [[ "$PORTAL_CHANGED" == true ]]; then' in portal_heavy
 assert "needs: [scope, rust_heavy, build, e2e]" in portal_heavy
 for job in ("rust_heavy", "build"):
     assert f"\n  {job}:\n" in portal_heavy

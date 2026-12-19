@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           portal=false
           if [[ "$CHECK_FILES" == true ]]; then
-            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')"
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
             if grep -Eq '^(portal-rs/|\.github/workflows/portal-rs-(ci|e2e)\.yml$)' <<<"$files"; then
               portal=true
             fi
@@ -358,6 +358,12 @@ jobs:
               exit 1
             fi
             test "$live_heavy" = false
+            if [[ "$PORTAL_CHANGED" == true ]]; then
+              # A draft that changes portal-rs never qualifies on smoke: once it is
+              # ready, the heavy run on the same head must publish the result.
+              echo 'Draft portal PR; the ready-for-review heavy run publishes platform-heavy-gate.'
+              exit 1
+            fi
             if [[ "$RUN_SMOKE" == true ]]; then
               echo "Smoke results: build=$BUILD_RESULT e2e=$E2E_RESULT"
               test "$BUILD_RESULT" = success
