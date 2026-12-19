@@ -709,7 +709,17 @@ async fn preview<A: AccountStateReader>(
 ) -> Result<Response, StatusCode> {
     let lang = preview::locale(&lang)?;
     Ok(match s.events.preview(id, lang, revision).await {
-        Ok(event) => preview::response(detail(lang, event, preview::notice(lang)), lang),
+        Ok(row) => {
+            let alternate = if row.has_alternate {
+                let other = other_locale(lang);
+                format!("/admin/events/{id}/preview/{other}/{revision}")
+            } else {
+                format!("/admin/events/{id}/edit")
+            };
+            let mut page = preview::response(detail(lang, row.event, preview::notice(lang)), lang);
+            page.extensions_mut().insert(AlternateUrl(alternate));
+            page
+        }
         Err(error) => response(error),
     })
 }
