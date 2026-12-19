@@ -277,11 +277,13 @@ class OffsiteBackup(unittest.TestCase):
 
         status = self.run_sync(1)
         error = f'missing checksum for {identity} and no R2 receipt'
+        error += '; no completed platform wal backups found'
         self.assertEqual(status['inventory_errors'], {'platform': error})
         self.assertEqual(status['error'], error)
         self.assertEqual(status['missing_wal_checksums'], [identity])
-        self.assertEqual(status['uploaded'], {'platform': 0, 'game': 3})
-        self.assertEqual(list((bucket / 'platform').rglob('*.tar.age')), [expired])
+        self.assertEqual(status['uploaded'], {'platform': 2, 'game': 3})
+        self.assertFalse((bucket / 'platform' / 'wal').exists())
+        self.assertTrue(expired.exists())
         with contextlib.closing(sqlite3.connect(db_path)) as db:
             receipts = backup.Receipts(db)
             self.assertIsNone(receipts.get(identity))
@@ -297,26 +299,29 @@ class OffsiteBackup(unittest.TestCase):
         self.assertTrue(expired.exists())
         sums(wal_dir, checksum, (name,))
         status = self.run_sync(0)
-        self.assertEqual(status['uploaded'], {'platform': 3, 'game': 0})
+        self.assertEqual(status['uploaded'], {'platform': 1, 'game': 0})
         self.assertEqual(status['deleted'], 1)
         self.assertFalse(expired.exists())
         self.assertEqual({path: backup.sha256(path) for path in (bucket / 'game').rglob('*.tar.age')},
                          game_uploads)
 
-    def test_unreceipted_game_wal_allows_platform_uploads(self):
+    def test_unreceipted_game_wal_allows_other_completed_uploads(self):
         name = '000000010000000000000007.gz'
         identity = f'game/wal/{name}'
         (self.roots['game'] / 'wal' / (name + '.sha256')).unlink()
 
         status = self.run_sync(1)
-        self.assertEqual(status['inventory_errors'], {
-            'game': f'missing checksum for {identity} and no R2 receipt',
-        })
-        self.assertEqual(status['uploaded'], {'platform': 3, 'game': 0})
+        self.assertIn(f'missing checksum for {identity} and no R2 receipt',
+                      status['inventory_errors']['game'])
+        self.assertIn('no completed game wal backups found', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 3, 'game': 2})
         bucket = self.bin / 'bucket'
-        self.assertFalse((bucket / 'game').exists())
-        for kind in ('wal', 'base', 'dump'):
-            self.assertEqual(len(list((bucket / 'platform' / kind).rglob('*.tar.age'))), 1)
+        self.assertFalse((bucket / 'game' / 'wal').exists())
+        for cluster, kinds in (('platform', ('wal', 'base', 'dump')), ('game', ('base', 'dump'))):
+            for kind in kinds:
+                self.assertEqual(len(list((bucket / cluster / kind).rglob('*.tar.age'))), 1)
+        sums(self.roots['game'] / 'wal', name + '.sha256', (name,))
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 1})
 
     def test_expired_unreceipted_wal_is_still_an_inventory_error(self):
         name = '000000010000000000000007.gz'
@@ -328,10 +333,10 @@ class OffsiteBackup(unittest.TestCase):
 
         status = self.run_sync(1)
         self.assertEqual(status['inventory_errors'], {
-            'platform': f'missing checksum for {identity} and no R2 receipt',
+            'platform': f'missing checksum for {identity} and no R2 receipt; no completed platform wal backups found',
         })
-        self.assertEqual(status['uploaded'], {'platform': 0, 'game': 3})
-        self.assertFalse((self.bin / 'bucket' / 'platform').exists())
+        self.assertEqual(status['uploaded'], {'platform': 2, 'game': 3})
+        self.assertFalse((self.bin / 'bucket' / 'platform' / 'wal').exists())
 
     def test_missing_game_dump_does_not_block_platform_r2_uploads(self):
         game_dump = self.roots['game'] / 'daily' / self.stamp / 'game.dump'
@@ -512,6 +517,49 @@ class OffsiteBackup(unittest.TestCase):
             db.execute('DELETE FROM receipts WHERE identity = ?', (f'platform/dump/{self.stamp}',))
         self.assertIn('no verified retained R2 coverage', self.run_sync(1)['error'])
 
+    def test_seeded_cluster_uploads_wal_and_base_when_dump_coverage_fails(self):
+        platform = self.roots['platform']
+        self.run_sync(0)
+        dump, = (self.bin / 'bucket' / 'platform' / 'dump').rglob('*.age')
+        dump.write_bytes(b'damaged remote dump')
+        shutil.rmtree(platform / 'dump')
+        expired = self.put_remote(backup.RemoteObject(
+            'platform/dump/20000101T000000Z', '20000101T000000Z', 'a' * 64, 'b' * 64),
+            trusted=True)
+        base_stamp = (backup.parse_stamp(self.stamp) - dt.timedelta(seconds=1)).strftime(backup.FORMAT)
+        fixture_group(platform, 'platform', 'base', base_stamp)
+        wal = platform / 'wal' / '000000010000000000000008.gz'
+        wal.write_bytes(b'next WAL')
+        sums(wal.parent, wal.name + '.sha256', (wal.name,))
+
+        status = self.run_sync(1)
+        self.assertIn('R2 ciphertext checksum mismatch', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 2, 'game': 0})
+        self.assertEqual(status['deleted'], 0)
+        self.assertTrue(expired.exists())
+
+    def test_stale_remote_coverage_fails_for_each_missing_kind(self):
+        game = self.roots['game']
+        old = dt.datetime.now(backup.UTC) - dt.timedelta(days=2)
+        old_stamp = old.strftime(backup.FORMAT)
+        shutil.rmtree(game / 'daily')
+        base = fixture_group(game, 'game', 'base', old_stamp) / 'physical'
+        fixture_group(game, 'game', 'dump', old_stamp)
+        for name in backup.PHYSICAL:
+            os.utime(base / name, (old.timestamp(), old.timestamp()))
+        wal = game / 'wal' / '000000010000000000000007.gz'
+        wal_stamp = (dt.datetime.now(backup.UTC) - dt.timedelta(hours=2)).timestamp()
+        os.utime(wal, (wal_stamp, wal_stamp))
+        self.run_sync(0)
+        shutil.rmtree(game / 'daily')
+        shutil.rmtree(game / 'wal')
+
+        status = self.run_sync(1)
+        self.assertEqual(set(status['missing_local_types']), {'game/wal', 'game/base', 'game/dump'})
+        for kind in ('wal', 'base', 'dump'):
+            self.assertIn(f'no completed game {kind} backups found', status['error'])
+        self.assertEqual(status['deleted'], 0)
+
     def test_missing_type_without_coverage_blocks_initial_seed(self):
         shutil.rmtree(self.roots['platform'] / 'dump')
         status = self.run_sync(1)
@@ -525,10 +573,16 @@ class OffsiteBackup(unittest.TestCase):
         fixture_group(self.roots['platform'], 'platform', 'dump', old)
         self.run_sync(0)
         shutil.rmtree(dump)
+        wal = self.roots['platform'] / 'wal' / '000000010000000000000008.gz'
+        wal.write_bytes(b'next WAL')
+        sums(wal.parent, wal.name + '.sha256', (wal.name,))
         retention = backup.retention
         with patch.object(backup, 'retention', side_effect=lambda objects, now, *args, **kwargs: retention(
                 objects, now + dt.timedelta(days=2), *args, **kwargs)):
-            self.assertIn('no completed platform dump backups found', self.run_sync(1)['error'])
+            status = self.run_sync(1)
+        self.assertIn('no completed platform dump backups found', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 1, 'game': 0})
+        self.assertEqual(status['deleted'], 0)
         self.assertEqual(len(list((self.bin / 'bucket' / 'platform' / 'dump').rglob('*.tar.age'))), 1)
 
     def test_refuses_corrupt_wal_and_incomplete_platform_manifest(self):

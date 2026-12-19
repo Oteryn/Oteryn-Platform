@@ -28,10 +28,17 @@ PLATFORM_STATE = STATE.with_name('platform-offsite')
 PLATFORM_RETENTION_DAYS = 14
 PLATFORM_RPO_SECONDS = 300
 PLATFORM_RTO_SECONDS = 14400
+# Allow for the hourly off-site copy and the daily backup schedules.
+COVERAGE_MAX_AGE = {
+    'wal': dt.timedelta(minutes=75),
+    'base': dt.timedelta(hours=26),
+    'dump': dt.timedelta(hours=26),
+}
 IMAGE = ('postgres:18.6@sha256:'
          'e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42')
 STAMP = r'[0-9]{8}T[0-9]{6}Z'
 WAL = r'(?:[0-9A-F]{24}(?:\.partial|\.[0-9A-F]{8}\.backup)?|[0-9A-F]{8}\.history)\.gz'
+WAL_SEGMENT = r'[0-9A-F]{24}\.gz'
 SHA = r'[0-9a-f]{64}'
 CLUSTERS = ('platform', 'game')
 PHYSICAL = ('base.tar.gz', 'pg_wal.tar.gz', 'backup_manifest')
@@ -739,20 +746,22 @@ def retention(inventory, now, metadata, *, days=35, keep_monthly=True):
                 yield item
 
 
-def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch):
+def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch, *, now):
     prefix = f'{cluster}/{kind}/'
     candidates = sorted((item for item in inventory.values() if item.identity.startswith(prefix)
                          and item.identity not in expired
-                         and (kind != 'wal' or re.fullmatch(r'[0-9A-F]{24}\.gz',
-                                                          item.identity.removeprefix(prefix)))),
+                         and (kind != 'wal' or re.fullmatch(WAL_SEGMENT, item.identity.removeprefix(prefix)))),
                         key=lambda item: (item.stamp, item.identity), reverse=True)
+    cutoff = now - COVERAGE_MAX_AGE[kind]
     for item in candidates:
+        if parse_stamp(item.stamp) < cutoff:
+            break
         if receipts.get(item.identity) == item:
             remote.verify(item, scratch)
             return
     message = f'no completed {cluster} {kind} backups found'
     if candidates:
-        message += f' and no verified retained {remote.label} coverage'
+        message += f' and no verified retained {remote.label} coverage within the freshness limit'
     raise BackupError(message)
 
 
@@ -786,7 +795,7 @@ def sync_platform(scratch, receipts, result):
                             verify_local_existing=False,
                             days=PLATFORM_RETENTION_DAYS, keep_monthly=False)
     wal = [parse_stamp(item.stamp) for item in inventory.values()
-           if re.fullmatch(r'platform/wal/[0-9A-F]{24}\.gz', item.identity)]
+           if re.fullmatch(rf'platform/wal/{WAL_SEGMENT}', item.identity)]
     if not wal:
         raise BackupError('no completed Platform WAL segments at destination')
     result['latest_archived_wal_at'] = max(wal).isoformat()
@@ -808,12 +817,10 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
     inventories = {}
     failures = {cluster: [] for cluster in roots}
     missing_checksums = set()
-    unreceipted_wal = set()
 
     def require_wal_receipt(identity):
         missing_checksums.add(identity)
         if receipts.get(identity) is None:
-            unreceipted_wal.add(identity.split('/', 1)[0])
             raise BackupError(f'missing checksum for {identity} and no R2 receipt')
 
     for cluster, root in roots.items():
@@ -823,12 +830,7 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
         with collect_failure(errors, f'{cluster} spool inventory'):
             if root is None:
                 root = cluster_spool(cluster)
-            completed = local_groups(cluster, root, errors, on_missing_checksum=require_wal_receipt)
-            # A spool with WAL artifacts but no usable segment cannot seed this cluster.
-            if cluster not in unreceipted_wal or any(
-                    group.kind == 'wal' and not group.name.endswith('.history.gz')
-                    for group in completed.values()):
-                groups[cluster] = completed
+            groups[cluster] = local_groups(cluster, root, errors, on_missing_checksum=require_wal_receipt)
     inventory_errors = cluster_errors(failures)
     if inventory_errors:
         result['inventory_errors'] = inventory_errors
@@ -864,16 +866,17 @@ def sync_cluster(cluster, groups, inventory, remote, recipient, scratch, receipt
     expired = {item.identity for item in retention(projected, now, receipts.metadata, **retention_options)}
     dump_coverage_errors = []
     for kind in ('wal', 'base', 'dump'):
-        if any(group.kind == kind and group.identity not in expired for group in groups.values()):
+        if any(group.kind == kind and group.identity not in expired
+               and (kind != 'wal' or re.fullmatch(WAL_SEGMENT, group.name)) for group in groups.values()):
             continue
         result.setdefault('missing_local_types', []).append(f'{cluster}/{kind}')
         coverage_errors = dump_coverage_errors if kind == 'dump' else errors
         with collect_failure(coverage_errors, f'{cluster} {kind} coverage'):
-            verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch)
+            verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch, now=now)
     errors.extend(dump_coverage_errors)
     if errors:
         result.setdefault('inventory_errors', {}).update(cluster_errors({cluster: errors}))
-    if dump_coverage_errors:
+    if dump_coverage_errors and not any(receipts.get(item.identity) == item for item in inventory.values()):
         return
     for group in groups.values():
         if group.identity in expired:

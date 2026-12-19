@@ -1328,20 +1328,35 @@ class CustodyTests(unittest.TestCase):
             stop.assert_called_once_with()
             supervise.assert_not_called()
 
-    def test_stop_hook_includes_the_retained_ops_worker(self):
-        state = self.state()
+    def test_stop_hook_after_crash_leaves_retained_worker_for_restart(self):
+        state = self.state('assigning')
         state['ops_attempted'] = True
         SUP.save(state)
-        worker = SUP.ops_name(state, 'authorization')
+        worker = SUP.ops_name(state, 'assignment')
+        active = True
+
+        def docker(args, **_):
+            nonlocal active
+            if args[1] == 'stop' and worker in args:
+                active = False
+            return self.result()
+
         with patch.object(SUP.os, 'geteuid', return_value=0), \
              patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--ensure-stopped']), \
-             patch.object(SUP.subprocess, 'run', return_value=self.result()) as docker:
+             patch.object(SUP.subprocess, 'run', side_effect=docker):
             self.assertEqual(SUP.exit_status(), 0)
-        self.assertEqual(docker.call_args_list[0].args[0],
-                         ['docker', 'stop', '-t', '60', SUP.CONTAINER, worker])
-        self.assertEqual(docker.call_args_list[1].args[0],
-                         ['docker', 'container', 'ls', '--quiet', '--filter',
-                          f'name=^/{SUP.CONTAINER}$', '--filter', f'name=^/{worker}$'])
+
+        def complete_worker(key, timeline, _, request):
+            if key == 'listing' and active:
+                if timeline.count(key) == 1:
+                    return self.result('still-active-id')
+                request.write_bytes(b'exact durable input')
+
+        timeline = self.recover_start('assigning', complete_worker, fields={'ops_attempted': True})
+        self.assertEqual(timeline.count('listing'), 2)
+        self.assertEqual(timeline.count('assignment-reconcile'), 1)
+        self.assertNotIn('assignment-replace', timeline)
+        self.assertNotIn('compose', timeline)
 
     def test_stop_hook_refuses_lock_contention_and_unknown_arguments(self):
         for args in (['--ensure-stopped'], ['--ensure-stopped', 'extra']):

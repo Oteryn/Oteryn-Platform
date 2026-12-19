@@ -369,32 +369,15 @@ class RetryableStopError(RetryableGameError):
     pass
 
 
-def retained_ops_worker():
-    try:
-        state = json.loads((ROOT / 'current.json').read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(state, dict) or not state.get('ops_attempted'):
-        return None
-    cycle = state.get('cycle')
-    if not isinstance(cycle, str) or not re.fullmatch(r'[0-9a-f]{32}', cycle):
-        return None
-    operation = {'authorizing': 'authorization', 'assigning': 'assignment'}.get(str(state.get('phase')))
-    return ops_name(state, operation) if operation else None
-
-
-def stop_game(*workers):
-    names = (CONTAINER, *workers)
-    verify = ['docker', 'container', 'ls', '--quiet']
-    for name in names:
-        verify.extend(['--filter', f'name=^/{name}$'])
+def stop_game():
+    verify = ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$']
     deadline = STOP_DEADLINE if STOP else time.monotonic() + SHUTDOWN_BUDGET
     reason = 'could not verify the Game container stopped'
     while (remaining := deadline - time.monotonic()) > 0:
         # Keep Docker's graceful stop period and reserve time to verify or retry.
         if remaining > 5:
             try:
-                subprocess.run(['docker', 'stop', '-t', '60', *names],
+                subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                timeout=min(70, remaining - 5))
             except (OSError, subprocess.SubprocessError):
@@ -699,8 +682,8 @@ def main():
     with os.fdopen(fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args == ['--ensure-stopped']:
-            worker = retained_ops_worker()
-            stop_game(*((worker,) if worker else ()))
+            # A restarted controller waits for retained ops before inspecting their files.
+            stop_game()
             return
         try:
             supervise()
