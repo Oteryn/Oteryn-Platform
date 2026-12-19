@@ -1651,6 +1651,51 @@ async fn lost_reissued_cookie_recovers_once_within_grace() -> TestResult {
     db.close().await
 }
 
+/// Applies `change` to the successor after its rotation, then presents the
+/// previous cookie inside the grace window.
+async fn previous_cookie_after_successor_update(change: &'static str) -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, successor) = lost_reissue(&db.pool, account).await?;
+    let updated = sqlx::query(change)
+        .bind(hash(&successor))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(updated.rows_affected(), 1);
+
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT, "{change}");
+    assert!(issued_token(&late).is_none(), "{change}");
+    assert_eq!(
+        session_account(&db.pool, &successor).await?,
+        Some(Some(account))
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn successor_session_data_change_ends_recovery() -> TestResult {
+    previous_cookie_after_successor_update(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('mfa_grant','granted','admin_control_step_up',true),updated_at=clock_timestamp() WHERE id_hash=$1",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn successor_sudo_change_ends_recovery() -> TestResult {
+    previous_cookie_after_successor_update("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '5 minutes',updated_at=clock_timestamp() WHERE id_hash=$1")
+        .await
+}
+
+#[tokio::test]
+async fn successor_authorization_change_ends_recovery() -> TestResult {
+    previous_cookie_after_successor_update(
+        "UPDATE web_sessions SET authorization_generation=coalesce(authorization_generation,0)+1,updated_at=clock_timestamp() WHERE id_hash=$1",
+    )
+    .await
+}
+
 #[tokio::test]
 async fn delivered_successor_is_not_recovered_by_previous_cookie() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
