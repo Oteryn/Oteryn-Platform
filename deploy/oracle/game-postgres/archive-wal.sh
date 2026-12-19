@@ -36,21 +36,30 @@ main() {
     [[ -d "$dir" && -w "$dir" ]] || fail "spool $dir is not prepared (run prepare-game.sh)"
 
     target="$dir/$name.gz"
-    if [[ -e "$target" ]]; then
-        # A retry after a crash between the rename and PostgreSQL recording success: accept identical content.
-        # The crash may also have come before the directory sync, so the success path makes the files and
-        # their directory entries durable before PostgreSQL may recycle the segment.
-        if [[ -f "$target.sha256" ]] \
-            && [[ "$(sha256sum < "$target" | awk '{ print $1 }')" == "$(awk '{ print $1 }' "$target.sha256")" ]] \
-            && gzip -dc -- "$target" | cmp -s -- - "$source_path"; then
-            sync -- "$target.sha256" "$target" "$dir" || fail "cannot sync the archived $name"
-            exit 0
+    checksum="$target.sha256"
+    if [[ -e "$target" || -L "$target" ]]; then
+        # PostgreSQL still has the source when it retries after publication.
+        if [[ ! -f "$target" || -L "$target" ]] || ! gzip -dc -- "$target" | cmp -s -- - "$source_path"; then
+            fail "$name is already archived with different content; refusing to overwrite it"
         fi
-        fail "$name is already archived with different content; refusing to overwrite it"
+        if [[ -L "$checksum" || ( -e "$checksum" && ! -f "$checksum" ) ]]; then
+            fail "unsafe checksum path for $name"
+        fi
+        digest="$(sha256sum < "$target")"
+        expected="${digest%% *}  $name.gz"
+        if ! cmp -s -- "$checksum" <(printf '%s\n' "$expected"); then
+            pending="$(mktemp -- "$dir/.$name.sha256.tmp.XXXXXXXX")"
+            trap 'rm -f -- "$pending"' EXIT
+            printf '%s\n' "$expected" > "$pending"
+            sync -- "$pending"
+            mv -fT -- "$pending" "$checksum"
+            trap - EXIT
+        fi
+        sync -- "$checksum" "$target" "$dir" || fail "cannot sync the archived $name"
+        exit 0
     fi
 
-    # The free-space floor guards new writes only: a retry of a segment that is already archived intact
-    # (above) writes nothing, so a full spool never keeps it in pg_wal.
+    # The free-space floor guards new WAL writes. A retry needs at most one checksum file.
     free_kb="$(df -Pk -- "$dir" | awk 'NR == 2 { print $4 }')"
     [[ "$free_kb" =~ ^[0-9]+$ ]] || fail "cannot read the free space of $dir"
     (( free_kb >= min_free_mb * 1024 )) || fail "spool free space $((free_kb / 1024)) MiB is below ${min_free_mb} MiB"
@@ -58,11 +67,12 @@ main() {
     tmp="$dir/.$name.gz.tmp.$$"
     trap 'rm -f -- "$tmp" "$tmp.sha256"' EXIT
     gzip -c -6 -- "$source_path" > "$tmp"
-    printf '%s  %s\n' "$(sha256sum < "$tmp" | awk '{ print $1 }')" "$name.gz" > "$tmp.sha256"
+    digest="$(sha256sum < "$tmp")"
+    printf '%s  %s\n' "${digest%% *}" "$name.gz" > "$tmp.sha256"
     sync -- "$tmp" "$tmp.sha256"
     # Checksum first: a data file never exists without its checksum (restore-wal.sh refuses one that does).
-    mv -f -- "$tmp.sha256" "$target.sha256"
-    mv -- "$tmp" "$target"
+    mv -fT -- "$tmp.sha256" "$checksum"
+    mv -T -- "$tmp" "$target"
     sync -- "$dir"
     trap - EXIT
 }

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { ledgerTest as test, expect } from '../fixtures.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';

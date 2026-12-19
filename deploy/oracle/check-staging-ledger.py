@@ -1,4 +1,4 @@
-"""Run one recorder test in a read-only container. Requires Docker and e2e npm ci."""
+"""Exercise staging ledger capture in read-only containers. Requires Docker and e2e npm ci."""
 
 import json
 import os
@@ -38,7 +38,21 @@ def test_staging_ledger_writes_to_writable_artifacts():
         (source / 'specs' / 'ledger.spec.mjs').write_text(SPEC)
         (source / 'local.mjs').write_text("""\
 import { createServer } from 'node:http';
+const cookies = {
+  pl: ['Polityka plików cookie', 'Wersja robocza — dane operatora zostaną zastąpione.',
+    'Wersja robocza — dane operatora są tymczasowe.'],
+  en: ['Cookie Policy', 'Draft — operator data will be replaced.',
+    'Draft — operator details are placeholders.'],
+};
 createServer((request, response) => {
+  const locale = /^\\/(pl|en)\\/legal\\/cookies$/.exec(request.url)?.[1];
+  if (locale) {
+    const [title, notice, note] = cookies[locale];
+    response.writeHead(200, {'content-type': 'text/html; charset=utf-8'}).end(
+      `<main><h1>${title}</h1><aside role="note"><p>${notice}</p></aside>
+        <article><h2>Cookies</h2><p>${note}</p>0000000000</article></main>`);
+    return;
+  }
   response.writeHead(request.url === '/en' ? 200 : 404).end();
 }).listen(18443, '127.0.0.1');
 """)
@@ -61,7 +75,7 @@ function ready() {
         # checkout in the container or a portal build in this focused test.
         revision = Path(temporary) / 'ledger-revision'
 
-        def qualify(name, spec, image_revision):
+        def qualify(name, spec, image_revision, launcher=browser, image='node:24-bookworm'):
             artifacts = Path(temporary) / name
             (artifacts / 'scratch').mkdir(parents=True)
             (artifacts / 'scratch' / 'env.json').write_text('{}')
@@ -83,12 +97,12 @@ function ready() {
                     '-e', 'HOME=/tmp', '-e', 'PORTAL_E2E_SCRATCH=/tmp/scratch',
                     '-e', 'PLAYWRIGHT_JSON_OUTPUT_FILE=/tmp/report.json',
                     '-e', 'PORTAL_E2E_ORIGIN=http://127.0.0.1:18443',
-                    'node:24-bookworm', 'node', *arguments,
+                    image, 'node', *arguments,
                 ], capture_output=True, text=True, timeout=min(timeout, 45))
                 return result
 
             result = None
-            with patch.object(staging, 'BROWSER', browser), patch.object(staging, 'test_container', run_browser):
+            with patch.object(staging, 'BROWSER', launcher), patch.object(staging, 'test_container', run_browser):
                 ok, summary = staging.playwright(artifacts, spec, [])
             return ok, summary, result, artifacts / 'report.json', list(artifacts.rglob('*.jsonl'))
 
@@ -116,6 +130,31 @@ function ready() {
             assert not ok
             assert summary == ['Playwright did not produce a JSON report']
             assert not report.exists() and not files
+
+        # Exercise the documented spec with the real browser and teardown.
+        # Select its read-only cookie test to keep this check database-free.
+        legal_spec = 'specs/legal-pages.spec.mjs'
+        shutil.copyfile(e2e / legal_spec, source / legal_spec)
+        legal_launcher = browser.replace(
+            "outputDir: '/tmp/artifacts',",
+            "outputDir: '/tmp/artifacts', grep: /legal page shows the default cookies text/,")
+        legal_launcher = legal_launcher.replace(
+            "'--project=pl-1440',", "'--project=pl-1440', '--project=en-390',")
+        ok, summary, result, report, files = qualify(
+            'legal', legal_spec, SHA, legal_launcher,
+            f'mcr.microsoft.com/playwright:v{staging.PLAYWRIGHT_VERSION}-noble')
+        assert result.returncode == 0, report.read_text() if report.exists() else result.stderr
+        assert ok and 'Playwright ledger JSONL files: 2' in summary, summary
+        capture = json.loads(report.read_text())['config']['metadata']['ledger']
+        assert capture['revision'] == SHA and capture['clean'] is True
+        assert capture['runId'] not in run_ids
+        rows = [json.loads(line) for file in files for line in file.read_text().splitlines()]
+        legal_rows = [row for row in rows if row['route_pattern'] == '/{lang}/legal/cookies']
+        assert len(legal_rows) == 2
+        assert {row['project'] for row in legal_rows} == {'pl-1440', 'en-390'}
+        assert len({row['worker'] for row in legal_rows}) == 2
+        assert all(row['capture'] == capture and row['spec'] == legal_spec
+                   and row['method'] == 'GET' and row['status'] == 200 for row in legal_rows)
 
         assert not (source / 'test-results').exists()
 

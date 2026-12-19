@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { test, expect } from '@playwright/test';
+import { ledgerTest as test, expect } from '../fixtures.mjs';
 import { clientId } from '../gameapi-stack.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { publishGatewayFixture, withGatewayHarness } from '../harness-gateway.mjs';
