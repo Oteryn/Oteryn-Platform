@@ -1395,6 +1395,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         grant_confirmation: false,
         use_any_permission: false,
         players_enabled: false,
+        invitation_key: None,
         identity: Identity(identity),
         auth: Arc::new(Authorizer::new(pool.clone(), Identity(identity))),
         pool: pool.clone(),

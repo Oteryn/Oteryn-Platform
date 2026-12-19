@@ -208,6 +208,7 @@ pub(crate) struct Panel<I, A> {
     use_any_permission: bool,
     players_enabled: bool,
     grant_confirmation: bool,
+    invitation_key: Option<crate::rbac::staff::InvitationKey>,
     identity: I,
     pub(crate) auth: Arc<Authorizer<A>>,
     pub(crate) pool: PgPool,
@@ -572,6 +573,7 @@ fn guarded_with_permission_mode<I: StaffSession, A: AccountStateReader + 'static
         use_any_permission,
         players_enabled: false,
         grant_confirmation: false,
+        invitation_key: None,
         identity,
         auth: Arc::new(auth),
         pool,
@@ -638,12 +640,17 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![config.csrf_origin()];
     let admin_csrf = session.csrf.clone();
+    let invitation_key = config
+        .admin_panel
+        .then(invitations::configured_key)
+        .flatten();
     let state = Arc::new(Panel {
         config,
         required: Vec::new(),
         use_any_permission: false,
         players_enabled,
         grant_confirmation,
+        invitation_key,
         identity,
         auth: Arc::new(Authorizer::new(pool.clone(), accounts).with_game_flags(
             crate::rbac::GamePermissionFlags {
@@ -1437,7 +1444,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     };
     let invitations_label = match (
         invitations::allowed(&s, context, Permission::ListStaffInvites).await,
-        invitations::allowed(&s, context, Permission::CreateStaffInvite).await,
+        if s.invitation_key.is_some() {
+            invitations::allowed(&s, context, Permission::CreateStaffInvite).await
+        } else {
+            Ok(false)
+        },
     ) {
         (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-title")),
         (Ok(false), Ok(false)) => None,

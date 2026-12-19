@@ -368,6 +368,66 @@ mod tests {
     use crate::reset_http::tests::db;
 
     #[tokio::test]
+    async fn registration_worker_admits_only_valid_mail_configuration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CASE: &str = "TEST_REGISTRATION_WORKER_MAIL_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
+            let mut registry = Registry::default();
+            assert_eq!(ready(), case == "valid");
+            assert_eq!(
+                register(&mut registry, pool).is_ok(),
+                matches!(case.as_str(), "valid" | "off")
+            );
+            assert_eq!(registry.handles("email.verify"), case == "valid");
+            return Ok(());
+        }
+
+        for (case, setting, value) in [
+            ("off", "OTERYN_PUBLIC_ORIGIN", "https://portal.test/"),
+            (
+                "origin-port",
+                "OTERYN_PUBLIC_ORIGIN",
+                "https://portal.test:0",
+            ),
+            ("tls", "OTERYN_SMTP_TLS_MODE", "plain"),
+            (
+                "fragment",
+                "OTERYN_PUBLIC_ORIGIN",
+                "https://portal.test/#fragment",
+            ),
+            ("credentials", "OTERYN_SMTP_PASSWORD", ""),
+            ("valid", "OTERYN_PUBLIC_ORIGIN", "https://portal.test:8443/"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", "registration_delivery::tests::registration_worker_admits_only_valid_mail_configuration", "--nocapture"])
+                .env(CASE, case)
+                .env_remove("OTERYN_SMTP_FROM")
+                .env_remove("OTERYN_SMTP_TLS_MODE")
+                .env_remove("OTERYN_SMTP_PORT")
+                .env_remove("OTERYN_SMTP_HOST")
+                .env_remove("OTERYN_SMTP_USERNAME")
+                .env_remove("OTERYN_SMTP_PASSWORD")
+                .env_remove("OTERYN_MAIL_FROM")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test/")
+                .env("OTERYN_MFA_KEY", "ab".repeat(32));
+            if case != "off" {
+                command.envs([
+                    ("OTERYN_SMTP_HOST", "smtp.example.test"),
+                    ("OTERYN_SMTP_USERNAME", "test-user"),
+                    ("OTERYN_SMTP_PASSWORD", "test-password"),
+                    ("OTERYN_MAIL_FROM", "portal@example.test"),
+                ]);
+            }
+            let status = command.env(setting, value).status()?;
+            assert!(status.success(), "registration worker mail case {case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn r2_mail_admission_requires_the_worker_security_sender()
     -> Result<(), Box<dyn std::error::Error>> {
         use axum::{
