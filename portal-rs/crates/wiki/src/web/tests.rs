@@ -2111,7 +2111,12 @@ async fn staff_wiki_selected_language_survives_browser_mutations() {
             let transition = html_attribute(&editor, "action", &format!("{article}/{action}"));
             let response = submit(transition, token, "lock_version=bad").await;
             assert_staff_error(response, StatusCode::UNPROCESSABLE_ENTITY, lang).await;
-            let response = submit(transition, token, &format!("lock_version={version}")).await;
+            let response = submit(
+                transition,
+                token,
+                &format!("lock_version={version}&reason=Review+wiki+change"),
+            )
+            .await;
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             assert_eq!(response.headers()[header::LOCATION], edit_url);
         }
@@ -2128,13 +2133,14 @@ async fn staff_wiki_selected_language_survives_browser_mutations() {
         assert_staff_error(response, StatusCode::UNPROCESSABLE_ENTITY, lang).await;
         let response = submit(restore, "wrong", "lock_version=4").await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let response = submit(restore, token, "lock_version=4").await;
+        let restore_form = "lock_version=4&reason=Review+wiki+change";
+        let response = submit(restore, token, restore_form).await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], edit_url);
         let editor = localized_staff_page(&app, edit_url, lang).await;
         assert!(editor.contains(">Original</textarea>"));
 
-        let replay = submit(restore, token, "lock_version=4").await;
+        let replay = submit(restore, token, restore_form).await;
         assert_staff_error(replay, StatusCode::CONFLICT, lang).await;
         let (guide, values) = db.repo().get(db.context(), id).await.unwrap();
         assert_eq!((guide.version, guide.status.as_str()), (5, "draft"));
@@ -2249,17 +2255,21 @@ async fn staff_editor_previews_only_saved_translations() {
         );
         let created = submit_editor_form(&app, ARTICLES, &cookie, form.clone()).await;
         assert_eq!(created.status(), StatusCode::SEE_OTHER);
-        let edit = created.headers()[header::LOCATION].to_str().unwrap();
+        let location = created.headers()[header::LOCATION].to_str().unwrap();
+        // The redirect keeps the request's staff language (English by default).
+        let edit = location.strip_suffix("?lang=en").unwrap();
         let path = edit.strip_suffix("/edit").unwrap();
         let id = path.rsplit('/').next().unwrap().parse().unwrap();
         let saved_preview = format!("{path}/preview/{saved}");
         let missing_preview = format!("{path}/preview/{missing}");
-        let saved_link = format!(r#"href="{saved_preview}""#);
-        let missing_link = format!(r#"href="{missing_preview}""#);
+        // Preview links carry the staff language; any link to the missing
+        // edition counts as offering it.
+        let saved_link = format!(r#"href="{saved_preview}?lang="#);
+        let missing_link = format!(r#"href="{missing_preview}"#);
 
         for listing in ["/admin/wiki", ARTICLES] {
             let html = body(get(app.clone(), listing).await).await;
-            assert!(html.contains(&format!(r#"href="{edit}""#)));
+            assert!(html.contains(&format!(r#"href="{location}""#)));
             assert!(!html.contains("/preview/"));
             assert_eq!(
                 get(disabled.clone(), listing).await.status(),
@@ -2318,7 +2328,7 @@ async fn staff_editor_previews_only_saved_translations() {
         let history = format!("{path}/revisions");
         let restore = format!("{history}/1/restore");
         let html = body(get(app.clone(), &history).await).await;
-        assert!(html.contains(&format!(r#"action="{restore}""#)));
+        assert!(html.contains(&format!(r#"action="{restore}?lang=en""#)));
         assert!(!html.contains("/preview/"));
         for status in [StatusCode::SEE_OTHER, StatusCode::CONFLICT] {
             let response = post(
@@ -2644,7 +2654,7 @@ async fn postgres_staff_refuses_second_published_binding() {
             let response = post(app.clone(), ARTICLES, &cookie, &csrf, &form).await;
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
             let edit = response.headers()[header::LOCATION].to_str().unwrap();
-            let article = edit.strip_suffix("/edit").unwrap().to_owned();
+            let article = edit.strip_suffix("/edit?lang=en").unwrap().to_owned();
             let edit =
                 format!("{form}&lock_version=1&reason=Review+wiki+change&entity_key={binding}");
             assert_eq!(

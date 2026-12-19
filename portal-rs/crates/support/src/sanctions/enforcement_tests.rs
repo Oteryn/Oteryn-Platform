@@ -926,6 +926,7 @@ async fn postgres_late_apply_refusal_allows_new_stream_during_pending_expiry() -
             .env("OTERYN_LCFA_ENABLED", "true")
             .env("OTERYN_LCFA_SOURCE_AUTHORITY", "game")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9")
             .status()?;
         assert!(child.success());
         return Ok(());
