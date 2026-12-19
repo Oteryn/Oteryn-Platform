@@ -668,7 +668,7 @@ async fn finish_mfa(
 }
 
 /// The portal browser stack, configured from the process environment.
-async fn browser_app(pool: &PgPool, host: &str) -> TestResult<Router> {
+async fn browser_app(pool: &PgPool, host: &str, delivery: bool) -> TestResult<Router> {
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
@@ -702,15 +702,21 @@ async fn browser_app(pool: &PgPool, host: &str) -> TestResult<Router> {
             pool.clone(),
         )?);
     let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = oteryn_identity::login::enabled();
+    registry.registration = delivery && registry.login;
+    let login = registry.login;
     let app = app.layer(middleware::from_fn_with_state(
         Shell {
-            registry: oteryn_ui::Registry::default(),
+            registry,
             sessions: SessionLayer::new(pool.clone()),
         },
         shell,
     ));
-    let app = crate::registration_delivery::admission(app, true, true);
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = oteryn_web::register::configured(app);
+    let app = configured(crate::registration_delivery::admission(
+        app, delivery, login,
+    ))?;
     Ok(app)
 }
 
@@ -745,7 +751,7 @@ async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestRes
     let email = "shared-operator@example.test";
     let (_, _, codes) = enrolled_staff_operator(pool, email).await?;
     let mut codes = codes.iter();
-    let app = browser_app(pool, PUBLIC).await?;
+    let app = browser_app(pool, PUBLIC, true).await?;
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -808,7 +814,53 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let email = "operator@example.test";
     let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
 
-    let app = browser_app(pool, STAFF).await?;
+    let app = browser_app(pool, STAFF, true).await?;
+    let signup_off = browser_app(pool, STAFF, false).await?;
+    for (router, delivery) in [(&app, true), (&signup_off, false)] {
+        for host in [PUBLIC, STAFF] {
+            for (path, lang) in [
+                ("/login", "en"),
+                ("/en/login", "en"),
+                ("/pl/login", "pl"),
+                ("/mfa/login", "en"),
+                ("/en/mfa/login", "en"),
+                ("/pl/mfa/login", "pl"),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(browser_request(path, host).body(Body::empty())?)
+                    .await?;
+                let (_, _, html) = form_page(response).await?;
+                assert!(
+                    html.contains(&format!("action=\"/{lang}/login\"")),
+                    "{host}{path}"
+                );
+                let link = format!("href=\"/{lang}/register\"");
+                if host == PUBLIC && delivery {
+                    assert!(
+                        html.contains(&format!("class=\"op-button\" {link}")),
+                        "{host}{path}"
+                    );
+                } else {
+                    assert!(!html.contains(&link), "{host}{path}");
+                }
+            }
+            if host == STAFF || !delivery {
+                let status = if host == STAFF {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                };
+                for path in ["/en/register", "/pl/register"] {
+                    let response = router
+                        .clone()
+                        .oneshot(browser_request(path, host).body(Body::empty())?)
+                        .await?;
+                    assert_eq!(response.status(), status, "{host}{path}");
+                }
+            }
+        }
+    }
 
     let response = app
         .clone()
