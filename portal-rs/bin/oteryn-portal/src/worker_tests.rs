@@ -120,10 +120,10 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
         .await?;
         tx.commit().await?;
 
-        for (panel, expected) in [
-            ("false", ("pending", 0)),
-            ("true", ("pending", 0)),
-            ("true", ("done", 1)),
+        for (panel, expected, expected_error) in [
+            ("false", ("pending", 0), None),
+            ("true", ("pending", 0), Some("staff invitation signing key does not match")),
+            ("true", ("done", 1), None),
         ] {
             let result = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -147,12 +147,14 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
-            let (state, attempts): (String, i32) =
-                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+            let (state, attempts, error, released): (String, i32, Option<String>, bool) =
+                outbox::query_as("SELECT state,attempts,last_error,leased_until IS NULL FROM outbox WHERE id=$1")
                     .bind(job)
                     .fetch_one(&db.pool)
                     .await?;
             assert_eq!((state.as_str(), attempts), expected);
+            assert_eq!(error.as_deref(), expected_error);
+            assert!(released);
             if panel == "true" && state == "pending" {
                 query("UPDATE staff_invitations SET revoked_at=clock_timestamp() WHERE id=$1")
                     .bind(invitation)

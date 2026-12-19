@@ -1179,6 +1179,11 @@ async fn generic_role_revocation_requires_a_nonterminating_survivor() -> TestRes
         )
     };
     assert!(matches!(revoke().await, Err(super::Error::Denied)));
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.roles.grant')")
+        .bind(manager)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(revoke().await, Err(super::Error::Denied)));
     sqlx::query("UPDATE account_terminations SET cancelled_at=now() WHERE account_id=$1")
         .bind(pending)
         .execute(&db.pool)
@@ -1806,6 +1811,21 @@ async fn panel_protected_revoke_requires_independent_live_approval() -> TestResu
             Err(super::Error::Denied)
         ));
         if decision == "expire" {
+            sqlx::query(
+                "DELETE FROM role_permissions WHERE role_id=$1 AND permission='admin.roles.grant'",
+            )
+            .bind(role)
+            .execute(&db.pool)
+            .await?;
+            assert_eq!(review("approve-revoke").await?, StatusCode::FORBIDDEN);
+            assert_eq!(review("decline-revoke").await?, StatusCode::FORBIDDEN);
+            assert!(assigned().await?);
+            sqlx::query(
+                "INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.roles.grant')",
+            )
+            .bind(role)
+            .execute(&db.pool)
+            .await?;
             sqlx::query("UPDATE privileged_role_grants SET expires_at=now() WHERE id=$1")
                 .bind(id)
                 .execute(&db.pool)
@@ -2209,6 +2229,20 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
         .await?;
     let assignment =
         |action| format!("action={action}&account={target}&role={role}&reason=role_assignment");
+    let remove_grant = || {
+        sqlx::query("DELETE FROM role_permissions WHERE permission='admin.roles.grant' AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
+            .execute(&db.pool)
+    };
+    let restore_grant = || {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission) SELECT id,'admin.roles.grant' FROM roles WHERE key='platform_admin'")
+            .execute(&db.pool)
+    };
+    remove_grant().await?;
+    assert_eq!(
+        request_as_manager(assignment("request-grant")).await?,
+        StatusCode::FORBIDDEN
+    );
+    restore_grant().await?;
     assert_eq!(
         request_as_manager(assignment("grant")).await?,
         StatusCode::FORBIDDEN
@@ -2242,6 +2276,30 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
         .fetch_one(&db.pool)
     };
     assert!(!assigned().await?);
+    remove_grant().await?;
+    assert_eq!(
+        post_role(
+            approver_app.clone(),
+            &second_cookie,
+            &second_csrf,
+            approve.clone()
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    restore_grant().await?;
+    assert_eq!(
+        post_role(
+            approver_app.clone(),
+            &second_cookie,
+            &second_csrf,
+            format!(
+                "action=approve-grant&grant_request={request}&version=0&reason=role_assignment"
+            ),
+        )
+        .await?,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         post_role(approver_app, &second_cookie, &second_csrf, approve).await?,
         StatusCode::SEE_OTHER
@@ -2706,5 +2764,62 @@ async fn audit_evidence_waits_for_account_before_locking_session() -> TestResult
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(exports, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn panel_role_revocation_requires_grant_authority() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let actor = db.actor.account;
+    let target = Uuid::now_v7();
+    for account in [actor, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(target)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let routes = app(&db);
+    let (cookie, csrf, _) = role_page(&db, routes.clone(), actor).await?;
+    let revoke = |target| {
+        post_role(
+            routes.clone(),
+            &cookie,
+            &csrf,
+            format!("action=revoke&account={target}&role={role}&reason=role_assignment"),
+        )
+    };
+    let permission = "admin.roles.grant";
+    let admin_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+        .fetch_one(&db.pool)
+        .await?;
+    sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission=$2")
+        .bind(admin_role)
+        .bind(permission)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(revoke(target).await?, StatusCode::FORBIDDEN);
+    let (_, _, html) = role_page(&db, routes.clone(), actor).await?;
+    assert!(!html.contains("value=\"revoke\""));
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+        .bind(admin_role)
+        .bind(permission)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(revoke(Uuid::nil()).await?, StatusCode::BAD_REQUEST);
+    assert_eq!(revoke(target).await?, StatusCode::SEE_OTHER);
+    let assigned: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+    )
+    .bind(target)
+    .bind(role)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!assigned);
     db.close().await
 }

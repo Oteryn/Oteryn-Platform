@@ -357,7 +357,7 @@ async fn client_build_qualification_uses_the_staff_session() {
 }
 
 #[test]
-fn staff_return_path_stays_inside_admin_after_url_normalization() {
+fn staff_return_path_stays_inside_staff_families_after_url_normalization() {
     for target in [
         "/admin",
         "/admin/roles?view=active",
@@ -368,12 +368,23 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/console/worlds?lang=pl&agent=edge-1&target=world-1",
         "/console/nodes?lang=en&agent=edge-1&target=node-1",
         "/console/database?lang=pl&agent=edge-1",
+        "/en/admin/roles",
+        "/pl/admin/roles/confirm/",
+        "/console",
+        "/console/worlds-extra",
+        "/en/admin/console/approvals",
+        "/pl/console/worlds?lang=pl",
+        "/en/console/database?lang=en",
     ] {
         assert_eq!(admin_return_path(target), Some(target), "{target}");
     }
     for target in [
         "/en/",
         "/administrator",
+        "/en/administer",
+        "/pl/consoles",
+        "/en/console/../login",
+        "/pl/console/%252e%252e/login",
         "admin",
         "https://staff.example.test/admin",
         "//outside.example.test/admin",
@@ -385,9 +396,7 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         r"/admin/..\en/",
         "/admin#fragment",
         "/admin/ bad",
-        "/en/admin/roles",
         "/fr/admin/roles/confirm",
-        "/pl/admin/roles/confirm/",
         "https://staff.example.test/en/admin/roles/confirm",
         "//outside.example.test/pl/admin/roles/confirm",
         "/en/admin/roles/../roles/confirm",
@@ -395,8 +404,6 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "https://staff.example.test/console/worlds",
         "//outside.example.test/console/worlds",
         r"/\outside.example.test/console/worlds",
-        "/console",
-        "/console/worlds-extra",
         "/console/worlds/../login",
         "/console/%2e%2e/login",
         "/console/worlds%2f..",
@@ -466,6 +473,7 @@ fn localized_responsive_labelled_template() {
             role_label: text(lang, "role"),
             grant: text(lang, "grant"),
             can_grant: true,
+            can_revoke: true,
             reason_label: "Reason".into(),
             reason_assignment: "Role assignment".into(),
             step_up_label: "Confirm password".into(),

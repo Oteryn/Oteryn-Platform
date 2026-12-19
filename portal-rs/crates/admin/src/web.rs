@@ -803,8 +803,20 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept origin-relative paths under `/admin`, localized staff role confirmation routes
-/// and the console pages that send staff to sign-in.
+/// Whether a path belongs to a staff route family, including localized routes.
+pub fn staff_route_path(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/en")
+        .or_else(|| path.strip_prefix("/pl"))
+        .filter(|tail| tail.starts_with('/'))
+        .unwrap_or(path);
+    path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/console"
+        || path.starts_with("/console/")
+}
+
+/// Accept origin-relative destinations inside the staff route families.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -815,20 +827,7 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     }
     let uri: axum::http::Uri = target.parse().ok()?;
     let path = uri.path();
-    if uri.scheme().is_some()
-        || uri.authority().is_some()
-        || !(path.starts_with("/admin/")
-            || matches!(
-                path,
-                "/admin"
-                    | "/en/admin/roles/confirm"
-                    | "/pl/admin/roles/confirm"
-                    | "/console/dashboard"
-                    | "/console/worlds"
-                    | "/console/nodes"
-                    | "/console/database"
-            ))
-    {
+    if uri.scheme().is_some() || uri.authority().is_some() || !staff_route_path(path) {
         return None;
     }
     let path = path.to_ascii_lowercase();
@@ -1236,6 +1235,7 @@ struct Page {
     role_label: String,
     grant: String,
     can_grant: bool,
+    can_revoke: bool,
     reason_label: String,
     reason_assignment: String,
     step_up_label: String,
@@ -1405,12 +1405,14 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Ok(revisions) => revisions,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let privileged_grants = if manage && uri.path() == "/admin/roles" {
+    let can_revoke = manage && s.auth.check(context, Permission::GrantRoles).await.is_ok();
+    let can_grant = s.grant_confirmation && can_revoke;
+    let privileged_grants = if can_revoke && uri.path() == "/admin/roles" {
         match privileged_grants::pending(
             &s.pool,
             query.grant_after,
             ROLE_PAGE_SIZE,
-            grant_flag.is_some(),
+            can_grant && grant_flag.is_some(),
         )
         .await
         {
@@ -1687,9 +1689,6 @@ async fn page<I: StaffSession, A: AccountStateReader>(
             }
         }
     }
-    let can_grant = s.grant_confirmation
-        && manage
-        && s.auth.check(context, Permission::GrantRoles).await.is_ok();
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1697,7 +1696,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     oteryn_web::render(&Page {
         section_links,
         privileged_grants,
-        grants_enabled: grant_flag.is_some(),
+        grants_enabled: can_grant && grant_flag.is_some(),
         request_key: Uuid::now_v7(),
         grant_viewer: context.account,
         next_grant,
@@ -1716,6 +1715,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         players_label: tr("players"),
         players: s.players_enabled && support,
         can_grant,
+        can_revoke,
         reason_assignment: tr("role-reason-assignment"),
         reason_label: tr("role-reason"),
         step_up_label: tr("role-step-up"),
@@ -2102,21 +2102,20 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     if account.is_nil() || role.is_nil() {
         return Err(Error::InvalidInput);
     }
+    let permissions = [
+        Permission::Access,
+        Permission::ManageRoles,
+        Permission::GrantRoles,
+    ];
     let survivor = s.auth.survivor(account, role).await?;
     let mut tx = s.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let mut accounts = vec![context.account, account];
     accounts.extend(survivor);
-    crate::rbac::authorize_mutation(
-        &mut tx,
-        &accounts,
-        s.auth.as_ref(),
-        context,
-        &[Permission::Access, Permission::ManageRoles],
-    )
-    .await?;
-    for permission in [Permission::Access, Permission::ManageRoles] {
+    crate::rbac::authorize_mutation(&mut tx, &accounts, s.auth.as_ref(), context, &permissions)
+        .await?;
+    for permission in permissions {
         s.auth.check_in(&mut tx, context, permission).await?;
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE id=$1)")
@@ -2178,7 +2177,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
         // keeps roles fixed, so only time-bound session state can change.
         s.auth.session_in(&mut tx, context).await?;
     } else {
-        for permission in [Permission::Access, Permission::ManageRoles] {
+        for permission in permissions {
             s.auth.check_in(&mut tx, context, permission).await?;
         }
     }

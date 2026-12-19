@@ -106,7 +106,7 @@ async fn inbox(
 }
 
 pub(super) fn localized_routes<B: Backend>(state: Arc<Console<B>>, commands: Commands) -> Router {
-    if !state.flags.console || commands.enabled().is_err() {
+    if !state.flags.console || !state.backend.approval_review() || commands.enabled().is_err() {
         return Router::new();
     }
     Router::new()
@@ -138,26 +138,22 @@ pub(crate) async fn page<B: Backend>(
     if let Some(Extension(commands)) = commands {
         state.check(actor, Permission::Access.as_str()).await?;
         page.command_approvals = inbox(&commands, actor, lang).await?;
-        if page.command_approvals.is_some() {
-            super::record_console_view(
-                &state.pool,
-                actor,
-                Uuid::now_v7(),
-                "approvals.commands",
-                serde_json::Value::Null,
-            )
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        if page.command_approvals.is_none() {
+            return Err(Error::Denied);
         }
+        super::record_console_view(
+            &state.pool,
+            actor,
+            Uuid::now_v7(),
+            "approvals.commands",
+            serde_json::Value::Null,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        audit_view(&state.pool, actor, uri.path()).await?;
+        return page.response();
     }
-    if let Err(error) = state.check(actor, PERMISSION.as_str()).await {
-        return if page.command_approvals.is_some() {
-            audit_view(&state.pool, actor, uri.path()).await?;
-            page.response()
-        } else {
-            Err(error)
-        };
-    }
+    state.check(actor, PERMISSION.as_str()).await?;
     let pending = state.backend.for_session(session).approvals(actor).await?;
     let lines = if let Some(rows) = pending {
         super::record_console_view(

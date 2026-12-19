@@ -203,4 +203,10 @@ query-superseded = Query delivery was superseded
 query-cancelled = Query cancelled
 retry-query = Retry query
 
-audit-game-page-scope = Game filters search only the first page returned by Game (up to 100 entries). Older entries links apply to the Platform log.
+audit-game-page-scope = Game returns up to 100 entries per page.
+platform-audit-source = Platform audit log
+game-target-kind = Game target type
+game-target-any = Any target type
+game-target-world = World ID
+game-target-none = No target
+game-audit-partial = Partial Game results. The request ID and unscoped target filters apply page by page.

@@ -2,7 +2,7 @@
 use super::{
     Field, FieldLabel as L, FieldValue, Operation, Record, RecordName,
     access::{Error, Policy},
-    audit::LedgerRow,
+    audit::{GameCursor, LedgerRow, LedgerTarget},
     players,
 };
 use serde_json::Value;
@@ -372,15 +372,19 @@ pub(super) fn ledger(v: &Value) -> Result<Vec<LedgerRow>, Error> {
     array(v, "entries")?
         .iter()
         .map(|r| {
-            // A contract-valid target may name nothing (every field null or absent).
-            let value = r.get("target").ok_or_else(bad)?;
-            let target = if value
-                .as_object()
-                .is_some_and(|fields| fields.values().all(Value::is_null))
-            {
-                None
-            } else {
-                Some(target(value)?)
+            let value = r
+                .get("target")
+                .filter(|target| target.is_object())
+                .ok_or_else(bad)?;
+            let field = |name| match value.get(name) {
+                None | Some(Value::Null) => Ok(None),
+                Some(_) => text(value, name).map(|id| Some(id).filter(|id| !id.is_empty())),
+            };
+            let target = LedgerTarget {
+                character: field("character_id")?,
+                world: field("world_id")?,
+                node: field("node_id")?,
+                account: field("account_ref")?,
             };
             Ok(LedgerRow {
                 request_id: text(r, "request_id")?.parse().map_err(|_| bad())?,
@@ -394,6 +398,19 @@ pub(super) fn ledger(v: &Value) -> Result<Vec<LedgerRow>, Error> {
         })
         .collect()
 }
+pub(super) fn ledger_cursor(
+    value: &Value,
+    day: time::OffsetDateTime,
+) -> Result<Option<GameCursor>, Error> {
+    match value.get("next_cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => {
+            let peer = text(value, "next_cursor")?;
+            Ok((!peer.is_empty()).then_some(GameCursor { day, peer }))
+        }
+    }
+}
+
 pub(super) fn policy(v: &Value) -> Result<Vec<Policy>, Error> {
     array(v, "operations")?
         .iter()
@@ -450,13 +467,17 @@ mod tests {
                 "target": {}
             }]
         });
-        assert!(matches!(ledger(&result).as_deref(), Ok([row]) if row.target.is_none()));
+        assert!(
+            matches!(ledger(&result).as_deref(), Ok([row]) if row.target.selected(None).is_none())
+        );
         result["entries"][0]["target"] = json!({"world_id": null, "account_ref": null});
-        assert!(matches!(ledger(&result).as_deref(), Ok([row]) if row.target.is_none()));
+        assert!(
+            matches!(ledger(&result).as_deref(), Ok([row]) if row.target.selected(None).is_none())
+        );
         result["entries"][0]["target"] = json!({"world_id": "world-a"});
         assert!(matches!(
             ledger(&result).as_deref(),
-            Ok([row]) if row.target.as_deref() == Some("world-a")
+            Ok([row]) if row.target.selected(None) == Some("world-a")
         ));
         for invalid in [json!(null), json!([]), json!({"world_id": 42})] {
             result["entries"][0]["target"] = invalid;

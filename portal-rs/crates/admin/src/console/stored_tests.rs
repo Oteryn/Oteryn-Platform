@@ -1184,6 +1184,310 @@ async fn stored_console_fixture_for_world(
     })
 }
 
+fn ledger_entry(actor: Uuid, request: Uuid, ledger_id: &str, target: Value) -> Value {
+    json!({
+        "request_id": request, "admin_operation_id": request,
+        "admin_id": actor, "ledger_id": ledger_id, "operation": "world.list",
+        "risk_class": "R0", "status": "succeeded", "target": target,
+        "started_at": "2026-11-15T00:00:00Z", "finished_at": "2026-11-15T00:00:01Z"
+    })
+}
+
+async fn next_ledger_query(
+    internal: &Router,
+) -> Result<signer::RequestEnvelope, Box<dyn std::error::Error>> {
+    let mut requests = poll(internal).await?;
+    assert_eq!(requests.len(), 1);
+    let request = requests.pop().ok_or_else(missing)?;
+    assert_eq!(request.operation, "admin.ledger.query");
+    Ok(request)
+}
+
+async fn game_audit_pagination(
+    reads: &Router,
+    internal: &Router,
+    cookie: &str,
+    agent_key: &SigningKey,
+    pool: &PgPool,
+    actor: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let requested = Uuid::now_v7();
+    // Both sources have an older page. The Game peer has no request-ID predicate.
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 SELECT $1,'world.list','world-a','{}','{}',$2 FROM generate_series(1,101)",
+    )
+    .bind(actor)
+    .bind(requested)
+    .execute(pool)
+    .await?;
+    let path = format!(
+        "/admin/console/audit?lang=pl&request_id={requested}&target=world-a&target_kind=world&operation=world.list&admin={actor}"
+    );
+    for invalid in [
+        format!("{path}&game_before=bad"),
+        "/admin/console/audit?target_kind=unsupported&target=world-a".into(),
+    ] {
+        let response = browser_response(reads, cookie, &invalid).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(poll(internal).await?.is_empty());
+    browser_get(reads, cookie, &path).await?;
+    let first = next_ledger_query(internal).await?;
+    assert_eq!(first.params.0["world_id"], "world-a");
+    assert_eq!(first.params.0["admin_id"], actor.to_string());
+    assert_eq!(first.params.0["operation"], "world.list");
+    assert!(first.params.0.get("request_id").is_none());
+    let dates = (first.params.0["from"].clone(), first.params.0["to"].clone());
+    let entries: Vec<_> = (0..100)
+        .map(|_| {
+            ledger_entry(
+                actor,
+                Uuid::now_v7(),
+                "off-request",
+                json!({"world_id":"world-a"}),
+            )
+        })
+        .collect();
+    let peer = "page+/=&~2";
+    answer(
+        internal,
+        agent_key,
+        first,
+        json!({"entries":entries,"next_cursor":peer}),
+    )
+    .await?;
+    let first_html = browser_get(reads, cookie, &path).await?;
+    assert!(first_html.contains("Częściowe wyniki gry"));
+    assert!(!first_html.contains("off-request"));
+    let hrefs = |html: &str| -> Vec<String> {
+        html.split(r#"rel="next" href=""#)
+            .skip(1)
+            .filter_map(|tail| tail.split_once('"'))
+            .map(|(href, _)| href.replace("&amp;", "&").replace("&#38;", "&"))
+            .collect()
+    };
+    let links = hrefs(&first_html);
+    assert_eq!(links.len(), 2);
+    assert!(links[0].contains("&before=") && !links[0].contains("&game_before="));
+    assert!(links[1].contains("&game_before=") && !links[1].contains("&before="));
+    browser_get(reads, cookie, &links[1]).await?;
+    let older = next_ledger_query(internal).await?;
+    assert_eq!(older.params.0["cursor"], peer);
+    assert_eq!(older.params.0["from"], dates.0);
+    assert_eq!(older.params.0["to"], dates.1);
+    assert_eq!(older.params.0["world_id"], "world-a");
+    let matched = ledger_entry(
+        actor,
+        requested,
+        "older-match",
+        json!({"world_id":"world-a","character_id":"c-1"}),
+    );
+    let wrong_target = ledger_entry(
+        actor,
+        requested,
+        "wrong-target",
+        json!({"world_id":"world-b"}),
+    );
+    answer(
+        internal,
+        agent_key,
+        older,
+        json!({"entries":[matched, wrong_target]}),
+    )
+    .await?;
+    let older_html = browser_get(reads, cookie, &links[1]).await?;
+    assert!(older_html.contains("older-match") && !older_html.contains("wrong-target"));
+    let links = hrefs(&older_html);
+    assert_eq!(links.len(), 1);
+    assert!(links[0].contains("&before=") && links[0].contains("&game_before="));
+    let after_platform_move = browser_get(reads, cookie, &links[0]).await?;
+    assert!(after_platform_move.contains("older-match"));
+    assert!(poll(internal).await?.is_empty());
+
+    for (query, key, target, partial) in [
+        (
+            "target=c-1&target_kind=character",
+            "character_id",
+            json!("c-1"),
+            false,
+        ),
+        ("target=c-1", "character_id", Value::Null, true),
+    ] {
+        let path = format!("/admin/console/audit?lang=en&{query}");
+        browser_get(reads, cookie, &path).await?;
+        let request = next_ledger_query(internal).await?;
+        assert_eq!(request.params.0[key], target);
+        let mut request = request;
+        let mut path = path;
+        if partial {
+            let first_page: Vec<_> = (0..100)
+                .map(|_| {
+                    ledger_entry(
+                        actor,
+                        requested,
+                        "off-target",
+                        json!({"character_id":"c-2"}),
+                    )
+                })
+                .collect();
+            answer(
+                internal,
+                agent_key,
+                request,
+                json!({"entries":first_page,"next_cursor":"other-page"}),
+            )
+            .await?;
+            let html = browser_get(reads, cookie, &path).await?;
+            assert!(html.contains("Partial Game results") && !html.contains("off-target"));
+            path = hrefs(&html).pop().ok_or_else(missing)?;
+            browser_get(reads, cookie, &path).await?;
+            request = next_ledger_query(internal).await?;
+            assert_eq!(request.params.0["cursor"], "other-page");
+        }
+        let row = ledger_entry(
+            actor,
+            requested,
+            "character-match",
+            json!({"character_id":"c-1"}),
+        );
+        answer(internal, agent_key, request, json!({"entries":[row]})).await?;
+        let html = browser_get(reads, cookie, &path).await?;
+        assert!(html.contains("character-match"));
+        assert_eq!(html.contains("Partial Game results"), partial);
+    }
+    Ok(())
+}
+
+async fn game_audit_scope_free_and_failure(
+    reads: &Router,
+    internal: &Router,
+    cookie: &str,
+    agent_key: &SigningKey,
+    pool: &PgPool,
+    actor: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES ($1,'world.list','platform-visible-marker','{}','{}',$2)",
+    )
+    .bind(actor)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    let path = "/admin/console/audit?lang=en&operation=world.list";
+    browser_get(reads, cookie, path).await?;
+    let request = next_ledger_query(internal).await?;
+    let query_id = request.request_id;
+    let entries = [
+        ledger_entry(actor, id, "empty-target", json!({})),
+        ledger_entry(
+            actor,
+            id,
+            "null-target",
+            json!({"account_ref":null,"world_id":null,"node_id":null,"character_id":null}),
+        ),
+    ];
+    answer(internal, agent_key, request, json!({"entries":entries})).await?;
+    for (lang, no_target) in [("en", "No target"), ("pl", "Bez celu")] {
+        let html = browser_get(
+            reads,
+            cookie,
+            &format!("/admin/console/audit?lang={lang}&operation=world.list"),
+        )
+        .await?;
+        assert!(html.contains("platform-visible-marker"));
+        assert!(html.contains("empty-target") && html.contains("null-target"));
+        assert_eq!(html.matches(no_target).count(), 2);
+    }
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='admin.ledger.query' AND request_id=$1 AND correlation_id=$1")
+        .bind(query_id).fetch_one(pool).await?;
+    assert_eq!(audited, 2);
+
+    // A verified row still needs its local audit event before disclosure.
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT fixture_block_game_read
+         CHECK (action <> 'admin.ledger.query') NOT VALID",
+    )
+    .execute(pool)
+    .await?;
+    let html = browser_get(reads, cookie, path).await?;
+    assert!(html.contains("platform-visible-marker") && html.contains("Unavailable"));
+    assert!(!html.contains("empty-target") && !html.contains("null-target"));
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT fixture_block_game_read")
+        .execute(pool)
+        .await?;
+
+    let path = "/admin/console/audit?lang=en&admin=".to_owned() + &actor.to_string();
+    browser_get(reads, cookie, &path).await?;
+    let request = next_ledger_query(internal).await?;
+    let mut entry = ledger_entry(actor, id, "unrenderable-row", json!({}));
+    // The pinned receipt schema accepts a string here; the console needs a UUID.
+    entry["request_id"] = json!("invalid-uuid");
+    answer(internal, agent_key, request, json!({"entries":[entry]})).await?;
+    let html = browser_get(reads, cookie, &path).await?;
+    assert!(html.contains("platform-visible-marker") && html.contains("Unavailable"));
+    assert!(!html.contains("unrenderable-row"));
+
+    sqlx::query("DELETE FROM role_permissions WHERE permission='audit.view'")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        browser_response(reads, cookie, &path).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    sqlx::query("DELETE FROM role_permissions WHERE permission='game.audit.read'")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        browser_response(reads, cookie, &path).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(poll(internal).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_game_audit_paginates_filtered_verified_receipts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let fixture = stored_console_fixture().await?;
+    let reads = reads_router(&fixture.pool, fixture.actor, &fixture.channel);
+    let result = game_audit_pagination(
+        &reads,
+        &fixture.internal,
+        &fixture.cookie,
+        &fixture.agent_key,
+        &fixture.pool,
+        fixture.actor,
+    )
+    .await;
+    fixture.pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&fixture.root, &fixture.schema).await?;
+    result
+}
+
+#[tokio::test]
+async fn postgres_game_audit_renders_scope_free_and_isolates_source_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let fixture = stored_console_fixture().await?;
+    let reads = reads_router(&fixture.pool, fixture.actor, &fixture.channel);
+    let result = game_audit_scope_free_and_failure(
+        &reads,
+        &fixture.internal,
+        &fixture.cookie,
+        &fixture.agent_key,
+        &fixture.pool,
+        fixture.actor,
+    )
+    .await;
+    fixture.pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&fixture.root, &fixture.schema).await?;
+    result
+}
+
 async fn stored_console_browser_query_verified_result_and_ownership(
     check_lifecycle: bool,
     check_correlation: bool,
