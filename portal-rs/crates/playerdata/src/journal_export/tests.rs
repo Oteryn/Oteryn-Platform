@@ -183,7 +183,12 @@ async fn exercise(db: &PgPool, large: bool) -> TestResult {
         "PORTAL_PLAYERDATA_JOURNAL_FAMILIES" => Some("pvp,game_login".into()),
         _ => None,
     });
-    let export = serde_json::to_value(assemble_with(db, owner, &settings).await?)?;
+    let export = serde_json::to_value(if large {
+        assemble_with(db, owner, &settings).await?
+    } else {
+        crate::authority::tests::across_restore(db, owner, assemble_with(db, owner, &settings))
+            .await?
+    })?;
     if large {
         let hunts = &export["g9"]["hunts"];
         let pvp = &export["g11"]["pvp"];

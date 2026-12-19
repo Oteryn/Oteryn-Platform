@@ -432,8 +432,8 @@ impl CollectionEvidence {
         mut tx: Transaction<'_, Postgres>,
         actor: Uuid,
     ) -> Result<Vec<(Uuid, String, Uuid)>, Error> {
-        store::lock_account(&mut tx, &actor.to_string()).await?;
         shared_restore_fence(&mut tx).await?;
+        store::lock_account(&mut tx, &actor.to_string()).await?;
         collection_account(&mut tx, actor).await?;
         shared_issuance_fence(&mut tx).await?;
         restore_generation(&mut tx).await?;
@@ -457,15 +457,14 @@ impl CollectionEvidence {
         Ok(owned)
     }
 
-    /// Acquire the journal locks before any account row lock. They are held
-    /// through commit, including when called from a collection mutation.
+    /// Acquire the restore and journal locks before any account row lock.
+    /// Collection mutations hold these locks through commit.
     pub async fn lock_bestiary(
         tx: &mut Transaction<'_, Postgres>,
         actor: Uuid,
         source: &str,
     ) -> Result<(), Error> {
-        store::lock_account(tx, &actor.to_string()).await?;
-        store::shared_authority(tx, source).await
+        store::lock_scope(tx, &actor.to_string(), source).await
     }
 
     /// Read only the latest published bestiary values from the current
@@ -481,7 +480,6 @@ impl CollectionEvidence {
             return Err(Error::Invalid);
         }
         Self::lock_bestiary(tx, actor, source).await?;
-        shared_restore_fence(tx).await?;
         collection_account(tx, actor).await?;
         shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
@@ -592,8 +590,8 @@ impl CollectionEvidence {
         if character.get_version_num() != 7 || character.get_variant() != uuid::Variant::RFC4122 {
             return Err(Error::Invalid);
         }
-        store::lock_account(&mut tx, &actor.to_string()).await?;
         shared_restore_fence(&mut tx).await?;
+        store::lock_account(&mut tx, &actor.to_string()).await?;
         collection_account(&mut tx, actor).await?;
         shared_issuance_fence(&mut tx).await?;
         let restored = restore_generation(&mut tx).await?;
