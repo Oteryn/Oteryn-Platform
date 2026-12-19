@@ -4617,7 +4617,7 @@
   },
   {
     "crate": "minigames",
-    "route": "/{lang}/pass/operator",
+    "route": "/{lang}/admin/pass/operator",
     "actor": "staff",
     "method": "POST",
     "status": 403,

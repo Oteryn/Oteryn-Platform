@@ -723,3 +723,4 @@ economy-state-low_n = Mała próba (poniżej pięciu)
 economy-state-incomplete = Niekompletne
 economy-state-suppressed = Ukryte
 economy-coverage-gap = Gra nie dostarczyła jeszcze danych dla klucza { $key }
+season-pass-operations = Obsługa przepustki sezonowej

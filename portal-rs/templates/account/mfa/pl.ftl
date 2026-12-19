@@ -26,3 +26,5 @@ mfa-disable-key = Klucz odzyskiwania konta
 mfa-disable-error = Nie udało się wyłączyć uwierzytelniania dwuskładnikowego. Sprawdź adres e-mail i klucz odzyskiwania.
 mfa-step-up = Klucz odzyskiwania konta
 mfa-step-up-help = Wymagany, gdy konto ma potwierdzony klucz odzyskiwania. Kod wysłany e-mailem nie jest akceptowany.
+mfa-restart-title = Nie udało się kontynuować logowania
+mfa-restart-link = Rozpocznij logowanie ponownie
