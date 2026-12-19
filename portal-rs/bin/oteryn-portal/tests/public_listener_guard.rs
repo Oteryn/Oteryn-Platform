@@ -256,15 +256,16 @@ fn public_internal_routes() -> Vec<Route> {
             expected: 401,
         });
     }
+    // The Game analytics wire is merged on the internal listener only.
     for path in ["page", "commit", "watermark"] {
         routes.push(post(
             &format!("/internal/v1/admin-analytics/{path}"),
             ANALYTICS_SAN,
-            401,
+            404,
         ));
     }
-    // Admin control dispatches on a VerifiedAgent extension that no listener
-    // inserts on the public port; it refuses with its own 403 envelope.
+    // Admin control is mounted only with the staff panel, which this public
+    // container leaves off.
     for path in [
         "hello",
         "channel",
@@ -276,7 +277,7 @@ fn public_internal_routes() -> Vec<Route> {
         routes.push(post(
             &format!("/internal/v1/admin-control/{path}"),
             CONTROL_SAN,
-            403,
+            404,
         ));
     }
     // Internal-only routes merged after `public_app` must not exist here.

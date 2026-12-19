@@ -1584,13 +1584,13 @@
     {
       "source": "templates/admin/wiki/action.html:1",
       "ordinal": 1,
-      "action": "/admin/wiki/articles/{{ id }}/{{ action }}",
+      "action": "/admin/wiki/articles/{{ id }}/{{ action }}?lang={{ lang }}",
       "actionVariants": [
-        "/admin/wiki/articles/{{ id }}/submit-review",
-        "/admin/wiki/articles/{{ id }}/return-draft",
-        "/admin/wiki/articles/{{ id }}/publish",
-        "/admin/wiki/articles/{{ id }}/unpublish",
-        "/admin/wiki/articles/{{ id }}/archive"
+        "/admin/wiki/articles/{{ id }}/submit-review?lang={{ lang }}",
+        "/admin/wiki/articles/{{ id }}/return-draft?lang={{ lang }}",
+        "/admin/wiki/articles/{{ id }}/publish?lang={{ lang }}",
+        "/admin/wiki/articles/{{ id }}/unpublish?lang={{ lang }}",
+        "/admin/wiki/articles/{{ id }}/archive?lang={{ lang }}"
       ],
       "fields": [
         "_csrf",
@@ -1604,10 +1604,10 @@
     {
       "source": "templates/admin/wiki/edit.html:3",
       "ordinal": 1,
-      "action": "/admin/wiki/articles{% if existing %}/{{ id }}{% endif %}",
+      "action": "/admin/wiki/articles{% if existing %}/{{ id }}{% endif %}?lang={{ lang }}",
       "actionVariants": [
-        "/admin/wiki/articles/{{ id }}",
-        "/admin/wiki/articles"
+        "/admin/wiki/articles/{{ id }}?lang={{ lang }}",
+        "/admin/wiki/articles?lang={{ lang }}"
       ],
       "fields": [
         "_csrf",
@@ -1626,7 +1626,7 @@
     {
       "source": "templates/admin/wiki/history.html:2",
       "ordinal": 1,
-      "action": "/admin/wiki/articles/{{ id }}/revisions/{{ row.version }}/restore",
+      "action": "/admin/wiki/articles/{{ id }}/revisions/{{ row.version }}/restore?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",

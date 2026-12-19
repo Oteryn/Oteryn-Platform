@@ -701,9 +701,10 @@ async fn browser_replies_with_trailing_slash(
                 .to_vec(),
         )?;
         assert!(
-            stale.contains(match lang {
-                "en" => "This form is out of date.",
-                _ => "Ten formularz jest nieaktualny.",
+            stale.contains(if lang == "en" {
+                "This form is out of date."
+            } else {
+                "Ten formularz jest nieaktualny."
             }),
             "{lang} stale form message"
         );

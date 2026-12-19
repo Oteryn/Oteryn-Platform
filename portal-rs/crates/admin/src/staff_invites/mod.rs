@@ -7,7 +7,7 @@ use crate::{
     rbac::{self, AccountStateReader, Authorizer, CheckContext, Error, Permission},
 };
 use oteryn_identity::{
-    accounts::{normalize_email, valid_bare_email},
+    accounts::normalize_email,
     reset::DeliveryKey,
     verify::{new_token, token_hash},
 };
@@ -359,8 +359,8 @@ impl<A: AccountStateReader> Invites<A> {
         roles.sort_unstable();
         roles.dedup();
         if request_key.is_nil()
-            || !valid_bare_email(&email)
-            || email.parse::<lettre::message::Mailbox>().is_err()
+            // The shared verification check also refuses address literals.
+            || !oteryn_identity::register::valid_verification_email(&email)
             || !(1..=32).contains(&roles.len())
         {
             return Err(Error::InvalidInput);

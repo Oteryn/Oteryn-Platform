@@ -77,10 +77,10 @@ test('staff returns an article from review to draft', async ({browser}, info) =>
       pl_summary: 'Lokalny poradnik.', pl_markdown: 'Treść poradnika.',
       note: 'Local coverage qualification',
     });
-    await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
-    await submit(page, 'main form[action$="/submit-review"]', { reason: 'Exercise wiki review workflow' });
-    await submit(page, 'main form[action$="/return-draft"]', { reason: 'Exercise wiki review workflow' });
-    await expect(page.locator('main form[action$="/submit-review"]')).toBeVisible();
+    await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit\?lang=(?:en|pl)$/);
+    await submit(page, 'main form[action*="/submit-review?lang="]', { reason: 'Exercise wiki review workflow' });
+    await submit(page, 'main form[action*="/return-draft?lang="]', { reason: 'Exercise wiki review workflow' });
+    await expect(page.locator('main form[action*="/submit-review?lang="]')).toBeVisible();
     expect((await page.request.get(`/en/wiki/articles/${slug}`)).status()).toBe(404);
   } finally {
     await context.close();

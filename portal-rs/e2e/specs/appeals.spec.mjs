@@ -234,12 +234,20 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
         maxRedirects: 0,
       });
       expect(repeated.status()).toBe(409);
-      expect(await repeated.text()).toBe(lang === 'pl'
-        ? 'Rekord się zmienił lub ta czynność jest już niedostępna. Odśwież stronę i spróbuj ponownie.'
-        : 'The record changed or this action is no longer available. Reload the record and try again.');
+      if (decision === 'accepted') {
+        // A refused acceptance answers with the appeal refusal page linking back to the appeal.
+        const refused = lang === 'pl'
+          ? 'Nie udało się uwzględnić odwołania. Wróć do odwołania, aby sprawdzić jego aktualny stan i wymagania.'
+          : 'The appeal could not be accepted. Return to the appeal for its current status and requirements.';
+        expect(await repeated.text()).toContain(`<p>${refused}</p><a href="${staffPath}">`);
+      } else {
+        expect(await repeated.text()).toBe(lang === 'pl'
+          ? 'Rekord się zmienił lub ta czynność jest już niedostępna. Odśwież stronę i spróbuj ponownie.'
+          : 'The record changed or this action is no longer available. Reload the record and try again.');
+      }
       const decisionLabel = decision === 'accepted'
-        ? (lang === 'pl' ? 'Przyjęte' : 'Accepted')
-        : (lang === 'pl' ? 'Odrzucone' : 'Rejected');
+        ? (lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted')
+        : (lang === 'pl' ? 'Odwołanie odrzucone' : 'Appeal rejected');
       const notices = await query("SELECT body FROM notifications WHERE account_id=$1 AND category='support'", [owner.id]);
       expect(notices.some(notice => notice.body.includes(`${decisionLabel}: ${outcome}`))).toBe(true);
       expect((await query('SELECT status FROM sanctions WHERE id=$1', [id]))[0].status).toBe(sanctionStatus);

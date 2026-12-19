@@ -48,8 +48,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/console/commands/{id}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/commands/{id}/sudo` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/analytics/query-charts` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/console/enforcement` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/admin/console/enforcement/step-up` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/console/enforcement` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_GAME_ENFORCEMENT_ENABLED | staff | pending | NOT_RUN |
+| `/admin/console/enforcement/step-up` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_GAME_ENFORCEMENT_ENABLED | staff | pending | NOT_RUN |
 | `/console/integrity/flags` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/integrity/flags/{id}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/console/integrity` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -395,7 +395,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/account/sessions/{id}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_LOGIN, OTERYN_ACCOUNT_PASSKEYS, OTERYN_ACCOUNT_SESSIONS | owner | pending | NOT_RUN |
 | `/account/sessions/{id}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_LOGIN, OTERYN_ACCOUNT_PASSKEYS, OTERYN_ACCOUNT_SESSIONS | owner | pending | NOT_RUN |
 | `/{lang}/admin/roles/confirm` | identity | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/{lang}/admin/moderation/enforcement/confirm` | identity | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/{lang}/admin/moderation/enforcement/confirm` | identity | OTERYN_ADMIN_PANEL, PORTAL_GAME_ENFORCEMENT_ENABLED | staff | pending | NOT_RUN |
 | `/{lang}/collection` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/collection/{character}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/collection/{character}/decks` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |

@@ -8,6 +8,7 @@ import { pool } from '../../helpers.mjs';
 import { fixture } from '../../api/transport.mjs';
 import { gameJson, gamePeer, portalCommand, seededAccount, sourceTime } from '../../outbox-helpers.mjs';
 import { uuid7 } from '../../game-sim-helpers.mjs';
+import { recordedPrincipals, registerFixtureOrigin } from '../../ledger/record.mjs';
 
 const outboxEnv = process.env.PORTAL_E2E_OUTBOX_ENV
   ? JSON.parse(await readFile(process.env.PORTAL_E2E_OUTBOX_ENV, 'utf8'))
@@ -17,9 +18,14 @@ const test = base.extend({
   outboxEnvironment: [async ({}, use) => {
     const previous = Object.fromEntries(Object.keys(outboxEnv ?? {}).map(key => [key, process.env[key]]));
     Object.assign(process.env, outboxEnv);
+    // The ledger attributes outbox-origin requests to sessions in the outbox database.
+    const ledgerPool = outboxEnv ? pool() : null;
+    const unregister = outboxEnv ? registerFixtureOrigin(outboxEnv.PORTAL_E2E_ORIGIN, ledgerPool) : () => {};
     try {
       await use();
     } finally {
+      unregister();
+      await ledgerPool?.end();
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
@@ -263,6 +269,10 @@ test('GM applies, replaces and revokes MUTE and JAIL through Game receipts', asy
   expect((await post(page, step.target, { ...step.fields, _csrf: 'forged', code })).status()).toBe(403);
   await browserSubmit(page, stepForm, { code }, `${path}/step-up`);
   await expect(page).toHaveURL(url);
+  expect(await query(
+    "SELECT 1 FROM web_sessions WHERE account_id=$1 AND data#>>'{admin_control_step_up,step_up_at}' IS NOT NULL",
+    [gm.account.id],
+  )).toHaveLength(1);
 
   for (const role of ['game_viewer', 'game_support']) {
     const observer = await browser.newContext({
@@ -537,13 +547,31 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
 
   const sudo = `/${lang}/admin/moderation/enforcement/confirm`;
+  const opened = page.waitForResponse(response => response.request().isNavigationRequest()
+    && response.request().method() === 'GET' && new URL(response.url()).pathname === sudo);
   await page.locator(`main a[href="${sudo}"]`).click();
+  expect((await opened).status()).toBe(200);
+  await expect.poll(() => recordedPrincipals(info, '/{lang}/admin/moderation/enforcement/confirm', 'GET'))
+    .toContainEqual({actor: ['game_master_senior', 'moderator'], credential: 'session', status: 200});
+  await expect(page.locator('html')).toHaveAttribute('lang', lang);
   const sudoForm = await formPayload(page.locator('form').filter({ has: page.locator('[name=current_password]') }));
+  const sudoEvents = () => query(
+    "SELECT 1 AS confirmed FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed'",
+    [staff.account.id],
+  );
+  expect((await post(page, sudoForm.target ?? sudo, { current_password: staff.account.password })).status()).toBe(403);
+  const wrongPassword = await post(page, sudoForm.target ?? sudo, {
+    ...sudoForm.fields, current_password: `${staff.account.password}wrong`,
+  });
+  expect(wrongPassword.status()).toBe(302);
+  expect(wrongPassword.headers()['location']).toBe(sudo);
+  expect(await sudoEvents()).toEqual([]);
   const confirmed = await post(page, sudoForm.target ?? sudo, {
     ...sudoForm.fields, ...await sudoFields(staff.account),
   });
   expect(confirmed.status()).toBe(302);
   expect(confirmed.headers()['location']).toBe(create);
+  expect(await sudoEvents()).toEqual([{ confirmed: 1 }]);
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);

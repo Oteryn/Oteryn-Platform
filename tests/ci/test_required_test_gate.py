@@ -152,7 +152,7 @@ class RequiredTestWorkflowContractTest(unittest.TestCase):
         )
         # The Laravel suite was removed (owner decision 2026-11-11); the job keeps its
         # required name and only records that the validation is retired.
-        runtime = self.workflow.split("\n  runtime_tests:\n", 1)[1].split("\n  platform_postgres:\n", 1)[0]
+        runtime = self.workflow.split("\n  runtime_tests:\n", 1)[1].split("\n  php_coverage:\n", 1)[0]
         self.assertIn("Laravel validation retired", runtime)
         for forbidden in ("services:", "uses:", "artisan", "composer"):
             self.assertNotIn(forbidden, runtime)

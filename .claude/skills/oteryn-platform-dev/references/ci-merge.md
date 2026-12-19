@@ -8,11 +8,11 @@ authorised; this file only says how the flow behaves.
 | workflow | jobs | runs on |
 |---|---|---|
 | `portal-rs-ci.yml` (`Portal RS CI`) | `lint` (`cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`); `test (shard 1..6)` (`cargo test --locked` split by package, balanced on measured test time: shards 1-5 list theirs in `PORTAL_SHARD_1`..`PORTAL_SHARD_5`, shard 6 is every other package); `browser` (the five browser qualification tests); aggregator `check`, green only when all of them are | called by `CI` (`portal_rs`) on every PR, push to `main` and merge group; `platform-gate` requires it; each test and browser job has its own PostgreSQL 18.6 |
-| `ci.yml` (`CI`) | `classify-changes`, `runtime-tests`, `platform-postgres (17)`, `platform-postgres (16)`, `test`, aggregator `platform-gate`; `php-coverage-report` on push and queue only | PR, push to `main` (and `merge_group`, unused since the queue was removed) |
+| `ci.yml` (`CI`) | `classify-changes`, `runtime-tests`, `test`, aggregator `platform-gate`; `php-coverage-report` on push and queue only | PR, push to `main` (and `merge_group`, unused since the queue was removed) |
 | retired heavy lanes (stubs) | `phase7-production-like-validation.yml` (incl. `premium-physical-e2e`), `edge-security-emulation.yml`, `platform-db-outage-validation.yml`, `game-auth-ticket-concurrency.yml` | PR only, when `classify-changes` selects them |
 | `agent-governance.yml` | `checkpoint-validation` | PR and push touching `AGENTS.md`, `docs/agents/**`, `tools/agents/**` |
 
-`runtime-tests`, `platform-postgres`, `php-coverage-report` and the heavy
+`runtime-tests`, `php-coverage-report` and the heavy
 lanes are stubs since the Laravel app was removed (2026-11-11): they keep
 their check names and only print that the validation is retired. A portal-rs
 PR starts them because the classifier treats `portal-rs/**` as `shared`.
@@ -21,7 +21,7 @@ lives in the branch ruleset; read it before deciding a check does not
 matter, and do not treat an unrequired portal-rs check as optional.
 
 `platform-gate` is an aggregator: when it is red, open the failing leaf job
-(`runtime-tests`, `platform-postgres (..)`, `test`), not the gate.
+(`runtime-tests`, `test`), not the gate.
 
 ## Blind spot
 

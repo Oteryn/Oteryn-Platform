@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 /// Sites whose budget is armed elsewhere or which take no request-path lock.
 const EXEMPT: &[(&str, usize, &str)] = &[
     (
+        "commerce/panels/payments.rs",
+        1,
+        "refund_key preview: a savepoint in the enclosing transaction, whose budget refund_key arms first",
+    ),
+    (
         "console/dashboard.rs",
         1,
         "metrics: READ ONLY snapshot of plain SELECTs, takes no row or advisory lock",

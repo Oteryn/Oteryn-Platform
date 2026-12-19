@@ -361,37 +361,13 @@ for forbidden in ("services:", "uses:", "phpunit", "composer"):
     assert forbidden not in coverage_job, (
         f"ci.yml: retired PHP coverage job must stay a report-only stub ({forbidden})"
     )
-postgres_job = ci.split("\n  platform_postgres:\n", 1)[1].split("\n  platform_postgres_not_required:\n", 1)[0]
-postgres_stub = ci.split("\n  platform_postgres_not_required:\n", 1)[1].split("\n  php_coverage:\n", 1)[0]
-POSTGRES_NAME = "    name: platform-postgres (${{ matrix.postgres }})\n"
-POSTGRES_MATRIX = "      matrix:\n        postgres: ['17', '16']\n"
-assert POSTGRES_NAME in postgres_job and POSTGRES_NAME in postgres_stub, (
-    "ci.yml: both PostgreSQL jobs must report the required platform-postgres (N) check names"
-)
-assert POSTGRES_MATRIX in postgres_job and POSTGRES_MATRIX in postgres_stub, (
-    "ci.yml: the not-required PostgreSQL job must report exactly the real job's matrix names"
-)
-assert (
-    "    if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.ci == 'true' }}\n"
-    in postgres_job
-), "ci.yml: PostgreSQL suite must run for every CI-relevant change, without reuse"
-assert "reuse_heavy" not in postgres_job, "ci.yml: PostgreSQL suite must not honour runtime-tests reuse"
-for forbidden in ("services:", "uses:", "phpunit", "composer"):
-    assert forbidden not in postgres_job, (
-        f"ci.yml: retired Laravel PostgreSQL job must stay a report-only stub ({forbidden})"
-    )
-assert (
-    "    if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.ci == 'false' }}\n"
-    in postgres_stub
-), "ci.yml: not-required PostgreSQL checks may report only when classification proves ci == 'false'"
-assert 'test "$CI_REQUIRED" = false\n' in postgres_stub
-for forbidden in ("services:", "uses:", "phpunit", "continue-on-error"):
-    assert forbidden not in postgres_stub, (
-        f"ci.yml: not-required PostgreSQL job must stay a report-only stub ({forbidden})"
-    )
+# The legacy platform-postgres (16)/(17) jobs reported check names for the removed
+# Laravel suite; they were dropped on owner consent 2026-12-19. portal-rs runs its
+# PostgreSQL 18.6 tests in Portal RS CI (portal-rs-ci.yml).
+assert "platform_postgres" not in ci, "ci.yml: the legacy platform_postgres jobs must stay removed"
+assert "platform-postgres" not in ci, "ci.yml: no job may report a legacy platform-postgres (N) check"
+assert "PLATFORM_POSTGRES" not in ci, "ci.yml: platform-gate must not read a platform_postgres result"
 platform_gate = ci.split("\n  platform_gate:\n", 1)[1]
-assert "      - platform_postgres\n" in platform_gate
-assert 'test "$PLATFORM_POSTGRES_RESULT" = success -o "$PLATFORM_POSTGRES_RESULT" = skipped' in platform_gate
 assert "      - php_coverage\n" in platform_gate, (
     "ci.yml: platform-gate must depend on PHP coverage"
 )

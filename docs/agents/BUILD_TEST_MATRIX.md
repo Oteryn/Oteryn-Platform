@@ -46,7 +46,7 @@ Validation must be proportional to changed paths, risk and the current project m
 | Docker/deployment/workflow | YAML/config validation and focused script tests | Image/build/health/rollback/staging checks only when affected |
 | Ordinary workflow definition | Workflow inventory, immutable-action pinning, trigger economy, core CI | The workflow's own affected lane; no unrelated heavy fan-out |
 | Central CI router (`ci.yml`, `scripts/ci/**`, `tests/ci/**`) | Routing fixtures + workflow inventory/economy contracts | Fail-closed heavy-gate generation on the candidate head |
-| PostgreSQL probe (`platform-postgres` job in `ci.yml`) | None: the Laravel suite it ran was removed (owner decision 2026-11-11); portal-rs PostgreSQL tests run with `PORTAL_TEST_DATABASE_URL` | Retired stub that keeps its check names |
+| PostgreSQL | portal-rs PostgreSQL tests with `PORTAL_TEST_DATABASE_URL` | Portal RS CI (`portal-rs-ci.yml`) test shards on PostgreSQL 18.6; the legacy `platform-postgres (16)`/`(17)` jobs in `ci.yml` were removed (owner consent 2026-12-19) |
 | CI/governance only | YAML/schema/check-name review | Observe emitted lightweight checks; no unrelated application build |
 
 ## Workflow lifecycle

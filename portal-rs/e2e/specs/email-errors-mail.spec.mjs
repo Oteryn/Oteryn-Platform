@@ -587,13 +587,13 @@ supportTest.describe('support email and ticket errors', () => {
     await action(staffPage, 'form:has(input[value=appeal])', { appeal_status: 'reviewing', appeal_outcome: '' });
     expect(await appealState()).toEqual([{ status: 'reviewing', message }]);
     await staffPage.reload();
-    const reviewCopy = lang === 'pl' ? 'W trakcie weryfikacji:' : 'Under review:';
+    const reviewCopy = lang === 'pl' ? 'Odwołanie w trakcie rozpatrywania:' : 'Appeal under review:';
     const review = await mail(page, account.email, subject, reviewCopy, reviewCopy);
     expect(review.text === `${subject}\n\n${reviewCopy}`, 'only the appeal status is mailed').toBe(true);
     messages.push(review);
     const decision = unique();
     await action(staffPage, 'form:has(input[value=appeal])', { appeal_status: 'accepted', appeal_outcome: decision });
-    const decisionLabel = lang === 'pl' ? 'Przyjęte' : 'Accepted';
+    const decisionLabel = lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted';
     const appealCopy = `${decisionLabel}: ${decision}`;
     const appeal = await mail(page, account.email, subject, appealCopy, decision);
     expect(appeal.text === `${subject}\n\n${appealCopy}`, 'only the public appeal outcome is mailed').toBe(true);
@@ -635,10 +635,10 @@ test('duplicate registration and referral invitations deliver localized, absolut
   await expect(page).toHaveURL(new RegExp(`/${other}/register/check-inbox$`), { timeout: 90_000 });
   const [existingSubject, existingCopy] = lang === 'pl' ? [
     'Konto już istnieje',
-    'Ten adres e-mail jest już powiązany z kontem. Jeśli to Ty próbujesz się zarejestrować, zaloguj się lub odzyskaj hasło.',
+    'Ten adres e-mail jest już powiązany z kontem. Jeśli to Ty próbujesz się zarejestrować, zaloguj się.',
   ] : [
     'Account already exists',
-    'This email address already belongs to an account. If you tried to register, sign in or reset your password.',
+    'This email address already belongs to an account. If you tried to register, sign in.',
   ];
   const existing = await mail(page, account.email, existingSubject, existingCopy);
   assertPlainMime(existing);

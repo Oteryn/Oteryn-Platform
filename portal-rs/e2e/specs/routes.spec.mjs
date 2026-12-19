@@ -1,10 +1,10 @@
 import {testWithIsolatedSource as test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
-import {login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
+import {login,csrfRejected,exportOptions,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 import {requestSource} from '../gameapi-helpers.mjs';
 import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
-import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
+import {query, seededAccount, seededStaff, seededSudo} from '../staff-rbac-helpers.mjs';
 export const sample = (route, lang) => route
  .replace(/^\/\{code\}(?=\/)/, `/${lang}`)
  .replaceAll('{lang}', lang)
@@ -137,6 +137,8 @@ async function verify(row, page, browser, info) {
      const mode=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY;
      if(mode!=='off'&&mode!=='smtp')throw new Error('Set OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY to "off" or "smtp" to match the isolated portal.');
      const delivery=mode==='smtp';
+     expect((await update({enabled:'false',revision:await revision()})).status()).toBe(422);
+     expect(await enabled(),'invalid input cannot change the stored preference').toBe(undefined);
      const subscribe={enabled:'true',revision:await revision()};
      expect((await update(subscribe)).status()).toBe(delivery?204:503);
      expect(await enabled()).toBe(delivery?true:undefined);
@@ -147,6 +149,12 @@ async function verify(row, page, browser, info) {
      expect((await update(subscribe)).status()).toBe(delivery?409:503);
      expect(await enabled()).toBe(false);
    }finally{await db.end();}
+   await seededSudo(page,lang,account);
+   const exported=await page.request.post(`/${lang}/account/privacy/export`,await exportOptions(page,lang));
+   expect(exported.status()).toBe(200);
+   const data=await exported.json();
+   expect(data.account.id).toBe(account.id);
+   expect(data.pd_report_preferences).toEqual([expect.objectContaining({email_enabled:false})]);
  }
  expect(errors).toEqual([]);
  await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,profile:process.env.PORTAL_E2E_MATRIX_PROFILE,status:response.status(),reason:row.reason}),contentType:'application/json'});

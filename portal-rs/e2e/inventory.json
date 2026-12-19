@@ -687,7 +687,8 @@
       "crate": "admin",
       "flags": [
         "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",
@@ -703,7 +704,8 @@
       "crate": "admin",
       "flags": [
         "OTERYN_ADMIN_CONSOLE",
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "POST"
@@ -1700,7 +1702,7 @@
       "route": "/admin/moderation/enforcement/{id}/step-up",
       "crate": "admin",
       "methods": [
-        "GET"
+        "POST"
       ],
       "flags": [
         "OTERYN_ADMIN_PANEL"
@@ -5508,7 +5510,8 @@
       "route": "/{lang}/admin/moderation/enforcement/confirm",
       "crate": "identity",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
       "methods": [
         "GET",

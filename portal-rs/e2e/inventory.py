@@ -164,6 +164,9 @@ for file, source in sources.items():
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
     localized_paths = dict(CONSTANT.findall(source))
+    # The enforcement console is mounted only with a configured Game enforcement profile.
+    if source_path == 'crates/admin/src/console/enforcement/mod.rs':
+        flags = sorted(set(flags + ['PORTAL_GAME_ENFORCEMENT_ENABLED']))
     if source_path == SUPPORT_PANEL:
         bases = support_bases(source)
         ticket_flag = section(source, r'Area::Tickets => Some\("([^"]+)"\)')
@@ -177,7 +180,7 @@ for file, source in sources.items():
                 paths = [localized_paths[expression]]
             else:
                 paths = [json.loads(expression)]
-            methods = ["GET", "POST"] if ".post(" in handler else ["GET"]
+            methods = router_methods(source, handler, position)
             for path in paths:
                 rows[crate, path] = dict(
                     route=path, crate=crate, methods=methods,
@@ -301,6 +304,8 @@ for row in rows.values():
             row['flags']=sorted(set(row['flags']+['OTERYN_ACCOUNT_LOGIN']))
         if row['route'].endswith('/mfa/native-devices'):
             row['flags']=sorted(set(row['flags']+['OTERYN_PANEL_NATIVE_DEVICES_ENABLED']))
+        if row['route']=='/{lang}/admin/moderation/enforcement/confirm':
+            row['flags']=sorted(set(row['flags']+['PORTAL_GAME_ENFORCEMENT_ENABLED']))
 for row in rows.values():
     if row['crate']=='bazaar' and row['route'].startswith('/{lang}/bazaar/stats'):
         row['flags']=['OTERYN_BAZAAR_ENABLED']

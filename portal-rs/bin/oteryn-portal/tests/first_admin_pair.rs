@@ -13,7 +13,6 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpStream;
-use totp_rs::Builder;
 use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -144,19 +143,32 @@ impl Account {
         .fetch_one(pool)
         .await?;
         let mfa = Mfa::new(pool.clone(), MFA_KEY);
-        let secret = [27; 20];
-        mfa.enroll_with_secret(id, PASSWORD, secret)
+        mfa.enroll_with_secret(id, PASSWORD, [27; 20])
             .await?
             .ok_or("test account MFA enrollment failed")?;
-        let code = Builder::new()
-            .with_secret(secret)
-            .build()?
-            .generate_current()
-            .to_string();
-        let recovery = mfa
-            .confirm(id, PASSWORD, &code)
-            .await?
-            .ok_or("test account MFA confirmation failed")?;
+        // These accounts predate the current schema, and `Mfa::confirm` writes
+        // columns added after it. Record the confirmation and recovery codes
+        // as the confirmation of that schema stored them.
+        sqlx::query(
+            "UPDATE account_mfa_totp SET confirmed=true,updated_at=now() WHERE account_id=$1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await?;
+        sqlx::query("UPDATE accounts SET login_mfa_required=true,updated_at=now() WHERE id=$1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+        let mut recovery = Vec::new();
+        for _ in 0..8 {
+            let code = oteryn_identity::mfa::random_token()?;
+            sqlx::query("INSERT INTO account_recovery_codes(account_id,code_hash) VALUES($1,$2)")
+                .bind(id)
+                .bind(oteryn_identity::mfa::digest(&code))
+                .execute(pool)
+                .await?;
+            recovery.push(code);
+        }
         Ok(Self {
             id,
             email,

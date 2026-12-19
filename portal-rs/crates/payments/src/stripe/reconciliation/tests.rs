@@ -1404,3 +1404,168 @@ async fn postgres_money_lane_dispute_status_sweep() -> TestResult {
     }
     close_reconciliation_db(root, pool, schema).await
 }
+
+fn pending_payout() -> Value {
+    json!({
+        "id": "po_pending", "livemode": false, "amount": 490, "currency": "pln",
+        "status": "paid", "automatic": true, "reconciliation_status": "in_progress",
+        "balance_transaction": "txn_payout"
+    })
+}
+
+#[derive(Default)]
+struct PayoutTransport {
+    detail: Option<Value>,
+    list_reads: AtomicUsize,
+    detail_reads: AtomicUsize,
+    statement_reads: AtomicUsize,
+}
+
+impl Transport for PayoutTransport {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            assert!(request.body().is_empty());
+            assert!(request.headers()["authorization"].is_sensitive());
+            let query: BTreeMap<_, _> =
+                form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
+            let empty = json!({"data": [], "has_more": false});
+            let reply = match request.uri().path() {
+                "/v1/account" => json!({"id": MERCHANT}),
+                "/v1/charges" | "/v1/refunds" | "/v1/disputes" => empty,
+                "/v1/payouts" => {
+                    assert_eq!(query["status"], "paid");
+                    self.list_reads.fetch_add(1, Ordering::Relaxed);
+                    json!({"data": [pending_payout()], "has_more": false})
+                }
+                "/v1/payouts/po_pending" => {
+                    self.detail_reads.fetch_add(1, Ordering::Relaxed);
+                    self.detail.clone().ok_or(Error::NotFound)?
+                }
+                "/v1/balance_transactions" => {
+                    assert_eq!(query["payout"], "po_pending");
+                    self.statement_reads.fetch_add(1, Ordering::Relaxed);
+                    json!({"data": [
+                        {"id": "txn_capture", "amount": 499, "fee": 9, "net": 490, "currency": "pln"},
+                        {"id": "txn_payout", "amount": -490, "fee": 0, "net": -490, "currency": "pln"}
+                    ], "has_more": false})
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+fn payout_job(pool: &PgPool, transport: Arc<PayoutTransport>) -> Reconciliation {
+    Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        checkout_ready: true,
+        dispute_reinstatement_enabled: false,
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport,
+    })
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_refreshes_in_progress_payout_statement() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let end: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let window = Window {
+        start: end - Duration::days(3),
+        end,
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM payment_reconciliation_runs),
+                    (SELECT count(*) FROM payment_reconciliation_discrepancies)",
+        )
+        .fetch_one(&pool)
+    };
+
+    // A refreshed payout must still be the same paid automatic payout.
+    for (field, value) in [
+        ("id", json!("po_other")),
+        ("livemode", json!(true)),
+        ("status", json!("failed")),
+        ("automatic", json!(false)),
+        ("reconciliation_status", json!("unknown")),
+    ] {
+        let mut wrong = pending_payout();
+        wrong[field] = value;
+        let transport = Arc::new(PayoutTransport {
+            detail: Some(wrong),
+            ..PayoutTransport::default()
+        });
+        assert!(matches!(
+            payout_job(&pool, transport).scan(window).await,
+            Err(Error::Unavailable)
+        ));
+    }
+    let missing = Arc::new(PayoutTransport::default());
+    assert!(matches!(
+        payout_job(&pool, missing.clone()).scan(window).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(missing.detail_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(counts().await?, (0, 0));
+
+    // The saved list still shows the payout in progress. The retry reads the
+    // payout again and verifies the statement Stripe has since completed.
+    let mut completed = pending_payout();
+    completed["reconciliation_status"] = json!("completed");
+    let transport = Arc::new(PayoutTransport {
+        detail: Some(completed),
+        ..PayoutTransport::default()
+    });
+    payout_job(&pool, transport.clone()).scan(window).await?;
+    assert_eq!(transport.list_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(transport.detail_reads.load(Ordering::Relaxed), 1);
+    assert!(transport.statement_reads.load(Ordering::Relaxed) > 0);
+    assert_eq!(counts().await?, (1, 0));
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='stripe.payment_reconciliation.completed'
+           AND after @> '{\"provider_records\":1,\"discrepancies\":0}'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(completed, 1);
+
+    // A payout Stripe still reports in progress stays flagged for review.
+    let later = Window {
+        start: window.start + Duration::hours(1),
+        end: window.end + Duration::hours(1),
+    };
+    let transport = Arc::new(PayoutTransport {
+        detail: Some(pending_payout()),
+        ..PayoutTransport::default()
+    });
+    payout_job(&pool, transport.clone()).scan(later).await?;
+    assert_eq!(transport.detail_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(transport.statement_reads.load(Ordering::Relaxed), 0);
+    let findings: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT reference,reason,provider_evidence->'fact'->>'status'
+         FROM payment_reconciliation_discrepancies",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        findings,
+        [(
+            "po_pending".into(),
+            "payout_unverifiable".into(),
+            "in_progress".into()
+        )]
+    );
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    Ok(())
+}
