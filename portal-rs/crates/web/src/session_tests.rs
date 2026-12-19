@@ -1651,6 +1651,36 @@ async fn lost_reissued_cookie_recovers_once_within_grace() -> TestResult {
     db.close().await
 }
 
+#[tokio::test]
+async fn unsafe_request_with_previous_cookie_leaves_recovery_for_a_read() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, lost) = lost_reissue(&db.pool, account).await?;
+
+    let post = app
+        .clone()
+        .oneshot(
+            HttpRequest::post("/form")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={previous}"))
+                .header(header::ORIGIN, "https://portal.test")
+                .body(Body::from("payload"))?,
+        )
+        .await?;
+    assert_ne!(post.status(), StatusCode::OK);
+    assert!(issued_token(&post).is_none());
+    assert_eq!(session_account(&db.pool, &lost).await?, Some(Some(account)));
+
+    let recovered = form_with(&app, &previous).await?;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let fresh = issued_token(&recovered).ok_or("recovery must issue a cookie")?;
+    assert_eq!(
+        session_account(&db.pool, &fresh).await?,
+        Some(Some(account))
+    );
+    db.close().await
+}
+
 /// Applies `change` to the successor after its rotation, then presents the
 /// previous cookie inside the grace window.
 async fn previous_cookie_after_successor_update(change: &'static str) -> TestResult {

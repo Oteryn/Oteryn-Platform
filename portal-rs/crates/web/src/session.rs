@@ -1850,8 +1850,12 @@ async fn run(
             )
         };
         let mut row = row;
+        // Recover only on safe methods: a refused unsafe request would consume
+        // recovery without delivering the replacement cookie.
+        let safe = matches!(*request.method(), Method::GET | Method::HEAD);
         if row.is_none()
             && refresh
+            && safe
             && let Some((recovered, id)) =
                 recover_lost_rotation(layer, &id_hash, layer.config.idle_seconds).await?
         {
