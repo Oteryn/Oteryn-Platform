@@ -11,9 +11,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 CLI = '/opt/oteryn-staging/staging-deploy.py'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
+RECEIPT_RE = re.compile(r'([0-9a-f]{40})\.([0-9a-f]{32})')
 SPEC_RE = re.compile(r'specs/[A-Za-z0-9_-][A-Za-z0-9._/-]{0,199}\.spec\.mjs')
 CRATES_RE = re.compile(r'[a-z0-9_-]{1,64}(,[a-z0-9_-]{1,64}){0,19}')
 PENDING = 2
@@ -26,11 +28,12 @@ class Refusal(ValueError):
 def parse(command):
     words = command.split()
     if words and words[0] in ('status', 'logs'):
-        if len(words) == 1 or (len(words) == 2 and SHA_RE.fullmatch(words[1])):
+        if len(words) == 1 or (len(words) == 2 and (
+                SHA_RE.fullmatch(words[1]) or RECEIPT_RE.fullmatch(words[1]))):
             return words
-        raise Refusal('status and logs accept only a full lowercase SHA')
+        raise Refusal('status and logs accept only a full lowercase SHA or attempt receipt')
     if not words or words[0] != 'deploy' or len(words) not in (2, 3, 4, 5):
-        raise Refusal('allowed: status [sha] | logs [sha] | deploy <sha> '
+        raise Refusal('allowed: status [sha[.attempt]] | logs [sha[.attempt]] | deploy <sha> '
                       '[--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]')
     argv, rest = ['deploy'], words[1:]
     sha = rest.pop(0)
@@ -54,7 +57,8 @@ def parse(command):
 
 def cli(argv, capture=False):
     return subprocess.run([sys.executable, CLI, *argv], stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE if capture else None, text=True, check=False)
+                          stdout=subprocess.PIPE if capture else None, text=True, check=False,
+                          env=os.environ | {'OTERYN_STAGING_SSH': '1'})
 
 
 def pending_other(sha):
@@ -71,6 +75,47 @@ def pending_other(sha):
     return None
 
 
+def wait_for_receipt(match, mode):
+    sha, attempt = match.groups()
+    deadline = time.monotonic() + 4 * 3600
+    while True:
+        result = cli(['logs', match[0]], capture=True)
+        try:
+            status = json.loads(result.stdout.partition('\n')[0])
+        except ValueError:
+            status = None
+        if (not isinstance(status, dict) or
+                (status.get('sha'), status.get('attempt'), status.get('mode')) != (sha, attempt, mode) or
+                result.returncode != {'passed': 0, 'failed': 1}.get(status.get('phase'), PENDING)):
+            print('Staging attempt receipt unavailable or mismatched', file=sys.stderr)
+            return 1
+        if result.returncode != PENDING:
+            print(result.stdout, end='')
+            return result.returncode
+        if time.monotonic() >= deadline:
+            print('Staging attempt did not finish in time', file=sys.stderr)
+            return 1
+        time.sleep(5)
+
+
+def deploy(argv):
+    result = cli(argv, capture=True)
+    print(result.stdout, end='', flush=True)
+    if result.returncode != 0:
+        return result.returncode
+    prefix = 'Staging deployment queued for '
+    line = result.stdout.strip()
+    if line == prefix + argv[1]:
+        # The predecessor helper only returns the queued SHA.
+        return 0
+    match = RECEIPT_RE.fullmatch(line.removeprefix(prefix)) if line.startswith(prefix) else None
+    if not match or match[1] != argv[1]:
+        print('Invalid staging attempt receipt', file=sys.stderr)
+        return 1
+    mode = 'deploy-only' if '--deploy-only' in argv else 'qualification'
+    return wait_for_receipt(match, mode)
+
+
 def main(environ=os.environ):
     try:
         argv = parse(environ.get('SSH_ORIGINAL_COMMAND', ''))
@@ -82,6 +127,7 @@ def main(environ=os.environ):
         if other:
             print(f'refused: deploy of {other} is still pending', file=sys.stderr)
             return 75
+        return deploy(argv)
     return cli(argv).returncode
 
 
