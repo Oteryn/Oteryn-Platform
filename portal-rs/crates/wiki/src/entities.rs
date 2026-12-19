@@ -1075,8 +1075,7 @@ async fn detail(
             facts.push((t(lang, field), value.to_string()));
         }
     }
-    // Resolve only the current published revision. Older publications may
-    // contain ambiguous bindings, so reject them without editorial prose.
+    // Resolve only the current published revision.
     let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT r.markdown FROM wiki_guides g
          JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
@@ -1089,8 +1088,9 @@ async fn detail(
     .await;
     let editorial = match markdown.as_deref() {
         Ok([source]) => domain::render(source),
-        Ok([]) => String::new(),
-        Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        // Omit editorial prose when absent or ambiguous.
+        Ok(_) => String::new(),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
     let mut card = row(&entity, lang);

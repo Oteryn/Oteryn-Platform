@@ -50,10 +50,12 @@ pub fn configured_world_enabled() -> bool {
 }
 
 /// Resolve world reads with the same rules using a supplied configuration source.
-pub fn configured_world_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+pub fn configured_world_enabled_from<T: AsRef<std::ffi::OsStr>>(
+    lookup: &dyn Fn(&str) -> Option<T>,
+) -> bool {
     let primary = lookup("OTERYN_WORLD_ENABLED");
     let legacy = lookup("PORTAL_WORLD_ENABLED");
     (primary.is_some() || legacy.is_some())
-        && primary.as_deref().is_none_or(|v| v == "true")
-        && legacy.as_deref().is_none_or(|v| v == "1")
+        && primary.is_none_or(|value| value.as_ref() == "true")
+        && legacy.is_none_or(|value| value.as_ref() == "1")
 }
