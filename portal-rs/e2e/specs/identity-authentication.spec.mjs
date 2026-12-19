@@ -139,7 +139,7 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
     ? OTPAuth.URI.parse(provisioning)
     : new OTPAuth.TOTP({ secret: provisioning, algorithm: 'SHA1', digits: 6, period: 30 });
   const enrollmentCode = totp.generate();
-  await submit(page, confirm, { password: account.password, code: enrollmentCode });
+  await submit(page, confirm, { password: account.password, code: enrollmentCode, step_up: key });
 
   const codes = page.getByRole('textbox', { name: t('Recovery code', 'Kod odzyskiwania') });
   await expect(codes.first()).toBeVisible();
