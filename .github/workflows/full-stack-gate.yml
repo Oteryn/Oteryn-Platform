@@ -1,0 +1,147 @@
+name: Full-stack Game gate
+
+# Runs Oteryn-Game's full-stack portal suite (tools/qualification/full_stack/portal) against the
+# Platform image built from the PR head, so a portal-rs or deploy change that breaks the real
+# connection to Game goes red before it merges. Game is built from one pinned commit (GAME_SHA
+# below), the same way Game's own .github/workflows/full-stack-e2e.yml builds it.
+# The main push run (this file only) seeds the Game image cache after a pin bump.
+# Review/retirement: review when Game publishes a pinned full-stack image this gate can pull
+# instead of building, or when Game's full-stack portal suite moves; retire with that suite.
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'portal-rs/**'
+      - 'deploy/**'
+      - '.github/workflows/full-stack-gate.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/full-stack-gate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Oteryn-Game commit under test. It tracks Game's `staging` branch. Bump it by editing this one
+  # line to the new full SHA, e.g. from:
+  #   gh api repos/Oteryn/Oteryn-Game/commits/staging --jq .sha
+  GAME_SHA: 16ef2789457bd13ac43ae8115940fc41268dafce
+
+concurrency:
+  group: full-stack-gate-${{ github.event.pull_request.number || github.sha }}
+  # A new pull request head cancels the old run; main and manual runs are never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  portal:
+    name: Full-stack / portal
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out Platform at the exact head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: platform
+          persist-credentials: false
+
+      - name: Check out the pinned public Game commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Oteryn/Oteryn-Game
+          ref: ${{ env.GAME_SHA }}
+          path: game
+          persist-credentials: false
+
+      - name: Resolve exact revisions
+        id: rev
+        run: |
+          set -euo pipefail
+          [[ "$GAME_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C game rev-parse HEAD)" = "$GAME_SHA"
+          platform_sha="$(git -C platform rev-parse HEAD)"
+          [[ "$platform_sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'platform_sha=%s\n' "$platform_sha" >> "$GITHUB_OUTPUT"
+          printf 'Game pin: `%s`\n\nPlatform head: `%s`\n' "$GAME_SHA" "$platform_sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reclaim runner disk for the release images
+        run: |
+          df -h
+          sudo rm -rf -- /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+
+      - name: Build Game runtime
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: game
+          file: game/deploy/oracle/game.Dockerfile
+          target: runtime
+          build-args: GAME_SOURCE_SHA=${{ env.GAME_SHA }}
+          tags: oteryn-full-stack-game:${{ env.GAME_SHA }}
+          labels: |
+            org.opencontainers.image.revision=${{ env.GAME_SHA }}
+            org.opencontainers.image.source=https://github.com/Oteryn/Oteryn-Game
+          load: true
+          push: false
+          cache-from: type=gha,scope=full-stack-gate-game
+          cache-to: type=gha,scope=full-stack-gate-game,mode=max
+
+      - name: Build Platform runtime
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: platform/portal-rs
+          file: platform/deploy/oracle/staging.Dockerfile
+          target: runtime
+          build-args: OTERYN_BUILD_COMMIT=${{ steps.rev.outputs.platform_sha }}
+          tags: oteryn-full-stack-portal:${{ steps.rev.outputs.platform_sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.rev.outputs.platform_sha }}
+            org.opencontainers.image.source=https://github.com/Oteryn/Oteryn-Platform
+          load: true
+          push: false
+          cache-from: type=gha,scope=full-stack-gate-portal
+          cache-to: type=gha,scope=full-stack-gate-portal,mode=max
+
+      - name: Free the build cache before the Compose run
+        run: |
+          docker buildx prune --all --force
+          df -h
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install Python Playwright and Chromium
+        working-directory: game
+        run: |
+          python -m pip install -r tools/qualification/full_stack/requirements.txt
+          python -m playwright install chromium
+
+      - name: Run the portal suite
+        working-directory: game
+        env:
+          PLATFORM_SOURCE: ${{ github.workspace }}/platform
+          GAME_PLATFORM_REF: ${{ steps.rev.outputs.platform_sha }}
+          COMPOSE_PROJECT_NAME: ofs-${{ github.run_id }}-${{ github.run_attempt }}-portal
+          FULL_STACK_PREBUILT: '1'
+          FULL_STACK_ARTIFACTS: ${{ runner.temp }}/full-stack-failure
+        run: bash tools/qualification/full_stack/docker.sh test
+
+      - name: Upload redacted failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-stack-gate-portal-failure-${{ steps.rev.outputs.platform_sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/full-stack-failure
+          if-no-files-found: warn
+          retention-days: 7
