@@ -9,11 +9,11 @@ POLICY = ROOT / "docs/operations/github-repository-policy.json"
 CI = ROOT / ".github/workflows/ci.yml"
 
 
-def test_policy_requires_only_stable_platform_gate() -> None:
+def test_policy_requires_platform_and_heavy_gates() -> None:
     policy = json.loads(POLICY.read_text(encoding="utf-8"))
     checks = policy["branch_protection"]["required_status_checks"]
     assert checks["strict"] is False
-    assert checks["contexts"] == ["platform-gate"]
+    assert checks["contexts"] == ["platform-gate", "platform-heavy-gate"]
 
 
 def test_platform_gate_fails_closed_over_legacy_aggregates() -> None:
