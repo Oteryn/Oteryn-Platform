@@ -1,4 +1,5 @@
 import hashlib
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import importlib
@@ -19,6 +20,25 @@ from unittest.mock import call, Mock, patch
 spec = importlib.util.spec_from_file_location('oracle_deploy', Path(__file__).with_name('actions-deploy.py'))
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
+
+
+def github_evidence(component, sha, path, *, main_sha=None, attempt=1):
+    repo = deploy.REPOS[component]
+    repository = {'full_name': 'Oteryn/' + repo}
+    return {
+        repo + '/branches/main': {'protected': True, 'commit': {'sha': main_sha or sha}},
+        repo + '/commits/' + sha + '/check-runs?per_page=100': {
+            'check_runs': [{'id': 1, 'name': component + '-gate', 'head_sha': sha,
+                            'app': {'slug': 'github-actions'}, 'conclusion': 'success'}]},
+        repo + '/actions/runs/100': {
+            'head_sha': sha, 'head_branch': 'main', 'event': 'workflow_dispatch',
+            'path': '.github/workflows/oracle-operations.yml', 'status': 'in_progress',
+            'run_attempt': attempt, 'display_title': 'Oracle deploy ' + sha,
+            'repository': repository, 'head_repository': repository},
+        repo + '/actions/runs/100/attempts/1/jobs': {
+            'jobs': [{'name': 'operate', 'status': 'in_progress',
+                      'runner_name': 'oteryn-oracle-' + component}]},
+    }[path]
 
 
 class SourceArtifactPermissions(unittest.TestCase):
@@ -72,11 +92,20 @@ class AuthorityBoundary(unittest.TestCase):
             root = Path(temporary)
             controller = root / 'state/game-controller'
             controller.mkdir(parents=True)
-            (controller / 'current.json').write_text('{"cycle":"old-cycle"}')
+            (controller / 'current.json').write_text('{"cycle":"old-cycle","phase":"ready"}')
+            (root / 'game-runtime.compose.yml').write_text('    image: oteryn-game:old\n' * 2)
             calls = []
             image = {'Architecture': 'arm64', 'Id': 'new-id', 'Config': {'Labels': {'org.opencontainers.image.revision': sha}}}
             loaded = ('oteryn-game:' + sha + '-arm64', image)
-            with patch.object(deploy, 'ROOT', root), patch.object(deploy, 'STATE', root), patch.object(deploy, 'load_image', return_value=loaded), patch.object(deploy, 'inspect', return_value={'State': {'Running': True}}), patch.object(deploy, 'status'), patch.object(deploy, 'atomic'), patch.object(deploy, 'journal'), patch.object(deploy, 'run', side_effect=lambda args, **kw: calls.append(args)), patch.object(deploy, 'reauthorize'):
+            def command(args, **_):
+                calls.append(args)
+                if args[-1] == 'https://api.github.com/rate_limit':
+                    return '{"resources":{"core":{"remaining":60}}}'
+                if args[:2] == ['systemctl', 'show']:
+                    return 'inactive\n'
+                if args[:2] == ['docker', 'inspect']:
+                    return '[{"State":{"Running":true},"Config":{"Labels":{"io.oteryn.launch-cycle":"old-cycle"}}}]'
+            with patch.object(deploy, 'ROOT', root), patch.object(deploy, 'STATE', root), patch.object(deploy, 'load_image', return_value=loaded), patch.object(deploy, 'status'), patch.object(deploy, 'atomic'), patch.object(deploy, 'journal'), patch.object(deploy, 'run', side_effect=command), patch.object(deploy, 'reauthorize'):
                 with self.assertRaisesRegex(ValueError, 'still running'):
                     deploy.game_deploy(sha, 100, 1, 7, None)
             self.assertFalse(any('migrate' in args for args in calls))
@@ -236,7 +265,8 @@ class LivePortalDeployment(unittest.TestCase):
 
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
                fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False,
-               save_base=None, restore_base=None, on_migration=None, asset_status=None):
+               save_base=None, restore_base=None, on_migration=None, asset_status=None,
+               main_qualify=False, capacity=lambda: 60, http=None):
         calls = []
         running = True
         now = 0
@@ -245,6 +275,7 @@ class LivePortalDeployment(unittest.TestCase):
             now += delay
 
         release_ready = deploy.wait_platform
+        marker = state / 'edge-marker'
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
 
         def command(args, **kwargs):
@@ -265,6 +296,10 @@ class LivePortalDeployment(unittest.TestCase):
                 self.assertIn('network_mode: none', offline.read_text())
             if fail and args[-len(fail):] == fail:
                 raise subprocess.CalledProcessError(1, args)
+            if args[-1] == 'https://api.github.com/rate_limit':
+                return json.dumps({'resources': {'core': {'remaining': capacity()}}})
+            if http and args[0] == 'curl':
+                return http(args[-1])
             if args[0] == 'curl' and asset_status is not None:
                 return asset_status(args[-1], runtime_image())
             if kwargs.get('output'):
@@ -297,19 +332,43 @@ class LivePortalDeployment(unittest.TestCase):
 
         def edge(run, enabled):
             calls.append((['edge', enabled], {}))
-            if not enabled and fail_activation:
+            if enabled:
+                marker.touch()
+            elif fail_activation:
                 raise ValueError('edge activation failed')
+            else:
+                marker.unlink()
 
         image = {'Architecture': 'arm64', 'Id': 'new-id',
                  'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}
+
+        def readiness_inspect(kind, name, deadline):
+            if kind == 'image':
+                return image
+            if not http:
+                return container(name)
+            candidate = deploy.portal_image(self.sha) in (portal / 'compose.yml').read_text()
+            return {'Id': name, 'Image': 'new-id' if candidate else 'old-id', 'RestartCount': 0,
+                    'State': {'Running': running, 'StartedAt': 'start'},
+                    'NetworkSettings': {'Networks': {deploy.PORTAL_NETWORK: {'IPAddress': '172.18.0.42'}}}}
+
+        def readiness(image_id, **kwargs):
+            authorize = kwargs.pop('authorize', None)
+            deadline = kwargs.pop('deadline', None)
+            if ready:
+                ready(image_id, **kwargs)
+            else:
+                calls.append((['ready', image_id], kwargs))
+            if authorize:
+                authorize(deadline)
+
         database = Mock(container='postgres-id')
         database.backup.side_effect = backup
         database.restore.side_effect = restore
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
              patch.object(deploy, 'inspect', side_effect=container), \
-             patch.object(deploy, 'inspect_platform', side_effect=lambda kind, name, deadline:
-                          container(name) if kind == 'container' else image), \
+             patch.object(deploy, 'inspect_with_deadline', side_effect=readiness_inspect), \
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
                           else {'Id': 'old-id'}), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
@@ -322,14 +381,13 @@ class LivePortalDeployment(unittest.TestCase):
              patch.object(deploy, 'migration_container', wraps=deploy.migration_container,
                           side_effect=['', leftover] if leftover else None), \
              patch.object(deploy, 'reauthorize', side_effect=reauthorize), \
-             patch.object(deploy.time, 'monotonic', side_effect=lambda: now), \
-             patch.object(deploy.time, 'sleep', side_effect=sleep), \
-             patch.object(deploy, 'wait_platform', side_effect=ready or (
-                 release_ready if asset_status is not None else
-                 lambda image_id, **kwargs: calls.append((['ready', image_id], kwargs)))):
+             (nullcontext() if http else patch.object(deploy.time, 'monotonic', side_effect=lambda: now)), \
+             patch.object(deploy.time, 'sleep', side_effect=None if http else sleep), \
+             patch.object(deploy, 'wait_platform', side_effect=(
+                 release_ready if asset_status is not None or http else readiness)):
             try:
                 if through_main:
-                    self.run_main()
+                    self.run_main(main_qualify=main_qualify)
                 else:
                     deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
             except BaseException as error:
@@ -337,11 +395,11 @@ class LivePortalDeployment(unittest.TestCase):
                 raise
         return calls, compose
 
-    def run_main(self):
+    def run_main(self, *, main_qualify=False, command=None):
         with patch.object(deploy.os, 'geteuid', return_value=0), \
-             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy {self.sha} 100 1'}), \
+             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': command or f'deploy {self.sha} 100 1'}), \
              patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
-             patch.object(deploy, 'qualify'), \
+             (nullcontext() if main_qualify else patch.object(deploy, 'qualify')), \
              patch.object(deploy, 'source', return_value=Path('/archive')):
             deploy.main()
 
@@ -444,7 +502,8 @@ class LivePortalDeployment(unittest.TestCase):
 
                 if missing is None:
                     calls, _ = self.deploy(portal, state, asset_status=asset_status)
-                    self.assertEqual(len(asset_requests), 4)
+                    # Two stable samples per phase, plus the fresh cutover sample after authorization.
+                    self.assertEqual(len(asset_requests), 5)
                     self.assertIn((['edge', False], {}), calls)
                     self.assertTrue((state / (self.sha + '-platform.json')).is_file())
                 else:
@@ -620,7 +679,7 @@ class LivePortalDeployment(unittest.TestCase):
                     if predecessor:
                         predecessor_ready.append(image_id)
 
-                def api(path):
+                def api(path, **kwargs):
                     if candidate_ready:
                         self.assertEqual(json.loads(pending.read_text())['phase'], 'migrated')
                         activation_checks.append(path)
@@ -652,11 +711,159 @@ class LivePortalDeployment(unittest.TestCase):
                         self.assertEqual(json.loads(pending.read_text())['phase'], 'rolled_back')
                     else:
                         calls, _ = self.deploy(portal, state, reauthorize=reauthorize, ready=ready)
-                        self.assertEqual(activation_checks, [branch, checks, workflow, jobs])
+                        self.assertEqual(activation_checks, [checks, workflow, jobs, branch])
                         self.assertEqual(calls[-1][0], ['edge', False])
                         self.assertEqual(json.loads(current.read_text())['sha'], self.sha)
                         self.assertTrue(json.loads(receipt.read_text())['ready'])
                         self.assertFalse(pending.exists())
+
+    def test_cutover_rejects_main_advanced_during_workflow_lookup(self):
+        self.check_cutover_change('main')
+
+    def test_cutover_rejects_unready_candidate_after_github_lookup(self):
+        self.check_cutover_change('/readyz')
+        self.check_cutover_change('/en/register')
+        self.check_cutover_change('/pl/register')
+
+    def test_cutover_authorization_and_fresh_probe_share_readiness_deadline(self):
+        self.check_cutover_change('deadline')
+
+    def test_cutover_restores_predecessor_if_shared_quota_is_consumed_after_preflight(self):
+        self.check_cutover_change('quota')
+
+    def test_platform_cutover_expires_while_activation_intent_is_written(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            now = 100
+            journal = deploy.journal
+
+            def slow_intent(component, sha, phase, **facts):
+                nonlocal now
+                journal(component, sha, phase, **facts)
+                if phase == 'activating':
+                    now += 60
+
+            with patch.object(deploy, 'journal', side_effect=slow_intent), \
+                 patch.object(deploy.time, 'monotonic', side_effect=lambda: now), \
+                 self.assertRaisesRegex(ValueError, 'deadline') as raised:
+                self.deploy(portal, state, through_main=True, http=lambda _: '200')
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertIn(['restore', self.sha + '-platform.base.tar'], argv)
+            self.assertNotIn(['edge', False], argv[:-1])
+            self.assertEqual(argv[-1], ['edge', False])
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+            self.assertFalse((state / (self.sha + '-platform.json')).exists())
+
+    def check_cutover_change(self, change):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            predecessor = {'sha': '0123abcd' + '0' * 32, 'phase': 'ready'}
+            current = state / 'platform-current.json'
+            current.write_text(json.dumps(predecessor))
+            samples = 0
+            changed = False
+            now = 100
+            deadlines = []
+
+            def http(url):
+                nonlocal samples
+                if url.endswith('/pl/register'):
+                    samples += 1
+                candidate = LIVE_COMPOSE != (portal / 'compose.yml').read_text()
+                return '503' if changed and candidate and url.endswith(change) else '200'
+
+            def api(path, *, deadline=None):
+                nonlocal changed, now
+                if deadline is not None:
+                    deadlines.append(deadline)
+                if samples >= 4 and path.endswith('/jobs'):
+                    changed = True
+                    if change == 'deadline':
+                        now += 60
+                    if change == 'quota':
+                        raise subprocess.CalledProcessError(22, ['curl'])
+                return github_evidence('platform', self.sha, path,
+                                       main_sha='b' * 40 if changed and change == 'main' else self.sha)
+
+            reauthorize = deploy.reauthorize
+            error_type = ValueError
+            if change == 'main':
+                refusal = 'current protected main'
+            elif change == 'deadline':
+                refusal = 'deadline'
+            elif change == 'quota':
+                error_type, refusal = subprocess.CalledProcessError, 'exit status 22'
+            else:
+                refusal = 'HTTP readiness probe failed: ' + change
+            with patch.object(deploy, 'api', side_effect=api), \
+                 patch.object(deploy.time, 'monotonic', side_effect=lambda: now), \
+                 self.assertRaisesRegex(error_type, refusal) as raised:
+                self.deploy(portal, state, reauthorize=reauthorize, through_main=True, http=http)
+            self.assertTrue(changed)
+            self.assertEqual(set(deadlines), {160})
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertIn(['restore', self.sha + '-platform.base.tar'], argv)
+            self.assertNotIn(['edge', False], argv[:-1])
+            self.assertEqual(argv[-1], ['edge', False])
+            self.assertEqual(json.loads(current.read_text()), predecessor)
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+            self.assertFalse((state / (self.sha + '-platform.json')).exists())
+
+    def test_api_capacity_is_checked_before_any_platform_outage(self):
+        reauthorize = deploy.reauthorize
+        for available in (24, 26):
+            with self.subTest(available=available), tempfile.TemporaryDirectory() as temporary:
+                portal, state = self.host(temporary)
+                quota = available
+                preflight = []
+
+                def api(path, **kwargs):
+                    nonlocal quota
+                    if quota == 0:
+                        raise ValueError('API exhausted')
+                    quota -= 1
+                    return github_evidence('platform', self.sha, path)
+
+                def capacity():
+                    preflight.append(quota)
+                    return quota
+
+                with patch.object(deploy, 'api', side_effect=api):
+                    if available == 24:
+                        with self.assertRaisesRegex(ValueError, 'insufficient GitHub API quota') as raised:
+                            self.deploy(portal, state, reauthorize=reauthorize, through_main=True,
+                                        main_qualify=True, capacity=capacity)
+                        argv = [args for args, _ in raised.exception.calls]
+                        self.assertNotIn(['edge', True], argv)
+                        self.assertNotIn(['backup'], argv)
+                        self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+                        self.assertFalse((state / 'platform-pending.json').exists())
+                    else:
+                        self.deploy(portal, state, reauthorize=reauthorize, through_main=True,
+                                    main_qualify=True, capacity=capacity, http=lambda _: '200')
+                        self.assertTrue(json.loads((state / (self.sha + '-platform.json')).read_text())['ready'])
+                        self.assertEqual(quota, 0)
+                self.assertEqual(preflight, [available - 14])
+
+    def test_interrupted_fenced_activation_blocks_status_and_deploy_replay(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            pending = state / 'platform-pending.json'
+            with self.assertRaisesRegex(ValueError, 'activation failed'):
+                self.deploy(portal, state, fail_activation=True, through_main=True)
+            self.assertTrue((state / 'edge-marker').exists())
+            retained = pending.read_text()
+            self.assertEqual(json.loads(retained)['phase'], 'activating')
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'api') as api, \
+                 patch.object(deploy.maintenance, 'edge_maintenance') as edge:
+                with self.assertRaisesRegex(ValueError, 'explicit reconciliation'):
+                    self.run_main()
+                with self.assertRaisesRegex(ValueError, 'requires reconciliation'):
+                    self.run_main(command='status')
+            api.assert_not_called()
+            edge.assert_not_called()
+            self.assertEqual(pending.read_text(), retained)
+            self.assertFalse((state / (self.sha + '-platform.json')).exists())
 
     def test_failed_backup_refuses_migration_and_restarts_the_unmodified_predecessor(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -760,10 +967,10 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertEqual(args[:2], ['docker', 'exec'])
             self.assertEqual(args[3:5], ['/app/oteryn-portal', 'check-readiness'])
         labels = {'Config': {'Labels': {'org.opencontainers.image.revision': revision or self.sha}}}
-        def inspect_platform(kind, name, deadline):
+        def inspect_with_deadline(kind, name, deadline):
             return labels if kind == 'image' else self.containers(**containers)(name)
 
-        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+        with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_with_deadline), \
              patch.object(deploy, 'run', side_effect=command):
             deploy.status('platform', allow_pending=allow_pending)
         return opened
@@ -828,12 +1035,12 @@ class LivePortalDeployment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
             (state / 'platform-current.json').write_text(json.dumps({'sha': self.sha}))
-            def inspect_platform(kind, name, deadline):
+            def inspect_with_deadline(kind, name, deadline):
                 if kind == 'image':
                     return {'Config': {'Labels': {'org.opencontainers.image.revision': self.sha}}}
                 return self.containers()(name)
 
-            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_with_deadline), \
                  patch.object(deploy, 'run', side_effect=lambda args, **kw: '000' if args[0] == 'curl' else None):
                 with self.assertRaisesRegex(ValueError, 'readiness probe'):
                     deploy.status('platform')
@@ -880,7 +1087,7 @@ class LivePortalDeployment(unittest.TestCase):
             labels = {'Config': {'Labels': {deploy.REVISION: self.sha}}}
             inspect_container = self.containers()
             calls = []
-            def inspect_platform(kind, name, deadline):
+            def inspect_with_deadline(kind, name, deadline):
                 calls.append(('inspect', kind, name))
                 return labels if kind == 'image' else inspect_container(name)
 
@@ -889,7 +1096,7 @@ class LivePortalDeployment(unittest.TestCase):
                 if args[0] == 'curl':
                     return '200'
 
-            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+            with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_with_deadline), \
                  patch.object(deploy, 'run', side_effect=command), patch.object(deploy.time, 'sleep'):
                 deploy.wait_platform('new-id', with_worker=False)
                 self.assertFalse(any(deploy.PORTAL_CONTAINERS['portal-worker'] in call for call in calls))
@@ -927,7 +1134,7 @@ class LivePortalDeployment(unittest.TestCase):
                 self.assertEqual(args[:2], ['docker', 'exec'])
 
             with patch.object(deploy, 'STATE', state), patch.object(deploy, 'inspect', side_effect=containers), \
-                 patch.object(deploy, 'inspect_platform', side_effect=inspect_platform), \
+                 patch.object(deploy, 'inspect_with_deadline', side_effect=inspect_platform), \
                  patch.object(deploy, 'run', side_effect=command), patch.object(deploy, 'reauthorize') as authorize:
                 missing = False
                 self.run_main()
@@ -1125,32 +1332,330 @@ class GameImageArtifact(unittest.TestCase):
             source.assert_not_called()
             release.assert_called_once_with(sha, 100, 1, 7, deploy.sys.stdin.buffer)
 
+    def test_game_reauthorizes_after_migration_before_swap_and_start(self):
+        for superseded in (False, True):
+            with self.subTest(superseded=superseded):
+                self.check_game_cutover(superseded=superseded, capacity=8)
+
+    def test_game_checks_future_api_capacity_before_stopping(self):
+        self.check_game_cutover(superseded=False, capacity=7)
+
+    def check_game_cutover(self, *, superseded, capacity):
+        sha = 'a' * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / 'state/actions'
+            controller = root / 'state/game-controller'
+            controller.mkdir(parents=True)
+            current = controller / 'current.json'
+            current.write_text('{"phase":"ready","cycle":"old"}')
+            compose = root / 'game-runtime.compose.yml'
+            original = '  game:\n    image: oteryn-game:old\n  ops:\n    image: oteryn-game:old\n'
+            compose.write_text(original)
+            pending = state / 'game-pending.json'
+            receipt = state / (sha + '-game.json')
+            loaded = ('oteryn-game:' + sha + '-arm64', {'Id': 'new-id'})
+            running = True
+            migrated = False
+            cycle = 'old'
+            calls = []
+
+            def command(args, **kwargs):
+                nonlocal running, migrated, cycle
+                calls.append(args)
+                if args[-1] == 'https://api.github.com/rate_limit':
+                    return json.dumps({'resources': {'core': {'remaining': capacity}}})
+                if args[:2] == ['systemctl', 'show']:
+                    return 'active\n' if running else 'inactive\n'
+                if args[:2] == ['docker', 'inspect']:
+                    return json.dumps([container(args[-1])])
+                if args == ['systemctl', 'stop', 'oteryn-game.service']:
+                    running = False
+                if args[-1] == 'migrate':
+                    self.assertFalse(running)
+                    migrated = True
+                if args == ['systemctl', 'start', 'oteryn-game.service']:
+                    running, cycle = True, 'new'
+                    current.write_text('{"phase":"ready","cycle":"new"}')
+
+            def container(name):
+                return {'State': {'Running': running}, 'Image': cycle + '-id',
+                        'Config': {'Labels': {'io.oteryn.launch-cycle': cycle}}}
+
+            def api(path, **kwargs):
+                return github_evidence('game', sha, path, main_sha='b' * 40 if superseded and migrated else sha)
+
+            with patch.object(deploy, 'ROOT', root), patch.object(deploy, 'STATE', state), \
+                 patch.object(deploy.os, 'geteuid', return_value=0), \
+                 patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'game']), \
+                 patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': f'deploy-image {sha} 100 1 7'}), \
+                 patch.object(deploy, 'load_image', return_value=loaded), \
+                 patch.object(deploy, 'inspect', side_effect=container), \
+                 patch.object(deploy, 'api', side_effect=api), patch.object(deploy, 'run', side_effect=command):
+                if superseded:
+                    with self.assertRaisesRegex(ValueError, 'current protected main'):
+                        deploy.main()
+                    self.assertTrue(migrated)
+                    self.assertFalse(running)
+                    self.assertEqual(json.loads(pending.read_text())['phase'], 'schema_known')
+                    with self.assertRaisesRegex(ValueError, 'explicit reconciliation'):
+                        deploy.main()
+                    self.assertEqual(compose.read_text(), original)
+                    self.assertFalse(receipt.exists())
+                elif capacity < 8:
+                    with self.assertRaisesRegex(ValueError, 'insufficient GitHub API quota'):
+                        deploy.main()
+                    self.assertTrue(running)
+                    self.assertFalse(migrated)
+                    self.assertFalse(pending.exists())
+                    self.assertEqual(compose.read_text(), original)
+                    self.assertFalse(receipt.exists())
+                else:
+                    deploy.main()
+                    self.assertEqual(compose.read_text(), original.replace('oteryn-game:old', loaded[0]))
+                    self.assertFalse(pending.exists())
+                    self.assertTrue(json.loads(receipt.read_text())['ready'])
+                    self.assertEqual(json.loads((state / 'game-current.json').read_text())['image'], 'new-id')
+                self.assertEqual(sum(call == ['systemctl', 'start', 'oteryn-game.service'] for call in calls),
+                                 int(not superseded and capacity >= 8))
+
+
+class GamePreparedRelease(unittest.TestCase):
+    SHA = 'b' * 40
+    TAG = 'oteryn-game:' + SHA + '-arm64'
+    CONTAINER = 'oteryn-oracle-runtime-game-1'
+    UNIT = 'oteryn-game.service'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / 'state/actions'
+        self.state.mkdir(parents=True)
+        self.pending = self.state / 'game-pending.json'
+        self.controller = self.root / 'state/game-controller/current.json'
+        self.controller.parent.mkdir()
+        self.controller.write_text('{"cycle":"original","phase":"ready"}')
+        self.compose = self.root / 'game-runtime.compose.yml'
+        self.before = 'services:\n  game:\n    image: oteryn-game:before\n  ops:\n    image: oteryn-game:before\n'
+        self.compose.write_text(self.before)
+        self.running = True
+        self.clock = 0
+        self.events = []
+        self.image = 'sha256:qualified'
+        self.stop_inspections = []
+        self.start_inspections = []
+        self.start_timeouts = []
+        self.lose_stop_reply = False
+        self.lose_start_reply = False
+        self.stop_effective = True
+        self.authorized = True
+
+    def qualify(self, component, sha, run_id, attempt, **_):
+        self.assertEqual((component, sha, run_id, attempt), ('game', self.SHA, 100, 1))
+        if not self.authorized:
+            raise ValueError('workflow authorization expired')
+
+    def docker(self, args, **kwargs):
+        if args[-1] == 'https://api.github.com/rate_limit':
+            return json.dumps({'resources': {'core': {'remaining': 60}}})
+        if args[0] == 'systemctl':
+            if args[1] == 'stop':
+                self.events.append('stop')
+                if self.stop_effective:
+                    self.running = False
+                if self.lose_stop_reply:
+                    raise subprocess.TimeoutExpired(args, 1)
+            elif args[1] == 'show':
+                return 'active\n' if self.running else 'inactive\n'
+            elif args[-1] == 'oteryn-game-backup.service':
+                self.assertTrue(self.running)
+                self.events.append('backup')
+            elif args[1:] == ['start', self.UNIT]:
+                self.events.append('start')
+                self.assertEqual(json.loads(self.pending.read_text())['phase'], 'launching')
+                self.assertEqual(self.compose.read_text().count(self.TAG), 2)
+                self.controller.write_text('{"cycle":"replacement","phase":"ready"}')
+                self.running = True
+                if self.lose_start_reply:
+                    raise subprocess.TimeoutExpired(args, 1)
+            else:
+                self.assertEqual(args[1:], ['is-active', '--quiet', self.UNIT])
+                if not self.running:
+                    raise subprocess.CalledProcessError(3, args)
+            return None
+        if args[1] == 'inspect':
+            if not self.running:
+                self.events.append('observe-stopped')
+                if self.stop_inspections:
+                    raise self.stop_inspections.pop(0)
+            cycle = json.loads(self.controller.read_text())['cycle']
+            if cycle == 'replacement' and self.start_inspections:
+                self.start_timeouts.append(kwargs.get('timeout'))
+                response = self.start_inspections.pop(0)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+            return json.dumps([{
+                'Image': self.image if cycle == 'replacement' else 'old',
+                'State': {'Running': self.running or args[-1] != self.CONTAINER,
+                          'Health': {'Status': 'healthy'}},
+                'Config': {'Labels': {'io.oteryn.launch-cycle': cycle}},
+            }])
+        if args[-1] == 'migrate':
+            self.events.append('migrate')
+            self.assertFalse(self.running)
+            self.assertEqual(json.loads(self.pending.read_text())['phase'], 'schema_unknown')
+        elif args[-1].startswith('GRANT '):
+            self.events.append('grant')
+        elif args[-1].startswith('REVOKE '):
+            self.events.append('revoke')
+        else:
+            self.fail(f'unexpected command {args}')
+
+    def release(self, sha=None):
+        def sleep(seconds):
+            self.clock += seconds
+
+        with patch.multiple(deploy, ROOT=self.root, STATE=self.state, RELEASE_TIMEOUT=2), \
+             patch.object(deploy.os, 'geteuid', return_value=0), \
+             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': 'deploy-image ' + (sha or self.SHA) + ' 100 1 7'}), \
+             patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'game']), \
+             patch.object(deploy.time, 'monotonic', side_effect=lambda: self.clock), \
+             patch.object(deploy.time, 'sleep', side_effect=sleep), \
+             patch.object(deploy, 'reauthorize', side_effect=self.qualify), \
+             patch.object(deploy, 'run', side_effect=self.docker), \
+             patch.object(deploy, 'load_image', return_value=(self.TAG, {'Id': self.image})):
+            deploy.main()
+
+    def assert_released(self):
+        self.assertFalse(self.pending.exists())
+        current = json.loads((self.state / 'game-current.json').read_text())
+        receipt = json.loads((self.state / (self.SHA + '-game.json')).read_text())
+        self.assertEqual((current['phase'], current['image'], current['previous_cycle']),
+                         ('ready', self.image, 'original'))
+        self.assertEqual(receipt, {'component': 'game', 'sha': self.SHA, 'ready': True})
+        self.assertEqual((self.state / (self.SHA + '-game.compose.before')).read_text(), self.before)
+
+    def test_post_stop_inspection_retries_before_migration_and_receipt_replays(self):
+        self.stop_inspections.append(subprocess.TimeoutExpired('docker', 1))
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events, ['backup', 'stop', 'observe-stopped', 'observe-stopped',
+                                       'grant', 'migrate', 'revoke', 'start'])
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events.count('migrate'), 1)
+
+    def test_post_stop_retry_resumes_legacy_prepared_journal(self):
+        # Previous supervisor was stopped by the old wrapper and the old
+        # wrapper died before it could snapshot Compose or run any migration.
+        self.running = False
+        self.pending.write_text(json.dumps({
+            'component': 'game', 'sha': self.SHA, 'phase': 'prepared',
+            'image': self.image, 'previous_cycle': 'original',
+        }))
+        self.release()
+        self.assert_released()
+        self.assertNotIn('backup', self.events)
+        self.assertEqual(self.events.count('migrate'), 1)
+
+    def test_unconfirmed_stop_retains_prepared_without_migration_then_resumes(self):
+        self.stop_inspections.extend([subprocess.TimeoutExpired('docker', 1)] * 2)
+        with self.assertRaises(ValueError):
+            self.release()
+        self.assertFalse(self.running)
+        self.assertEqual(json.loads(self.pending.read_text())['phase'], 'prepared')
+        self.assertEqual(self.compose.read_text(), self.before)
+        self.assertNotIn('grant', self.events)
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events.count('backup'), 1)
+        self.assertEqual(self.events.count('migrate'), 1)
+
+    def test_prepared_retry_discards_uncommitted_atomic_writes(self):
+        self.stop_inspections.extend([subprocess.TimeoutExpired('docker', 1)] * 2)
+        with self.assertRaises(ValueError):
+            self.release()
+        for name in ('game-pending.json', self.SHA + '-game-migrate.json',
+                     self.SHA + '-game.compose.before'):
+            (self.state / (name + '.actions-next')).write_text('interrupted-write')
+        self.release()
+        self.assert_released()
+        self.assertEqual(list(self.state.glob('*.actions-next')), [])
+
+    def test_lost_systemd_stop_and_start_replies_use_observed_state(self):
+        self.lose_stop_reply = self.lose_start_reply = True
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.events.count('stop'), 1)
+        self.assertEqual(self.events.count('start'), 1)
+
+    def test_deploy_readiness_retries_unavailable_and_malformed_inspections(self):
+        self.start_inspections.extend([OSError('Docker unavailable'), '[]'])
+        self.release()
+        self.assert_released()
+        self.assertEqual(self.start_inspections, [])
+        self.assertTrue(all(0 < timeout <= 4 for timeout in self.start_timeouts))
+        self.assertEqual(self.events.count('start'), 1)
+
+    def test_prepared_retry_requires_same_release_workflow_image_and_predecessor(self):
+        record = {'component': 'game', 'sha': self.SHA, 'phase': 'prepared',
+                  'image': self.image, 'previous_cycle': 'original'}
+        self.pending.write_text(json.dumps(record))
+        for label, changes in [('sha', {'sha': 'a' * 40}), ('phase', {'phase': 'schema_unknown'}),
+                               ('image', {'image': 'wrong'}), ('cycle', {'previous_cycle': 'wrong'})]:
+            with self.subTest(label=label):
+                pending = dict(record, **changes)
+                self.pending.write_text(json.dumps(pending))
+                with self.assertRaises(ValueError):
+                    self.release()
+                self.assertEqual(json.loads(self.pending.read_text()), pending)
+        self.pending.write_text(json.dumps(record))
+        self.authorized = False
+        with self.assertRaisesRegex(ValueError, 'workflow authorization expired'):
+            self.release()
+        self.assertEqual(json.loads(self.pending.read_text()), record)
+        self.assertEqual(self.events, [])
+
+    def test_live_predecessor_never_grants_migration_privileges(self):
+        self.stop_effective = False
+        with self.assertRaisesRegex(ValueError, 'migration refused'):
+            self.release()
+        self.assertTrue(self.running)
+        self.assertEqual(self.events, ['backup', 'stop'])
+        self.assertEqual(json.loads(self.pending.read_text())['phase'], 'prepared')
+
 
 class GameBranchUnchanged(unittest.TestCase):
     # Source hashes of the shared and Game functions as reviewed; the same file
     # serves the Game forced command, so a Platform change must not move these.
-    # Updated deliberately for the Game image artifact path (deploy-image).
+    # Updated deliberately for the image artifact, cutover authorization and prepared-release paths.
     REVIEWED = {
         'parse': 'bd8fee9ea9ad05d5b40aba43492e6f60c501af325a1495575e5944598fb9837d',
         'run': 'b4446e5599544fc74c497bdd5c224355cf8285cbf143452bc5bebbf5a69bc37b',
-        'api': '46fe84673422b96e3ec33ca9372e34ec8f9383c6c082a420dd9cd12524994353',
-        'qualify': 'c47dcd195b0d58caa797657877a43abd7c96786fceba2749a4b82b2ee68f4c88',
-        'qualify_workflow': '7b5ec86dfdad08ff539682317822a3bb81f9abd1005b2442600184e0b33b2697',
+        'github_json': '7d50bd55bce56de2b651481b69436d84bc3ef9c95a1676a6e037f2f0a1545650',
+        'require_api_capacity': 'ea7b11be3430b2b0be1f9b699cc348da57eb44466e0a86b0d98777609d6f89a2',
+        'qualify_gate': '11b9a4249477256f9db6c4a9de6794c67de6daa874582c6e0ef8e436463465d4',
+        'qualify_main': '588b27ff2675dda2109cf288122e352353974f689833491fea699b1919c72618',
+        'api': 'bd82e2d7523900967ea327b16aa7fadd82e043b21eec1e409ed9031913a1bf12',
+        'qualify': '81e600c03ac422e0badddc85443a818146f48e65a14f46ff9d52293f5149cac4',
+        'qualify_workflow': 'd99409c7a582ec4683bd4869c860ade670b488290cc4a285f9d15cff53577912',
         'source': 'e28e7a4f34b60934374bedb7f7bafd15702c0ed54c9483e75e595b421fe034f4',
         'atomic': 'cdf0f2b78cf04ddc69be17720336b5cd981c6fad2dd3027bf8f804143c149c66',
         'durable_replace': '15c1765449691b7ddda7785ef564d3e49325193e8caa27342751609bd0c47eef',
-        'reauthorize': 'af126cd10bb2f6e3e2a8cb4b3bf977a932b70976fcd9a679531c38d27b60d145',
+        'reauthorize': '9fa833631a75bdffec43b3b8345f9f061e1a082d8a486e751fd83158f3df7f8a',
         'journal': '52217f6588382fc23ac58265c01109010994c50b91ee3b7555363d32da229230',
         'inspect': '7818ca397395df4b461b4dfbb7bf67c81fb2bbf3a26d80c53ac354dac839b333',
         'inspect_image': '31e6f71d5f300b649cd367c59baefd1e8186ed83a71f8cf44fff2f79fc155092',
-        'game_deploy': '6a130840258ff1d33cb6a2b2daf829c5a2ba21733a004ffb9a9c28a2b7f979b6',
+        'game_deploy': 'f8721c40bc2faaf19ab2c73ee0c51884fe2b8c1082cdc9ff4a1d613bac15f731',
         'game_migrate': '8ac786c94a220476970ef8d8821302627ab4c352e9e4aa020cce0606cba02aad',
         'game_schema_create': '462dcb635c8990cdcd5e5dd66c2057dbb3a9c66e40c2a669dc8f57e2f1a3d7c5',
         'exclusive': '6b2297f3da4e29fe857530f7fac93c030713acac64af2df81cfc724f5146e5ef',
         'receive_artifact': '041463e1f1e59d9411472ccbf4f404335c87adb33d1ee372c8de6e3bb6a4d112',
         'unpack_image': 'f6bb96fea3a0d6cfdebf78ba98614a0d7f2dec9908f216ba79c468e0185116b7',
         'load_image': '1d5a8dfa54f6706ebcbc4ff1e3cc97cdc7adcdb584754b97b89aa7b8e3d565e3',
-        'main': 'f7cc1cd40c5549febb3beaf453911e292f1479af87ef3edf2bf8a2039338d696',
+        'main': '70ffa42789923a0f96ef7efbf572b85b919ee6b02aa952db696a0abbc583e687',
     }
 
     def test_shared_and_game_functions_are_unchanged(self):

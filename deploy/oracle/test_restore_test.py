@@ -77,6 +77,43 @@ class RestoreProbeTest(unittest.TestCase):
             docker.assert_not_called()
 
 
+class LostWalChecksumTest(unittest.TestCase):
+    def test_unused_wal_without_checksum_is_skipped_and_replayed_wal_still_needs_one(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root, scratch = Path(temporary) / 'spool', Path(temporary) / 'scratch'
+            wal = root / 'wal'
+            wal.mkdir(parents=True)
+            scratch.mkdir()
+            old, kept, lost = ('000000010000000000000001.gz', '000000010000000000000003.gz',
+                               '000000010000000000000004.gz')
+            for name in old, kept, lost:
+                (wal / name).write_bytes(b'WAL ' + name.encode())
+                sums(wal, name + '.sha256', (name,))
+            for name in old, lost:
+                (wal / (name + '.sha256')).unlink()
+
+            archive = restore.wal_archive('platform', root)
+            self.assertEqual(set(archive), {old, kept, lost})
+            staged = restore.stage_wal(archive, scratch, '000000010000000000000003')
+            self.assertEqual(set(staged), {kept, lost})
+            self.assertEqual({path.name for path in (scratch / 'wal').iterdir()},
+                             {kept, kept + '.sha256', lost})
+            backup.fingerprint(staged[kept])
+            with self.assertRaisesRegex(backup.BackupError, 'checksum|missing or invalid'):
+                backup.fingerprint(staged[lost])
+
+    def test_invalid_wal_checksum_path_is_still_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            wal = root / 'wal'
+            wal.mkdir()
+            name = '000000010000000000000003.gz'
+            (wal / name).write_bytes(b'WAL')
+            (wal / (name + '.sha256')).mkdir()
+            with self.assertRaisesRegex(backup.BackupError, 'missing checksum'):
+                restore.wal_archive('platform', root)
+
+
 class RestoreTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

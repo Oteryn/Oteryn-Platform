@@ -254,11 +254,12 @@ transfer, new endpoint descriptor issuance, forward projection resync and the
 root-owned migration baseline are qualified. `game-supervisor.py` issues a new
 durable launch authorization superseding the retained node, records the new
 registered incarnation, replaces/reports its assignment, and waits for readiness.
-A retained ambiguous request is reconciled by its exact file. A registration gap
-or unresolved outcome leaves a reconciliation marker and stops; no floor reset,
-authorization replay or blind Docker restart is permitted. Docker restart is off
-for the node; systemd owns the controller at boot. Other services retain their
-normal Docker restart policies.
+After a lost Docker response, the supervisor observes the retained launch cycle
+or waits for the named ops container to finish before reconciling its exact
+file. It retries failed inspections and unreadable logs in the current phase.
+A confirmed registration gap or an unresolved outcome leaves a reconciliation
+marker and stops. Docker restart is off for the node. Systemd owns the
+controller at boot. Other services retain their normal Docker restart policies.
 
 Step-pacing receipts (Game `OTERYN_STEP_WAIT_RECEIPTS`) stay off by default.
 For each new incarnation the controller reads the owner marker
@@ -273,8 +274,13 @@ or roll back by writing or removing the marker and then
 
 The certificate timer checks Caddy's renewed `game.oteryn.com` certificate daily,
 installs its private pair as UID 1001 mode 0600 and restarts through that same
-durable controller only when bytes changed. A refresh failure retains the serving
-node and reports failure. Focused controller custody tests:
+durable controller only when bytes changed. The certificate and key are read
+without following symlinks and validated together, for the hostname and current
+validity, from the exact captured bytes. A refresh failure retains the serving
+node and reports failure. A new launch can use a valid installed pair when
+Caddy's files are temporarily unusable. With neither pair usable, the supervisor
+exits for a systemd retry before it issues a launch authorization. Focused
+controller custody tests:
 `python3 deploy/oracle/test_game_supervisor.py`. Real launch/restart acceptance is
 separate from those unit tests and must be recorded against the target host.
 
@@ -312,8 +318,16 @@ rechecks after build, builds native ARM64, backs up, preserves root-owned privat
 configuration and migrates through the existing owner connection. Platform keeps
 all three Oracle overrides, including the canonical migrated storage volume.
 Game keeps deployed World/content and routes every restart through the durable
-controller. Platform uses the verified pre-migration restore point described below. Game
-failures remain closed for operator reconciliation.
+controller. The runner checks the shared GitHub API budget before stopping
+either component. If the budget is too low, retry after it resets. GitHub can
+still reject later calls if other clients use the same quota. The host wrapper
+uses `curl` for bounded GitHub requests.
+Platform uses the verified pre-migration restore point described below. Game
+checks the aggregate gate, exact workflow and protected main again after
+migration. A refusal leaves the migrated database and pending journal fenced
+for operator reconciliation. Install the updated supervisor with the wrapper.
+The supervisor refuses launches during a pending Game deployment until the
+wrapper authorizes a launch in the same boot within the recorded deadline.
 The runner never installs or upgrades the root wrapper/controller itself.
 
 Before enabling these runners, disable the retired Synology runtime workflows,
@@ -479,7 +493,10 @@ the full incident recovery time.
    volume at `/var/lib/oteryn-postgres-backup`. If it has a different name, put
    the name in `/etc/oteryn/offsite/platform-volume` with mode 0600. The Platform
    spool uses `wal/`, `base/<stamp>/`, and `dump/<stamp>/`. The Game spool uses
-   `wal/` and `daily/<stamp>/`.
+   `wal/` and `daily/<stamp>/`. A different PostgreSQL system can reuse WAL
+   names. When changing systems, stop both jobs, preserve the old bucket and
+   its receipt database for recovery, and seed a separate bucket with a fresh
+   receipt database.
 
    The Platform drill counts `public.accounts` and `public.account_characters`.
    The default Game probe counts `admin_read.characters`. Both default to the
@@ -537,9 +554,12 @@ scratch volumes. It downloads and hashes the encrypted base and every archived
 WAL object used, comparing them with root-owned upload receipts and with
 checksums of the local artifacts used for recovery. If the local standalone
 timeline history has been pruned, the drill can use history from the streamed
-WAL of a base whose upload receipt and encrypted bytes it verifies. It runs
-`pg_verifybackup`, requires promotion at the configured target, and records the
-table counts and latest migration versions before removing the scratch resources. Recovery
+WAL of a base whose upload receipt and encrypted bytes it verifies. The drill
+skips segments before the selected base's start WAL. A lost checksum file on an
+unused segment does not fail it; each replayed segment still needs its checksum.
+It runs `pg_verifybackup`, requires promotion at the configured target, and
+records the table counts and latest migration versions before removing the
+scratch resources. Recovery
 needs an archived transaction past the target. If the databases are idle or
 archiving or upload is delayed, the job can fail until sufficient WAL arrives
 and is copied. The Platform probe connects to `portal` as `oteryn_portal`.
@@ -608,9 +628,12 @@ prepared/schema_unknown/schema_known/ready phases. The migrated Oracle host has
 no legacy NAS release/schema-state files; no such history is invented. Before
 migration the journal is fsynced as unknown; on success it is fsynced as known.
 Only actual health, expected images and a new Game incarnation promote current
-and a success receipt. Any retained candidate blocks another deployment until
-explicit operator reconciliation; a successful receipt never authorizes retry
-through an unresolved candidate. Legacy NAS recovery workflows remain disabled.
+and a success receipt. A qualified retry for the same Game SHA and image can
+resume `prepared` using its retained predecessor and backup. It must confirm
+that the service is inactive and the predecessor container has stopped before
+migration. Other retained candidates require explicit operator reconciliation.
+A successful receipt never authorizes retry through an unresolved candidate.
+Legacy NAS recovery workflows remain disabled.
 Main protection, aggregate success and the approved active workflow are rechecked
 after backup and before migration. A still-running old Game prevents migration.
 Platform readiness includes the Rust worker as well as web/gateway/databases.
@@ -841,9 +864,11 @@ image, and a completed worker cycle newer than its Docker start time and less
 than 60 seconds old. The progress check assumes one worker and synchronized
 Oracle/PostgreSQL clocks. Each readiness phase requires two passing samples with
 stable container IDs, start times and restart counts under one 60-second
-deadline. Public `/healthz` and Gateway `/health` report liveness. The runner
-then records activation intent, removes the marker and records the ready release
-and receipt.
+deadline. For cutover, the runner checks the exact GitHub gate and workflow,
+reads protected main last, then samples the same running roles again under the
+same deadline. Public `/healthz` and Gateway `/health` report liveness. The
+runner records activation intent, removes the marker and records the ready
+release and receipt.
 
 On a migration, start or readiness failure, the runner removes any remaining
 migration container and stops application roles again. It stops PostgreSQL,
@@ -867,10 +892,17 @@ to the recorded PostgreSQL container and verifying the resulting primary
 before starting the predecessor. If interrupted during the data-directory
 swap, inspect `.portal-restore.*` and `.portal-displaced.*` while PostgreSQL is
 stopped. Use the recorded verified backup to resolve any ambiguous state.
-For `activating` or `ready`, reconcile forward after checking what Caddy
-served. Live traffic may already have written to the candidate database.
-Finish the current record and receipt as appropriate, verify the running
-release and probes, then archive the pending journal and clear the edge marker.
+For `activating`, check whether the original edge marker continuously fenced
+traffic. If it did and the maintenance-time writer fences held, keep maintenance
+enabled and follow the restore procedure above. Clear maintenance only after
+verifying the restored predecessor. Archive the pending journal before retrying
+through a newly authorized deployment. If the marker was removed or the traffic
+history is uncertain, preserve the candidate database and reconcile forward.
+For either forward reconciliation or a `ready` journal, check what Caddy served
+and verify the running release and probes before finishing the current record
+and receipt. If traffic is still fenced and prior admission cannot be proven,
+keep the fence in place pending operator reconciliation of the candidate's
+current eligibility.
 Before the first runner-managed release, `status` has no current record to
 compare with.
 
@@ -1112,6 +1144,9 @@ and staging-specific cache IDs.
 The CLI refuses a held production deployment lock or a pending production
 deployment when it starts, before building, and before replacing staging.
 Each check releases its shared read lock immediately.
+The deploy worker checks the remote branch heads again after configuration
+preparation and any Cloudflared pull, immediately before taking down the
+serving stack. A refusal preserves the serving stack and its configuration.
 
 ```sh
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only
@@ -1122,6 +1157,8 @@ python3 /opt/oteryn-staging/staging-deploy.py status
 python3 /opt/oteryn-staging/staging-deploy.py logs
 python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>
 python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>
+python3 /opt/oteryn-staging/staging-deploy.py status <full-sha>.<attempt>
+python3 /opt/oteryn-staging/staging-deploy.py logs <full-sha>.<attempt>
 ```
 
 A bare `deploy <full-sha>` or `--full-suite` runs the full `pl-1440` Playwright
@@ -1133,12 +1170,20 @@ full-suite or single-spec qualification and runs the requested crates after
 Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
-serving SHA and live readiness, plus the latest deploy phase and summary.
-`logs` prints that deploy's phase history and summary. Bare `status` and
-`logs [sha]` return 0 for a passed run, 1 for a failed run and 2 when the run
-is pending or unavailable. `status <sha>` also requires the requested SHA
-to be current and ready before returning 0. It returns 1 if a passed run
-fails that live check and still prints the recorded phase and summary.
+serving SHA and live readiness alongside the deploy phase and summary. Bare
+`status` returns 2 while either staging lock is held and reports the active
+qualification when it runs on its own, even after a newer deploy-only run.
+`logs` prints the latest deploy's phase history and summary. Pass a SHA to
+either command to read that run's receipt. Receipt exit codes are 0 for passed,
+1 for failed or interrupted, and 2 for pending or unavailable.
+`status <sha>` and `status <sha>.<attempt>` also require the requested SHA to
+be current and ready before returning 0. They return 1 if a passed run fails
+that live check and still print the recorded phase and summary.
+Live readiness checks the loopback portal, the current worker incarnation and,
+when the stack was deployed with a tunnel, a live Cloudflare connector probe. A
+lost connector fails readiness even if the loopback origin still responds.
+While a replacement runs, `status` reports no current SHA; the new SHA becomes
+current only once its stack and tunnel are ready.
 The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
@@ -1269,7 +1314,18 @@ serve that candidate. Candidates with the compiled revision command can also
 qualify with earlier installed Dockerfiles that lack the ledger revision file.
 Qualification releases the deployment lock after readiness and uses its own
 lock and Compose project so another branch can reach staging while tests run.
-The qualification summary stays in the run directory for its SHA.
+Each launch prints a receipt containing the SHA and a 32-character hexadecimal
+attempt ID. Pass the receipt to `status` or `logs` to read that attempt's
+result after a same-SHA retry. Direct host commands with just a SHA show the
+latest attempt for that SHA. The summary stays with the receipt until the SHA
+ages out of retention. A missing exact receipt returns exit code 3.
+
+After a worker exits unexpectedly, `status` and `logs` record a terminal
+failure with reason `interrupted`. The failure is readable by the predecessor
+helper. Before rolling back the helper after an interruption, run `status` with
+the installed helper to reconcile the latest attempt. The next qualification
+removes abandoned browser and PostgreSQL job containers in the qualification
+project before starting its tests.
 
 Browser qualification runs the deployed revision's portal binary in a disposable
 CI fixture stack via `portal-rs/e2e/local.mjs` and `run.mjs`. The browser and its
@@ -1297,7 +1353,7 @@ runner group `staging-runners` with labels `oteryn-staging` and
 `/home/runner/.ssh/oracle-staging`, and no production key; branch code never
 runs on the production runners. Root's `authorized_keys` binds the key with
 `restrict,command="/usr/bin/python3 /opt/oteryn-staging/staging-ssh.py"`.
-The adapter accepts `status [sha]`, `logs [sha]` and
+The adapter accepts `status [sha[.attempt]]`, `logs [sha[.attempt]]` and
 `deploy <sha> [--deploy-only | --full-suite | specs/<file>.spec.mjs] [--pg-tests a,b]`. It passes an argument
 list to the installed staging CLI, and refuses a deploy while another SHA is
 still pending. Install it next to the CLI:
@@ -1306,10 +1362,15 @@ still pending. Install it next to the CLI:
 install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
-The workflow polls unqualified `status` while waiting for an earlier deployment.
-It then queues its own SHA, polls `status <sha>` until the run leaves the pending
-state, and prints `logs <sha>`. The workflow succeeds only when both commands
-return 0.
+The workflow polls bare `status` while either staging slot is occupied.
+With the current helper and adapter installed, SSH `deploy` waits up to four
+hours for the exact attempt and returns its result and logs. The workflow's
+subsequent SHA-only SSH status and logs refer to the latest SSH submission
+for that SHA. A direct host retry leaves that selection intact. The workflow
+serializes submissions from its runner, and the runner SSH key is dedicated to
+that workflow.
+The workflow succeeds only when its final SHA-only `status` and `logs`
+both return 0.
 
 Optional PostgreSQL tests run one crate at a time in the staging builder image,
 each with a fresh database and a role that cannot connect to the portal database.

@@ -1,6 +1,8 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
 import fcntl
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import json
 import os
 import runpy
@@ -11,11 +13,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SPEC = importlib.util.spec_from_file_location('oracle_supervisor', Path(__file__).with_name('game-supervisor.py'))
 SUP = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SUP)
+REAL_INVOKE = SUP.invoke
 
 
 DB_SPEC = importlib.util.spec_from_file_location('oracle_game_db', Path(__file__).with_name('prepare-game-db.py'))
@@ -151,6 +154,8 @@ class CustodyTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.controller_root = self.root / 'game-controller'
+        self.controller_root.mkdir()
         self.base = self.root / 'game'
         (self.base / 'state').mkdir(parents=True)
         (self.base / 'node').mkdir()
@@ -173,23 +178,53 @@ class CustodyTests(unittest.TestCase):
     def result(self, text='', code=0):
         return subprocess.CompletedProcess([], code, text)
 
+    def issue_gameplay_pair(self, name, hostname='game.oteryn.com', days=1):
+        cert = self.root / (name + '.crt')
+        key = cert.with_suffix('.key')
+        request = cert.with_suffix('.csr')
+        subprocess.run(
+            ['openssl', 'req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+             '-subj', '/CN=' + hostname, '-addext', 'subjectAltName=DNS:' + hostname,
+             '-keyout', str(key), '-out', str(request)], check=True, capture_output=True)
+        subprocess.run(
+            ['openssl', 'x509', '-req', '-in', str(request), '-signkey', str(key),
+             '-days', str(days), '-copy_extensions', 'copy', '-out', str(cert)],
+            check=True, capture_output=True)
+        return cert
+
+    def pair(self, cert):
+        return cert.read_bytes(), cert.with_suffix('.key').read_bytes()
+
+    def installed(self):
+        return tuple(path.read_bytes() for path in self.targets)
+
+    def install_pair(self, pair):
+        for path, data in zip(self.targets, pair):
+            path.write_bytes(data)
+
     def gameplay_certificates(self):
-        cert = self.root / 'game.oteryn.com.crt'
-        cert.write_bytes(b'renewed certificate')
-        cert.with_suffix('.key').write_bytes(b'renewed key')
+        self.cert = self.issue_gameplay_pair('renewed')
+        self.previous = self.pair(self.issue_gameplay_pair('previous'))
         secrets = self.base / 'node/secrets'
         secrets.mkdir()
-        (secrets / 'gameplay.crt').write_bytes(b'old certificate')
-        (secrets / 'gameplay.key').write_bytes(b'old key')
-        return cert, secrets
+        self.targets = secrets / 'gameplay.crt', secrets / 'gameplay.key'
+        self.install_pair(self.previous)
+        return self.cert, secrets
 
     def refresh_entry_point(self, cert, invoke):
         previous_umask = os.umask(0o077)
         self.addCleanup(os.umask, previous_umask)
+
+        def command(args, **kwargs):
+            # Certificate validation runs real OpenSSL on the exact pair.
+            if args[0] == 'openssl':
+                return REAL_INVOKE(args, **kwargs)
+            return invoke(args, **kwargs)
+
         self.enterContext(patch.object(SUP.os, 'geteuid', return_value=0))
         self.enterContext(patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--refresh-certificate']))
         self.enterContext(patch.object(Path, 'glob', return_value=[cert]))
-        self.enterContext(patch.object(SUP, 'invoke', side_effect=invoke))
+        self.enterContext(patch.object(SUP, 'invoke', side_effect=command))
 
     def test_certificate_refresh_retries_an_interrupted_restart(self):
         cert, secrets = self.gameplay_certificates()
@@ -229,7 +264,7 @@ class CustodyTests(unittest.TestCase):
             SUP.main()
         self.assertTrue(SUP.certificate_refresh_state()['pending'])
         self.assertEqual((secrets / 'gameplay.crt').read_bytes(), cert.read_bytes())
-        self.assertEqual(key.read_bytes(), b'old key')
+        self.assertEqual(key.read_bytes(), self.previous[1])
         self.assertFalse(any(args[0] == 'systemctl' for args in commands))
         SUP.main()
         self.assertEqual(key.read_bytes(), cert.with_suffix('.key').read_bytes())
@@ -244,10 +279,9 @@ class CustodyTests(unittest.TestCase):
         self.refresh_entry_point(cert, lambda args, **_: commands.append(args))
         with self.assertRaisesRegex(RuntimeError, 'certificate symlink refused'):
             SUP.main()
-        self.assertEqual((secrets / 'gameplay.crt').read_bytes(), b'old certificate')
-        self.assertEqual((secrets / 'gameplay.key').read_bytes(), b'old key')
+        self.assertEqual(self.installed(), self.previous)
         self.assertIsNone(SUP.certificate_refresh_state())
-        self.assertTrue(all(args[0] == 'openssl' for args in commands))
+        self.assertEqual(commands, [])
 
     def test_certificate_refresh_acknowledges_the_ready_launch_generation(self):
         cert, secrets = self.gameplay_certificates()
@@ -260,7 +294,7 @@ class CustodyTests(unittest.TestCase):
             json.dumps(dict(previous=identity, world_id=identity, channel_id=identity, node_identity='test')))
         self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n')
         SUP.save(state)
-        current = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        current = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': True}}
         restarts = []
 
@@ -286,7 +320,7 @@ class CustodyTests(unittest.TestCase):
 
         with patch.object(SUP, 'inspect', side_effect=[None, None, current, current]), \
              patch.object(SUP, 'ops', return_value=self.result()), patch.object(SUP.signal, 'signal'), \
-             patch.dict(SUP.os.environ), patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop):
+             patch.dict(SUP.os.environ), patch.object(SUP, 'pause', side_effect=SUP.request_stop):
             SUP.supervise()
 
         self.assertEqual(SUP.certificate_refresh_state(), dict(pending, pending=False))
@@ -313,7 +347,7 @@ class CustodyTests(unittest.TestCase):
                  patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
                  patch.object(SUP.subprocess, 'run', side_effect=docker), \
                  patch.object(SUP, 'copy_certificate', return_value=None) as copy_certificate, \
-                 patch.object(SUP.time, 'sleep'), patch.dict(SUP.os.environ):
+                 patch.object(SUP, 'pause'), patch.dict(SUP.os.environ):
                 yield copy_certificate
         finally:
             for sig, handler in handlers.items():
@@ -325,7 +359,7 @@ class CustodyTests(unittest.TestCase):
         receipt = self.root / 'current.json'
         retained = receipt.read_bytes()
         node = self.node.read_bytes()
-        stopped = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        stopped = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': False}}
         effects = []
 
@@ -349,7 +383,7 @@ class CustodyTests(unittest.TestCase):
     def test_sigterm_during_database_probe_skips_remaining_startup(self):
         state = self.retained_ready()
         receipt = (self.root / 'current.json').read_bytes()
-        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        running = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': True}}
         inspections = []
 
@@ -402,6 +436,36 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(launch.read_bytes(), b'retained authorization')
         self.assertFalse((self.root / 'reconciliation-required').exists())
 
+    def test_shutdown_before_ops_invocation_leaves_no_attempt_marker(self):
+        state = self.state('authorizing')
+        SUP.save(state)
+        receipt = self.root / 'current.json'
+        calls = []
+        persist = SUP.save
+
+        def save(current):
+            persist(current)
+            if current.get('ops_attempted'):
+                SUP.request_stop()
+
+        def invoke(args, **_):
+            calls.append(args)
+            return self.result()
+
+        resolve = (state['launch'], lambda: ['issue', '--file', state['launch']],
+                   ['reconcile', '--file', state['launch']], 'launch authorization unresolved')
+        with patch.multiple(SUP, STOP_DEADLINE=None), patch.object(SUP, 'save', side_effect=save), \
+             patch.object(SUP, 'invoke', side_effect=invoke):
+            with self.assertRaises(SUP.ShutdownRequested):
+                SUP.resolve_ops(state, 'authorization', *resolve)
+        self.assertEqual(calls, [])
+        self.assertNotIn('ops_attempted', json.loads(receipt.read_text()))
+        with patch.multiple(SUP, STOP=False, STOP_DEADLINE=None), patch.object(SUP, 'invoke', side_effect=invoke):
+            self.assertTrue(SUP.resolve_ops(state, 'authorization', *resolve))
+        self.assertEqual(len(calls), 1)
+        self.assertIn('issue', calls[0])
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+
     def test_sigterm_defers_durable_operation_reconcile_to_next_start(self):
         ready = self.retained_ready()
         receipt = self.root / 'current.json'
@@ -415,7 +479,7 @@ class CustodyTests(unittest.TestCase):
                 commands = []
                 restarting = False
                 flag = '--file' if operation == 'authorization' else '--request'
-                running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                running = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                            'State': {'Running': True}}
 
                 def docker(args, **_):
@@ -449,12 +513,13 @@ class CustodyTests(unittest.TestCase):
                     status = SUP.exit_status()
                 self.assertEqual(commands, [[operation, action]])
                 self.assertEqual(status, 0)
-                self.assertEqual(receipt.read_bytes(), retained)
+                # Only the pre-invocation marker is added; the signal changes nothing else.
+                self.assertEqual(json.loads(receipt.read_bytes()), dict(json.loads(retained), ops_attempted=True))
                 self.assertFalse((self.root / 'reconciliation-required').exists())
 
                 restarting = True
                 with patch.multiple(SUP, STOP=False), self.controller(docker), \
-                     patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop):
+                     patch.object(SUP, 'pause', side_effect=SUP.request_stop):
                     self.assertEqual(SUP.exit_status(), 0)
                 expected = [[operation, action], [operation, 'reconcile']]
                 if operation == 'authorization':
@@ -468,7 +533,7 @@ class CustodyTests(unittest.TestCase):
     def test_sigterm_retries_stop_and_verification_under_the_lock(self):
         state = self.retained_ready()
         receipt = (self.root / 'current.json').read_bytes()
-        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        running = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': True}}
         stop_attempts = []
         verifications = []
@@ -508,7 +573,7 @@ class CustodyTests(unittest.TestCase):
         state = self.retained_ready()
         receipt = self.root / 'current.json'
         retained = receipt.read_bytes()
-        running = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        running = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': True}}
         db_healthy = self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
         offline = self.result('Cannot connect to the Docker daemon', code=1)
@@ -527,7 +592,7 @@ class CustodyTests(unittest.TestCase):
 
                 with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
                      patch.object(SUP, 'copy_certificate'), patch.object(SUP.signal, 'signal'), \
-                     patch.object(SUP.time, 'sleep', side_effect=poll), \
+                     patch.object(SUP, 'pause', side_effect=poll), \
                      patch.object(SUP, 'ops', side_effect=AssertionError('unexpected authorization request')) as ops, \
                      patch.dict(SUP.os.environ):
                     SUP.supervise()
@@ -547,7 +612,7 @@ class CustodyTests(unittest.TestCase):
                 state = self.retained_ready()
                 receipt = self.root / 'current.json'
                 retained = receipt.read_bytes()
-                stopped_container = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                stopped_container = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                                      'State': {'Running': False}}
                 confirmed = [self.result(json.dumps([stopped_container]))] if stopped else [missing, self.result()]
                 observations = [db_healthy, offline, offline, *confirmed, *confirmed, self.result()]
@@ -571,13 +636,14 @@ class CustodyTests(unittest.TestCase):
                 with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
                      patch.object(SUP, 'copy_certificate', return_value=None), \
                      patch.object(SUP.signal, 'signal'), \
-                     patch.object(SUP.time, 'sleep', side_effect=poll), patch.dict(SUP.os.environ), \
+                     patch.object(SUP, 'pause', side_effect=poll), patch.dict(SUP.os.environ), \
                      patch.object(SUP, 'wait_registration', return_value=False), \
                      patch.object(SUP, 'ops', side_effect=issue) as ops:
                     SUP.supervise()
                 ops.assert_called_once()
                 invoke.assert_any_call(['docker', 'container', 'ls', '--all', '--quiet',
-                                        '--filter', f'name=^/{SUP.CONTAINER}$'], check=False)
+                                        '--filter', f'name=^/{SUP.CONTAINER}$'], check=False,
+                                       timeout=SUP.PROBE_TIMEOUT)
                 self.assertEqual(receipt_at_issue[0]['phase'], 'authorizing')
                 self.assertNotEqual(receipt_at_issue[0]['cycle'], state['cycle'])
                 self.assertEqual(json.loads(receipt.read_text())['phase'], 'starting')
@@ -656,12 +722,77 @@ class CustodyTests(unittest.TestCase):
                      patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
                      patch.object(SUP.subprocess, 'run', side_effect=docker), \
                      patch.object(SUP, 'copy_certificate') as certificate, \
-                     patch.object(SUP.time, 'sleep') as sleep:
+                     patch.object(SUP, 'pause') as sleep:
                     SUP.main()
                 self.assertEqual(commands, [probe, stop, verify])
                 certificate.assert_not_called()
                 sleep.assert_not_called()
                 self.assertEqual(retained.read_text(), original)
+
+    def test_service_restart_keeps_pending_game_migrations_fenced(self):
+        actions = self.root / 'actions'
+        actions.mkdir()
+        pending = actions / 'game-pending.json'
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        identity = '01a13fcf-b7f0-793a-af1c-8b8061a587d4'
+        (self.controller_root / 'migration-baseline.json').write_text(json.dumps(
+            dict(previous=identity, world_id=identity, channel_id=identity)))
+        (self.controller_root / 'current.json').write_text(json.dumps(self.state(phase='starting')))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n')
+
+        def command(args, **options):
+            if args[:3] == ['docker', 'container', 'inspect']:
+                return self.result(code=1)
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if 'up' in args:
+                SUP.request_stop()
+            return self.result()
+
+        for entry in ({'phase': 'prepared'}, {'phase': 'schema_unknown'}, {'phase': 'schema_known'},
+                      {'phase': 'launching', 'launch_boot': 'previous', 'launch_deadline': 160},
+                      {'phase': 'launching', 'launch_boot': boot, 'launch_deadline': 99},
+                      {'phase': 'launching', 'launch_boot': boot, 'launch_deadline': 160},
+                      {'phase': 'ready'}):
+            with self.subTest(entry=entry):
+                pending.write_text(json.dumps(entry))
+                # Each service start begins from the same retained, not yet launched cycle.
+                (self.controller_root / 'current.json').write_text(json.dumps(self.state(phase='starting')))
+                allowed = entry['phase'] == 'ready' or entry.get('launch_boot') == boot and entry['launch_deadline'] > 100
+                with patch.multiple(SUP, ROOT=self.controller_root, STOP=False, STOP_DEADLINE=None), \
+                     patch.object(SUP.time, 'monotonic', return_value=100), \
+                     patch.object(SUP, 'pause'), patch.object(SUP, 'signal'), \
+                     patch.object(SUP, 'copy_certificate', return_value=None), \
+                     patch.object(SUP, 'step_wait_receipts', return_value='0'), \
+                     patch.object(SUP.os, 'geteuid', return_value=0), \
+                     patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+                     patch.object(SUP.subprocess, 'run', side_effect=command) as docker, \
+                     redirect_stderr(io.StringIO()) as output:
+                    result = SUP.exit_status()
+                self.assertEqual(result, 0 if allowed else 78, output.getvalue())
+                self.assertEqual(any('up' in item.args[0] for item in docker.call_args_list), allowed)
+                if not allowed:
+                    self.assertIn('pending Game deployment requires explicit reconciliation', output.getvalue())
+                self.assertEqual(json.loads(pending.read_text()), entry)
+
+    def test_game_start_checks_pending_launch_deadline_at_docker_admission(self):
+        actions = self.root / 'actions'
+        actions.mkdir()
+        pending = actions / 'game-pending.json'
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        pending.write_text(json.dumps({'phase': 'launching', 'launch_boot': boot, 'launch_deadline': 160}))
+        with patch.object(SUP, 'ROOT', self.controller_root), patch.object(SUP, 'inspect', return_value=None), \
+             patch.object(SUP, 'wait_registration', return_value=False), \
+             patch.object(SUP, 'step_wait_receipts', return_value='false'), \
+             patch.object(SUP, 'invoke', return_value=Mock(returncode=0)) as invoke:
+            with patch.object(SUP.time, 'monotonic', return_value=160), \
+                 self.assertRaisesRegex(RuntimeError, 'explicit reconciliation'):
+                SUP.start(self.state(phase='starting'), {})
+            invoke.assert_not_called()
+            with patch.object(SUP.time, 'monotonic', return_value=159):
+                SUP.start(self.state(phase='starting'), {})
+            invoke.assert_called_once_with(SUP.COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'],
+                                           check=False)
 
     def test_shutdown_unconfirmed_is_retryable_under_the_controller_lock(self):
         lock = self.root / 'lock'
@@ -688,7 +819,7 @@ class CustodyTests(unittest.TestCase):
                     return running
 
                 with self.controller(docker), patch.object(SUP.time, 'monotonic', side_effect=lambda: now), \
-                     patch.object(SUP.time, 'sleep', side_effect=sleep):
+                     patch.object(SUP, 'pause', side_effect=sleep):
                     self.assertEqual(SUP.exit_status(), 1)
                 self.assertGreater(len(attempts), 2)
                 self.assertEqual(now, SUP.SHUTDOWN_BUDGET)
@@ -738,7 +869,7 @@ class CustodyTests(unittest.TestCase):
 
     def test_registration_gap_stops_without_reminting(self):
         state = self.state('starting')
-        current = {'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+        current = {'Id': 'game-id', 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
                    'State': {'Running': False}}
         with patch.object(SUP, 'inspect', return_value=current), \
              patch.object(SUP, 'invoke', return_value=self.result('event=registering node_id=uncertain')), \
@@ -757,6 +888,251 @@ class CustodyTests(unittest.TestCase):
                 SUP.start(state, {}, None)
         self.assertEqual(ops.call_count, 1)
         self.assertEqual(ops.call_args.args[1:3], ('assignment', 'reconcile'))
+
+    def supervised_start(self, phase, inject, *, running=True, flag=False, fields=None, reused_name=False):
+        state = self.retained_ready()
+        state.update(phase=phase, **(fields or {}))
+        SUP.save(state)
+        if flag:
+            self.marker(b'1\n')
+        launch = self.base / 'state' / state['launch']
+        request = self.base / 'state' / ('assign-oracle-' + state['cycle'] + '.json')
+        receipt = self.root / 'current.json'
+        timeline = []
+        launched = phase != 'authorizing'
+
+        def docker(args, **_):
+            nonlocal launched
+            saved = json.loads(receipt.read_text())
+            if args[1] == 'stop':
+                timeline.append('stop')
+                return self.result()
+            if args[1:4] == ['container', 'ls', '--quiet']:
+                return self.result()
+            if args[1] == 'inspect':
+                key = 'database'
+            elif args[1:3] == ['container', 'inspect']:
+                key = 'inspect-' + saved['phase']
+            elif args[1:3] == ['container', 'ls']:
+                key = 'listing'
+            elif args[1] == 'logs':
+                key = 'logs-' + saved['phase']
+            elif 'up' in args:
+                key = 'compose'
+                launched = True
+                self.assertEqual(SUP.os.environ[SUP.STEP_WAIT_ENV], str(int(flag)))
+            else:
+                index = args.index('ops')
+                key = '-'.join(args[index + 1:index + 3])
+                file = launch if args[index + 1] == 'authorization' else request
+                self.assertIn(file.name, args)
+                if key.endswith(('-issue', '-replace')):
+                    file.write_bytes(b'exact durable input')
+                else:
+                    self.assertEqual(file.read_bytes(), b'exact durable input')
+            timeline.append(key)
+            response = inject(key, timeline, launch, request)
+            if response is not None:
+                return response
+            if key == 'database':
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if key.startswith('inspect-'):
+                current = {'Id': 'game-id', 'Config': {'Labels': {
+                    'io.oteryn.launch-cycle': state['cycle'] if launched else 'predecessor',
+                }}, 'State': {'Running': running}}
+                return self.result(json.dumps([current]))
+            if key.startswith('logs-'):
+                revision = 18 if reused_name and args[-1] != 'game-id' else 17
+                return self.result(f'event=registered identity=test node_id={state["node_id"]}'
+                                   f' registration_revision={revision}\nreadiness ready=true\n')
+            return self.result()
+
+        def poll(_):
+            self.assertNotIn('stop', timeline)
+            if json.loads(receipt.read_text())['phase'] == 'ready':
+                SUP.request_stop()
+
+        with patch.object(SUP.os, 'geteuid', return_value=0), patch.object(SUP, 'copy_certificate', return_value=None), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), patch.dict(SUP.os.environ), \
+             patch.object(SUP.signal, 'signal'), patch.object(SUP, 'pause', side_effect=poll), \
+             patch.object(SUP.subprocess, 'run', side_effect=docker):
+            code = SUP.exit_status()
+        saved = json.loads(receipt.read_text())
+        self.assertEqual(saved['cycle'], state['cycle'])
+        self.assertEqual(saved['node_id'], state['node_id'])
+        self.assertEqual(timeline.count('stop'), 1)
+        return code, saved, timeline
+
+    def recover_start(self, phase, inject, **kwargs):
+        code, saved, timeline = self.supervised_start(phase, inject, **kwargs)
+        self.assertEqual(code, 0, timeline)
+        self.assertEqual(saved['phase'], 'ready')
+        self.assertEqual(saved['revision'], '17')
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+        return timeline
+
+    def timeout(self):
+        raise subprocess.TimeoutExpired('docker', 5)
+
+    def test_launch_registration_and_readiness_inspections_retry_in_place(self):
+        def inject(key, timeline, *_):
+            if (key == 'inspect-starting' and timeline.count(key) in (1, 3)
+                    or key == 'inspect-assigning' and timeline.count(key) == 1):
+                self.timeout()
+
+        timeline = self.recover_start('starting', inject)
+        self.assertGreaterEqual(timeline.count('inspect-starting'), 5)
+        self.assertEqual(timeline.count('inspect-assigning'), 2)
+        self.assertEqual(timeline.count('assignment-replace'), 1)
+        self.assertNotIn('compose', timeline)
+
+    def test_database_timeout_and_invalid_response_retry_within_startup_budget(self):
+        def inject(key, timeline, *_):
+            if key == 'database':
+                if timeline.count(key) == 1:
+                    self.timeout()
+                if timeline.count(key) == 2:
+                    return self.result('[]')
+
+        timeline = self.recover_start('starting', inject)
+        self.assertEqual(timeline[:3], ['database'] * 3)
+        self.assertEqual(timeline.count('assignment-replace'), 1)
+
+    def test_live_registration_and_readiness_log_errors_retain_phase(self):
+        def inject(key, timeline, *_):
+            if key == 'logs-starting' and timeline.count(key) == 1:
+                self.timeout()
+            if key == 'logs-assigning' and timeline.count(key) == 1:
+                return self.result('readiness ready=true', code=1)
+
+        timeline = self.recover_start('starting', inject)
+        self.assertEqual(timeline.count('logs-starting'), 2)
+        self.assertEqual(timeline.count('logs-assigning'), 2)
+        self.assertEqual(timeline.count('assignment-replace'), 1)
+
+    def test_unreadable_stopped_logs_do_not_create_a_registration_gap(self):
+        def inject(key, timeline, *_):
+            if key == 'logs-starting' and timeline.count(key) == 1:
+                return self.result('Docker could not read logs', code=1)
+            if key == 'assignment-replace':
+                self.assertFalse((self.root / 'reconciliation-required').exists())
+
+        code, saved, timeline = self.supervised_start('starting', inject, running=False)
+        self.assertEqual(code, 78)
+        self.assertEqual(timeline.count('logs-starting'), 2)
+        self.assertIn('assignment-replace', timeline)
+        self.assertEqual(saved['phase'], 'assigning')
+        self.assertIn('stopped before readiness', (self.root / 'reconciliation-required').read_text())
+
+    def test_lost_compose_response_uses_matching_container_with_flag_on_and_off(self):
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                SUP.STOP = False
+                self.node.write_text('[launch]\nauthorization_file = "old"\n')
+                for file in (self.base / 'state').iterdir():
+                    file.unlink()
+
+                def inject(key, timeline, *_):
+                    if key == 'compose':
+                        self.timeout()
+                    if key == 'inspect-starting' and 'compose' in timeline and timeline[-2] == 'compose':
+                        self.timeout()
+
+                timeline = self.recover_start('authorizing', inject, flag=flag)
+                self.assertEqual(timeline.count('compose'), 1)
+                self.assertEqual(timeline.count('authorization-issue'), 1)
+                self.assertEqual(timeline.count('assignment-replace'), 1)
+
+    def test_restart_observes_delayed_compose_without_recreating(self):
+        def inject(key, timeline, *_):
+            if key == 'inspect-starting' and timeline.count(key) <= 4:
+                cycle = 'predecessor' if timeline.count(key) <= 2 else 'a' * 32
+                return self.result(json.dumps([{'Id': 'game-id', 'Config': {'Labels': {
+                    'io.oteryn.launch-cycle': cycle,
+                }}, 'State': {'Running': False, 'Status': 'created'}}]))
+            if key == 'logs-starting' and timeline.count(key) == 1:
+                return self.result()
+
+        timeline = self.recover_start('starting', inject, fields={'launch_attempted': True})
+        self.assertNotIn('compose', timeline)
+        self.assertEqual(timeline.count('logs-starting'), 2)
+
+    def test_lost_ops_responses_wait_for_invocations_and_reconcile_exact_files(self):
+        elapsed = 0
+
+        def inject(key, timeline, *_):
+            nonlocal elapsed
+            if key in ('authorization-issue', 'assignment-replace') or (
+                key.endswith('-reconcile') and timeline.count(key) == 1
+            ):
+                elapsed += 180
+                self.timeout()
+            if key == 'listing' and timeline[-2] != 'listing':
+                return self.result('still-active-id')
+
+        with patch.object(SUP.time, 'monotonic', side_effect=lambda: elapsed):
+            timeline = self.recover_start('authorizing', inject)
+        for mutate, reconcile in (('authorization-issue', 'authorization-reconcile'),
+                                   ('assignment-replace', 'assignment-reconcile')):
+            self.assertEqual(timeline.count(mutate), 1)
+            self.assertEqual(timeline.count(reconcile), 2)
+            start = timeline.index(mutate)
+            self.assertEqual(timeline[start:start + 4], [mutate, 'listing', 'listing', reconcile])
+
+    def test_reconcile_name_conflict_waits_for_existing_operation(self):
+        def inject(key, timeline, _, request):
+            if key == 'assignment-reconcile' and timeline.count(key) == 1:
+                return self.result('container name already in use', code=1)
+            if key == 'listing':
+                request.write_bytes(b'exact durable input')
+                if timeline.count(key) == 2:
+                    return self.result('still-active-id')
+
+        timeline = self.recover_start('assigning', inject, fields={'ops_attempted': True})
+        self.assertEqual(timeline, ['database', 'inspect-assigning', 'listing', 'assignment-reconcile',
+                                    'listing', 'listing', 'assignment-reconcile', 'inspect-assigning',
+                                    'logs-assigning', 'stop'])
+
+    def test_restarted_controller_waits_for_retained_ops_without_replacing(self):
+        def inject(key, timeline, _, request):
+            if key == 'listing' and timeline.count(key) == 1:
+                return self.result('still-active-id')
+            if key == 'listing':
+                request.write_bytes(b'exact durable input')
+
+        timeline = self.recover_start('assigning', inject, fields={'ops_attempted': True})
+        self.assertEqual(timeline.count('assignment-reconcile'), 1)
+        self.assertNotIn('assignment-replace', timeline)
+        self.assertNotIn('compose', timeline)
+
+    def test_lost_ops_without_durable_file_refuses_to_repeat_mutation(self):
+        def inject(key, _timeline, launch, _request):
+            if key == 'authorization-issue':
+                launch.unlink()
+                self.timeout()
+
+        code, saved, timeline = self.supervised_start('authorizing', inject)
+        self.assertEqual(code, 78)
+        self.assertEqual(saved['phase'], 'authorizing')
+        self.assertTrue(saved['ops_attempted'])
+        self.assertEqual(timeline.count('authorization-issue'), 1)
+        self.assertNotIn('compose', timeline)
+        self.assertIn('authorization unresolved', (self.root / 'reconciliation-required').read_text())
+
+    def test_wrong_readiness_cycle_cannot_publish_a_ready_receipt(self):
+        def inject(key, *_):
+            if key == 'inspect-assigning':
+                return self.result('[{"Id":"wrong-id","Config":{"Labels":'
+                                   '{"io.oteryn.launch-cycle":"wrong"}},"State":{"Running":true}}]')
+
+        code, saved, timeline = self.supervised_start('starting', inject)
+        self.assertEqual(code, 78)
+        self.assertEqual(saved['phase'], 'assigning')
+        self.assertNotIn('logs-assigning', timeline)
+        self.assertIn('identity differs', (self.root / 'reconciliation-required').read_text())
+
+    def test_receipt_read_is_bound_to_inspected_container_id(self):
+        self.recover_start('starting', lambda *_: None, reused_name=True)
 
 
     def test_sigterm_before_compose_refuses_launch(self):
@@ -809,7 +1185,7 @@ class CustodyTests(unittest.TestCase):
              patch.object(SUP, 'inspect', return_value=None), \
              patch.object(SUP, 'invoke', side_effect=invoke), \
              patch.object(SUP.subprocess, 'run', side_effect=run), \
-             patch.object(SUP.time, 'sleep'):
+             patch.object(SUP, 'pause'):
             SUP.main()
         self.assertFalse(running)
         self.assertEqual(events, ['launch', 'stop', 'verify'])
@@ -827,30 +1203,155 @@ class CustodyTests(unittest.TestCase):
 
         with patch.object(SUP.subprocess, 'run', side_effect=docker), \
              patch.object(SUP.time, 'monotonic', side_effect=lambda: now), \
-             patch.object(SUP.time, 'sleep', side_effect=sleep):
+             patch.object(SUP, 'pause', side_effect=sleep):
             with self.assertRaisesRegex(RuntimeError, 'still running'):
                 SUP.stop_game()
         self.assertEqual(now, SUP.SHUTDOWN_BUDGET)
 
+    def simulate_service(self, state, current=None):
+        """Run the supervisor service against a fake Docker that launches with the installed pair."""
+        identity = state['previous']
+        (self.root / 'migration-baseline.json').write_text(
+            json.dumps(dict(previous=identity, world_id=identity, channel_id=identity, node_identity='test')))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n'
+                             '[launch]\nauthorization_file = "old"\n')
+        SUP.save(state)
+        self.current = current
+        self.commands = []
+        self.started_pairs = []
+        actual_run = subprocess.run
+
+        def container(cycle, running):
+            return {'Id': 'game-' + cycle, 'Config': {'Labels': {'io.oteryn.launch-cycle': cycle}},
+                    'State': {'Running': running, 'Status': 'running' if running else 'exited'}}
+
+        def docker(args, **kwargs):
+            if args[0] != 'docker':
+                return actual_run(args, **kwargs)
+            self.commands.append(args)
+            running = bool(self.current and self.current['State']['Running'])
+            if args[:3] == ['docker', 'container', 'inspect']:
+                if self.current is None:
+                    return self.result(code=1)
+                return self.result(json.dumps([self.current]))
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if args[:3] == ['docker', 'container', 'ls']:
+                game = args[-1] == f'name=^/{SUP.CONTAINER}$'
+                listed = game and self.current is not None and ('--all' in args or running)
+                return self.result(self.current['Id'] if listed else '')
+            if args[:2] == ['docker', 'logs']:
+                if running:
+                    return self.result(f'event=registered node_id={identity} registration_revision=1\n'
+                                       'readiness ready=true')
+                return self.result()
+            if args[:2] == ['docker', 'stop']:
+                if running:
+                    self.current = container(self.current['Config']['Labels']['io.oteryn.launch-cycle'], False)
+                return self.result()
+            if args[:2] == ['docker', 'compose'] and 'up' in args:
+                self.started_pairs.append(self.installed())
+                self.current = container(SUP.os.environ['OTERYN_GAME_CYCLE'], True)
+            return self.result()
+
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+             patch.object(Path, 'glob', return_value=[self.cert]), \
+             patch.object(SUP.subprocess, 'run', side_effect=docker), \
+             patch.object(SUP.signal, 'signal'), patch.dict(SUP.os.environ), \
+             patch.object(SUP, 'pause', side_effect=SUP.request_stop), \
+             patch.multiple(SUP, STOP=False, STOP_DEADLINE=None), \
+             redirect_stderr(io.StringIO()):
+            return SUP.exit_status()
+
+    def exited(self, state):
+        return {'Id': 'game-' + state['cycle'], 'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}},
+                'State': {'Running': False, 'Status': 'exited'}}
+
+    def ready_state(self):
+        state = self.state('ready')
+        state['node_id'] = state['previous']
+        return state
+
+    def retained(self):
+        return json.loads((self.root / 'current.json').read_text())
+
+    def test_timer_refuses_mixed_pair_and_accepts_completed_caddy_renewal(self):
+        cert, _ = self.gameplay_certificates()
+        renewed = self.pair(cert)
+        cert.write_bytes(self.previous[0])
+        restarts = []
+        self.refresh_entry_point(cert, lambda args, **_: restarts.append(args))
+        with self.assertRaisesRegex(RuntimeError, 'could not be loaded together'):
+            SUP.main()
+        self.assertEqual(self.installed(), self.previous)
+        self.assertIsNone(SUP.certificate_refresh_state())
+        self.assertEqual(restarts, [])
+
+        cert.write_bytes(renewed[0])
+        SUP.main()
+        self.assertEqual(self.installed(), renewed)
+        self.assertTrue(SUP.certificate_refresh_state()['pending'])
+
+    def test_timer_refuses_a_matched_pair_for_the_wrong_hostname(self):
+        self.gameplay_certificates()
+        wrong = self.issue_gameplay_pair('wrong', hostname='other.example')
+        restarts = []
+        self.refresh_entry_point(wrong, lambda args, **_: restarts.append(args))
+        with self.assertRaisesRegex(RuntimeError, 'hostname or validity'):
+            SUP.main()
+        self.assertEqual(self.installed(), self.previous)
+        self.assertIsNone(SUP.certificate_refresh_state())
+        self.assertEqual(restarts, [])
+
+    def test_launch_uses_installed_pair_when_caddy_key_is_missing_or_mixed(self):
+        cert, _ = self.gameplay_certificates()
+        renewed = self.pair(cert)
+        cert.with_suffix('.key').unlink()
+        state = self.ready_state()
+        for invalid_key in (None, self.previous[1]):
+            with self.subTest(invalid_key_present=invalid_key is not None):
+                if invalid_key:
+                    cert.with_suffix('.key').write_bytes(invalid_key)
+                self.assertEqual(self.simulate_service(state, self.exited(state)), 0)
+                self.assertEqual(self.started_pairs, [self.previous])
+                self.assertEqual(self.installed(), self.previous)
+                self.assertEqual(self.retained()['phase'], 'ready')
+                self.assertFalse(SUP.certificate_refresh_state()['pending'])
+        cert.with_suffix('.key').write_bytes(renewed[1])
+        self.assertEqual(self.simulate_service(state, self.exited(state)), 0)
+        self.assertEqual(self.started_pairs, [renewed])
+
+    def test_launch_retries_without_minting_when_both_sources_are_unusable(self):
+        cert, _ = self.gameplay_certificates()
+        renewed = self.pair(cert)
+        cert.with_suffix('.key').unlink()
+        self.install_pair(self.pair(self.issue_gameplay_pair('expired', days=0)))
+        state = self.ready_state()
+        self.assertEqual(self.simulate_service(state, self.exited(state)), 1)
+        retained = self.retained()
+        self.assertEqual(retained['phase'], 'authorizing')
+        self.assertFalse(any('authorization' in args for args in self.commands))
+        self.assertFalse((self.root / 'reconciliation-required').exists())
+        self.assertIsNone(SUP.certificate_refresh_state())
+        cert.with_suffix('.key').write_bytes(renewed[1])
+        self.assertEqual(self.simulate_service(retained, self.current), 0)
+        self.assertEqual(self.retained()['cycle'], retained['cycle'])
+        self.assertEqual(self.started_pairs, [renewed])
+
     def test_certificate_restart_retries_until_renewed_incarnation_is_ready(self):
-        certificates = self.root / 'certificates'
-        source = certificates / 'issuer/game.oteryn.com/game.oteryn.com.crt'
-        source.parent.mkdir(parents=True)
-        source.write_bytes(b'renewed certificate')
-        source.with_suffix('.key').write_bytes(b'renewed key')
-        targets = self.node.parent / 'secrets'
-        targets.mkdir()
-        (targets / 'gameplay.crt').write_bytes(b'old certificate')
-        (targets / 'gameplay.key').write_bytes(b'old key')
+        source, _ = self.gameplay_certificates()
+        renewed = self.pair(source)
         restarts = 0
 
-        def invoke(args, **_):
+        def invoke(args, **kwargs):
             nonlocal restarts
+            if args[0] == 'openssl':
+                return REAL_INVOKE(args, **kwargs)
             if args[0] == 'systemctl':
                 self.assertEqual(args, ['systemctl', 'try-restart', 'oteryn-game.service'])
                 restarts += 1
-                self.assertEqual((targets / 'gameplay.crt').read_bytes(), b'renewed certificate')
-                self.assertEqual((targets / 'gameplay.key').read_bytes(), b'renewed key')
+                self.assertEqual(self.installed(), renewed)
                 if restarts == 1:
                     raise RuntimeError('restart failed')
             return self.result('readiness ready=true')
@@ -863,7 +1364,7 @@ class CustodyTests(unittest.TestCase):
              patch.object(SUP.os, 'geteuid', return_value=0), \
              patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--refresh-certificate']), \
              patch.object(SUP, 'invoke', side_effect=invoke), \
-             patch.object(SUP, 'inspect', side_effect=[None, {'State': {'Running': True},
+             patch.object(SUP, 'inspect', side_effect=[None, {'Id': 'game-id', 'State': {'Running': True},
                                                              'Config': {'Labels': {'io.oteryn.launch-cycle': 'a' * 32}}}]), \
              patch.object(SUP, 'wait_registration', side_effect=registered), \
              patch.object(SUP, 'ops', return_value=self.result()):
