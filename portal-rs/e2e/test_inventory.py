@@ -137,6 +137,9 @@ class InventoryTest(unittest.TestCase):
             row["section"]: (row["label"], row["path"])
             for row in inventory["sections"] if row["crate"] == "identity"
         }
+        account_rows = {
+            row["section"]: row for row in inventory["sections"] if row["crate"] == "identity"
+        }
         for section, label, path in (
             ("account-security", "shell-account-security", "password/change"),
             ("account-mfa", "shell-account-mfa", "mfa"),
@@ -150,8 +153,15 @@ class InventoryTest(unittest.TestCase):
             ("account-export-confirmation", "shell-account-export", "account/privacy/export"),
         ):
             self.assertEqual(identity[section], (label, path))
+            self.assertEqual(account_rows[section], {
+                "section": section, "label": label, "path": path,
+                "crate": "identity", "group": "Account", "footer": False,
+                "source": "crates/identity/src/navigation.rs",
+            })
         self.assertIn("| account-export | `account/privacy/export?start=true`", coverage)
         self.assertIn("| account-closure | `account/privacy/delete`", coverage)
+        methods = {(row["crate"], row["route"]): row["methods"] for row in inventory["routes"]}
+        self.assertEqual(methods["identity", "/{lang}/account/privacy/export"], ["GET", "POST"])
 
 
 if __name__ == "__main__":
