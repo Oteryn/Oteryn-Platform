@@ -877,15 +877,13 @@ async fn postgres_staff_publication_visibility_names_diff_and_refusals() {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        post(
-            app(pool.clone(), identity.clone()),
-            &cookie,
-            csrf,
-            format!("action=publish&version={one}")
-        )
+    let blocked = publication_form(&app(pool.clone(), identity.clone()), one, "en")
         .await
-        .status(),
+        .body;
+    assert_eq!(
+        post(app(pool.clone(), identity.clone()), &cookie, csrf, blocked)
+            .await
+            .status(),
         StatusCode::CONFLICT
     );
     assert_eq!(store.active_version_id().await.unwrap(), Some(two));

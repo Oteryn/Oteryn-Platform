@@ -223,7 +223,7 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
   evidence.push(['events.event_created', event], ['events.status_changed', event]);
 
   await open(editor, '/admin/wiki');
-  await editor.locator('main a[href="/admin/wiki/articles/create"]').click();
+  await editor.locator('main a[href^="/admin/wiki/articles/create?lang="]').click();
   const wiki = {
     en_title: en.wiki, en_slug: key, en_summary: en.body, en_markdown: en.body,
     pl_title: pl.wiki, pl_slug: key, pl_summary: pl.body, pl_markdown: pl.body,
@@ -232,11 +232,11 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
   await denied(editor, 'main form', wiki, player, visitor);
   expect((await responseForForm(editor, 'main form', { ...wiki, en_slug: 'not a slug' })).status()).toBe(422);
   await submit(editor, 'main form', wiki);
-  await expect(editor).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
+  await expect(editor).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit\?lang=(?:en|pl)$/);
   const guide = new URL(editor.url()).pathname.split('/')[4];
-  await submit(editor, 'main form[action$="/submit-review"]', { reason: 'Review staff journey guide' });
-  await submit(editor, 'main form[action$="/publish"]', { reason: 'Publish staff journey guide' });
-  await expect(editor.locator('main form[action$="/unpublish"]')).toBeVisible();
+  await submit(editor, 'main form[action*="/submit-review?lang="]', { reason: 'Review staff journey guide' });
+  await submit(editor, 'main form[action*="/publish?lang="]', { reason: 'Publish staff journey guide' });
+  await expect(editor.locator('main form[action*="/unpublish?lang="]')).toBeVisible();
   evidence.push(['wiki.created', guide], ['wiki.submit-review', guide], ['wiki.publish', guide]);
 
   for (const [slug, , enTitle, plTitle] of legalPolicies) {

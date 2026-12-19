@@ -96,18 +96,18 @@ test('an editorial wiki article is publicly readable only while published', asyn
       pl_slug: slug, pl_title: title.pl, pl_summary: body.pl, pl_markdown: body.pl,
       note: 'Prepare the public browser guide.',
     });
-    await expect(editor).toHaveURL(/\/admin\/wiki\/articles\/[\da-f-]+\/edit$/);
+    await expect(editor).toHaveURL(/\/admin\/wiki\/articles\/[\da-f-]+\/edit\?lang=(?:en|pl)$/);
     const path = `/${lang}/wiki/articles/${slug}`;
     await openPage(page, lang, path, 404);
     await expect(page.getByRole('main')).not.toContainText(body[lang]);
 
-    await submit(editor, 'main form[action$="/submit-review"]', { reason: 'Exercise public editorial publication' });
-    await submit(editor, 'main form[action$="/publish"]', { reason: 'Exercise public editorial publication' });
+    await submit(editor, 'main form[action*="/submit-review?lang="]', { reason: 'Exercise public editorial publication' });
+    await submit(editor, 'main form[action*="/publish?lang="]', { reason: 'Exercise public editorial publication' });
     await openPage(page, lang, path);
     await heading(page, title[lang]);
     await expect(page.getByRole('main')).toContainText(body[lang]);
 
-    await submit(editor, 'main form[action$="/unpublish"]', { reason: 'Exercise public editorial publication' });
+    await submit(editor, 'main form[action*="/unpublish?lang="]', { reason: 'Exercise public editorial publication' });
     await openPage(page, lang, path, 404);
     await expect(page.getByRole('main')).not.toContainText(body[lang]);
   } finally {

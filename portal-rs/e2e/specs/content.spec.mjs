@@ -51,7 +51,7 @@ test('wiki editorial article: draft, preview, review, publish, history and unpub
  expect((await page.goto('/admin/wiki/articles/create')).status()).toBe(200);
  await assertShell(page);
  await submit(page,'main form',{en_title:'English browser guide',en_slug:key,en_summary:'An editorial guide.',en_markdown:'## Guide details\n\nWritten through the staff form.',pl_title:'Polski poradnik przeglądarkowy',pl_slug:key,pl_summary:'Poradnik redakcyjny.',pl_markdown:'## Szczegóły poradnika\n\nTreść z formularza zespołu.',note:'Local browser editorial qualification.'});
- await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
+ await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit\?lang=(?:en|pl)$/);
  const edit=new URL(page.url()).pathname;
  const base=edit.slice(0,-'/edit'.length);
  await assertShell(page);
@@ -60,15 +60,15 @@ test('wiki editorial article: draft, preview, review, publish, history and unpub
    expect((await page.goto(`${base}/preview/${lang}`)).status()).toBe(200);
    await assertShell(page);
  }
- await page.goto(edit);await submit(page,'main form[action$="/submit-review"]', { reason: 'Exercise wiki review workflow' });
- await submit(page,'main form[action$="/publish"]', { reason: 'Exercise wiki review workflow' });
+ await page.goto(edit);await submit(page,'main form[action*="/submit-review?lang="]', { reason: 'Exercise wiki review workflow' });
+ await submit(page,'main form[action*="/publish?lang="]', { reason: 'Exercise wiki review workflow' });
  for(const lang of [info.project.metadata.locale,info.project.metadata.locale==='pl'?'en':'pl']) {
    expect((await page.goto(`/${lang}/wiki/articles/${key}`)).status()).toBe(200);
    await expect(page.locator('main h1')).toHaveText(lang==='pl'?'Polski poradnik przeglądarkowy':'English browser guide');
    await assertShell(page);
  }
  expect((await page.goto(`${base}/revisions`)).status()).toBe(200);await assertShell(page);
- await page.goto(edit);await submit(page,'main form[action$="/unpublish"]', { reason: 'Exercise wiki review workflow' });
+ await page.goto(edit);await submit(page,'main form[action*="/unpublish?lang="]', { reason: 'Exercise wiki review workflow' });
  expect((await page.request.get(`/${info.project.metadata.locale}/wiki/articles/${key}`)).status()).toBe(404);
 });
 

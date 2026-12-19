@@ -478,8 +478,8 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
             const response = await page.goto(target.href, { waitUntil: 'domcontentloaded' });
             expect.soft(response.status(), witness).toBe(probe.status());
             expect.soft(response.headers()['content-type'], witness).toMatch(/^text\/html/u);
-            const documentLocale = route === '/events' ? 'pl' : locale;
-            await assertLocale(page, documentLocale, witness);
+            // The unprefixed events archive negotiates the requested language too.
+            await assertLocale(page, locale, witness);
             documents++;
           } finally {
             if (probe !== entry) await probe.dispose();

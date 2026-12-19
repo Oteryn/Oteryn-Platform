@@ -37,7 +37,7 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await refuse(content, root, 'POST', values);
  await visit(page, list);
  await title(page, 'Wiki', lang);
- await link(page, `${root}/create`, t(lang, 'Nowy poradnik', 'New guide'));
+ await link(page, `${root}/create?lang=${lang}`, t(lang, 'Nowy poradnik', 'New guide'));
  for (const locale of locales) {
   await labels(mainForm(page).getByRole('group', {name: locale, exact: true}), lang, [
    [`${locale}_title`, 'Tytuł', 'Title'], [`${locale}_slug`, 'Adres', 'Slug'],
@@ -48,14 +48,14 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await expect(mainForm(page).getByRole('button')).toHaveText(t(lang, 'Zapisz szkic', 'Save draft'));
  await send(mainForm(page), { ...values, en_slug: 'bad slug' }, 422);
  await submitForm(mainForm(page), values);
- await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit$/);
+ await expect(page).toHaveURL(/\/admin\/wiki\/articles\/[a-f0-9-]+\/edit\?lang=(?:en|pl)$/);
  const edit = editPath(page);
  const row = edit.slice(0, -5);
  const transition = action => formFor(page, `${row}/${action}`);
  await refuse(content, edit);
  await refuse(content, row, 'POST', values);
  await visit(page, root);
- await link(page, edit);
+ await link(page, `${edit}?lang=${lang}`);
  const id = row.split('/').at(-1);
  guideId = id;
  // Give history a full first page while keeping the original revision created
@@ -78,8 +78,8 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
   await waitForWikiBudget(`/${locale}/wiki`);
   await visit(anonymous.page, `/${locale}/wiki/articles/${slug}`, 404);
   await refuse(content, `${row}/preview/${locale}`);
-  await link(page, `${row}/preview/${locale}`, `${t(lang, 'Podgląd', 'Preview')} (${locale.toUpperCase()})`);
-  await title(page, values[`${locale}_title`], locale);
+  await link(page, `${row}/preview/${locale}?lang=${lang}`, `${t(lang, 'Podgląd', 'Preview')} (${locale.toUpperCase()})`);
+  await title(page, values[`${locale}_title`], lang);
   await expect(page.getByRole('heading', { name: t(locale, 'Zmieniony poradnik', 'Edited guide') })).toBeVisible();
   await page.goBack();
  }
@@ -171,11 +171,11 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
   await expect(anonymous.page.locator('main')).toContainText(t(locale, 'Nie znaleziono artykułu.', 'Article not found.'));
  }
  await refuse(content, `${row}/revisions`);
- await link(page, `${row}/revisions`, t(lang, 'Historia wersji', 'Revision history'));
+ await link(page, `${row}/revisions?lang=${lang}`, t(lang, 'Historia wersji', 'Revision history'));
  await title(page, t(lang, 'Historia wersji', 'Revision history'), lang);
  const older = page.getByRole('link', {name: t(lang, 'Starsze wersje', 'Older revisions')});
  await older.click();
- await expect(page).toHaveURL(/\/revisions\?before=\d+$/);
+ await expect(page).toHaveURL(new RegExp(`/revisions\\?lang=${lang}&before=\\d+$`));
  const original = page.locator('main article').filter({ hasText: 'Original guide' });
  await expect(original).toContainText('Initial revision');
  const restore = original.locator('form');
@@ -186,7 +186,7 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await expect(mainForm(page).locator('[name="en_markdown"]')).toHaveValue(values.en_markdown);
  await expect(mainForm(page).locator('[name="pl_markdown"]')).toHaveValue(values.pl_markdown);
  await expect(mainForm(page).locator('[name="entity_key"]')).toHaveValue('');
- await link(page, `${row}/revisions`, t(lang, 'Historia wersji', 'Revision history'));
+ await link(page, `${row}/revisions?lang=${lang}`, t(lang, 'Historia wersji', 'Revision history'));
  const historical = formFor(page, `${row}/revisions/11/restore`).first();
  await send(historical, { reason: 'Exercise guide review and revision history', historical_entity_key: itemBinding }, 422);
  await submitForm(historical, { reason: 'Exercise guide review and revision history', historical_entity_key: itemBinding, confirm_binding: true });

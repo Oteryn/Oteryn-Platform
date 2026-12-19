@@ -3952,7 +3952,17 @@ async fn round4_free_conflict_resolves_after_two_clean_replacements() {
         character_id: character,
         action: Action::Schedule,
     };
-    let command = services.request(account, schedule()).await.unwrap();
+    // Deletion binds the owner-confirmed name and revision of the seeded character.
+    let confirmed = || {
+        Some(DeletionConfirmation {
+            name: "Aldric".into(),
+            revision: 8,
+        })
+    };
+    let command = services
+        .request_confirmed(account, schedule(), None, confirmed())
+        .await
+        .unwrap();
     let app = router(Services::new(db.pool.clone(), settings()), identities());
     let path = "/internal/v2/game-auth/character-commands/receipt";
     let restore = restore_exchange(&db.pool);
@@ -4051,10 +4061,17 @@ async fn round4_free_conflict_resolves_after_two_clean_replacements() {
     .execute(&db.pool)
     .await
     .unwrap();
+    // A restore notice fences fresh schedule issuance ahead of the
+    // operation-conflict fence, which still holds the character here.
     assert!(matches!(
-        services.request(account, schedule()).await,
-        Err(Error::Conflict)
+        services
+            .request_confirmed(account, schedule(), None, confirmed())
+            .await,
+        Err(Error::Unavailable)
     ));
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(has_conflicting_operation(&mut tx, character).await.unwrap());
+    tx.rollback().await.unwrap();
     assert_service_conflict_page(&services, account, character, true).await;
     assert_restore_conflict_readers(&db.pool, actor, account, &grant, &token, true).await;
 
@@ -4121,16 +4138,27 @@ async fn round4_free_conflict_resolves_after_two_clean_replacements() {
     assert_service_conflict_page(&services, account, character, false).await;
     assert_restore_conflict_readers(&db.pool, actor, account, &grant, &token, false).await;
 
+    // Resolution releases the operation-conflict fence; the restore notice
+    // keeps fresh schedule issuance fenced and leaves no order behind.
+    let mut tx = db.pool.begin().await.unwrap();
+    assert!(!has_conflicting_operation(&mut tx, character).await.unwrap());
+    tx.rollback().await.unwrap();
     let retry = schedule();
-    let op = services.request(account, retry.clone()).await.unwrap();
-    assert_ne!(op.operation_id, command.operation_id);
-    assert_eq!(
-        services.request(account, retry).await.unwrap().operation_id,
-        op.operation_id
-    );
+    assert!(matches!(
+        services
+            .request_confirmed(account, retry.clone(), None, confirmed())
+            .await,
+        Err(Error::Unavailable)
+    ));
+    let orders: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_service_orders WHERE request_id=$1")
+            .bind(retry.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(orders, 0);
     let (status, queued) = http(app, pending_path, &list(2), 1).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(queued.contains(&op.operation_id.to_string()));
     assert!(!queued.contains(&command.operation_id.to_string()));
     db.close().await;
 }
@@ -4209,7 +4237,9 @@ async fn assert_service_conflict_page(
         let body = to_bytes(page.into_body(), 65536).await.unwrap();
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
-        assert_eq!(html.contains(r#"name="action" value="schedule""#), !held);
+        // Both calls follow a restore notice, which keeps fresh scheduling
+        // off the page whether or not the conflict is held.
+        assert!(!html.contains(r#"name="action" value="schedule""#));
         assert_eq!(html.contains(&browser::text(lang, "reconciling")), held);
         assert_eq!(html.contains(&browser::text(lang, "rejected")), !held);
     }
