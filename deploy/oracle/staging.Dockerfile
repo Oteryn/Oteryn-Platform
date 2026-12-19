@@ -57,7 +57,7 @@ COPY test-support/staging-atlas /app/staging-atlas
 USER 10001:10001
 ENTRYPOINT ["/app/oteryn-portal"]
 
-FROM mcr.microsoft.com/playwright:v1.58.2-noble@sha256:6446946a1d9fd62d9ae501312a2d76a43ee688542b21622056a372959b65d63d AS browser
+FROM mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 AS browser
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssl python3 \
     && rm -rf /var/lib/apt/lists/* \
