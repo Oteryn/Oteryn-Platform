@@ -107,7 +107,9 @@ jobs:
           load: true
           push: false
           cache-from: type=gha,scope=full-stack-gate-portal
-          cache-to: type=gha,scope=full-stack-gate-portal,mode=max
+          # Every PR head changes the build layer, so only main and manual runs write this cache;
+          # that keeps the repository cache quota for the reusable Game layers above.
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=full-stack-gate-portal,mode=max' || '' }}
 
       - name: Free the build cache before the Compose run
         run: |
