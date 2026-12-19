@@ -320,7 +320,7 @@ class CustodyTests(unittest.TestCase):
 
         with patch.object(SUP, 'inspect', side_effect=[None, None, current, current]), \
              patch.object(SUP, 'ops', return_value=self.result()), patch.object(SUP.signal, 'signal'), \
-             patch.dict(SUP.os.environ), patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop):
+             patch.dict(SUP.os.environ), patch.object(SUP, 'pause', side_effect=SUP.request_stop):
             SUP.supervise()
 
         self.assertEqual(SUP.certificate_refresh_state(), dict(pending, pending=False))
@@ -347,7 +347,7 @@ class CustodyTests(unittest.TestCase):
                  patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
                  patch.object(SUP.subprocess, 'run', side_effect=docker), \
                  patch.object(SUP, 'copy_certificate', return_value=None) as copy_certificate, \
-                 patch.object(SUP.time, 'sleep'), patch.dict(SUP.os.environ):
+                 patch.object(SUP, 'pause'), patch.dict(SUP.os.environ):
                 yield copy_certificate
         finally:
             for sig, handler in handlers.items():
@@ -519,7 +519,7 @@ class CustodyTests(unittest.TestCase):
 
                 restarting = True
                 with patch.multiple(SUP, STOP=False), self.controller(docker), \
-                     patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop):
+                     patch.object(SUP, 'pause', side_effect=SUP.request_stop):
                     self.assertEqual(SUP.exit_status(), 0)
                 expected = [[operation, action], [operation, 'reconcile']]
                 if operation == 'authorization':
@@ -592,7 +592,7 @@ class CustodyTests(unittest.TestCase):
 
                 with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
                      patch.object(SUP, 'copy_certificate'), patch.object(SUP.signal, 'signal'), \
-                     patch.object(SUP.time, 'sleep', side_effect=poll), \
+                     patch.object(SUP, 'pause', side_effect=poll), \
                      patch.object(SUP, 'ops', side_effect=AssertionError('unexpected authorization request')) as ops, \
                      patch.dict(SUP.os.environ):
                     SUP.supervise()
@@ -636,7 +636,7 @@ class CustodyTests(unittest.TestCase):
                 with patch.object(SUP, 'invoke', side_effect=observations) as invoke, \
                      patch.object(SUP, 'copy_certificate', return_value=None), \
                      patch.object(SUP.signal, 'signal'), \
-                     patch.object(SUP.time, 'sleep', side_effect=poll), patch.dict(SUP.os.environ), \
+                     patch.object(SUP, 'pause', side_effect=poll), patch.dict(SUP.os.environ), \
                      patch.object(SUP, 'wait_registration', return_value=False), \
                      patch.object(SUP, 'ops', side_effect=issue) as ops:
                     SUP.supervise()
@@ -722,7 +722,7 @@ class CustodyTests(unittest.TestCase):
                      patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
                      patch.object(SUP.subprocess, 'run', side_effect=docker), \
                      patch.object(SUP, 'copy_certificate') as certificate, \
-                     patch.object(SUP.time, 'sleep') as sleep:
+                     patch.object(SUP, 'pause') as sleep:
                     SUP.main()
                 self.assertEqual(commands, [probe, stop, verify])
                 certificate.assert_not_called()
@@ -761,7 +761,7 @@ class CustodyTests(unittest.TestCase):
                 allowed = entry['phase'] == 'ready' or entry.get('launch_boot') == boot and entry['launch_deadline'] > 100
                 with patch.multiple(SUP, ROOT=self.controller_root, STOP=False, STOP_DEADLINE=None), \
                      patch.object(SUP.time, 'monotonic', return_value=100), \
-                     patch.object(SUP.time, 'sleep'), patch.object(SUP, 'signal'), \
+                     patch.object(SUP, 'pause'), patch.object(SUP, 'signal'), \
                      patch.object(SUP, 'copy_certificate', return_value=None), \
                      patch.object(SUP, 'step_wait_receipts', return_value='0'), \
                      patch.object(SUP.os, 'geteuid', return_value=0), \
@@ -819,7 +819,7 @@ class CustodyTests(unittest.TestCase):
                     return running
 
                 with self.controller(docker), patch.object(SUP.time, 'monotonic', side_effect=lambda: now), \
-                     patch.object(SUP.time, 'sleep', side_effect=sleep):
+                     patch.object(SUP, 'pause', side_effect=sleep):
                     self.assertEqual(SUP.exit_status(), 1)
                 self.assertGreater(len(attempts), 2)
                 self.assertEqual(now, SUP.SHUTDOWN_BUDGET)
@@ -954,7 +954,7 @@ class CustodyTests(unittest.TestCase):
 
         with patch.object(SUP.os, 'geteuid', return_value=0), patch.object(SUP, 'copy_certificate', return_value=None), \
              patch.object(SUP.sys, 'argv', ['game-supervisor.py']), patch.dict(SUP.os.environ), \
-             patch.object(SUP.signal, 'signal'), patch.object(SUP.time, 'sleep', side_effect=poll), \
+             patch.object(SUP.signal, 'signal'), patch.object(SUP, 'pause', side_effect=poll), \
              patch.object(SUP.subprocess, 'run', side_effect=docker):
             code = SUP.exit_status()
         saved = json.loads(receipt.read_text())
@@ -1185,7 +1185,7 @@ class CustodyTests(unittest.TestCase):
              patch.object(SUP, 'inspect', return_value=None), \
              patch.object(SUP, 'invoke', side_effect=invoke), \
              patch.object(SUP.subprocess, 'run', side_effect=run), \
-             patch.object(SUP.time, 'sleep'):
+             patch.object(SUP, 'pause'):
             SUP.main()
         self.assertFalse(running)
         self.assertEqual(events, ['launch', 'stop', 'verify'])
@@ -1203,7 +1203,7 @@ class CustodyTests(unittest.TestCase):
 
         with patch.object(SUP.subprocess, 'run', side_effect=docker), \
              patch.object(SUP.time, 'monotonic', side_effect=lambda: now), \
-             patch.object(SUP.time, 'sleep', side_effect=sleep):
+             patch.object(SUP, 'pause', side_effect=sleep):
             with self.assertRaisesRegex(RuntimeError, 'still running'):
                 SUP.stop_game()
         self.assertEqual(now, SUP.SHUTDOWN_BUDGET)
@@ -1259,7 +1259,7 @@ class CustodyTests(unittest.TestCase):
              patch.object(Path, 'glob', return_value=[self.cert]), \
              patch.object(SUP.subprocess, 'run', side_effect=docker), \
              patch.object(SUP.signal, 'signal'), patch.dict(SUP.os.environ), \
-             patch.object(SUP.time, 'sleep', side_effect=SUP.request_stop), \
+             patch.object(SUP, 'pause', side_effect=SUP.request_stop), \
              patch.multiple(SUP, STOP=False, STOP_DEADLINE=None), \
              redirect_stderr(io.StringIO()):
             return SUP.exit_status()

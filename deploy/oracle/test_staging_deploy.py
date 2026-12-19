@@ -533,7 +533,10 @@ class StagingDeploy(unittest.TestCase):
                 retried = True
                 _, exit_code = self.run_worker('--deploy-only')
                 self.assertEqual(exit_code, 0)
-            return self.cli(argv, ssh=True)
+            result = self.cli(argv, ssh=True)
+            if not capture:
+                print(result.stdout, end='')
+            return result
 
         with self.worker_boundaries(), patch.object(staging, 'run', return_value=''), \
                 patch.object(staging, 'qualification_database', side_effect=lambda _: nullcontext()), \
@@ -544,10 +547,12 @@ class StagingDeploy(unittest.TestCase):
             if code == 0:
                 code = adapter.main({'SSH_ORIGINAL_COMMAND': f'status {SHA}'})
             self.assertEqual(code, 1)
-            self.assertIn('interrupted', out.getvalue())
-            self.assertNotIn('Deployed without test runs', out.getvalue())
+            self.assertRegex(out.getvalue(), r'\AStaging deployment queued for [0-9a-f.]+\n'
+                                             r'Staging attempt [0-9a-f.]+ qualification failed\n\Z')
             for command in ('status', 'logs'):
                 self.assertEqual(adapter.main({'SSH_ORIGINAL_COMMAND': f'{command} {SHA}'}), 1)
+            self.assertIn('interrupted', out.getvalue())
+            self.assertNotIn('Deployed without test runs', out.getvalue())
         with self.serving():
             latest = self.cli(['status', SHA])
         self.assertEqual(latest.returncode, 0)
@@ -576,7 +581,12 @@ class StagingDeploy(unittest.TestCase):
             for command in (f'deploy {SHA} --full-suite', f'status {SHA}', f'logs {SHA}'):
                 with patch('sys.stdout', new=io.StringIO()) as out:
                     self.assertEqual(adapter.main({'SSH_ORIGINAL_COMMAND': command}), 0)
-                    self.assertIn('Playwright result', out.getvalue())
+                    if command.startswith('deploy '):
+                        # Host deploy reports receipt fields; the follow-up reads carry the log.
+                        self.assertRegex(out.getvalue(), r'\AStaging deployment queued for [0-9a-f.]+\n'
+                                                         r'Staging attempt [0-9a-f.]+ qualification passed\n\Z')
+                    else:
+                        self.assertIn('Playwright result', out.getvalue())
                     self.assertNotIn('Deployed without test runs', out.getvalue())
         self.assertIn('Deployed without test runs', self.cli(['logs', SHA]).stdout)
 

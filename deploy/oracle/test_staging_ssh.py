@@ -1,5 +1,7 @@
 """Exercise the staging runner's forced SSH command without touching Oracle."""
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -105,6 +107,24 @@ class StagingSsh(unittest.TestCase):
                     self.assertEqual(code, int(mode != actual))
                     self.assertEqual(cli.call_args.args, (['logs', selector],))
                     self.assertEqual(sleep.call_count, int(mode == actual))
+
+    def test_host_deploy_prints_only_receipt_fields(self):
+        attempt = '1' * 32
+        selector = f'{SHA}.{attempt}'
+        queued = completed(0, f'Staging deployment queued for {selector}\n')
+        log_text = '::warning::x\n::add-mask::value\n::stop-commands::token\nspecs/a.spec.mjs: title\n'
+        for phase, code in (('passed', 0), ('failed', 1)):
+            with self.subTest(phase=phase):
+                status = {'sha': SHA, 'attempt': attempt, 'mode': 'qualification', 'phase': phase}
+                logs = completed(code, json.dumps(status) + '\n' + log_text)
+                output = io.StringIO()
+                with patch.object(self.ssh, 'cli', side_effect=[completed(0), queued, logs]), \
+                        redirect_stdout(output):
+                    self.assertEqual(self.ssh.main({'SSH_ORIGINAL_COMMAND': f'deploy {SHA}'}), code)
+                self.assertEqual(output.getvalue().splitlines(), [
+                    f'Staging deployment queued for {selector}',
+                    f'Staging attempt {selector} qualification {phase}'])
+                self.assertNotIn('::', output.getvalue())
 
     def test_ssh_attempt_selectors_are_bounded(self):
         for command in ('status', 'logs'):

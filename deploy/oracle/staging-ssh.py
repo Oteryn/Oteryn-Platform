@@ -90,7 +90,8 @@ def wait_for_receipt(match, mode):
             print('Staging attempt receipt unavailable or mismatched', file=sys.stderr)
             return 1
         if result.returncode != PENDING:
-            print(result.stdout, end='')
+            # Only the validated receipt fields; the full log is read later with `logs`.
+            print(f"Staging attempt {match[0]} {mode} {status['phase']}")
             return result.returncode
         if time.monotonic() >= deadline:
             print('Staging attempt did not finish in time', file=sys.stderr)

@@ -142,7 +142,7 @@ def wait_ops(state, operation):
                 return True
         except GameInspectionError:
             pass
-        time.sleep(1)
+        pause(1)
     return False
 
 
@@ -335,6 +335,11 @@ def step_wait_receipts():
     return '1' if data in (b'1', b'1\n') else '0'
 
 
+def pause(seconds):
+    # The supervisor's own waits; subprocess shares the time module, so tests replace this.
+    time.sleep(seconds)
+
+
 def request_stop(*_):
     global STOP, STOP_DEADLINE
     if not STOP:
@@ -383,7 +388,7 @@ def stop_game():
             if not running.stdout.strip():
                 return
             reason = 'Game container is still running after stop'
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
+        pause(min(1, max(0, deadline - time.monotonic())))
     raise RetryableStopError(reason)
 
 
@@ -424,7 +429,7 @@ def observe_receipt(state, *, registration):
             if time.monotonic() >= deadline:
                 fail('registered receipt deadline exceeded; reconcile before another launch' if registration
                      else 'assigned node readiness deadline exceeded')
-        time.sleep(1)
+        pause(1)
 
 
 def wait_registration(state):
@@ -452,7 +457,7 @@ def wait_launched(state):
                 return True
             if time.monotonic() >= deadline:
                 fail('launch outcome unresolved; reconcile the retained cycle')
-        time.sleep(1)
+        pause(1)
     return False
 
 
@@ -566,7 +571,7 @@ def wait_database():
                     return True
             except (ValueError, TypeError, KeyError, AttributeError):
                 pass
-        time.sleep(min(1, max(0, deadline - time.monotonic())))
+        pause(min(1, max(0, deadline - time.monotonic())))
     return False
 
 
@@ -588,7 +593,7 @@ def supervise():
             current = inspect()
         except GameInspectionError as error:
             print('oracle_game_supervisor_inspect_retry: ' + str(error), file=sys.stderr, flush=True)
-            time.sleep(3)
+            pause(3)
             continue
         if state and state['phase'] == 'ready' and current and current['State']['Running']:
             if current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
@@ -614,7 +619,7 @@ def supervise():
             except GameInspectionError as error:
                 print('oracle_game_supervisor_inspect_retry: ' + str(error), file=sys.stderr, flush=True)
         if not STOP:
-            time.sleep(3)
+            pause(3)
 
 
 def main():
