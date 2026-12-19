@@ -346,10 +346,12 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
         "/en/account/journal/reports/notes?kind=session&id={}",
         id(3)
     );
+    let (_, editor) = journal_request(&app, &path, "a", None).await?;
+    let revision = form_revision(&editor)?;
     for (token, body, status) in [
         (
             "a",
-            format!("_csrf={}&revision=0&body=hello", "c".repeat(64)),
+            format!("_csrf={}&revision={revision}&body=hello", "c".repeat(64)),
             StatusCode::NO_CONTENT,
         ),
         (
@@ -592,6 +594,20 @@ async fn postgres_optional_email_deduplicates_and_denies_unknown_owner() -> Test
     );
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)")
         .bind(id(1)).execute(&db.pool).await?;
+    let set_opt_out = |opted_out| {
+        sqlx::query("UPDATE accounts SET journal_opted_out=$2 WHERE id=$1")
+            .bind(id(1))
+            .bind(opted_out)
+            .execute(&db.pool)
+    };
+    set_opt_out(true).await?;
+    assert_eq!(
+        service
+            .email_week(id(1), START, NOW, Locale::En, &notify)
+            .await,
+        Err(Error::Denied)
+    );
+    set_opt_out(false).await?;
     assert!(
         service
             .email_week(id(1), START, NOW, Locale::En, &notify)
@@ -1044,14 +1060,15 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert!(!html.contains("action=\"reports/email\""));
     }
 
-    let form = |revision| {
+    let form = |revision: &str| {
         format!(
             "_csrf={}&revision={revision}&body=journal-note",
             "c".repeat(64)
         )
     };
-    for (revision, note) in [&session_note, &character_note].into_iter().enumerate() {
-        let form = form(revision);
+    for note in [&session_note, &character_note] {
+        let (_, editor) = journal_request(&app, note, "a", None).await?;
+        let form = form(form_revision(&editor)?);
         assert_eq!(
             journal_request(&app, note, "a", Some(&form)).await?.0,
             StatusCode::NO_CONTENT
@@ -1076,10 +1093,12 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     assert_eq!(notes.len(), 2);
     assert!(notes.iter().all(|note| note["body"] == "journal-note"));
 
-    for (revision, encoded, expected) in [
-        (2, "first%0D%0Asecond", StatusCode::NO_CONTENT),
-        (3, "first%0Dsecond", StatusCode::UNPROCESSABLE_ENTITY),
+    for (encoded, expected) in [
+        ("first%0D%0Asecond", StatusCode::NO_CONTENT),
+        ("first%0Dsecond", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
+        let (_, editor) = journal_request(&app, &session_note, "a", None).await?;
+        let revision = form_revision(&editor)?;
         let multiline = format!(
             "_csrf={}&revision={revision}&body={encoded}",
             "c".repeat(64)
@@ -1094,14 +1113,22 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let (_, notes) = journal_request(&app, export, "a", None).await?;
     let notes: Vec<serde_json::Value> = serde_json::from_str(&notes)?;
     assert!(notes.iter().any(|note| note["body"] == "first\nsecond"));
+    let (_, editor) = journal_request(&app, &session_note, "a", None).await?;
     assert_eq!(
-        journal_request(&app, &session_note, "a", Some(&form(3)))
-            .await?
-            .0,
+        journal_request(
+            &app,
+            &session_note,
+            "a",
+            Some(&form(form_revision(&editor)?))
+        )
+        .await?
+        .0,
         StatusCode::NO_CONTENT
     );
 
-    let form = form(4);
+    let (_, editor) = journal_request(&app, &session_note, "a", None).await?;
+    let revision = form_revision(&editor)?;
+    let form = form(revision);
     let refuse = || async {
         for note in [&session_note, &character_note] {
             assert_ne!(
@@ -1161,7 +1188,10 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let erasure_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *erasure)
         .await?;
-    let overwrite = format!("_csrf={}&revision=4&body=late-write", "c".repeat(64));
+    let overwrite = format!(
+        "_csrf={}&revision={revision}&body=late-write",
+        "c".repeat(64)
+    );
     let (save, erased) = tokio::join!(
         journal_request(&app, &session_note, "a", Some(&overwrite)),
         async {
@@ -1409,6 +1439,37 @@ async fn postgres_weekly_email_expired_smtp_claim_is_never_sent_twice() -> TestR
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_journal_opt_out_stops_queued_weekly_email() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let _presence = weekly::register_worker(&db.pool).await?;
+    let (reports, _) = db.service();
+    enable_weekly_email(&reports).await?;
+    let smtp = Arc::new(oteryn_notify::CaptureSender::default());
+    let worker = weekly_worker(reports.clone(), smtp.clone())?;
+    worker.clean().await?;
+    let [job] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected one claimed job")?;
+    sqlx::query("UPDATE accounts SET journal_opted_out=true WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.deliver(&job).await?, weekly::Delivery::Complete);
+    assert!(smtp.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    assert!(!reports.email_enabled(id(1)).await?);
+    assert_eq!(
+        reports.email_preference(id(1), 1, true).await,
+        Err(Error::Denied)
+    );
+    reports.email_preference(id(1), 1, false).await?;
+    db.close().await
+}
+
 #[derive(Debug)]
 struct ConsentProbe {
     pool: PgPool,
@@ -1508,6 +1569,48 @@ fn form_revision(html: &str) -> Result<&str> {
         .and_then(|(_, suffix)| suffix.split_once('"'))
         .map(|(revision, _)| revision)
         .ok_or(Error::Invalid)
+}
+
+#[tokio::test]
+async fn postgres_report_note_editor_follows_target_and_restore_cut() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (week, now) = previous_closed_week();
+    seed_report_journal(&db, now, week).await?;
+    let app = http::router(configured_reports(&db));
+    let path = "/en/account/journal/reports/notes";
+    let session = format!("{path}?kind=session&id={}", id(3));
+    let character = format!("{path}?kind=character&id={}", id(5));
+    let (status, editor) = journal_request(&app, &session, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let form = format!(
+        "_csrf={}&revision={}&body=draft",
+        "c".repeat(64),
+        form_revision(&editor)?
+    );
+    assert_eq!(
+        journal_request(&app, &character, "a", Some(&form)).await?.0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES($1,'{}','00000000000000000001',now())")
+        .bind(id(10)).execute(&db.pool).await?;
+    assert_eq!(
+        journal_request(&app, &session, "a", Some(&form)).await?.0,
+        StatusCode::CONFLICT
+    );
+    let (status, editor) = journal_request(&app, &session, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let fresh = format!(
+        "_csrf={}&revision={}&body=draft",
+        "c".repeat(64),
+        form_revision(&editor)?
+    );
+    assert_eq!(
+        journal_request(&app, &session, "a", Some(&fresh)).await?.0,
+        StatusCode::NO_CONTENT
+    );
+    db.close().await
 }
 
 #[tokio::test]
@@ -1780,6 +1883,25 @@ async fn postgres_ordinary_expiry_removes_session_note_and_keeps_character_note(
             StatusCode::NO_CONTENT
         );
     }
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 min' WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let download = || async {
+        use oteryn_identity::export::{ExportConfig, stream_download};
+        let body = stream_download(&db.pool, &ExportConfig { enabled: true }, &"a".repeat(64))
+            .await
+            .map_err(|status| status.to_string())?;
+        let data: serde_json::Value =
+            serde_json::from_slice(&to_bytes(body, 4 * 1024 * 1024).await?)?;
+        Ok::<_, Box<dyn std::error::Error>>(data)
+    };
+    assert_eq!(
+        download().await?["pd_report_notes"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
     let retention = crate::retention::Retention(db.pool.clone());
     retention.expire_batch().await?;
     assert!(
@@ -1796,6 +1918,18 @@ async fn postgres_ordinary_expiry_removes_session_note_and_keeps_character_note(
         journal_request(&app, &session_note, "a", None).await?.0,
         StatusCode::NOT_FOUND
     );
+    let exported = download().await?;
+    let notes = exported["pd_report_notes"]
+        .as_array()
+        .ok_or("missing notes")?;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["body"], "character");
+
+    sqlx::query("UPDATE accounts SET journal_opted_out=true WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(download().await?["pd_report_notes"], serde_json::json!([]));
     retention.expire_batch().await?;
     let notes: Vec<String> = sqlx::query_scalar("SELECT body FROM pd_report_notes ORDER BY body")
         .fetch_all(&db.pool)

@@ -71,6 +71,9 @@ pub(super) fn email_settings(
     state: &EmailPreference,
     delivery_available: bool,
 ) -> Result<String> {
+    if state.journal_opted_out {
+        return Ok(String::new());
+    }
     EmailSettings {
         week,
         csrf,

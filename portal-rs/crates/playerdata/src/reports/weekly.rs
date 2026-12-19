@@ -124,7 +124,7 @@ impl WeeklyEmail {
              JOIN accounts a ON a.id=r.account_id
              JOIN account_notification_prefs n ON n.account_id=r.account_id
              WHERE r.account_id>$1 AND r.email_enabled AND n.category='news' AND n.email_enabled
-               AND a.status='active' AND a.email_verified_at IS NOT NULL
+               AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out
                AND NOT EXISTS (SELECT 1 FROM pd_report_deliveries d
                                WHERE d.account_id=r.account_id AND d.week_start=$2)
              ORDER BY r.account_id LIMIT $3",
@@ -380,7 +380,7 @@ async fn recipient(
          JOIN pd_report_preferences r ON r.account_id=a.id
          JOIN account_notification_prefs n ON n.account_id=a.id
          LEFT JOIN pd_report_deliveries d ON d.account_id=a.id AND d.week_start=$2
-         WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
+         WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out
            AND r.email_enabled AND n.category='news' AND n.email_enabled
            AND ($2::bigint IS NULL OR d.account_id IS NOT NULL)
          FOR SHARE OF a,r,n",
