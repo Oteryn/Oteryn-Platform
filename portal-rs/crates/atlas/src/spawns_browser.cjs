@@ -216,8 +216,29 @@ async function huntingPlacesLayer(browser, page, origin) {
     await page.keyboard.press('Tab');
     const save = page.getByRole('button',{name:'Save marker at map centre'});
     await focused(save);
+    const markerPath = '**/atlas/private-markers';
+    const attempts = [];
+    await page.route(markerPath, async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length === 1) {
+        const committed = await route.fetch();
+        assert.equal(committed.status(), 201);
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
+    await page.locator('#atlas').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(url => url.searchParams.get('x') === '228');
+    await save.focus();
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[0], attempts[1]);
+    await page.unroute(markerPath);
     const waypoint = await page.getByRole('link',{name:'Browser marker',exact:true}).getAttribute('href');
     assert.equal((await page.request.get(new URL(waypoint, origin).href)).status(), 200);
     await focused(save);

@@ -602,6 +602,51 @@ async fn postgres_http_delivery_omits_revoked_legacy_wiki_link() {
 }
 
 #[tokio::test]
+async fn postgres_http_delivery_keeps_unroutable_creature_as_text() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    sqlx::query("UPDATE world_entities SET key='..' WHERE kind='Creature' AND key='creature:rat'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE world_visibility SET key='..' WHERE kind='Creature' AND key='creature:rat'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        None,
+        http::WikiCreatures::Legacy,
+    );
+    for lang in ["pl", "en"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?item=item%3Aore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("<h2>..</h2>"));
+        assert!(!body.contains("/wiki/creatures/.."));
+    }
+    cleanup(pool, schema).await;
+}
+
+#[tokio::test]
 async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
     use axum::{body::Body, body::to_bytes, http::Request};
     use oteryn_world::catalog::{CatalogStore, Fence, Source};
@@ -1220,6 +1265,24 @@ async fn postgres_bad_item_and_disabled_world() {
             .await
             .unwrap();
         assert!(std::str::from_utf8(&body).unwrap().contains(notice));
+    }
+    for (path, wrong_world, expected) in [
+        ("/en/atlas/delivery", false, StatusCode::OK),
+        ("/en/atlas/delivery", true, StatusCode::NOT_FOUND),
+        ("/atlas/delivery.css", false, StatusCode::OK),
+        ("/atlas/delivery.css", true, StatusCode::NOT_FOUND),
+    ] {
+        let response = http::router(
+            pool.clone(),
+            Options { enabled: true },
+            oteryn_world::WorldOptions {
+                enabled: !wrong_world,
+            },
+        )
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
     }
     let s = load(&store).await.unwrap();
     assert_eq!(

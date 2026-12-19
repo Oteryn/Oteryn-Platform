@@ -47,7 +47,7 @@ pub fn configured_router(
         },
         std::env::var_os("OTERYN_STATIC_DIR").map_or_else(|| "static".into(), Into::into),
         std::env::var_os("OTERYN_ATLAS_DIRECTORY")
-            .filter(|directory| flags.viewer && !directory.is_empty())
+            .filter(|directory| flags.viewer_enabled() && !directory.is_empty())
             .map(PathBuf::from),
         match (wiki_entities, wiki_catalog) {
             (false, _) => WikiCreatures::Disabled,
@@ -74,6 +74,9 @@ pub(super) fn with_static(
     atlas_directory: Option<PathBuf>,
     wiki_creatures: WikiCreatures,
 ) -> Router {
+    let options = Options {
+        enabled: options.enabled && world.enabled,
+    };
     let mut app = Router::new().route("/{lang}/atlas/delivery", get(page));
     if options.enabled {
         app = app.route("/atlas/delivery.css", get(css));
@@ -532,7 +535,11 @@ async fn page(
         };
         for s in data.sources {
             let name = escape(&s.creature);
-            let creature = if wiki_keys.contains(&s.creature) {
+            let routable = !s.creature.is_empty()
+                && s.creature.len() <= 512
+                && !s.creature.chars().any(char::is_control)
+                && !matches!(s.creature.as_str(), "." | "..");
+            let creature = if routable && wiki_keys.contains(&s.creature) {
                 format!(
                     "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
                     encode(&s.creature)
