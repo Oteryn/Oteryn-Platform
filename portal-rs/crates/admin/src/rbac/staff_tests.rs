@@ -710,3 +710,72 @@ async fn staff_invitation_respects_login_for_anonymous_mfa_and_accepted_views()
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_role_invitation_recovers_only_live_unwitnessed_mail()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_db::outbox;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let issuer = account(pool, "issuer@example.invalid", "active", true).await;
+    let role = db.role("support").await;
+    let key = InvitationKey::from_secret(&"12".repeat(32)).ok_or("test signing key")?;
+    let wrong = InvitationKey::from_secret(&"34".repeat(32)).ok_or("test signing key")?;
+    let mut jobs = Vec::new();
+    for (email, closed, bad_payload, sent) in [
+        ("live@example.invalid", false, false, false),
+        ("closed@example.invalid", true, false, false),
+        ("bad-payload@example.invalid", false, true, false),
+        ("sent@example.invalid", false, false, true),
+    ] {
+        let id = Uuid::now_v7();
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,expires_at,revoked_at)
+             VALUES($1,$2,$3,$4,'en',$5,now()+interval '1 day',CASE WHEN $6 THEN now() END)",
+        )
+        .bind(id)
+        .bind(issuer)
+        .bind(email)
+        .bind(role)
+        .bind(oteryn_identity::verify::token_hash(&key.token(id)))
+        .bind(closed)
+        .execute(&mut *tx)
+        .await?;
+        let payload_id = if bad_payload { Uuid::now_v7() } else { id };
+        let job = outbox::enqueue(
+            &mut tx,
+            staff::MAIL_JOB,
+            &serde_json::json!({"invitation": payload_id}).to_string(),
+            &id.to_string(),
+            time::OffsetDateTime::now_utc(),
+            1,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE outbox SET state='done',attempts=1,
+                mail_delivery_attempt=CASE WHEN $2 THEN 1 END
+             WHERE id=$1",
+        )
+        .bind(job)
+        .bind(sent)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        jobs.push(job);
+    }
+
+    assert_eq!(staff::recover_mail(pool, &wrong).await?, 0);
+    assert_eq!(staff::recover_mail(pool, &key).await?, 1);
+    assert_eq!(staff::recover_mail(pool, &key).await?, 0);
+    let claims = outbox::claim(pool, 4, 60).await?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!((claims[0].id, claims[0].attempts), (jobs[0], 2));
+    assert!(outbox::start_invitation_delivery(pool, &claims[0]).await?);
+    assert!(outbox::finish(pool, &claims[0], None, false).await?);
+    assert_eq!(staff::recover_mail(pool, &key).await?, 0);
+    db.close().await;
+    Ok(())
+}
