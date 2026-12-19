@@ -62,6 +62,7 @@ struct EmailSettings<'a> {
     withdraw: String,
     unavailable: String,
     news_required: String,
+    delivery: Option<String>,
 }
 
 pub(super) fn email_settings(
@@ -70,6 +71,7 @@ pub(super) fn email_settings(
     csrf: &str,
     state: &EmailPreference,
     delivery_available: bool,
+    delivery: Option<String>,
 ) -> Result<String> {
     EmailSettings {
         week,
@@ -77,6 +79,7 @@ pub(super) fn email_settings(
         revision: state.revision,
         enabled: state.enabled,
         delivery_available,
+        delivery,
         optin: message(locale, "optin")?,
         save: message(locale, "preferences")?,
         withdraw: message(locale, "email-withdraw")?,

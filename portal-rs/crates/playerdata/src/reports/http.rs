@@ -149,12 +149,16 @@ async fn report(
     };
     let preference = if html {
         let state = service.email_state(account).await.map_err(status)?;
+        let delivery = weekly::delivery_message(&service.pool, account, query.week, locale)
+            .await
+            .map_err(status)?;
         render::email_settings(
             locale,
             query.week,
             &token,
             &state,
             service.can_opt_in().await.map_err(status)?,
+            delivery,
         )
         .map_err(status)?
     } else {
@@ -163,18 +167,22 @@ async fn report(
     let report = match service.weekly(account, query.week, clock).await {
         Ok(report) => report,
         Err(error) if html => {
-            return Ok((
+            return Ok(report_page(
+                locale,
                 status(error),
-                Html(render::unavailable(locale, query.week, &preference).map_err(status)?),
-            )
-                .into_response());
+                render::unavailable(locale, query.week, &preference).map_err(status)?,
+                &format!("?week={}", query.week),
+            ));
         }
         Err(error) => return Err(status(error)),
     };
     match (format, dataset) {
-        ("html", "sessions") => {
-            Ok(Html(render::weekly(locale, &report, &preference).map_err(status)?).into_response())
-        }
+        ("html", "sessions") => Ok(report_page(
+            locale,
+            StatusCode::OK,
+            render::weekly(locale, &report, &preference).map_err(status)?,
+            &format!("?week={}", report.week.start),
+        )),
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -333,40 +341,57 @@ async fn weekly_note(
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
     let (revision, body) = service.weekly_note(account, week).await.map_err(status)?;
+    let reports_available = service.flags.enabled && Week::new(week.start, clock).is_ok();
     let html = render::weekly_note(
         locale,
         week,
         clock,
         &token,
         (revision, body.as_deref().unwrap_or_default()),
-        service.flags.enabled,
+        reports_available,
         false,
     )
     .map_err(status)?;
-    Ok(weekly_note_response(locale, week, StatusCode::OK, html))
+    Ok(weekly_note_response(
+        locale,
+        week,
+        StatusCode::OK,
+        html,
+        reports_available,
+    ))
 }
 
-fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: String) -> Response {
-    report_page(
+fn weekly_note_response(
+    locale: Locale,
+    week: Week,
+    status: StatusCode,
+    html: String,
+    reports_available: bool,
+) -> Response {
+    let mut response = report_page(
         locale,
         status,
         html,
         &format!("/weekly-note?week={}", week.start),
-    )
+    );
+    if !reports_available {
+        response
+            .extensions_mut()
+            .insert(oteryn_web::chrome::HiddenNavigationSection("reports"));
+    }
+    response
 }
 
 /// The shared footer needs the page's validated selection in the alternate locale.
 fn report_page(locale: Locale, status: StatusCode, html: String, suffix: &str) -> Response {
-    let other = match locale {
-        Locale::En => "pl",
-        Locale::Pl => "en",
-    };
     let mut response = (status, Html(html)).into_response();
     response
         .extensions_mut()
-        .insert(oteryn_web::chrome::AlternateUrl(format!(
-            "/{other}/account/journal/reports{suffix}"
-        )));
+        .insert(oteryn_web::chrome::AlternateUrl::localized(
+            locale.code(),
+            "/account/journal/reports",
+            suffix,
+        ));
     response
 }
 
@@ -393,13 +418,14 @@ async fn save_weekly_note(
         .await
     {
         if error == Error::Invalid {
+            let reports_available = service.flags.enabled && Week::new(week.start, clock).is_ok();
             let html = render::weekly_note(
                 locale,
                 week,
                 clock,
                 &token,
                 (revision, &body),
-                service.flags.enabled,
+                reports_available,
                 true,
             )
             .map_err(status)?;
@@ -408,6 +434,7 @@ async fn save_weekly_note(
                 week,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 html,
+                reports_available,
             ));
         }
         return Err(status(error));

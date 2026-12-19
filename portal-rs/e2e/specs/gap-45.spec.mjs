@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { actor, uuid7 } from '../game-sim-helpers.mjs';
+import { actor, publishEmptyFixturePortfolio, uuid7 } from '../game-sim-helpers.mjs';
 import { disposableDatabaseUrl, login, pool, register } from '../helpers.mjs';
 
 test('hunt journal shows the signed-in player the unavailable state before capture is qualified', async ({ page }, info) => {
@@ -38,9 +38,8 @@ test('hunt journal shows the signed-in player the unavailable state before captu
   expect(refused.headers()['cache-control']).toContain('no-store');
 });
 
-// The shared browser launcher has no G-9 source. Route this spec's hunt requests
-// through a loopback Portal configured for the same disposable database and
-// authenticated sessions. The Rust PostgreSQL test exercises the ingest boundary.
+// Route hunt and report-note requests through a loopback portal with this fixture's
+// G-9 settings and the shared disposable database and authenticated sessions.
 test('owner reviews completed party hunts and reopens the private link', async ({ browser }, info) => {
   test.setTimeout(220_000);
   const owner = await actor(browser, info);
@@ -133,6 +132,7 @@ test('owner reviews completed party hunts and reopens the private link', async (
         PORTAL_NATIVE_ADMISSION_BIND: '127.0.0.1:0',
         PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY: source,
         PORTAL_PLAYERDATA_G9_PARTY_PRIVACY: 'accepted', OTERYN_PLAYERDATA_HUNTS_READ: 'true',
+        OTERYN_JOURNAL_REPORTS_ENABLED: 'true',
       },
       stdio: 'ignore',
     });
@@ -144,7 +144,7 @@ test('owner reviews completed party hunts and reopens the private link', async (
     }, { timeout: 20_000, message: 'G-9 read fixture must be reachable' }).toBe(200);
 
     for (const screen of [owner.page, viewer.page]) {
-      await screen.route(new RegExp(`/${lang}/account/hunts(?:[/?]|$)`), async route => {
+      await screen.route(new RegExp(`/${lang}/account/(?:hunts|journal/reports/notes)(?:[/?]|$)`), async route => {
         const url = new URL(route.request().url());
         const response = await route.fetch({
           url: `${listen}${url.pathname}${url.search}`,
@@ -172,6 +172,36 @@ test('owner reviews completed party hunts and reopens the private link', async (
     const refused = await viewer.page.goto(`${root}/${first}/share`);
     expect(refused.status()).toBe(404);
     expect(refused.headers()['cache-control']).toContain('no-store');
+
+    await test.step('owner saves a solo session note and another player is refused', async () => {
+      const notes = `/${lang}/account/journal/reports/notes`;
+      const target = `${notes}?kind=session&id=${second}`;
+      const text = 'Private note about the solo session';
+      const save = (page, token, revision, body) => page.evaluate(async ({target, token, revision, body}) => {
+        const response = await fetch(target, {
+          method: 'POST',
+          body: new URLSearchParams({_csrf: token, revision, body}),
+        });
+        return response.status;
+      }, {target, token, revision, body});
+      expect((await owner.page.goto(target)).status()).toBe(200);
+      const form = owner.page.locator('main form');
+      const token = await form.locator('[name=_csrf]').inputValue();
+      const revision = await form.locator('[name=revision]').inputValue();
+      expect(await save(owner.page, 'wrong', revision, text)).toBe(403);
+      expect(await save(owner.page, token, revision, 'a'.repeat(4001))).toBe(422);
+      expect(await save(owner.page, token, revision, text)).toBe(204);
+      await owner.page.reload();
+      await expect(form.locator('textarea')).toHaveValue(text);
+
+      await publishEmptyFixturePortfolio(viewer.id);
+      expect((await viewer.page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
+      const viewerToken = await viewer.page.locator('main form [name=_csrf]').first().inputValue();
+      expect((await viewer.page.goto(target)).status()).toBe(404);
+      expect(await save(viewer.page, viewerToken, '0', 'Other note')).toBe(404);
+      await owner.page.reload();
+      await expect(form.locator('textarea')).toHaveValue(text);
+    });
   } finally {
     await Promise.all(children.map(child => {
       if (!child.pid || child.exitCode !== null || child.signalCode) return;

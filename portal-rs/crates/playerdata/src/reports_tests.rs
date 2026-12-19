@@ -98,10 +98,13 @@ fn weekly_success_and_invalid_evidence() -> TestResult {
     let mut dangerous = build(id(1), week, snapshot(id(1)))?;
     dangerous.drops[0].item_key = "=SUM(1,2)\"".into();
     assert!(csv(&dangerous, true).contains("\"'=SUM(1,2)\"\"\""));
-    assert!(build(id(2), week, snapshot(id(1))).is_err());
+    assert!(matches!(
+        build(id(2), week, snapshot(id(1))),
+        Err(Error::Denied)
+    ));
     let mut data = snapshot(id(1));
     data.complete = false;
-    assert!(build(id(1), week, data).is_err());
+    assert!(matches!(build(id(1), week, data), Err(Error::Unavailable)));
     let mut data = snapshot(id(1));
     data.sessions[0].experience_gained = "01".into();
     assert!(build(id(1), week, data).is_err());
@@ -139,7 +142,7 @@ fn localized_pages_escape_notes() -> TestResult {
             news_enabled: true,
             ..Default::default()
         };
-        let settings = render::email_settings(locale, START, "token", &preference, true)?;
+        let settings = render::email_settings(locale, START, "token", &preference, true, None)?;
         let enabled = render::weekly(locale, &report, &settings)?;
         assert!(!enabled.contains("604800"));
         assert!(enabled.contains("action=\"reports/email\""));
@@ -148,16 +151,28 @@ fn localized_pages_escape_notes() -> TestResult {
             enabled: true,
             ..preference
         };
-        let settings = render::email_settings(locale, START, "token", &subscribed, false)?;
+        let settings = render::email_settings(locale, START, "token", &subscribed, false, None)?;
         let subscribed = render::weekly(locale, &report, &settings)?;
         assert!(subscribed.contains(&render::message(locale, "email-withdraw")?));
         assert!(!subscribed.contains(&render::message(locale, "optin")?));
-        let settings =
-            render::email_settings(locale, START, "token", &EmailPreference::default(), false)?;
+        let settings = render::email_settings(
+            locale,
+            START,
+            "token",
+            &EmailPreference::default(),
+            false,
+            None,
+        )?;
         let unsubscribed = render::weekly(locale, &report, &settings)?;
         assert!(!unsubscribed.contains("reports/email"));
-        let settings =
-            render::email_settings(locale, START, "token", &EmailPreference::default(), true)?;
+        let settings = render::email_settings(
+            locale,
+            START,
+            "token",
+            &EmailPreference::default(),
+            true,
+            None,
+        )?;
         let default_preferences = render::weekly(locale, &report, &settings)?;
         assert!(!default_preferences.contains("604800"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
@@ -1874,6 +1889,59 @@ async fn postgres_weekly_note_navigation_keeps_week_and_honors_reports_flag() ->
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_weekly_note_outside_report_retention_keeps_note_and_hides_reports() -> TestResult
+{
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let (service, _) = db.service();
+    let mut registry = oteryn_ui::Registry::default();
+    registry.account = true;
+    registry.section(
+        true,
+        "reports",
+        "shell-reports",
+        "account/journal/reports",
+        oteryn_ui::Group::Account,
+        false,
+    );
+    let app = http::router(service).layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 16 * 604800;
+    let path = format!("/en/account/journal/reports/weekly-note?week={week}");
+    let form = format!("_csrf={}&revision=0&body=Retained+note", "c".repeat(64));
+    assert_eq!(
+        journal_request(&app, &path, "a", Some(&form)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, html) = journal_request(&app, &path, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("href=\"../reports?week="));
+    assert!(!html.contains("href=\"/en/account/journal/reports?week="));
+    let alternate = format!("/pl/account/journal/reports/weekly-note?week={week}");
+    assert!(html.contains(&format!("href=\"{alternate}\" lang=\"pl\"")));
+    let (status, switched) = journal_request(&app, &alternate, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(switched.contains("Retained note"));
+    let (status, exported) = journal_request(
+        &app,
+        "/pl/account/journal/reports/weekly-note/export?format=json",
+        "a",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let exported: serde_json::Value = serde_json::from_str(&exported)?;
+    assert_eq!(exported[0]["body"], "Retained note");
+    assert_eq!(exported[0]["week_start"], week);
+    db.close().await
+}
+
 async fn journal_form_redirect(
     app: &axum::Router,
     path: &str,
@@ -2096,6 +2164,64 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(state, "dead");
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_shows_selected_delivery_status_to_owner() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let (mut service, _) = db.service();
+    service.source = Arc::new(DenySource);
+    let app = http::router(service);
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 604800;
+    sqlx::query("INSERT INTO pd_report_deliveries (account_id,week_start) VALUES ($1,$2)")
+        .bind(id(1))
+        .bind(week)
+        .execute(&db.pool)
+        .await?;
+    let job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox (kind,payload,idempotency_key) VALUES ($1,$2,$3) RETURNING id",
+    )
+    .bind(weekly::DELIVERY_JOB)
+    .bind(serde_json::json!({"account_id": id(1), "week_start": week}))
+    .bind(format!("{}:{week}", id(1)))
+    .fetch_one(&db.pool)
+    .await?;
+    let key = "email-delivery-queued";
+    let uri =
+        |locale: Locale, week| format!("/{}/account/journal/reports?week={week}", locale.code());
+    let path = uri(Locale::En, week);
+    let (status, html) = journal_request(&app, &path, "a", None).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(html.contains("This week’s email is queued."));
+    for (account, week) in [("b", week), ("a", week - 604800)] {
+        let (_, html) = journal_request(&app, &uri(Locale::En, week), account, None).await?;
+        assert!(!html.contains(&render::message(Locale::En, key)?));
+    }
+    sqlx::query("UPDATE outbox SET state='done' WHERE id=$1")
+        .bind(job)
+        .execute(&db.pool)
+        .await?;
+    let (_, html) = journal_request(&app, &path, "a", None).await?;
+    assert!(html.contains(&render::message(Locale::En, "email-delivery-skipped")?));
+    for (confirmed, key) in [
+        (false, "email-delivery-unconfirmed"),
+        (true, "email-delivery-sent"),
+    ] {
+        sqlx::query(
+            "UPDATE pd_report_deliveries SET handoff_started_at=now(),
+                 handoff_confirmed_at=CASE WHEN $2 THEN now() END WHERE account_id=$1",
+        )
+        .bind(id(1))
+        .bind(confirmed)
+        .execute(&db.pool)
+        .await?;
+        for locale in [Locale::En, Locale::Pl] {
+            let (_, html) = journal_request(&app, &uri(locale, week), "a", None).await?;
+            assert!(html.contains(&render::message(locale, key)?));
+        }
+    }
     db.close().await
 }
 

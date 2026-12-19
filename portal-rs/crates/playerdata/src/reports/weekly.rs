@@ -13,6 +13,34 @@ pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
 
+pub(super) async fn delivery_message(
+    pool: &sqlx::PgPool,
+    account: Uuid,
+    week: i64,
+    locale: Locale,
+) -> Result<Option<String>> {
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+            WHEN d.handoff_confirmed_at IS NOT NULL THEN 'email-delivery-sent'
+            WHEN d.handoff_started_at IS NOT NULL THEN 'email-delivery-unconfirmed'
+            WHEN j.state IN ('pending', 'running') THEN 'email-delivery-queued'
+            WHEN j.state IN ('done', 'dead') THEN 'email-delivery-skipped'
+         END
+         FROM pd_report_deliveries d LEFT JOIN outbox j
+           ON j.kind=$3 AND j.idempotency_key=d.account_id::text || ':' || d.week_start::text
+         WHERE d.account_id=$1 AND d.week_start=$2",
+    )
+    .bind(account)
+    .bind(week)
+    .bind(DELIVERY_JOB)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    key.as_deref()
+        .map(|key| render::message(locale, key))
+        .transpose()
+}
+
 // Use the two-integer advisory lock namespace, scoped to the preferences table.
 // Multiple workers can advertise concurrently. Session state cannot be restored
 // from a backup or carried over by a worker that restarts with delivery off.

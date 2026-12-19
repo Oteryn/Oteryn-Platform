@@ -83,6 +83,10 @@ pub struct TurnstileCsp(String);
 #[derive(Clone, Debug)]
 pub struct AlternateUrl(pub String);
 
+/// Omit a section when the page's validated selection cannot link to it.
+#[derive(Clone, Copy, Debug)]
+pub struct HiddenNavigationSection(pub &'static str);
+
 impl AlternateUrl {
     /// The route and query come from the handler that validated the request.
     pub fn localized(lang: &str, route: &str, query: &str) -> Self {
@@ -556,6 +560,14 @@ async fn wrap_document(
                 .get_or_insert_with(|| chrome.clone())
                 .alternate_url
                 .clone_from(&alternate.0);
+        }
+        if let Some(hidden) = parts.extensions.get::<HiddenNavigationSection>() {
+            let chrome = localized.get_or_insert_with(|| chrome.clone());
+            chrome.entries.retain(|link| link.section != hidden.0);
+            for group in &mut chrome.groups {
+                group.links.retain(|link| link.section != hidden.0);
+            }
+            chrome.groups.retain(|group| !group.links.is_empty());
         }
         let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
         Some((inject(page, &top, &bottom)?, lang))

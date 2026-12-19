@@ -1,4 +1,5 @@
 {% if !delivery_available %}<p>{{ unavailable }}</p>{% endif %}
+{% if let Some(status) = delivery %}<p>{{ status }}</p>{% endif %}
 {% if !news_required.is_empty() %}<p>{{ news_required }}</p>{% endif %}
 {% if delivery_available || enabled %}
 <form class="op-stack" method="post" action="reports/email">
