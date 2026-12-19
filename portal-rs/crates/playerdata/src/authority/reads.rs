@@ -72,6 +72,7 @@ impl JournalLoginAuthority {
         account(tx, account_id).await?;
         shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
+        let promoting = feed.is_some();
         let checked_feed;
         let feed = match feed {
             Some(feed) => feed,
@@ -89,14 +90,26 @@ impl JournalLoginAuthority {
                 else {
                     return Ok(None);
                 };
-                if crate::store::character_deleted(
-                    tx,
-                    &account_id.to_string(),
-                    &character.to_string(),
-                    Some(owned.character_revision),
-                )
-                .await?
-                {
+                let account = account_id.to_string();
+                let character = character.to_string();
+                let deleted = if promoting {
+                    store::character_deleted(
+                        tx,
+                        &account,
+                        &character,
+                        Some(owned.character_revision),
+                    )
+                    .await?
+                } else {
+                    store::login_character_deleted(
+                        tx,
+                        &account,
+                        &character,
+                        owned.character_revision,
+                    )
+                    .await?
+                };
+                if deleted {
                     return Err(Error::Denied);
                 }
                 Some(owned)

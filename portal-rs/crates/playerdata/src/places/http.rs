@@ -165,6 +165,7 @@ struct Page {
     available: bool,
     unavailable: String,
     participating: bool,
+    can_participate: bool,
     revision: i64,
     csrf: String,
     title: String,
@@ -210,7 +211,10 @@ async fn preference(
     Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let (participating, revision) = store.preference_editor(account, account).await?;
+    let (participating, revision) = store
+        .preference_editor(account, account)
+        .await?
+        .unwrap_or_default();
     Ok(Json(Preference {
         participating,
         revision,
@@ -262,7 +266,8 @@ async fn page(
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let (participating, revision) = store.preference_editor(account, account).await?;
+    let preference = store.preference_editor(account, account).await?;
+    let (participating, revision) = preference.unwrap_or_default();
     Action::PlacesRead
         .charge(store.pool(), account, &session)
         .await?;
@@ -281,6 +286,7 @@ async fn page(
         available,
         unavailable: locale.text("unavailable"),
         participating,
+        can_participate: preference.is_some(),
         revision,
         csrf: session
             .csrf_token()

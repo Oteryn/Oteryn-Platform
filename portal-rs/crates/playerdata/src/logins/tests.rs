@@ -524,16 +524,22 @@ async fn postgres_character_ownership_cut_denies_transferred_history() {
     );
     let mut new_cut = record.cut.clone();
     new_cut.projection_revision = Some(5);
+    service.authority = Arc::new(CharacterAuthority {
+        owner: record.account,
+        character,
+        cut: new_cut.clone(),
+    });
+    assert!(matches!(
+        service.history(record.account).await,
+        Err(Error::Unavailable)
+    ));
     new_cut.ownership_character_revision = Some(9);
     service.authority = Arc::new(CharacterAuthority {
         owner: record.account,
         character,
         cut: new_cut,
     });
-    assert!(matches!(
-        service.history(record.account).await,
-        Err(Error::Unavailable)
-    ));
+    assert!(service.history(record.account).await.unwrap().is_empty());
     let buyer = account(&db.pool).await;
     assert!(matches!(service.history(buyer).await, Err(Error::Denied)));
     db.close().await;
