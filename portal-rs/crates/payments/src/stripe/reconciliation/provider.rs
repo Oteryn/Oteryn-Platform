@@ -567,7 +567,12 @@ impl<'a> Scan<'a> {
             // statement before the scan uses this payout. Recheck on every attempt.
             let refreshed: Payout = match self
                 .provider
-                .request_with_status("GET", &format!("payouts/{}", payout.id), None, String::new())
+                .request_with_status(
+                    "GET",
+                    &format!("payouts/{}", payout.id),
+                    None,
+                    String::new(),
+                )
                 .await
             {
                 Ok(refreshed) => refreshed,
