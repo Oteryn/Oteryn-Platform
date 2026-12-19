@@ -88,6 +88,10 @@ def require_cluster_success(result, failures):
         raise BackupError('; '.join(dict.fromkeys(errors.values())))
 
 
+class ChecksumError(BackupError):
+    pass
+
+
 class Group(NamedTuple):
     cluster: str
     kind: str
@@ -99,6 +103,18 @@ class Group(NamedTuple):
     @property
     def identity(self):
         return '/'.join((self.cluster, self.kind, self.name))
+
+    @property
+    def checksum(self):
+        if self.kind == 'wal':
+            return self.names[1]
+        if self.cluster == 'platform':
+            return 'SHA256SUMS'
+        return None
+
+    @property
+    def checksummed_names(self):
+        return self.names[:1] if self.kind == 'wal' else self.names[:-2]
 
 
 class RemoteObject(NamedTuple):
@@ -311,49 +327,62 @@ def spools():
     return {cluster: cluster_spool(cluster) for cluster in CLUSTERS}
 
 
-def wal_groups(cluster, root, *, on_missing_checksum=None):
+def wal_groups(cluster, root, *, on_missing_checksum=None, errors=None):
     for path in sorted((root / 'wal').iterdir()):
-        if not re.fullmatch(WAL, path.name) or not path.is_file():
+        if not re.fullmatch(WAL, path.name):
             continue
-        checksum = path.with_name(path.name + '.sha256')
-        # The archiver publishes the checksum first. A final gzip with no checksum is damaged.
-        if not checksum.is_file():
-            identity = f'{cluster}/wal/{path.name}'
-            if on_missing_checksum is None or path.is_symlink() or os.path.lexists(checksum):
+        identity = f'{cluster}/wal/{path.name}'
+        group = None
+        with collect_failure(errors, f'{identity} inventory'):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise BackupError(f'missing or invalid file in {identity}')
+            checksum = path.with_name(path.name + '.sha256')
+            missing_checksum = not checksum.is_file()
+            if missing_checksum and (on_missing_checksum is None or os.path.lexists(checksum)):
                 raise BackupError(f'missing checksum for {identity}')
-            on_missing_checksum(identity)
-        stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime(FORMAT)
-        yield Group(cluster, 'wal', path.name, stamp, path.parent, (path.name, checksum.name))
+            if missing_checksum:
+                on_missing_checksum(identity)
+            stamp = dt.datetime.fromtimestamp(info.st_mtime, UTC).strftime(FORMAT)
+            group = Group(cluster, 'wal', path.name, stamp, path.parent, (path.name, checksum.name))
+        if group is not None:
+            yield group
 
 
-def backup_groups(cluster, root, kind):
+def backup_groups(cluster, root, kind, *, errors=None):
     parent = root / ('daily' if cluster == 'game' else kind)
     for directory in sorted(parent.iterdir()):
         name = directory.name
-        if not re.fullmatch(STAMP, name) or not directory.is_dir() or directory.is_symlink():
+        if not re.fullmatch(STAMP, name):
             continue
-        parse_stamp(name)
-        if cluster == 'platform':
-            marker = 'backup.info' if kind == 'base' else 'dump.info'
-            if not (directory / marker).is_file():
-                continue
-            files = PLATFORM_FILES[kind]
-        elif kind == 'base':
-            directory /= 'physical'
+        group = None
+        with collect_failure(errors, f'{cluster}/{kind}/{name} inventory'):
             if not directory.is_dir() or directory.is_symlink():
                 continue
-            files = PHYSICAL
-        else:
-            if not (directory / 'game.dump').is_file():
-                continue
-            files = ('game.dump',)
-        group = Group(cluster, kind, name, name, directory, files)
-        if kind == 'base':
-            finished = backup_end(group)
-            if finished < parse_stamp(name):
-                raise BackupError(f'backup end precedes start for {group.identity}')
-            group = group._replace(stamp=finished.strftime(FORMAT))
-        yield group
+            started = parse_stamp(name)
+            if cluster == 'platform':
+                marker = 'backup.info' if kind == 'base' else 'dump.info'
+                if not (directory / marker).is_file():
+                    continue
+                files = PLATFORM_FILES[kind]
+            elif kind == 'base':
+                directory /= 'physical'
+                if not directory.is_dir() or directory.is_symlink():
+                    continue
+                files = PHYSICAL
+            else:
+                if not (directory / 'game.dump').is_file():
+                    continue
+                files = ('game.dump',)
+            candidate = Group(cluster, kind, name, name, directory, files)
+            if kind == 'base':
+                finished = backup_end(candidate)
+                if finished < started:
+                    raise BackupError(f'backup end precedes start for {candidate.identity}')
+                candidate = candidate._replace(stamp=finished.strftime(FORMAT))
+            group = candidate
+        if group is not None:
+            yield group
 
 
 def backup_end(group):
@@ -505,36 +534,78 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def fingerprint(group):
+def payload_hashes(group):
     hashes = {}
     for name in group.names:
+        if name == group.checksum:
+            continue
         path = group.directory / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise BackupError(f'missing or invalid file in {group.identity}')
         hashes[name] = sha256(path)
-    if group.kind == 'wal':
-        payload, manifest = group.names
-        expected = checksums(group, manifest, (payload,))
-    elif group.cluster == 'platform':
-        expected = checksums(group, 'SHA256SUMS', group.names[:-2])
-    else:
-        expected = {}
+    return hashes
+
+
+def verified_hashes(group):
+    if group.checksum is None:
+        return payload_hashes(group)
+    manifest = checksum_bytes(group)
+    expected = checksums(group, manifest)
+    hashes = payload_hashes(group)
     if any(hashes[name] != digest for name, digest in expected.items()):
-        raise BackupError(f'plaintext checksum mismatch for {group.identity}')
+        raise ChecksumError(f'plaintext checksum mismatch for {group.identity}')
+    hashes[group.checksum] = hashlib.sha256(manifest).hexdigest()
+    return hashes
+
+
+def manifest_hash(group):
+    return hashlib.sha256(checksum_bytes(group)).hexdigest() if group.checksum else None
+
+
+def checksum_bytes(group):
+    path = group.directory / group.checksum
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise BackupError(f'missing or invalid file in {group.identity}')
+        return path.read_bytes()
+    except FileNotFoundError:
+        raise ChecksumError(f'missing checksum for {group.identity}') from None
+
+
+def fingerprint_hashes(hashes):
     canonical = json.dumps(hashes, sort_keys=True).encode('ascii')
     return hashlib.sha256(canonical).hexdigest()
 
 
-def checksums(group, manifest, names):
+def fingerprint(group):
+    return fingerprint_hashes(verified_hashes(group))
+
+
+def checksums(group, manifest):
+    try:
+        lines = manifest.decode('ascii').splitlines()
+    except UnicodeError:
+        raise ChecksumError(f'invalid checksum manifest for {group.identity}') from None
     parsed = {}
-    for line in (group.directory / manifest).read_text(encoding='ascii').splitlines():
+    for line in lines:
         match = re.fullmatch(rf'({SHA}) [ *]([^/]+)', line)
         if not match or match[2] in parsed:
-            raise BackupError(f'invalid checksum manifest for {group.identity}')
+            raise ChecksumError(f'invalid checksum manifest for {group.identity}')
         parsed[match[2]] = match[1]
-    if parsed.keys() != set(names):
-        raise BackupError(f'incomplete checksum manifest for {group.identity}')
+    if parsed.keys() != set(group.checksummed_names):
+        raise ChecksumError(f'incomplete checksum manifest for {group.identity}')
     return parsed
+
+
+def fingerprint_without_checksum(group, recorded_checksum):
+    hashes = payload_hashes(group)
+    if recorded_checksum is None:
+        # Legacy receipts bind the entire file set. Reconstruct the exact checksum
+        # manifest emitted by the producers and compare the resulting fingerprint.
+        manifest = ''.join(f'{hashes[name]}  {name}\n' for name in group.checksummed_names)
+        recorded_checksum = hashlib.sha256(manifest.encode('ascii')).hexdigest()
+    hashes[group.checksum] = recorded_checksum
+    return fingerprint_hashes(hashes)
 
 
 @contextlib.contextmanager
@@ -571,7 +642,7 @@ def publish(group, plain, receipt, remote, scratch, recipient_path):
                     f'age encryption for {group.identity}', stdout=out)
         item = RemoteObject(group.identity, group.stamp, plain, sha256(encrypted))
         # Record the binding before PUT so a crash after PUT still has a trusted receipt.
-        receipt.record(item, recovery_metadata(copy))
+        receipt.record(item, recovery_metadata(copy), checksum_hash=manifest_hash(copy))
         remote.upload(item, encrypted)
     return item
 
@@ -584,6 +655,9 @@ class Receipts:
         db.execute('CREATE TABLE IF NOT EXISTS recovery_metadata ('
                    ' identity TEXT PRIMARY KEY, plain TEXT NOT NULL, data TEXT NOT NULL)')
 
+        db.execute('CREATE TABLE IF NOT EXISTS checksum_receipts (identity TEXT PRIMARY KEY,'
+                   ' plain TEXT NOT NULL, checksum TEXT NOT NULL)')
+
     def get(self, identity):
         row = self.db.execute('SELECT * FROM receipts WHERE identity = ?', (identity,)).fetchone()
         return RemoteObject(*row) if row else None
@@ -592,9 +666,17 @@ class Receipts:
         return [RemoteObject(*row) for row in
                 self.db.execute('SELECT identity, stamp, plain, cipher FROM receipts')]
 
-    def record(self, item, metadata=None):
+    def checksum_hash(self, item):
+        row = self.db.execute('SELECT checksum FROM checksum_receipts WHERE identity = ? AND plain = ?',
+                              (item.identity, item.plain)).fetchone()
+        return row[0] if row else None
+
+    def record(self, item, metadata=None, *, checksum_hash=None):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?, ?, ?, ?)', item)
+            if checksum_hash is not None:
+                self.db.execute('INSERT OR REPLACE INTO checksum_receipts VALUES (?, ?, ?)',
+                                (item.identity, item.plain, checksum_hash))
             if metadata is not None:
                 self.db.execute('INSERT OR REPLACE INTO recovery_metadata VALUES (?, ?, ?)',
                                 (item.identity, item.plain, json.dumps(metadata)))
@@ -657,17 +739,35 @@ def retention(inventory, now, metadata, *, days=35, keep_monthly=True):
                 yield item
 
 
-def local_groups(cluster, root, *, on_missing_checksum):
+def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch):
+    prefix = f'{cluster}/{kind}/'
+    candidates = sorted((item for item in inventory.values() if item.identity.startswith(prefix)
+                         and item.identity not in expired
+                         and (kind != 'wal' or re.fullmatch(r'[0-9A-F]{24}\.gz',
+                                                          item.identity.removeprefix(prefix)))),
+                        key=lambda item: (item.stamp, item.identity), reverse=True)
+    for item in candidates:
+        if receipts.get(item.identity) == item:
+            remote.verify(item, scratch)
+            return
+    message = f'no completed {cluster} {kind} backups found'
+    if candidates:
+        message += f' and no verified retained {remote.label} coverage'
+    raise BackupError(message)
+
+
+def local_groups(cluster, root, errors, *, on_missing_checksum):
     groups = {}
-    for kind, candidates in (
-        ('wal', wal_groups(cluster, root, on_missing_checksum=on_missing_checksum)),
-        ('base', backup_groups(cluster, root, 'base')),
-        ('dump', backup_groups(cluster, root, 'dump')),
+    for candidates in (
+        wal_groups(cluster, root, on_missing_checksum=on_missing_checksum, errors=errors),
+        backup_groups(cluster, root, 'base', errors=errors),
+        backup_groups(cluster, root, 'dump', errors=errors),
     ):
-        completed = {group.identity: group for group in candidates}
-        if not completed:
-            raise BackupError(f'no completed {cluster} {kind} backups found')
-        groups.update(completed)
+        try:
+            groups.update((group.identity, group) for group in candidates)
+        except FileNotFoundError:
+            # A freshly initialized spool may not have this directory yet.
+            pass
     return groups
 
 
@@ -707,14 +807,13 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
     groups = {}
     inventories = {}
     failures = {cluster: [] for cluster in roots}
-    missing_checksums = {}
+    missing_checksums = set()
+    unreceipted_wal = set()
 
     def require_wal_receipt(identity):
-        # Without a checksum the R2 receipt is the only proof. Its absence fails
-        # this cluster's inventory, not the other cluster's sync.
-        previous = receipts.get(identity)
-        missing_checksums[identity] = previous
-        if previous is None:
+        missing_checksums.add(identity)
+        if receipts.get(identity) is None:
+            unreceipted_wal.add(identity.split('/', 1)[0])
             raise BackupError(f'missing checksum for {identity} and no R2 receipt')
 
     for cluster, root in roots.items():
@@ -724,7 +823,12 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
         with collect_failure(errors, f'{cluster} spool inventory'):
             if root is None:
                 root = cluster_spool(cluster)
-            groups[cluster] = local_groups(cluster, root, on_missing_checksum=require_wal_receipt)
+            completed = local_groups(cluster, root, errors, on_missing_checksum=require_wal_receipt)
+            # A spool with WAL artifacts but no usable segment cannot seed this cluster.
+            if cluster not in unreceipted_wal or any(
+                    group.kind == 'wal' and not group.name.endswith('.history.gz')
+                    for group in completed.values()):
+                groups[cluster] = completed
     inventory_errors = cluster_errors(failures)
     if inventory_errors:
         result['inventory_errors'] = inventory_errors
@@ -743,7 +847,6 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
             with collect_failure(failures[cluster], f'{cluster} off-site backup'):
                 sync_cluster(cluster, groups[cluster], inventories[cluster], remote, recipient,
                              scratch, receipts, result, failures[cluster], now=now,
-                             missing_checksums=missing_checksums,
                              verify_local_existing=verify_local_existing,
                              retention_options=retention_options)
         inventory.update(inventories[cluster])
@@ -752,19 +855,32 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
 
 
 def sync_cluster(cluster, groups, inventory, remote, recipient, scratch, receipts, result, errors,
-                 *, now, missing_checksums, verify_local_existing, retention_options):
+                 *, now, verify_local_existing, retention_options):
     projected = {
         identity: receipts.get(identity) or RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
     }
     projected.update(inventory)
     expired = {item.identity for item in retention(projected, now, receipts.metadata, **retention_options)}
+    dump_coverage_errors = []
+    for kind in ('wal', 'base', 'dump'):
+        if any(group.kind == kind and group.identity not in expired for group in groups.values()):
+            continue
+        result.setdefault('missing_local_types', []).append(f'{cluster}/{kind}')
+        coverage_errors = dump_coverage_errors if kind == 'dump' else errors
+        with collect_failure(coverage_errors, f'{cluster} {kind} coverage'):
+            verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch)
+    errors.extend(dump_coverage_errors)
+    if errors:
+        result.setdefault('inventory_errors', {}).update(cluster_errors({cluster: errors}))
+    if dump_coverage_errors:
+        return
     for group in groups.values():
         if group.identity in expired:
             continue
         with collect_failure(errors, f'publication of {group.identity}'):
             publish_group(group, inventory, remote, recipient, scratch, receipts, result,
-                          missing_checksums, verify_local_existing)
+                          verify_local_existing)
     # Every deletion in this cluster requires complete inputs and a trusted receipt.
     if errors:
         return
@@ -778,28 +894,38 @@ def sync_cluster(cluster, groups, inventory, remote, recipient, scratch, receipt
 
 
 def publish_group(group, inventory, remote, recipient, scratch, receipts, result,
-                  missing_checksums, verify_local_existing):
-    if group.identity in missing_checksums:
+                  verify_local_existing):
+    previous = receipts.get(group.identity)
+    try:
+        # The frequent Platform job can skip re-reading immutable payloads when
+        # their checksum manifest is unchanged and recovery metadata is present.
+        if not verify_local_existing and previous and group.identity in inventory:
+            item = receipts.verify(group.identity, previous.plain, inventory)
+            if manifest_hash(group) == receipts.checksum_hash(item) and (
+                    not needs_recovery_metadata(group) or receipts.metadata(item) is not None):
+                return
+        hashes = verified_hashes(group)
+    except ChecksumError as error:
+        result.setdefault('damaged_local_artifacts', {})[group.identity] = str(error)
+        if previous is None:
+            raise BackupError(f'{error} and no {remote.label} receipt') from None
+        plain = fingerprint_without_checksum(group, receipts.checksum_hash(previous))
+        if plain != previous.plain:
+            raise BackupError(f'published plaintext changed for {group.identity}') from None
         # A receipt is recorded before upload, so also check the remote bytes.
-        previous = missing_checksums[group.identity]
-        item = receipts.verify(group.identity, previous.plain, inventory)
+        item = receipts.verify(group.identity, plain, inventory)
         remote.verify(item, scratch)
         return
-    previous = receipts.get(group.identity)
-    # Published spool groups are immutable. Avoid re-reading every base
-    # and dump on every minute's WAL copy. The drill checks recovered bytes.
-    if not verify_local_existing and previous and group.identity in inventory:
-        item = receipts.verify(group.identity, previous.plain, inventory)
-        if not needs_recovery_metadata(group) or receipts.metadata(item) is not None:
-            return
-    plain = fingerprint(group)
+    plain = fingerprint_hashes(hashes)
     if previous and previous.plain != plain:
         raise BackupError(f'published plaintext changed for {group.identity}')
     if group.identity in inventory:
         item = receipts.verify(group.identity, plain, inventory)
         if needs_recovery_metadata(group) and receipts.metadata(item) is None:
             with staged(group, scratch, plain) as copy:
-                receipts.record(item, recovery_metadata(copy))
+                receipts.record(item, recovery_metadata(copy), checksum_hash=hashes.get(group.checksum))
+        elif group.checksum and receipts.checksum_hash(item) is None:
+            receipts.record(item, checksum_hash=hashes[group.checksum])
     else:
         inventory[group.identity] = publish(group, plain, receipts, remote, scratch, recipient)
         result['uploaded'][group.cluster] += 1
