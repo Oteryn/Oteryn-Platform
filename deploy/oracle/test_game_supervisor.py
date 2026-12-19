@@ -1,6 +1,8 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
 import fcntl
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import json
 import os
 import runpy
@@ -151,6 +153,8 @@ class CustodyTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.controller_root = self.root / 'game-controller'
+        self.controller_root.mkdir()
         self.base = self.root / 'game'
         (self.base / 'state').mkdir(parents=True)
         (self.base / 'node').mkdir()
@@ -662,6 +666,68 @@ class CustodyTests(unittest.TestCase):
                 certificate.assert_not_called()
                 sleep.assert_not_called()
                 self.assertEqual(retained.read_text(), original)
+
+    def test_service_restart_keeps_pending_game_migrations_fenced(self):
+        actions = self.root / 'actions'
+        actions.mkdir()
+        pending = actions / 'game-pending.json'
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        identity = '01a13fcf-b7f0-793a-af1c-8b8061a587d4'
+        (self.controller_root / 'migration-baseline.json').write_text(json.dumps(
+            dict(previous=identity, world_id=identity, channel_id=identity)))
+        (self.controller_root / 'current.json').write_text(json.dumps(self.state(phase='starting')))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n')
+
+        def command(args, **options):
+            if args[:3] == ['docker', 'container', 'inspect']:
+                return self.result(code=1)
+            if args[:2] == ['docker', 'inspect']:
+                return self.result('[{"State":{"Health":{"Status":"healthy"}}}]')
+            if 'up' in args:
+                SUP.request_stop()
+            return self.result()
+
+        for entry in ({'phase': 'prepared'}, {'phase': 'schema_unknown'}, {'phase': 'schema_known'},
+                      {'phase': 'launching', 'launch_boot': 'previous', 'launch_deadline': 160},
+                      {'phase': 'launching', 'launch_boot': boot, 'launch_deadline': 99},
+                      {'phase': 'launching', 'launch_boot': boot, 'launch_deadline': 160},
+                      {'phase': 'ready'}):
+            with self.subTest(entry=entry):
+                pending.write_text(json.dumps(entry))
+                allowed = entry['phase'] == 'ready' or entry.get('launch_boot') == boot and entry['launch_deadline'] > 100
+                with patch.multiple(SUP, ROOT=self.controller_root, STOP=False, STOP_DEADLINE=None), \
+                     patch.object(SUP.time, 'monotonic', return_value=100), \
+                     patch.object(SUP.time, 'sleep'), patch.object(SUP, 'signal'), \
+                     patch.object(SUP, 'copy_certificate', return_value=None), \
+                     patch.object(SUP, 'step_wait_receipts', return_value='0'), \
+                     patch.object(SUP.os, 'geteuid', return_value=0), \
+                     patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+                     patch.object(SUP.subprocess, 'run', side_effect=command) as docker, \
+                     redirect_stderr(io.StringIO()) as output:
+                    result = SUP.exit_status()
+                self.assertEqual(result, 0 if allowed else 78, output.getvalue())
+                self.assertEqual(any('up' in item.args[0] for item in docker.call_args_list), allowed)
+                if not allowed:
+                    self.assertIn('pending Game deployment requires explicit reconciliation', output.getvalue())
+                self.assertEqual(json.loads(pending.read_text()), entry)
+
+    def test_game_start_checks_pending_launch_deadline_at_docker_admission(self):
+        actions = self.root / 'actions'
+        actions.mkdir()
+        pending = actions / 'game-pending.json'
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        pending.write_text(json.dumps({'phase': 'launching', 'launch_boot': boot, 'launch_deadline': 160}))
+        with patch.object(SUP, 'ROOT', self.controller_root), patch.object(SUP, 'inspect', return_value=None), \
+             patch.object(SUP, 'wait_registration', return_value=False), \
+             patch.object(SUP, 'step_wait_receipts', return_value='false'), \
+             patch.object(SUP, 'invoke') as invoke:
+            with patch.object(SUP.time, 'monotonic', return_value=160), \
+                 self.assertRaisesRegex(RuntimeError, 'explicit reconciliation'):
+                SUP.start(self.state(phase='starting'), {})
+            invoke.assert_not_called()
+            with patch.object(SUP.time, 'monotonic', return_value=159):
+                SUP.start(self.state(phase='starting'), {})
+            invoke.assert_called_once_with(SUP.COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'])
 
     def test_shutdown_unconfirmed_is_retryable_under_the_controller_lock(self):
         lock = self.root / 'lock'

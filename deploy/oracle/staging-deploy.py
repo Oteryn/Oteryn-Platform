@@ -1038,26 +1038,36 @@ def seed(directory, entity, args, *, output=False):
                    'seed', entity, '-', data=json.dumps(args).encode(), output=output)
 
 
-def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
+def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepared):
     tunnel = tunnel_environment()
     for service in ('portal', 'portal-public'):
-        compose(directory, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
+        compose(prepared, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
                 env=tunnel or None, timeout=120)
     if tunnel:
-        compose(directory, 'pull', 'cloudflared', env=tunnel)
+        compose(prepared, 'pull', 'cloudflared', env=tunnel)
+    # Recheck eligibility after preparation, immediately before teardown. A
+    # refusal leaves the serving stack and its configuration untouched.
+    production_idle()
+    qualify(sha)
     # Status observes the live stack under a shared lock, so it never reports
     # a SHA as current while its stack is being torn down or started.
     with host_lock('stack.lock'):
-        replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel)
+        replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared)
 
 
-def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel):
+def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel, prepared):
     current = ROOT / 'run' / 'current'
     current.unlink(missing_ok=True)
-    write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
     # Tear down optional services even when their host configuration was removed.
-    compose(directory, 'down', '--remove-orphans', '--timeout', '15',
+    compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
+    # Optional files that the new configuration omits must not survive a replay.
+    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV):
+        if not (prepared / name).exists():
+            (directory / name).unlink(missing_ok=True)
+    for path in prepared.iterdir():
+        path.replace(directory / path.name)
+    write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
     for suffix in ('data', 'trust', 'mail_tls', 'browser_tls'):
         volume = f'{PROJECT}_{suffix}'
         if run(['docker', 'volume', 'inspect', volume], check=False).returncode == 0:
@@ -1489,8 +1499,12 @@ def deploy(directory, sha, spec, crates, lock, attempt=None):
         production_idle()
         # Read the verified Git blob, avoiding host filesystem traversal through checkout links.
         sample_sql = git(checkout, 'show', f'{sha}:{SAMPLE_SQL}').encode()
-        smtp_password, test_password, accounts, sensitive = configure(directory, sha)
-        replace_stack(directory, sha, smtp_password, accounts, sample_sql)
+        # A replay of the current SHA must preserve its configuration until
+        # replacement is authorized, even if the branch moves during preparation.
+        with tempfile.TemporaryDirectory(prefix='.prepare-', dir=directory) as temporary:
+            prepared = Path(temporary)
+            smtp_password, test_password, accounts, sensitive = configure(prepared, sha)
+            replace_stack(directory, sha, smtp_password, accounts, sample_sql, prepared=prepared)
         outcome = 'passed'
         if spec == DEPLOY_ONLY:
             summary.append('Deployed without test runs')

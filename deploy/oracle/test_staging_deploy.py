@@ -281,7 +281,7 @@ class StagingDeploy(unittest.TestCase):
         def finish_worker():
             self.assertEqual(os.waitpid(children.pop(), 0)[1], 0)
 
-        def replace_stack(directory, sha, *args):
+        def replace_stack(directory, sha, *args, **kwargs):
             staging.write(self.root / 'run' / 'current', sha + '\n')
 
         with patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
@@ -1265,10 +1265,16 @@ class StagingDeploy(unittest.TestCase):
 
         (self.root / 'run').mkdir()
         tunnel = {'COMPOSE_PROFILES': 'edge-tunnel'}
+        prepared = self.root / '.prepare'
+        prepared.mkdir()
+        # The deploy worker writes this configuration into its prepared directory.
+        for name in (staging.CHARACTER_COMPOSE, staging.CHARACTER_GATEWAY_ENV):
+            (self.root / name).replace(prepared / name)
         with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                 patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
+                patch.object(staging, 'qualify'), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'):
-            staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL')
+            staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL', prepared=prepared)
         compose.assert_any_call(self.root, *staging.STAGING_PSQL, data=staging.GAME_LCFA_HANDOFF)
         stack, tunnel_up = compose.call_args_list[-2:]
         self.assertEqual(stack.args[-2:], ('character-services', 'staging-gateway'))
@@ -1403,6 +1409,8 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         directory = self.root / 'run'
         directory.mkdir()
+        prepared = directory / '.prepare'
+        prepared.mkdir()
         accounts = staging.test_accounts()
         fake_id = '019a0000-0000-7000-8000-000000000001'
 
@@ -1412,8 +1420,9 @@ class StagingDeploy(unittest.TestCase):
             return subprocess.CompletedProcess([], 0)
 
         with patch.object(staging, 'run', side_effect=run) as command, \
+                patch.object(staging, 'remote_heads', return_value=[('staging/current', SHA)]), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready') as ready:
-            staging.replace_stack(directory, SHA, 'smtp', accounts, b'sample SQL')
+            staging.replace_stack(directory, SHA, 'smtp', accounts, b'sample SQL', prepared=prepared)
         commands = [entry.args[0] for entry in command.call_args_list]
         compose = [item[10:] for item in commands if item[:2] == ['docker', 'compose']]
         self.assertEqual(compose[:2], [
@@ -1475,16 +1484,19 @@ class StagingDeploy(unittest.TestCase):
     def test_stack_pulls_connector_before_replacement_and_enables_it_with_trust_mode(self):
         staging = self.staging
         (self.root / 'run').mkdir()
+        prepared = self.root / '.prepare'
+        prepared.mkdir()
         tunnel = {'COMPOSE_PROFILES': 'edge-tunnel', 'STAGING_PROXY_MODE': 'cloudflare-tunnel',
                   'STAGING_TUNNEL_TOKEN_FILE': str(self.root / 'tunnel-token')}
         with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                 patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
+                patch.object(staging, 'remote_heads', return_value=[('staging/current', SHA)]), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready') as ready:
             ordering = Mock()
             ordering.attach_mock(compose, 'compose')
             ordering.attach_mock(ready, 'ready')
-            staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL')
-        self.assertEqual(compose.call_args_list[2], call(self.root, 'pull', 'cloudflared', env=tunnel))
+            staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL', prepared=prepared)
+        self.assertEqual(compose.call_args_list[2], call(prepared, 'pull', 'cloudflared', env=tunnel))
         self.assertEqual(ordering.mock_calls[-3:], [
             call.compose(self.root, 'up', '-d', '--wait', '--wait-timeout', '90',
                          'portal', 'portal-public', 'worker', 'ingress', 'sample-feed', env=tunnel),
@@ -1677,6 +1689,11 @@ class StagingDeploy(unittest.TestCase):
         staging.write(parent / 'current', SHA + '\n')
         directory = parent / ('b' * 40)
         directory.mkdir()
+        prepared = directory / '.prepare'
+        prepared.mkdir()
+        (prepared / 'compose.env').write_text('prepared\n')
+        # A replay whose new configuration has no listener drops the old overlay.
+        (directory / staging.CHARACTER_COMPOSE).write_text('{}\n')
         observed = []
 
         def compose(path, *args, **kwargs):
@@ -1689,10 +1706,10 @@ class StagingDeploy(unittest.TestCase):
         with patch.object(staging, 'tunnel_environment', return_value={}), \
                 patch.object(staging, 'compose', side_effect=compose), patch.object(staging, 'run'), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'), \
-                patch.object(staging, 'seed_accounts'), \
+                patch.object(staging, 'seed_accounts'), patch.object(staging, 'qualify'), \
                 patch.object(staging, 'character_profile', return_value={}), \
                 patch.object(staging, 'ready', return_value=True):
-            staging.replace_stack(directory, 'b' * 40, 'smtp', {}, b'sample SQL')
+            staging.replace_stack(directory, 'b' * 40, 'smtp', {}, b'sample SQL', prepared=prepared)
             self.assertTrue(observed)
             for phase, code, live in observed:
                 with self.subTest(phase=phase):
@@ -1700,6 +1717,9 @@ class StagingDeploy(unittest.TestCase):
                     self.assertEqual(live, {'current_sha': None, 'ready': False})
             self.assertEqual(staging.pointer('current'), 'b' * 40)
             self.assertEqual((directory / 'tunnel-profile').read_text(), 'disabled\n')
+            self.assertEqual((directory / 'compose.env').read_text(), 'prepared\n')
+            self.assertFalse((directory / staging.CHARACTER_COMPOSE).exists())
+            self.assertEqual(list(prepared.iterdir()), [])
             with patch('sys.stdout', new=io.StringIO()):
                 self.assertEqual(staging.observe('status', SHA), 1)
 
@@ -1934,7 +1954,7 @@ class StagingDeploy(unittest.TestCase):
             self.assertFalse(kwargs['check'])
             return subprocess.CompletedProcess(args, probe_exit)
 
-        def replace(directory, sha, *args):
+        def replace(directory, sha, *args, **kwargs):
             self.assertIn('checking browser provenance', (directory / 'progress.log').read_text())
             staging.write(parent / 'current', sha + '\n')
 
@@ -2046,9 +2066,11 @@ class StagingDeploy(unittest.TestCase):
                  patch.object(staging.http.client, 'HTTPConnection') as http, \
                  patch.object(staging, 'compose', side_effect=command) as compose, \
                  patch.object(staging, 'run', side_effect=run), \
-                 patch.object(staging, 'install_tls'), \
+                 patch.object(staging, 'install_tls'), patch.object(staging, 'qualify'), \
                  patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                  patch('sys.stdout', new=io.StringIO()) as output:
+                prepared = directory / '.prepare'
+                prepared.mkdir(exist_ok=True)
                 conn = http.return_value
                 conn.getresponse.side_effect = lambda: Mock(
                     status=404 if conn.request.call_args.args[-1] == missing else 200)
@@ -2057,14 +2079,92 @@ class StagingDeploy(unittest.TestCase):
                 if missing:
                     with patch.object(staging.time, 'monotonic', side_effect=(0, 0, 91)), \
                          patch.object(staging.time, 'sleep'), self.assertRaisesRegex(ValueError, 'deadline'):
-                        staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL')
+                        staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL', prepared=prepared)
                     self.assertNotIn(open_tunnel, compose.call_args_list)
                 else:
-                    staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL')
+                    staging.replace_stack(directory, SHA, 'smtp', {}, b'sample SQL', prepared=prepared)
                     self.assertIn(open_tunnel, compose.call_args_list)
                 # An exact-SHA status is successful only while its origin serves every asset.
                 self.assertEqual(staging.observe('status', SHA), 0 if missing is None else 1)
                 self.assertIs(json.loads(output.getvalue().splitlines()[0])['ready'], missing is None)
+
+    def test_staging_refreshes_head_after_tunnel_pull_before_teardown(self):
+        for advanced in (False, True):
+            with self.subTest(advanced=advanced):
+                self.check_staging_cutover(tunnel=True, advanced=advanced)
+
+    def test_staging_without_tunnel_refreshes_head_and_preserves_config_on_refused_replay(self):
+        for advanced in (False, True):
+            with self.subTest(advanced=advanced):
+                self.check_staging_cutover(tunnel=False, advanced=advanced)
+
+    def check_staging_cutover(self, *, tunnel, advanced):
+        staging = self.staging
+        with tempfile.TemporaryDirectory() as temporary, patch.object(staging, 'ROOT', Path(temporary)):
+            root = Path(temporary)
+            directory = root / 'run' / SHA
+            directory.mkdir(parents=True)
+            (directory.parent / 'current').write_text(SHA)
+            config = directory / 'postgres.env'
+            config.write_text('retained configuration\n')
+            head = SHA
+            calls = []
+            tunnel_env = {'COMPOSE_PROFILES': 'edge-tunnel'} if tunnel else {}
+            configure = staging.configure
+
+            def prepare(path, sha):
+                result = configure(path, sha)
+                if advanced and not tunnel:
+                    change_head()
+                return result
+
+            def change_head():
+                nonlocal head
+                head = 'b' * 40
+
+            def command(args, **kwargs):
+                if 'ls-remote' in args:
+                    calls.append('head')
+                    return f'{head}\trefs/heads/codex/staging\n'
+                if args[:2] == ['docker', 'compose']:
+                    step = args[10]
+                    calls.append(step)
+                    if step == 'pull' and advanced:
+                        change_head()
+                    if args[-3:] == ['seed', 'account', '-']:
+                        return '{"accountId":"019a0000-0000-7000-8000-000000000001"}'
+                elif args[:3] == ['docker', 'volume', 'rm']:
+                    calls.append('remove-volume')
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.multiple(staging, production_idle=DEFAULT, source=DEFAULT, build_context=DEFAULT,
+                                require_capacity=DEFAULT, build=DEFAULT, install_tls=DEFAULT,
+                                wait_ready=DEFAULT) as methods, \
+                 patch.object(staging, 'run', side_effect=command), \
+                 patch.object(staging, 'git', return_value='sample SQL'), \
+                 patch.object(staging, 'configure', side_effect=prepare), \
+                 patch.object(staging, 'tunnel_environment', return_value=tunnel_env), \
+                 staging.deploy_lock() as lock:
+                self.assertEqual(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock), not advanced)
+            self.assertEqual(staging.pointer('current'), SHA)
+            if advanced:
+                # Main validates both portal images before the tunnel pull.
+                self.assertEqual(calls, ['head', 'head', 'run', 'run'] + (['pull'] if tunnel else []) + ['head'])
+                self.assertEqual(config.read_text(), 'retained configuration\n')
+                methods['wait_ready'].assert_not_called()
+            else:
+                expected = ['head', 'head', 'run', 'run'] + (['pull'] if tunnel else []) + ['head', 'down']
+                self.assertEqual(calls[:len(expected)], expected)
+                self.assertIn('remove-volume', calls)
+                self.assertIn('POSTGRES_DB=', config.read_text())
+                methods['wait_ready'].assert_called_once_with(directory)
+            for operation in ('status', 'logs'):
+                with patch('sys.stdout', new_callable=io.StringIO) as output, \
+                     patch.object(staging, 'ready', side_effect=lambda path: path == directory):
+                    self.assertEqual(staging.observe(operation, SHA), int(advanced))
+                self.assertIn('current head' if advanced else 'passed', output.getvalue())
+                if operation == 'status':
+                    self.assertIn(f'"current_sha": "{SHA}", "ready": true', output.getvalue())
 
     def test_deploy_summary_redacts_all_test_credentials(self):
         staging = self.staging
