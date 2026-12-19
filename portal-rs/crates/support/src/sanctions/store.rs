@@ -1171,6 +1171,9 @@ impl Service {
         (id, account): (Uuid, Uuid),
         decision: &StaffCharacterSanction,
     ) -> Result<(), StaffError> {
+        enforcement::lock_publication(tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
         // Display-only N009 revisions can advance independently of the Game
         // precondition. Use the last issued command and the new N009 revision.
         let prior: Option<(i64, i64)> = sqlx::query_as(
