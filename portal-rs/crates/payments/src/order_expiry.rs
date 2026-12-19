@@ -1,6 +1,6 @@
 //! Periodic expiry for the configured coin checkout environment.
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Executor, PgConnection, PgPool, Postgres};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -8,6 +8,22 @@ use crate::{Error, coin::CoinSettings, stripe::StripeProvider};
 
 pub const JOB_KIND: &str = "payments.coin_order_expiry";
 pub(crate) const CANCELLED_CODE: &str = "COIN_ORDER_CANCELLED";
+
+/// Use the database clock and the same cutoff as the sweep. Mutation callers
+/// take the order lock first so time spent waiting cannot extend the window.
+pub(crate) async fn payment_admission_time<'a>(
+    db: impl Executor<'a, Database = Postgres>,
+    order: Uuid,
+) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT sampled.at FROM coin_purchase_orders
+         CROSS JOIN (SELECT clock_timestamp() AS at) sampled
+         WHERE id=$1 AND created_at > sampled.at - interval '24 hours'",
+    )
+    .bind(order)
+    .fetch_optional(db)
+    .await
+}
 
 #[derive(Debug)]
 pub struct OrderExpiry {

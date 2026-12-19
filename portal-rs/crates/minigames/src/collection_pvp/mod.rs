@@ -6,6 +6,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::{collections::BTreeMap, future::Future};
 use uuid::Uuid;
 
+pub mod expiry;
 pub mod fixed_sets;
 mod platform;
 pub use platform::PlatformCollection;
@@ -735,9 +736,7 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
             return Err(Error::Refused);
         }
         // Staff publication, rollback and visibility changes all take this fence.
-        sqlx::query("SELECT version_id FROM world_active_version WHERE singleton FOR SHARE")
-            .execute(&mut *tx)
-            .await?;
+        lock_active_catalogue(&mut tx).await?;
         if self
             .unqualified_tournaments(&mut tx, &[tournament])
             .await?
@@ -745,22 +744,7 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         {
             return Err(Error::Refused);
         }
-        // Discard unfinished state, including any hidden submitted move. Completed
-        // fixtures keep their results and cancelled fixtures award no points.
-        sqlx::query(
-            "UPDATE collection_pvp_battles
-             SET status='cancelled',state='{}',revision=revision+1,updated_at=now()
-             WHERE tournament_id=$1 AND status='active'",
-        )
-        .bind(tournament)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE collection_pvp_tournaments SET status='cancelled',updated_at=now() WHERE id=$1",
-        )
-        .bind(tournament)
-        .execute(&mut *tx)
-        .await?;
+        cancel_locked_tournaments(&mut tx, &[tournament]).await?;
         if let Some(session) = session
             && !session.live_in(&mut tx).await?
         {
@@ -923,6 +907,33 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         Ok(())
     }
 }
+
+async fn lock_active_catalogue(tx: &mut PgConnection) -> sqlx::Result<Option<Uuid>> {
+    // Retain the active pointer until commit, including across a concurrent rollback.
+    sqlx::query_scalar("SELECT version_id FROM world_active_version WHERE singleton FOR SHARE")
+        .fetch_one(tx)
+        .await
+}
+
+async fn cancel_locked_tournaments(tx: &mut PgConnection, tournaments: &[Uuid]) -> Result<()> {
+    // Discard unfinished state, including hidden moves. Completed fixtures keep their results.
+    sqlx::query(
+        "UPDATE collection_pvp_battles
+         SET status='cancelled',state='{}',revision=revision+1,updated_at=now()
+         WHERE tournament_id=ANY($1) AND status='active'",
+    )
+    .bind(tournaments)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE collection_pvp_tournaments SET status='cancelled',updated_at=now() WHERE id=ANY($1)",
+    )
+    .bind(tournaments)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// Default production seam until T90 and transactional wallet adapters are installed.
 #[derive(Debug, Clone, Copy)]
 pub struct Unavailable;

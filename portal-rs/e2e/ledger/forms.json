@@ -796,7 +796,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 60,
+    "line": 61,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -816,7 +816,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 92,
+    "line": 97,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -835,7 +835,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 106,
+    "line": 111,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -843,7 +843,8 @@
     "fields": [
       "_csrf",
       "action",
-      "body"
+      "body",
+      "submission"
     ],
     "buttons": [
       {
@@ -854,7 +855,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 116,
+    "line": 122,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -873,7 +874,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 129,
+    "line": 135,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -893,7 +894,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 130,
+    "line": 136,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -912,7 +913,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 140,
+    "line": 146,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -932,7 +933,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 143,
+    "line": 149,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -951,7 +952,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 144,
+    "line": 150,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -971,7 +972,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 145,
+    "line": 151,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -991,7 +992,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 147,
+    "line": 153,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -1547,37 +1548,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 31,
-    "action": "/{lang}/mfa/email{native_query}",
-    "method": "POST",
-    "route_pattern": null,
-    "crate": "web",
-    "fields": [
-      "_csrf"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
-    "line": 37,
-    "action": "/{lang}/mfa/confirm",
-    "method": "POST",
-    "route_pattern": "/{lang}/mfa/confirm",
-    "crate": "identity",
-    "fields": [
-      "_csrf",
-      "code",
-      "password"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
-    "line": 37,
+    "line": 36,
     "action": "/{lang}/mfa/replace/confirm",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/replace/confirm",
@@ -1593,7 +1564,24 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 48,
+    "line": 41,
+    "action": "/{lang}/mfa/confirm",
+    "method": "POST",
+    "route_pattern": "/{lang}/mfa/confirm",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "code",
+      "password",
+      "step_up"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/account/mfa/page.html",
+    "line": 53,
     "action": "/{lang}/mfa/enroll",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/enroll",
@@ -1608,7 +1596,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 54,
+    "line": 59,
     "action": "/{lang}/mfa/manage",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/manage",
@@ -1625,7 +1613,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 70,
+    "line": 75,
     "action": "/{lang}/mfa/devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/devices",
@@ -1640,7 +1628,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 79,
+    "line": 84,
     "action": "/{lang}/mfa/native-devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/native-devices",
@@ -1685,7 +1673,7 @@
   },
   {
     "template": "templates/account/passkeys/page.html",
-    "line": 18,
+    "line": 19,
     "action": "/{lang}/account/passkeys/{id}/remove",
     "method": "POST",
     "route_pattern": "/{lang}/account/passkeys/{id}/remove",
@@ -3258,7 +3246,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 82,
+    "line": 83,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3287,7 +3275,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 100,
+    "line": 101,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3307,7 +3295,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 111,
+    "line": 112,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3327,7 +3315,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 121,
+    "line": 122,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -3335,6 +3323,7 @@
     "fields": [
       "_csrf",
       "action",
+      "permission_revisions",
       "permissions",
       "role"
     ],
@@ -3663,22 +3652,6 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 32,
-    "action": "/admin/world",
-    "method": "POST",
-    "route_pattern": "/admin/world",
-    "crate": "world",
-    "fields": [
-      "_csrf",
-      "action",
-      "version"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/admin/world/index.html",
     "line": 33,
     "action": "/admin/world",
     "method": "POST",
@@ -3687,6 +3660,9 @@
     "fields": [
       "_csrf",
       "action",
+      "expected_active",
+      "expected_revision",
+      "publication_id",
       "version"
     ],
     "buttons": [
@@ -3695,7 +3671,23 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 36,
+    "line": 44,
+    "action": "/admin/world",
+    "method": "POST",
+    "route_pattern": "/admin/world",
+    "crate": "world",
+    "fields": [
+      "_csrf",
+      "action",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/world/index.html",
+    "line": 47,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3706,6 +3698,7 @@
       "allowed",
       "key",
       "kind",
+      "row_revision",
       "version"
     ],
     "buttons": [
@@ -3714,7 +3707,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 39,
+    "line": 50,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3726,6 +3719,7 @@
       "key",
       "kind",
       "pl",
+      "row_revision",
       "version"
     ],
     "buttons": [
@@ -5044,7 +5038,8 @@
     "crate": "content",
     "fields": [
       "_csrf",
-      "body"
+      "body",
+      "submission_id"
     ],
     "buttons": [
       null
@@ -5052,7 +5047,7 @@
   },
   {
     "template": "templates/content/discussion.html",
-    "line": 30,
+    "line": 31,
     "action": "/{lang}/news/{slug}/discussion/{id}/edit",
     "method": "POST",
     "route_pattern": "/{lang}/news/{slug}/discussion/{id}/edit",
@@ -6983,7 +6978,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 4,
+    "line": 5,
     "action": "/{lang}/wiki/search",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/search",
@@ -6997,7 +6992,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/wiki",
     "method": "GET",
     "route_pattern": "/wiki",
@@ -7012,7 +7007,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/wiki/search",
     "method": "GET",
     "route_pattern": "/wiki/search",
@@ -7027,7 +7022,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/{lang}/wiki",
     "method": "GET",
     "route_pattern": "/{lang}/wiki",
@@ -7042,7 +7037,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 7,
+    "line": 8,
     "action": "/{lang}/wiki/search",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/search",

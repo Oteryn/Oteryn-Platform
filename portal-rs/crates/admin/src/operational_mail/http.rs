@@ -1,6 +1,7 @@
 use super::{AUDIENCE_LIMIT, Audience, Campaign, Decision, Draft, Error, preview, review};
 use crate::{
     rbac::{self, CheckContext, MutationAuthorization, Permission},
+    staff_quotas::{MinuteQuota, OPERATIONAL_MAIL_PREVIEW, OPERATIONAL_MAIL_REVIEW},
     web::{Panel, StaffSession, charge_staff_quota, language, message, messages, text},
 };
 use askama::Template;
@@ -93,11 +94,10 @@ async fn charge<A: rbac::AccountStateReader>(
     panel: &Panel<impl StaffSession, A>,
     actor: CheckContext,
     permission: Permission,
-    name: &str,
-    limit: i64,
+    policy: MinuteQuota,
 ) -> Result<(), Error> {
     panel.auth.check(actor, permission).await?;
-    if let Some(retry_after) = charge_staff_quota(&panel.pool, actor.account, name, limit).await? {
+    if let Some(retry_after) = charge_staff_quota(&panel.pool, actor.account, policy).await? {
         return Err(Error::RateLimit(retry_after));
     }
     Ok(())
@@ -310,8 +310,7 @@ async fn compose<I: StaffSession, A: rbac::AccountStateReader>(
         &panel,
         actor,
         Permission::ComposeOperationalMail,
-        "operational-mail-preview",
-        5,
+        OPERATIONAL_MAIL_PREVIEW,
     )
     .await
     {
@@ -351,8 +350,7 @@ async fn decide<I: StaffSession, A: rbac::AccountStateReader>(
         &panel,
         actor,
         Permission::ReviewOperationalMail,
-        "operational-mail-review",
-        15,
+        OPERATIONAL_MAIL_REVIEW,
     )
     .await
     {

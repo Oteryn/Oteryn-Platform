@@ -47,6 +47,7 @@ impl TransportConfig {
             optional("OTERYN_SMTP_PORT")?.as_deref(),
         )
     }
+    /// Callers check [`valid_host`] first: lettre parses the TLS server name only at delivery.
     pub fn transport(
         self,
         host: &str,
@@ -67,7 +68,15 @@ pub fn transport(
     if username.is_empty() || password.is_empty() {
         return Err("SMTP username and password must be nonempty".into());
     }
+    if !valid_host(host) {
+        return Err("invalid SMTP host".into());
+    }
     Ok(TransportConfig::from_env()?.transport(host, Credentials::new(username, password))?)
+}
+
+/// Reject hosts the TLS client cannot use as a server name, before any delivery.
+pub fn valid_host(host: &str) -> bool {
+    rustls_pki_types::ServerName::try_from(host).is_ok()
 }
 
 /// Parse a configured origin and serialize it as browsers do in the Origin header.
@@ -147,7 +156,10 @@ impl AccountMail {
             optional("OTERYN_SMTP_PORT")?.as_deref(),
         )?
         .transport(
-            &required("OTERYN_SMTP_HOST")?,
+            Some(required("OTERYN_SMTP_HOST")?)
+                .filter(|host| valid_host(host))
+                .ok_or("invalid account mail transport")?
+                .as_str(),
             Credentials::new(
                 required("OTERYN_SMTP_USERNAME")?,
                 required("OTERYN_SMTP_PASSWORD")?,
@@ -165,6 +177,19 @@ impl AccountMail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_transport_rejects_malformed_hosts() {
+        for host in ["https://smtp.example.test", "smtp example", ""] {
+            let error = transport(host, "local".into(), "fixture".into())
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(error.as_deref(), Some("invalid SMTP host"), "{host}");
+        }
+        for host in ["smtp.example.test", "localhost", "127.0.0.1"] {
+            assert!(valid_host(host), "{host}");
+        }
+    }
 
     #[test]
     fn shared_transport_rejects_empty_credentials() {

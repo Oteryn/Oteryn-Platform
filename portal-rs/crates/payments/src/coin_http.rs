@@ -50,7 +50,7 @@ pub(super) fn router_with_login(pool: PgPool, service: Service, login: bool) -> 
                 .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
         )
         .route(&format!("{API}/balance"), get(balance))
-        .route(&format!("{API}/orders"), post(create))
+        .route(&format!("{API}/orders"), get(orders).post(create))
         .route(&format!("{API}/requests/{{request_id}}"), get(status))
         .route(
             &format!("{API}/requests/{{request_id}}/reconcile"),
@@ -217,6 +217,23 @@ async fn balance(
     )
 }
 
+async fn orders(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    reply(
+        async {
+            let (service, payer) = payer(&service, &headers).await?;
+            if query.is_some_and(|query| !query.is_empty()) {
+                return Err(CoinError::Invalid);
+            }
+            service.native_orders(payer).await
+        }
+        .await,
+    )
+}
+
 async fn create(State(service): State<Service>, headers: HeaderMap, body: Body) -> Response {
     reply(
         async {
@@ -365,11 +382,35 @@ async fn page(
         }
         return Redirect::to(&format!("/{}/login", locale.0)).into_response();
     };
+    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    render_checkout(
+        &service,
+        &session,
+        login,
+        (account, order),
+        locale,
+        query.lang.is_some(),
+        !returned,
+    )
+    .await
+}
+
+async fn render_checkout(
+    service: &CoinPurchases,
+    session: &BrowserSession,
+    login: LoginAvailable,
+    (account, order): (Uuid, Uuid),
+    locale: Locale,
+    explicit_language: bool,
+    show_stripe_action: bool,
+) -> Response {
     let CheckoutStatus {
         order,
         bound,
         sandbox_actions,
-    } = match service.checkout_status(account, order, &session).await {
+        can_pay,
+        retry_credit,
+    } = match service.checkout_status(account, order).await {
         Ok(status) => status,
         Err(CoinError::Unauthorized) if login.0 => {
             return Redirect::to(&format!("/{}/login", locale.0)).into_response();
@@ -381,8 +422,6 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = bound && service.sandbox_enabled();
-    let awaiting = order.state == OrderState::AwaitingPayment;
-    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     let refundable_coins = if bound
         && order.state == OrderState::Paid
         && order.code == OrderState::Paid.code()
@@ -397,20 +436,17 @@ async fn page(
     };
     CheckoutPage {
         locale,
-        explicit_language: query.lang.is_some(),
+        explicit_language,
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
-        retry_credit: sandbox
-            && order.state == OrderState::Processing
-            && order.review_required
-            && order.receipt_id.is_none(),
+        retry_credit,
         csrf,
         order_id: order.order_id,
         coins: order.coins,
         price: order.price.display_for_locale(locale.0),
         state: locale.text(order.display_state()),
         sandbox_actions,
-        start_stripe: bound && !sandbox && awaiting && !returned && service.issuance_available(),
+        start_stripe: can_pay && !sandbox && show_stripe_action && service.issuance_available(),
         refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
@@ -483,6 +519,10 @@ async fn act(
             }
             Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
             Err(CoinError::Unauthorized) => sign_in(),
+            Err(CoinError::Conflict) => {
+                conflicted_checkout(&service, &session, login, (account, order), locale, &query)
+                    .await
+            }
             Err(error) => refusal(error),
         };
     }
@@ -504,14 +544,43 @@ async fn act(
             .sandbox_complete_with_session(account, order, decision.action == "pay", Some(&session))
             .await
             .map(|_| ()),
-        "retry_credit" => service.sandbox_reconcile(account, order, &session).await,
+        "retry_credit" => service.reconcile_checkout(account, order, &session).await,
         _ => return invalid_checkout_action(chrome, &headers),
     };
     match result {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
         Err(CoinError::Unauthorized) => sign_in(),
+        Err(CoinError::Conflict) if decision.action != "retry_credit" => {
+            conflicted_checkout(&service, &session, login, (account, order), locale, &query).await
+        }
         Err(error) => refusal(error),
     }
+}
+
+/// Eligibility can change after the payer opens the form. Show the current
+/// checkout, without payment actions that would be refused again.
+async fn conflicted_checkout(
+    service: &CoinPurchases,
+    session: &BrowserSession,
+    login: LoginAvailable,
+    target: (Uuid, Uuid),
+    locale: Locale,
+    query: &CheckoutQuery,
+) -> Response {
+    let mut response = render_checkout(
+        service,
+        session,
+        login,
+        target,
+        locale,
+        query.lang.is_some(),
+        false,
+    )
+    .await;
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::CONFLICT;
+    }
+    response
 }
 
 fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Response {
@@ -804,19 +873,57 @@ mod qualification_tests {
     async fn qualification_checkout_refuses_when_disabled() -> Result<(), Box<dyn std::error::Error>>
     {
         let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
-        for method in ["GET", "POST"] {
-            let response = router(pool.clone(), None)
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri("/en/panel/payments/coin-checkout")
-                        .body(Body::empty())?,
-                )
-                .await?;
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let app = router(pool, None);
+        let checkout = checkout_path(Uuid::now_v7());
+        for locale in ["en", "pl"] {
+            for path in [
+                format!("/{locale}/panel/payments/coin-checkout"),
+                format!("{checkout}?lang={locale}"),
+            ] {
+                for method in ["GET", "POST"] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(&path)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                    assert!(response.headers().get(header::LOCATION).is_none());
+                    assert!(to_bytes(response.into_body(), 1024).await?.is_empty());
+                }
+            }
         }
         Ok(())
+    }
+
+    #[test]
+    fn sandbox_checkout_navigation_follows_configuration() {
+        let mut registry = oteryn_ui::Registry::default();
+        crate::navigation::register(&mut registry);
+        let sandbox_enabled = browser::enabled();
+        let payments_enabled = std::env::var("PANEL_PREMIUM_PAYMENTS").as_deref() == Ok("true");
+        for lang in ["en", "pl"] {
+            let chrome = registry.chrome(
+                lang,
+                &format!("/{lang}/panel"),
+                oteryn_ui::Account::SignedIn {
+                    csrf: String::new(),
+                    passkeys_eligible: false,
+                },
+            );
+            for (suffix, enabled) in [
+                ("panel/payments/coin-checkout", sandbox_enabled),
+                ("panel/payments", payments_enabled),
+                ("panel/premium", payments_enabled),
+            ] {
+                let url = format!("/{lang}/{suffix}");
+                assert_eq!(chrome.entries.iter().any(|link| link.url == url), enabled);
+            }
+        }
     }
 }
 

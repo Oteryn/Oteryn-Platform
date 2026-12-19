@@ -83,6 +83,26 @@ pub struct TurnstileCsp(String);
 #[derive(Clone, Debug)]
 pub struct AlternateUrl(pub String);
 
+impl AlternateUrl {
+    /// The route and query come from the handler that validated the request.
+    pub fn localized(lang: &str, route: &str, query: &str) -> Self {
+        let other = if lang == "pl" { "en" } else { "pl" };
+        Self(format!("/{other}{route}{query}"))
+    }
+}
+
+/// Encode validated query fields for a link. Templates escape the resulting URL as HTML.
+pub fn query_suffix(filters: impl serde::Serialize) -> String {
+    match serde_urlencoded::to_string(filters) {
+        Ok(query) if !query.is_empty() => format!("?{query}"),
+        _ => String::new(),
+    }
+}
+
+/// The browser composition has a passkey sign-in page for this request's host.
+#[derive(Clone, Copy, Debug)]
+pub struct PasskeySignInAvailable;
+
 impl TurnstileCsp {
     pub fn mark(response: &mut Response, widget: &oteryn_identity::abuse::turnstile::Widget) {
         if !widget.site_key.is_empty() {
@@ -148,19 +168,6 @@ fn anonymous_gate(
 ) -> Response {
     if local == "account/privacy/export" && crate::session::cookie_id(request.headers()).is_err() {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
-    }
-    // The Atlas viewer can omit this optional layer when there is no session.
-    if local == "atlas/places"
-        && request
-            .headers()
-            .get("x-oteryn-atlas-layer")
-            .is_some_and(|value| value == "hunting-places")
-    {
-        return (
-            axum::http::StatusCode::NO_CONTENT,
-            [(header::CACHE_CONTROL, "private, no-store")],
-        )
-            .into_response();
     }
     if !shell.registry.login {
         // Without a mounted sign-in page there is nowhere to redirect.
@@ -255,19 +262,44 @@ pub async fn with_chrome(
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
+    let anonymous_read = matches!(
+        *request.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) && matches!(account, oteryn_ui::Account::Anonymous);
+    // Ticket handlers reject a missing session themselves, so unmounted routes
+    // and invalid path inputs keep their own responses.
+    let ticket_read =
+        anonymous_read && (local == "support/tickets" || local.starts_with("support/tickets/"));
+    let passkey_sign_in = request
+        .extensions()
+        .get::<PasskeySignInAvailable>()
+        .is_some();
+    // The Atlas viewer can omit this optional layer when there is no session.
+    if anonymous_read
+        && local == "atlas/places"
+        && request
+            .headers()
+            .get("x-oteryn-atlas-layer")
+            .is_some_and(|value| value == "hunting-places")
+    {
+        return (
+            axum::http::StatusCode::NO_CONTENT,
+            [(header::CACHE_CONTROL, "private, no-store")],
+        )
+            .into_response();
+    }
     // Let the router answer unmounted paths, including disabled features. A
     // route dispatched through an outer fallback service has no match here, so
-    // its gate waits until the inner router matches it.
-    let gate = if matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
-        && matches!(account, oteryn_ui::Account::Anonymous)
+    // its gate waits until the inner router matches it. The Places page
+    // redirects guests itself, so a disabled page keeps its 503.
+    let gate = if anonymous_read
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
         && (local == "account"
             || local.starts_with("account/")
             || local.starts_with("panel/")
-            || local.starts_with("support/tickets")
             || local.starts_with("support/reports")
-            || matches!(local, "pass" | "atlas/places"))
+            || local == "pass")
     {
         Some(anonymous_gate(
             &shell, &request, local, lang, &path, &customize,
@@ -332,6 +364,20 @@ pub async fn with_chrome(
     if response.extensions().get::<GateAnswer>().is_some() {
         return response;
     }
+    let ticket_refusal = ticket_read && response.status() == axum::http::StatusCode::FORBIDDEN;
+    if ticket_refusal {
+        let sign_in = if shell.registry.login {
+            Some("login")
+        } else {
+            passkey_sign_in.then_some("account/passkeys")
+        };
+        if let Some(sign_in) = sign_in {
+            let mut redirect =
+                axum::response::Redirect::to(&format!("/{lang}/{sign_in}")).into_response();
+            ensure_no_store(redirect.headers_mut());
+            return redirect;
+        }
+    }
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
         || response.headers().contains_key(header::CONTENT_RANGE)
@@ -350,6 +396,9 @@ pub async fn with_chrome(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
         if !html {
+            if let Some(alternate) = response.extensions().get::<AlternateUrl>() {
+                chrome.alternate_url.clone_from(&alternate.0);
+            }
             let status = response.status();
             let mut replacement = match (status, ticket_conflict) {
                 (
@@ -361,6 +410,13 @@ pub async fn with_chrome(
                         &chrome,
                         status,
                         &chrome.text("error-409-ticket-state-description"),
+                    )
+                }
+                (axum::http::StatusCode::FORBIDDEN, None) if ticket_refusal => {
+                    oteryn_ui::error_with_message(
+                        &chrome,
+                        status,
+                        &chrome.text("error-403-ticket-sign-in-unavailable"),
                     )
                 }
                 _ => oteryn_ui::error(&chrome, status),
@@ -881,16 +937,15 @@ mod response_tests {
             "account",
             "account/privacy",
             "panel/items/world/character",
-            "support/tickets",
-            "support/tickets/42",
             "support/reports",
-            "atlas/places",
         ];
+        // These handlers answer guests themselves, so the shell passes them through.
+        let self_guarded = ["support/tickets", "support/tickets/42", "atlas/places"];
         for login in [false, true] {
             let mut registry = Registry::default();
             registry.login = login;
             let mut app = Router::new();
-            for path in protected {
+            for path in protected.iter().chain(&self_guarded) {
                 app = app.route(
                     &format!("/{{lang}}/{path}"),
                     get(|| async { StatusCode::OK }),
@@ -922,6 +977,14 @@ mod response_tests {
                         assert!(!response.headers().contains_key(header::SET_COOKIE));
                     }
                 }
+                for path in self_guarded {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK, "{lang}/{path}");
+                    assert!(!response.headers().contains_key(header::LOCATION));
+                }
                 // An unmounted protected page stays a plain not-found answer.
                 let response = app
                     .clone()
@@ -929,6 +992,102 @@ mod response_tests {
                     .await?;
                 assert_eq!(response.status(), StatusCode::NOT_FOUND);
                 assert!(!response.headers().contains_key(header::LOCATION));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn anonymous_ticket_reads_follow_available_sign_in()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        for lang in ["pl", "en"] {
+            for path in [
+                format!("/{lang}/support/tickets"),
+                format!("/{lang}/support/tickets/0190b1b2-0000-7000-8000-000000000001"),
+            ] {
+                // (tickets mounted, password login, passkey sign-in)
+                for (tickets, login, passkey) in [
+                    (true, true, false),
+                    (true, false, true),
+                    (true, false, false),
+                    (false, true, false),
+                    (false, false, true),
+                ] {
+                    let mut registry = Registry::default();
+                    registry.login = login;
+                    let mut app = Router::new();
+                    if tickets {
+                        app = app
+                            .route(
+                                "/{lang}/support/tickets",
+                                get(|| async { StatusCode::FORBIDDEN }),
+                            )
+                            .route(
+                                "/{lang}/support/tickets/{id}",
+                                get(|| async { StatusCode::FORBIDDEN }),
+                            );
+                    }
+                    let app = app
+                        .layer(axum::middleware::from_fn_with_state(
+                            Shell {
+                                registry,
+                                sessions: SessionLayer::new(pool.clone()),
+                            },
+                            middleware,
+                        ))
+                        .layer(axum::middleware::from_fn(
+                            move |mut request: Request<Body>, next: Next| async move {
+                                if passkey {
+                                    request.extensions_mut().insert(PasskeySignInAvailable);
+                                }
+                                next.run(request).await
+                            },
+                        ));
+                    let response = app
+                        .oneshot(
+                            Request::get(&path)
+                                .header(header::ACCEPT, "text/html")
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    let case = format!("{path} tickets={tickets} login={login} passkey={passkey}");
+                    if !tickets {
+                        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{case}");
+                        assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+                        continue;
+                    }
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "no-store",
+                        "{case}"
+                    );
+                    if login || passkey {
+                        let target = if login { "login" } else { "account/passkeys" };
+                        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{case}");
+                        assert_eq!(
+                            response.headers()[header::LOCATION],
+                            format!("/{lang}/{target}"),
+                            "{case}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+                    assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+                    let html = String::from_utf8(
+                        axum::body::to_bytes(response.into_body(), 100_000)
+                            .await?
+                            .to_vec(),
+                    )?;
+                    assert!(
+                        html.contains(if lang == "en" {
+                            "Sign-in is currently unavailable."
+                        } else {
+                            "Logowanie jest obecnie niedostępne."
+                        }),
+                        "{case}"
+                    );
+                }
             }
         }
         Ok(())

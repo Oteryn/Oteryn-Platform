@@ -28,6 +28,24 @@ Bootstrap grants `platform_admin` and records a system audit event in the same
 transaction. An existing staff role assignment or a recorded bootstrap closes
 the command. After a successful grant, sign in again with MFA.
 
+To establish the initial pair of role managers, enable
+`OTERYN_ADMIN_PRIVILEGED_GRANTS` on the portal. The first administrator signs in
+with MFA, requests the built-in `security_admin` role for a different account
+in `/admin/roles`, and gives the request ID to a separate operator. The operator
+verifies the intended recipient's account ID independently before approving
+the request from the console with the portal's database configuration.
+
+```sh
+OTERYN_ADMIN_PANEL=true OTERYN_ADMIN_PRIVILEGED_GRANTS=true \
+  cargo run -p oteryn-portal -- first-admin --approve-grant '<request ID>' --target '<account ID>'
+```
+
+The request must still be pending and unexpired. Both accounts must be active
+and verified, with confirmed TOTP and no pending closure. This approval is
+available once, while the bootstrap administrator is the sole role manager.
+The second manager signs in again with MFA. Subsequent privileged grants use
+the independent approval workflow in the role panel.
+
 When `OTERYN_ADMIN_PANEL=true`, the dedicated `OTERYN_ADMIN_HOST` (for example
 `staff.example.test`) redirects browser home requests to `/admin` with HTTP 303.
 Public content on that host returns 404. The console, existing localized admin
@@ -112,6 +130,13 @@ Ownership comes from the character projection and a receipt chain: the committed
 
 Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` to import a catalog and print its revision. Run `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>` to request activation and print its request ID. A different active operator runs `oteryn-portal catalog approve <request-id> --actor <account-uuid>` to activate the exact requested revision and print the revision. Both operators need `store.catalog.activate`, and import requires `store.catalog.import`. A request expires when the active generation changes. Requesting the current revision prints that revision without creating a request.
 
+A native Store v2 listener whose configured capability selects the active revision holds a
+PostgreSQL session lock on it. The staff approval panel and the CLI report a conflict
+if a listener still holds that lock. To rotate, drain the native listeners for the
+current revision, activate the new import, and serve the new revision with its
+matching Platform and Game capability. Exact committed decisions remain replayable
+under their original capability header after rotation.
+
 Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. Set optional `channelKey` to the exact Registry key before enabling protocol 3 in testing or preprod. Republish an identical legacy route with its existing version and the Registry key to qualify it. Omission preserves a stored key. Replacing a published key directly is a conflict. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
 
 Publish the Registry key before enabling protocol 3. Add `"channelKey":"antica"` to the publication JSON. Keys are unique per world and match `[a-z0-9][a-z0-9-]{0,63}`. To publish a channel in the ticket-enabled client directory, add `"directory":{"name":"Antica","pvpType":"OPEN_PVP","region":"EU"}`. The alternative PvP type is `OPTIONAL_PVP`. The directory name and region accept 1–96 and 1–32 UTF-8 bytes respectively, without control characters.
@@ -150,6 +175,25 @@ The same command also lists or revives eligible dead `payments.coin_refund`
 jobs for sandbox purchases with an unsettled exact-lot booking. Run the
 command with the same sandbox and refund flags as the worker. The original
 payload and key stay in place.
+
+For an expired Stripe coin refund, verify with Stripe support that the original
+request produced no payout. Look up the dead `payments.coin_refund` outbox row
+using the coin purchase order UUID as its `idempotency_key`. Run the command
+with the row's `id` and the non-secret support case reference.
+
+```sh
+oteryn-portal commerce-refunds-reconcile confirm-unpaid --actor <account-uuid> --job <job-uuid> --evidence <stripe-support-case-reference>
+```
+
+This requires `OTERYN_PAYMENTS_ENABLED=true`, `OTERYN_REFUNDS_ENABLED=true`,
+qualified Stripe settlement configuration and an active staff account with
+`admin.access` and `payments.reconcile`. Staff cannot close their own refunds.
+The booking must have a recorded provider attempt at least 24 hours old and no
+live delivery lease. The command reads the bound Stripe charge's refund history
+and refuses ambiguous, pending or contradictory evidence. It closes the job and
+releases any reserved coins in the same transaction as the operator audit.
+Repeat the same command to confirm a committed result. If Stripe shows a
+terminal attributable refund, the ordinary worker recovery settles it.
 
 G-9 revision 3 uses `PORTAL_PLAYERDATA_G9_INGEST_ENABLED` and
 `PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED` (both default false), with

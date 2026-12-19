@@ -211,6 +211,475 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
 }
 
 #[tokio::test]
+async fn postgres_mfa_login_survives_verification_winning() -> Result<(), Box<dyn std::error::Error>>
+{
+    use oteryn_identity::{login::RETURN_KEY, verify::token_hash};
+    use std::time::Duration;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let (account, codes) = enroll_browser_account(&db, &mfa).await?;
+    let other_pool = db
+        .pool
+        .options()
+        .clone()
+        .max_connections(2)
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let verification = oteryn_web::router(
+        oteryn_web::AppState {
+            db: other_pool.clone(),
+        },
+        "static",
+    );
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+        false,
+    );
+    let old_token = "d".repeat(64);
+    let csrf = "e".repeat(64);
+    let target = concat!(
+        "/oauth/challenge?client_id=native-test&challenge_id=019ad000-0000-7000-8000-000000000002",
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&state=c2VsZWN0ZWQ",
+    );
+    let old_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,csrf_token,data,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,jsonb_build_object($3::text,$4::text,'discard',true),'regression',
+                now()+interval '1 hour',now()+interval '1 day') RETURNING session_id",
+    )
+    .bind(token_hash(&old_token))
+    .bind(&csrf)
+    .bind(RETURN_KEY)
+    .bind(target)
+    .fetch_one(&db.pool)
+    .await?;
+    let verifying_account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-first@example.test',$1,'en') RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("verify password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let email_token = "f".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+         VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(verifying_account)
+    .bind(token_hash(&email_token))
+    .execute(&db.pool)
+    .await?;
+    let old_cookie = format!("{}={old_token}", session::COOKIE_NAME);
+    let peer = ConnectInfo("192.0.2.82:1234".parse::<SocketAddr>()?);
+    let post = |path: &str, cookie: &str, token: &str| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header("x-csrf-token", token)
+            .extension(peer)
+    };
+
+    // Ordered transactions: hold the account lock that MFA takes after the
+    // login request resolved the guest session and passed CSRF.
+    let mut blocker = other_pool.begin().await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let logging_in = tokio::spawn(
+        app.clone().oneshot(
+            post("/en/login", &old_cookie, &csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(
+                    "email=browser%40example.test&password=test+password",
+                ))?,
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity
+                 WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *blocker)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "login never waited for the account lock")??;
+    // Verification wins and deletes the guest row the login request resolved.
+    let verified = verification
+        .oneshot(
+            post(
+                &format!("/en/verify-email?token={email_token}"),
+                &old_cookie,
+                &csrf,
+            )
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("password=verify+password"))?,
+        )
+        .await?;
+    assert_eq!(verified.status(), StatusCode::OK);
+    let old_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE session_id=$1)")
+            .bind(old_id)
+            .fetch_one(&mut *blocker)
+            .await?;
+    assert!(!old_exists);
+    blocker.rollback().await?;
+
+    let challenge = tokio::time::timeout(Duration::from_secs(5), logging_in)
+        .await
+        .map_err(|_| "login did not finish")???;
+    assert_eq!(challenge.status(), StatusCode::FOUND);
+    assert_eq!(challenge.headers()[header::LOCATION], "/en/mfa/challenge");
+    let challenge_cookie = challenge.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("challenge cookie")?;
+    let (_, challenge_token) = challenge_cookie.split_once('=').ok_or("session token")?;
+    let (new_id, new_csrf, anonymous, discarded): (uuid::Uuid, String, bool, bool) =
+        sqlx::query_as(
+            "SELECT session_id,csrf_token,account_id IS NULL,data ? 'discard'
+             FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(token_hash(challenge_token))
+        .fetch_one(&db.pool)
+        .await?;
+    assert_ne!(new_id, old_id);
+    assert_ne!(new_csrf, csrf);
+    assert!(anonymous && !discarded);
+
+    let answer = |cookie: &str, token: &str| {
+        post("/en/mfa/challenge", cookie, token)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("code={}", codes[0])))
+    };
+    let forged = app
+        .clone()
+        .oneshot(answer(challenge_cookie, &csrf)?)
+        .await?;
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+    let accepted = app.oneshot(answer(challenge_cookie, &new_csrf)?).await?;
+    assert_eq!(accepted.status(), StatusCode::FOUND);
+    assert_eq!(accepted.headers()[header::LOCATION], target);
+    let signed_in: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE session_id=$1")
+            .bind(new_id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(signed_in, Some(account));
+    other_pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_password_login_recovers_after_verification_with_mfa_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    password_login_after_verification(false).await
+}
+
+#[tokio::test]
+async fn postgres_password_login_recovers_after_verification_with_mfa_on()
+-> Result<(), Box<dyn std::error::Error>> {
+    password_login_after_verification(true).await
+}
+
+async fn password_login_after_verification(
+    mfa_enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use oteryn_identity::{
+        sessions::{Actor, Sessions, staff_sessions},
+        verify::token_hash,
+    };
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    const CHILD: &str = "OTERYN_TEST_PASSWORD_LOGIN_AFTER_VERIFICATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let flag = if mfa_enabled { "on" } else { "off" };
+        let test = format!(
+            "mfa_http::tests::postgres_password_login_recovers_after_verification_with_mfa_{flag}"
+        );
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &test])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", mfa_enabled.to_string())
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_ACCOUNT_SESSIONS", "true")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let other_pool = db
+        .pool
+        .options()
+        .clone()
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let verification = oteryn_web::router(
+        oteryn_web::AppState {
+            db: other_pool.clone(),
+        },
+        "static",
+    );
+    let login_router = |pool: &PgPool| {
+        configured(
+            crate::login_http::configured_router(pool.clone()),
+            pool.clone(),
+            None,
+        )
+    };
+    let app = login_router(&db.pool).await?;
+    let password = oteryn_identity::password::hash("test password")?;
+
+    for (index, (lang, stale)) in [("en", false), ("pl", false), ("en", true), ("pl", true)]
+        .into_iter()
+        .enumerate()
+    {
+        let email = format!("password-login-{index}@example.test");
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+             VALUES($1,$2,'active',now(),$3) RETURNING id",
+        )
+        .bind(&email)
+        .bind(&password)
+        .bind(lang)
+        .fetch_one(&db.pool)
+        .await?;
+        let guest = format!("{index:064x}");
+        let csrf = "b".repeat(64);
+        let old_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO web_sessions(id_hash,csrf_token,data,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,'{\"discard\":true}','old guest',now()+interval '1 hour',now()+interval '1 day')
+             RETURNING session_id",
+        ).bind(token_hash(&guest)).bind(&csrf).fetch_one(&db.pool).await?;
+        let email_token = format!("{:064x}", index + 10);
+        sqlx::query(
+            "WITH pending AS (
+                INSERT INTO accounts(email,password_hash,locale) VALUES($1,$4,$2) RETURNING id
+             )
+             INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+             SELECT id,$3,'verify_email',now()+interval '1 hour' FROM pending",
+        )
+        .bind(format!("verify-password-login-{index}@example.test"))
+        .bind(lang)
+        .bind(token_hash(&email_token))
+        .bind(oteryn_identity::password::hash("verify password")?)
+        .execute(&other_pool)
+        .await?;
+
+        let old_cookie = format!("{}={guest}", session::COOKIE_NAME);
+        let path = format!("/{lang}/login");
+        let peer = ConnectInfo(SocketAddr::from((
+            [192, 0, 2, 40 + u8::try_from(index)?],
+            1234,
+        )));
+        let post = |path: &str, cookie: &str, csrf: &str| {
+            Request::post(path)
+                .header(header::COOKIE, cookie)
+                .header("x-csrf-token", csrf)
+                .extension(peer)
+        };
+        let form = format!("email={email}&password=test+password");
+        let login = |cookie: &str, csrf: &str, body| {
+            post(&path, cookie, csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::USER_AGENT, &email)
+                .body(body)
+        };
+        let forbidden = app
+            .clone()
+            .oneshot(login(&old_cookie, &guest, Body::from(form.clone()))?)
+            .await?;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        if !mfa_enabled {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/{lang}/mfa/challenge")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(path.as_str())
+                        .header(header::COOKIE, &old_cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = axum::body::to_bytes(page.into_body(), 32_768).await?;
+            assert!(!std::str::from_utf8(&html)?.contains(&format!("/{lang}/mfa")));
+        }
+
+        // A header supplies CSRF, so polling the form body means admission already succeeded.
+        let (admitted, admission) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let paused_form = form.clone();
+        let paused = Body::from_stream(futures_util::stream::once(async move {
+            admitted
+                .send(())
+                .map_err(|()| std::io::Error::other("login test stopped"))?;
+            resumed.await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(paused_form)
+        }));
+        let logging_in = tokio::spawn(app.clone().oneshot(login(&old_cookie, &csrf, paused)?));
+        tokio::time::timeout(Duration::from_secs(5), admission).await??;
+        let verified = verification
+            .clone()
+            .oneshot(
+                post(
+                    &format!("/{lang}/verify-email?token={email_token}"),
+                    &old_cookie,
+                    &csrf,
+                )
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("password=verify+password"))?,
+            )
+            .await?;
+        assert_eq!(verified.status(), StatusCode::OK);
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM web_sessions WHERE session_id=$1)",
+            )
+            .bind(old_id)
+            .fetch_one(&other_pool)
+            .await?
+        );
+
+        if stale && lang == "en" {
+            // Advance the credential fence when the fresh guest is inserted, after proof issuance.
+            sqlx::raw_sql(
+                "CREATE FUNCTION advance_login_generation() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     UPDATE accounts SET native_security_generation=native_security_generation+1
+                     WHERE email=NEW.user_agent_summary;
+                     RETURN NEW;
+                 END $$;
+                 CREATE TRIGGER advance_login_generation AFTER INSERT ON web_sessions
+                 FOR EACH ROW WHEN (NEW.account_id IS NULL)
+                 EXECUTE FUNCTION advance_login_generation()",
+            )
+            .execute(&other_pool)
+            .await?;
+        }
+        resume
+            .send(())
+            .map_err(|()| "login stopped before verification committed")?;
+        let response = tokio::time::timeout(Duration::from_secs(8), logging_in).await???;
+
+        let worker = login_router(&other_pool).await?;
+        let replay = worker
+            .clone()
+            .oneshot(login(&old_cookie, &csrf, Body::from(form.clone()))?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        assert!(!replay.headers().contains_key(header::SET_COOKIE));
+        let response = if stale {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1)
+                     OR EXISTS(SELECT FROM security_events WHERE account_id=$1 AND kind='login_succeeded')",
+            ).bind(account).fetch_one(&other_pool).await?);
+            let retry_cookie = response.headers()[header::SET_COOKIE]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("missing fresh guest cookie")?;
+            let (_, retry_token) = retry_cookie.split_once('=').ok_or("missing guest token")?;
+            let retry_csrf: String = sqlx::query_scalar(
+                "SELECT csrf_token FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL",
+            )
+            .bind(token_hash(retry_token))
+            .fetch_one(&other_pool)
+            .await?;
+            worker
+                .clone()
+                .oneshot(login(retry_cookie, &retry_csrf, Body::from(form))?)
+                .await?
+        } else {
+            response
+        };
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FOUND,
+            "{lang}, MFA={mfa_enabled}"
+        );
+        assert_eq!(response.headers()[header::LOCATION], format!("/{lang}/"));
+        let new_cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing session cookie")?;
+        let (_, token) = new_cookie.split_once('=').ok_or("missing session token")?;
+        let hash = token_hash(token);
+        let (new_id, new_csrf, discarded, current): (uuid::Uuid, String, bool, bool) = sqlx::query_as(
+            "SELECT session_id,csrf_token,NOT(data ? 'discard'),authorization_generation=native_security_generation
+             FROM web_sessions JOIN accounts ON accounts.id=web_sessions.account_id
+             WHERE id_hash=$1 AND account_id=$2",
+        ).bind(&hash).bind(account).fetch_one(&other_pool).await?;
+        assert_ne!(new_id, old_id);
+        assert_ne!(new_csrf, csrf);
+        assert!(discarded && current);
+
+        let sessions_path = format!("/{lang}/account/sessions");
+        let reopened = crate::sessions_http::configured(Router::new(), other_pool.clone())
+            .oneshot(
+                Request::get(sessions_path.as_str())
+                    .header(header::COOKIE, new_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(reopened.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(reopened.into_body(), 32_768).await?;
+        assert!(
+            std::str::from_utf8(&html)?.contains(&format!("action=\"{sessions_path}/{new_id}\""))
+        );
+        let (sessions, history) = Sessions {
+            pool: other_pool.clone(),
+        }
+        .list(&Actor { account, hash })
+        .await
+        .map_err(|error| error.to_string())?;
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].current);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event.kind == "login_succeeded")
+                .count(),
+            1
+        );
+        let staff = staff_sessions(&other_pool, account).await?;
+        assert_eq!(staff.len(), 1);
+        assert_eq!(staff[0].0, "web");
+    }
+    other_pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
 async fn r3_native_mfa_return_survives_concurrent_checkout()
 -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "OTERYN_R3_MFA_CHECKOUT_CHILD";
@@ -571,14 +1040,16 @@ async fn browser_flow(
         .await?,
         1
     );
+    let security: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT template_kind,count(*) FROM email_outbox
+         WHERE account_id=$1 AND category='security' GROUP BY template_kind ORDER BY template_kind",
+    )
+    .bind(id)
+    .fetch_all(&db.pool)
+    .await?;
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM email_outbox WHERE account_id=$1 AND category='security'"
-        )
-        .bind(id)
-        .fetch_one(&db.pool)
-        .await?,
-        1
+        security,
+        [("new-device".into(), 1), ("totp-confirmed".into(), 1)]
     );
     let metadata: (String, String) = sqlx::query_as(
         "SELECT device,host(ip) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'")
@@ -1078,11 +1549,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
         SessionLayer::new(db.pool.clone()),
         false,
     );
-    for (method, path) in [
-        ("GET", "challenge"),
-        ("POST", "challenge"),
-        ("POST", "email"),
-    ] {
+    for (method, path) in [("GET", "challenge"), ("POST", "challenge")] {
         let response = app
             .clone()
             .oneshot(
@@ -2973,6 +3440,115 @@ async fn configured_mfa_origin_child() -> Result<(), Box<dyn std::error::Error>>
         .oneshot(challenge("https://portal.example.test")?)
         .await?;
     assert_ne!(same.status(), StatusCode::FORBIDDEN);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn totp_login_challenge_offers_no_email_code() -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('mailbox@example.test',$1,'active','en',now()) RETURNING id")
+        .bind(oteryn_identity::password::hash("test password")?)
+        .fetch_one(&db.pool)
+        .await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let code = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
+        .build()?
+        .generate(now)
+        .to_string();
+    mfa.confirm(id, "test password", &code)
+        .await?
+        .ok_or("confirm")?;
+    let mut layer = SessionLayer::new(db.pool.clone());
+    layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
+    let app = compose(Router::new(), db.pool.clone(), mfa, layer, false);
+    let first_cookie = |response: &Response| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .rfind(|v| !v.contains("Max-Age=0"))
+            .ok_or("cookie")?
+            .split(';')
+            .next()
+            .ok_or("cookie")?
+            .to_owned())
+    };
+    let csrf_of = |body: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(body
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .ok_or("csrf")?
+            .to_owned())
+    };
+    let post = |path: &str, cookie: &str, body: String| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, "https://portal.example.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().ok()?))
+            .body(axum::body::Body::from(body))
+            .ok()
+    };
+    let login = app
+        .clone()
+        .oneshot(axum::http::Request::get("/en/login").body(axum::body::Body::empty())?)
+        .await?;
+    let cookie = first_cookie(&login)?;
+    let body = String::from_utf8(
+        axum::body::to_bytes(login.into_body(), 32768)
+            .await?
+            .to_vec(),
+    )?;
+    let csrf = csrf_of(&body)?;
+    let submitted = app
+        .clone()
+        .oneshot(
+            post(
+                "/en/login",
+                &cookie,
+                format!("_csrf={csrf}&email=mailbox%40example.test&password=test+password"),
+            )
+            .ok_or("login request")?,
+        )
+        .await?;
+    assert_eq!(submitted.headers()[header::LOCATION], "/en/mfa/challenge");
+    let cookie = first_cookie(&submitted)?;
+    let page = app
+        .clone()
+        .oneshot(
+            axum::http::Request::get("/en/mfa/challenge")
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    let html = String::from_utf8(
+        axum::body::to_bytes(page.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(!html.contains("/mfa/email"));
+    let csrf = csrf_of(&html)?;
+    let email = app
+        .clone()
+        .oneshot(post("/en/mfa/email", &cookie, format!("_csrf={csrf}")).ok_or("email request")?)
+        .await?;
+    // The e-mailed code fallback no longer exists.
+    assert_eq!(email.status(), StatusCode::NOT_FOUND);
+    let issued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM account_mfa_tokens WHERE purpose='email'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(issued, 0, "no e-mailed code is issued for a TOTP account");
     db.close().await?;
     Ok(())
 }

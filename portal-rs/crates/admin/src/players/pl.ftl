@@ -80,3 +80,5 @@ review-flag = Wymaga sprawdzenia przez zespół
 save-flag = Zapisz oznaczenie
 save-status = Zapisz status konta
 support-reason = Sprawa zgłoszona do pomocy
+
+edit-delivery-paused = Wysyłka wiadomości weryfikacyjnych jest chwilowo niedostępna. Ponów zmianę po wznowieniu wysyłki.

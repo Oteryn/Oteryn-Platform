@@ -59,21 +59,22 @@ fn localized_accessible_document_and_invalid_language() -> Result<(), StatusCode
         ("pl", "Bezpieczeństwo konta", "Niedostępne"),
         ("en", "Account security", "Unavailable"),
     ] {
-        let html = render(lang, &assessment, None, true)?;
+        let html = render(lang, &assessment, None, true, true)?;
         assert!(html.contains(title));
         assert!(html.contains(unknown));
         assert!(html.contains("0/4"));
         assert!(html.contains("op-shell"));
         assert!(html.contains("data-theme=\"dark\""));
         assert!(html.contains(&format!("href=\"/{lang}/account/recovery-key\"")));
-        let disabled = render(lang, &assessment, None, false)?;
+        let disabled = render(lang, &assessment, None, false, false)?;
         assert!(!disabled.contains(&format!("href=\"/{lang}/account/recovery-key\"")));
         assert!(disabled.contains(unknown));
+        assert!(!disabled.contains(&format!("href=\"/{lang}/account/security\"")));
         assert!(html.contains("width=device-width"));
         assert!(html.contains(&format!("href=\"/{lang}/account/security\"")));
     }
     assert_eq!(
-        render("<script>", &assessment, None, false),
+        render("<script>", &assessment, None, false, false),
         Err(StatusCode::NOT_FOUND)
     );
     assert_eq!(escape("<>&\"'"), "&lt;&gt;&amp;&quot;&#39;");
@@ -154,6 +155,32 @@ async fn postgres_owner_assessment_and_refusal() -> Result<(), Box<dyn std::erro
     assert!(body.contains("Unavailable"));
     assert!(!body.contains(&id.to_string()));
     assert!(!body.contains("@example.test"));
+    for enabled in [false, true] {
+        let app = router_with_credentials(
+            Wizard {
+                pool: pool.clone(),
+                enabled: true,
+                facts: Arc::new(UnavailableFacts),
+            },
+            enabled,
+        )
+        .layer(Extension(Viewer(id)));
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/account/security/wizard")).body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/account/security\"")),
+                enabled
+            );
+            assert!(html.contains("1/4"));
+        }
+    }
     #[derive(Debug)]
     struct VerifiedFacts;
     impl FactsSource for VerifiedFacts {
@@ -286,14 +313,18 @@ async fn audit02_production_facts_report_four_and_revocations()
         "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
     )
     .bind(id)
-    .bind(crate::password::hash("wizard recovery key")?)
+    .bind(crate::password::hash(&crate::recovery_key::normalize(
+        "wizard recovery key",
+    ))?)
     .execute(&db.pool)
     .await?;
-    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('ab','hex'),true)").bind(id).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,'backup-wizard@example.test',now())").bind(id).execute(&db.pool).await?;
     let mut keys = crate::recovery_key::RecoveryKeys::new(db.pool.clone());
     keys.enabled.0 = true;
-    let pending = keys.generate(id, current).await?;
+    let pending = keys
+        .generate_with_step_up(id, current, "wizard recovery key")
+        .await?;
+    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('ab','hex'),true)").bind(id).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,'backup-wizard@example.test',now())").bind(id).execute(&db.pool).await?;
     let app = production(db.pool.clone(), true).layer(Extension(Viewer(id)));
     let response = app
         .clone()
@@ -376,6 +407,7 @@ async fn audit02_password_history_includes_reset_and_recovery()
                     current_password: "original test password".into(),
                     password: "changed test password".into(),
                     password_confirmation: "changed test password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,
@@ -408,7 +440,14 @@ async fn audit02_password_history_includes_reset_and_recovery()
         crate::reset::Completion::Completed
     );
     let reset_facts = facts.load(id).await?;
-    assert_eq!(reset_facts.recovery_key, Evidence::Missing);
+    // An e-mailed reset keeps the confirmed recovery key; the wizard reports
+    // the key missing once it is revoked.
+    assert_eq!(reset_facts.recovery_key, Evidence::Complete);
+    sqlx::query("UPDATE account_recovery_keys SET revoked_at=now() WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(facts.load(id).await?.recovery_key, Evidence::Missing);
     let reset_date = reset_facts.password_changed_at.ok_or("reset date")?;
     assert!(reset_date > old);
     let flags: crate::recovery_key::FeatureFlags = [crate::recovery_key::FEATURE.into()].into();

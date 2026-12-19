@@ -922,3 +922,60 @@ async fn postgres_passkey_registration_rechecks_session_after_ceremony_wait()
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn passkey_add_and_remove_require_recovery_key_step_up() {
+    let Some(db) = database::Database::open().await.unwrap() else {
+        return;
+    };
+    let service = service(db.pool.clone());
+    let id = account(&db.pool).await;
+    let key = "OTERYN-STEP-UPKE-Y000";
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(crate::password::hash(&crate::recovery_key::normalize(key)).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A password-authorized session alone neither adds nor removes a passkey.
+    assert!(matches!(
+        service.begin_registration(BINDING, id).await,
+        Err(Error::Refused)
+    ));
+    for wrong in ["", "OTERYN-0000-0000-0000", "123456"] {
+        let proof = service.fixture_proof(BINDING, id).await;
+        assert!(matches!(
+            service
+                .begin_registration_with_step_up(BINDING, proof, wrong)
+                .await,
+            Err(Error::Refused)
+        ));
+    }
+    let proof = service.fixture_proof(BINDING, id).await;
+    service
+        .begin_registration_with_step_up(BINDING, proof, key)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_passkeys(account_id,credential_id,credential) VALUES ($1,uuid_send($1),'{}')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let passkey = service.list(id).await.unwrap()[0];
+    assert!(matches!(
+        service.remove(id, passkey).await,
+        Err(Error::Refused)
+    ));
+    assert_eq!(service.list(id).await.unwrap().len(), 1);
+    let proof = service.fixture_proof(BINDING, id).await;
+    service
+        .remove_with_step_up(BINDING, proof, passkey, key)
+        .await
+        .unwrap();
+    assert!(service.list(id).await.unwrap().is_empty());
+    db.close().await.unwrap();
+}

@@ -28,8 +28,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/commerce/operation-status` | admin | OTERYN_ADMIN_PANEL, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_REFUNDS_ENABLED, OTERYN_WALLET_ENABLED | staff | pending | NOT_RUN |
 | `/admin/commerce/approvals/{id}` | admin | OTERYN_ADMIN_PANEL, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_REFUNDS_ENABLED, OTERYN_WALLET_ENABLED | staff | pending | NOT_RUN |
 | `/admin/commerce/cancellations/{id}` | admin | OTERYN_ADMIN_PANEL, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_REFUNDS_ENABLED, OTERYN_WALLET_ENABLED | staff | pending | NOT_RUN |
-| `/admin/store-catalog` | admin | OTERYN_ADMIN_PANEL, OTERYN_PANEL_PAYMENTS_ENABLED, OTERYN_PANEL_STORE_CATALOG_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_SHOP_ENABLED | staff | pending | NOT_RUN |
-| `/admin/store-activation` | admin | OTERYN_ADMIN_PANEL, OTERYN_PANEL_PAYMENTS_ENABLED, OTERYN_PANEL_STORE_CATALOG_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_SHOP_ENABLED | staff | pending | NOT_RUN |
+| `/admin/store-catalog` | admin | OTERYN_ADMIN_PANEL, OTERYN_LCFA_ENABLED, OTERYN_PANEL_PAYMENTS_ENABLED, OTERYN_PANEL_STORE_CATALOG_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED | staff | pending | NOT_RUN |
+| `/admin/store-activation` | admin | OTERYN_ADMIN_PANEL, OTERYN_LCFA_ENABLED, OTERYN_PANEL_PAYMENTS_ENABLED, OTERYN_PANEL_STORE_CATALOG_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_PREMIUM_ENABLED, OTERYN_SHOP_ENABLED | staff | pending | NOT_RUN |
 | `/admin/payment-review` | admin | OTERYN_ADMIN_PANEL, OTERYN_PANEL_PAYMENTS_ENABLED, OTERYN_PANEL_STORE_CATALOG_ENABLED, OTERYN_PAYMENTS_ENABLED, OTERYN_REFUNDS_ENABLED | staff | pending | NOT_RUN |
 | `/admin/console/players/retry` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/console/players` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -119,6 +119,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/status/incidents/{id}/update` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/status/incidents/{id}/resolve` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/status/maintenance` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/moderation/enforcement/{id}/step-up` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/moderation/enforcement/create` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/moderation/enforcement/appeals` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/support/tickets` | admin | OTERYN_ADMIN_PANEL, OTERYN_SUPPORT_TICKETS | staff | pending | NOT_RUN |
@@ -181,7 +182,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/account/characters/new` | characters | always mounted | owner | pending | NOT_RUN |
 | `/{lang}/account/characters/requests/{operation}` | characters | always mounted | owner | pending | NOT_RUN |
 | `/{lang}/account/characters/suggest` | characters | always mounted | owner | pending | NOT_RUN |
-| `/{lang}/account/display` | characters | OTERYN_ACCOUNT_OVERVIEW_ENABLED, OTERYN_CHARACTER_PROFILES_ENABLED, OTERYN_LCFA_ENABLED, OTERYN_SHOP_ENABLED, PANEL_PREMIUM_PAYMENTS, PORTAL_PUBLIC_PROFILES_ENABLED | owner | pending | NOT_RUN |
+| `/{lang}/account/display` | characters | OTERYN_ACCOUNT_OVERVIEW_ENABLED, OTERYN_CHARACTER_PROFILES_ENABLED, OTERYN_LCFA_ENABLED, OTERYN_SHOP_ENABLED, PANEL_PREMIUM_PAYMENTS | owner | pending | NOT_RUN |
 | `/deaths` | community | PORTAL_DEATHS_ENABLED, PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_STATS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/deaths` | community | PORTAL_DEATHS_ENABLED, PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_STATS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/characters/{name}/deaths` | community | PORTAL_DEATHS_ENABLED, PORTAL_PUBLIC_PROJECTIONS_ENABLED, PORTAL_WORLD_STATS_ENABLED | anonymous/player | pending | NOT_RUN |
@@ -209,9 +210,9 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/party` | community | OTERYN_ADMIN_PANEL, PORTAL_PARTY_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/party/{id}/report` | community | OTERYN_ADMIN_PANEL, PORTAL_PARTY_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/party/{id}/remove` | community | OTERYN_ADMIN_PANEL, PORTAL_PARTY_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/characters` | community | PORTAL_CHARACTER_STATS_ENABLED, PORTAL_PUBLIC_PROFILES_ENABLED, PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/characters/{name}` | community | PORTAL_CHARACTER_STATS_ENABLED, PORTAL_PUBLIC_PROFILES_ENABLED, PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/rankings/loyalty/{world}` | community | PORTAL_CHARACTER_STATS_ENABLED, PORTAL_PUBLIC_PROFILES_ENABLED, PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/characters` | community | PORTAL_CHARACTER_STATS_ENABLED, PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/characters/{name}` | community | PORTAL_CHARACTER_STATS_ENABLED, PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/rankings/loyalty/{world}` | community | PORTAL_CHARACTER_STATS_ENABLED, PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/rankings/{kind}` | community | PORTAL_PUBLIC_RANKINGS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/admin/referrals` | community | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/account/referrals` | community | always mounted | owner | pending | NOT_RUN |
@@ -342,8 +343,6 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/mfa/login` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa/challenge` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/mfa/challenge` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
-| `/{lang}/mfa/email` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
-| `/mfa/email` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa/disable` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/mfa/disable` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
 | `/{lang}/mfa` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_MFA, OTERYN_ACCOUNT_RECOVERY_KEYS | anonymous/player | pending | NOT_RUN |
@@ -397,14 +396,14 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/account/sessions/{id}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_LOGIN, OTERYN_ACCOUNT_PASSKEYS, OTERYN_ACCOUNT_SESSIONS | owner | pending | NOT_RUN |
 | `/{lang}/admin/roles/confirm` | identity | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/admin/moderation/enforcement/confirm` | identity | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/{lang}/collection` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/{character}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/{character}/decks` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/{character}/cards/{id}/image` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/decks/{id}/battle` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/battles/{id}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/battles/{id}/forfeit` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/collection/decks/{id}/delete` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_WORLD_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/{character}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/{character}/decks` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/{character}/cards/{id}/image` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/decks/{id}/battle` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/battles/{id}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/battles/{id}/forfeit` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/collection/decks/{id}/delete` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/admin/collection/fixed-sets` | minigames | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/collection-pvp` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_COLLECTION_PVP_ENABLED, OTERYN_COLLECTION_SETS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/league` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |

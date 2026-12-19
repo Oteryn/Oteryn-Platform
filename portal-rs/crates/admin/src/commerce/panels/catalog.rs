@@ -18,15 +18,39 @@ use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
-struct BrowserCheckoutEnabled(bool);
+/// Browser checkout availability and the unit kinds it can deliver, as the Store sees them.
+#[derive(Clone)]
+struct BrowserCheckout {
+    enabled: bool,
+    unit_kinds: Vec<String>,
+}
 
 pub fn staging(pool: PgPool, get_config: impl Fn(&str) -> Option<String>) -> Router {
-    let checkout_enabled = get_config("OTERYN_SHOP_ENABLED").as_deref() == Some("true")
-        && oteryn_store::purchase::Settings::from_lookup(get_config).valid();
+    let enabled = |name| get_config(name).as_deref() == Some("true");
+    let settings = oteryn_store::purchase::Settings::from_lookup(&get_config);
+    // The Store only mounts purchases when the LCFA roster authority can check targets.
+    let roster_available = enabled("OTERYN_LCFA_ENABLED")
+        && get_config("OTERYN_LCFA_SOURCE_AUTHORITY")
+            .is_some_and(|authority| !authority.is_empty());
+    let premium_enabled = enabled("OTERYN_PREMIUM_ENABLED");
+    // Mirrors the Store's unit-kind gate: items always, Premium Time only with Premium enabled.
+    let unit_kinds = settings
+        .enabled_unit_kinds
+        .iter()
+        .filter(|kind| match kind.as_str() {
+            "ITEM" => true,
+            "PREMIUM_TIME" => premium_enabled,
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    let checkout = BrowserCheckout {
+        enabled: enabled("OTERYN_SHOP_ENABLED") && settings.valid() && roster_available,
+        unit_kinds,
+    };
     Router::new()
         .route("/admin/store-catalog", get(offers).post(stage))
-        .route_layer(Extension(BrowserCheckoutEnabled(checkout_enabled)))
+        .route_layer(Extension(checkout))
         .with_state(pool)
 }
 
@@ -54,6 +78,19 @@ struct Page {
     next_revision: Option<String>,
     activation: bool,
     browser_checkout_enabled: bool,
+    checkout_unit_kinds: Vec<String>,
+}
+
+impl Page {
+    fn browser_checkout_allows(&self, offer: &Offer) -> bool {
+        self.browser_checkout_enabled
+            && offer.available()
+            && !offer.units.is_empty()
+            && offer
+                .units
+                .iter()
+                .all(|unit| self.checkout_unit_kinds.contains(&unit.unit_kind))
+    }
 }
 
 struct Comparison {
@@ -84,11 +121,11 @@ async fn offers(
     State(pool): State<PgPool>,
     Extension(chrome): Extension<Chrome>,
     Extension(session): Extension<BrowserSession>,
-    Extension(BrowserCheckoutEnabled(browser_checkout_enabled)): Extension<BrowserCheckoutEnabled>,
+    Extension(checkout): Extension<BrowserCheckout>,
     Query(query): Query<Language>,
 ) -> Response {
     let chrome = localized(chrome, query.lang.as_deref());
-    match offer_page(&pool, &session, chrome.clone(), browser_checkout_enabled).await {
+    match offer_page(&pool, &session, chrome.clone(), checkout).await {
         Ok(page) => render(&page),
         Err(error) => error.response(&chrome),
     }
@@ -98,7 +135,7 @@ async fn offer_page(
     pool: &PgPool,
     session: &BrowserSession,
     chrome: Chrome,
-    browser_checkout_enabled: bool,
+    checkout: BrowserCheckout,
 ) -> Result<Page, Error> {
     let csrf = session.csrf_token().await.map_err(|_| Error::Unavailable)?;
     let current: Option<String> = sqlx::query_scalar(CURRENT).fetch_one(pool).await?;
@@ -137,7 +174,8 @@ async fn offer_page(
         revisions: vec![],
         next_revision: None,
         activation: false,
-        browser_checkout_enabled,
+        browser_checkout_enabled: checkout.enabled,
+        checkout_unit_kinds: checkout.unit_kinds,
     })
 }
 
@@ -276,6 +314,7 @@ async fn revision_page(
         next_revision,
         activation: true,
         browser_checkout_enabled: false,
+        checkout_unit_kinds: vec![],
     })
 }
 
@@ -586,6 +625,20 @@ async fn apply_activation(
         return Err(Error::Forbidden);
     }
     sqlx::query(
+        "UPDATE store_active_catalog SET catalog_revision=$1,activated_by=$2,updated_at=now() WHERE id=1",
+    )
+    .bind(&revision)
+    .bind(actor)
+    .execute(&mut *conn)
+    .await
+    .map_err(|error| {
+        if oteryn_store::catalog::native_catalog_pinned(&error) {
+            Error::Conflict
+        } else {
+            error.into()
+        }
+    })?;
+    sqlx::query(
         "INSERT INTO store_catalog_activations
          (previous_revision,catalog_revision,actor_id,activation_id) VALUES ($1,$2,$3,$4)",
     )
@@ -593,13 +646,6 @@ async fn apply_activation(
     .bind(&revision)
     .bind(actor)
     .bind(id)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "UPDATE store_active_catalog SET catalog_revision=$1,activated_by=$2,updated_at=now() WHERE id=1",
-    )
-    .bind(&revision)
-    .bind(actor)
     .execute(&mut *conn)
     .await?;
     Ok(Some(

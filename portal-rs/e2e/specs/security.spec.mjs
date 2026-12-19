@@ -102,6 +102,8 @@ test('recovery key: one-time reset revokes sessions; regenerate and revoke',asyn
   await page.goto(`/${lang}/account/recovery-key`);
   await csrfRejected(page,`/${lang}/account/recovery-key/revoke`,{current_password:next});
   await page.locator('[name=current_password]').fill(next);
+  // Revoking the confirmed key also needs that key as the step-up.
+  await page.locator('[name=step_up]').fill(replacement);
   await page.locator('button[formaction$="/revoke"]').click();
   expect((await state()).revoked_at).toBeTruthy();
  } finally {await otherContext.close();await db.end();}

@@ -1,5 +1,5 @@
 use super::{Edit, Error, Review, Write, eligible, moderate, thread, write};
-use crate::news::{Options, PublicOrigin, label, slug_valid};
+use crate::news::{Options, PublicOrigin, escape, label, slug_valid};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use oteryn_admin::rbac::{CheckContext, MutationAuthorization};
+use oteryn_web::csrf::CsrfConfig;
 use oteryn_web::session::{self, BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -40,17 +41,22 @@ async fn private(request: axum::extract::Request, next: middleware::Next) -> Res
     response
 }
 
-pub(in crate::news) fn public_routes(pool: PgPool, origin: &str) -> Router {
-    let mut sessions = SessionLayer::new(pool.clone());
-    sessions.csrf.trusted_origins = vec![origin.to_owned()];
+pub(in crate::news) fn public_routes(pool: PgPool, origin: &PublicOrigin) -> Router {
+    let csrf = CsrfConfig {
+        trusted_origins: origin.configured.iter().cloned().collect(),
+        ..Default::default()
+    };
     Router::new()
         .route("/{lang}/news/{slug}/discussion", get(show).post(submit))
         .route("/{lang}/news/{slug}/discussion/{id}/edit", post(edit))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
-            sessions,
+            SessionLayer::new(pool.clone()),
             session::middleware,
         ))
+        // Session middleware prefers request extensions over its state. Use the
+        // news origin here so the portal-wide configuration cannot shadow it.
+        .layer(Extension(csrf))
         .layer(middleware::from_fn(private))
         .with_state(pool)
 }
@@ -94,11 +100,13 @@ impl Pages {
 struct Discussion<'a> {
     lang: &'a str,
     slug: &'a str,
+    article_id: Option<Uuid>,
     article: String,
     replies: Vec<Reply>,
     signed_in: bool,
     login_mounted: bool,
     csrf: Option<String>,
+    submission_id: Uuid,
     page: i64,
     pages: Pages,
 }
@@ -112,17 +120,30 @@ impl Discussion<'_> {
     }
 }
 
+#[derive(Deserialize)]
+struct DiscussionQuery {
+    page: Option<i64>,
+    article_id: Option<Uuid>,
+}
+
 async fn show(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
     Path((lang, slug)): Path<(String, String)>,
-    Query(query): Query<Options>,
+    Query(query): Query<DiscussionQuery>,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<Html<String>, Error> {
-    let offset = query.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
+    let options = Options {
+        page: query.page,
+        ..Options::default()
+    };
+    let offset = options.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
     let account = session.account_id().await;
     let mut tx = pool.begin().await?;
     let article = thread(&mut tx, &lang, &slug).await?;
+    if query.article_id.is_some_and(|id| id != article.id) {
+        return Err(Error::NotFound);
+    }
     let can_write = match account {
         Some(id) => eligible(&mut tx, id).await?,
         None => false,
@@ -140,7 +161,7 @@ async fn show(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    let pages = Pages::new(&query, replies.len());
+    let pages = Pages::new(&options, replies.len());
     let csrf = if can_write {
         Some(session.csrf_token().await?)
     } else {
@@ -149,6 +170,7 @@ async fn show(
     render(Discussion {
         lang: &lang,
         slug: &slug,
+        article_id: query.article_id,
         article: article.title,
         replies: replies.into_iter().take(PAGE_SIZE as usize).collect(),
         signed_in: account.is_some(),
@@ -156,6 +178,7 @@ async fn show(
             chrome.login_mounted
         }),
         csrf,
+        submission_id: Uuid::now_v7(),
         page: query.page.unwrap_or(1),
         pages,
     })
@@ -164,6 +187,7 @@ async fn show(
 #[derive(Deserialize)]
 struct ReplyForm {
     body: String,
+    submission_id: Option<Uuid>,
 }
 
 async fn submit(
@@ -171,23 +195,50 @@ async fn submit(
     Extension(session): Extension<BrowserSession>,
     Path((lang, slug)): Path<(String, String)>,
     Form(form): Form<ReplyForm>,
-) -> Result<Redirect, LocalizedError> {
+) -> Result<Redirect, Response> {
     let (account, hash) = credentials(&session)
         .await
-        .map_err(|error| failure(&lang, error))?;
+        .map_err(|error| failure(&lang, error).into_response())?;
+    // A page rendered before submission keys existed cannot be retried safely.
+    // Ask for a reload and hand the typed reply back so it is not lost.
+    if form.submission_id.is_none() {
+        return Err(stale_reply_form(&lang, &slug, &form.body));
+    }
     write(
         &pool,
         &lang,
         &slug,
         account,
         &hash,
-        Write::Reply(&form.body),
+        Write::Reply {
+            body: &form.body,
+            submission_id: form.submission_id,
+        },
     )
     .await
-    .map_err(|error| failure(&lang, error))?;
+    .map_err(|error| failure(&lang, error).into_response())?;
     Ok(Redirect::to(&format!(
         "/{lang}/news/{slug}/discussion#replies"
     )))
+}
+
+fn stale_reply_form(lang: &str, slug: &str, body: &str) -> Response {
+    let lang = if lang == "en" { "en" } else { "pl" };
+    let title = label(lang, "discussion-error-stale-form");
+    let html = format!(
+        "<label for=\"discussion-body\">{}</label>\
+         <textarea id=\"discussion-body\" class=\"op-input\" rows=\"4\" readonly>{}</textarea>\
+         <p><a href=\"/{lang}/news/{}/discussion\">{}</a></p>",
+        escape(&label(lang, "discussion-new")),
+        escape(body),
+        escape(slug),
+        escape(&label(lang, "discussion-title")),
+    );
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        crate::news::page(lang, &title, html),
+    )
+        .into_response()
 }
 
 async fn edit(
@@ -287,6 +338,7 @@ struct ReviewReply {
     status: String,
     revision: i64,
     article: Option<String>,
+    article_id: Option<Uuid>,
     slug: Option<String>,
     open: bool,
     own: bool,
@@ -339,7 +391,7 @@ async fn detail(
 ) -> Result<Html<String>, Error> {
     let offset = query.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
     let reply: ReviewReply = sqlx::query_as(
-        "SELECT r.body,r.status,r.revision,n.title AS article,n.slug,
+        "SELECT r.body,r.status,r.revision,n.title AS article,n.id AS article_id,n.slug,
                 coalesce(NOT n.is_changelog AND n.published_at<=clock_timestamp()
                          AND (n.expires_at IS NULL OR n.expires_at>clock_timestamp()),false) AS open,
                 r.author_id=$2 AS own
@@ -367,10 +419,11 @@ async fn detail(
         (false, "published", _) => vec!["hide"],
         _ => vec![],
     };
-    let discussion_url = match reply.slug.as_deref() {
-        Some(slug) if reply.open && slug_valid(slug) => {
-            Some(format!("{}/en/news/{slug}/discussion", origin.0))
-        }
+    let discussion_url = match (reply.article_id, reply.slug.as_deref()) {
+        (Some(article_id), Some(slug)) if reply.open && slug_valid(slug) => Some(format!(
+            "{}/en/news/{slug}/discussion?article_id={article_id}",
+            origin.as_str()
+        )),
         _ => None,
     };
     render(ReviewPage {

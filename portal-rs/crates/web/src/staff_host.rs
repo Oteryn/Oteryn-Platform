@@ -1,6 +1,9 @@
 //! The HTTPS authority used by staff navigation, host guards and CSRF.
 
-use axum::http::{HeaderMap, header, uri::Authority};
+use axum::http::{
+    HeaderMap, header,
+    uri::{Authority, Scheme},
+};
 
 pub const DASHBOARD_LOGIN_PATH: &str = "/login?return_to=/admin";
 
@@ -8,8 +11,16 @@ pub fn dashboard_return_requested(query: Option<&str>, headers: &HeaderMap, host
     query == Some("return_to=/admin") && matches(headers, host)
 }
 
-/// Accept only a hostname or IP address with an optional numeric port.
+/// Normalize the authority for an HTTPS staff host.
 pub fn canonical_authority(input: &str) -> Option<String> {
+    canonical_authority_for_scheme(input, &Scheme::HTTPS)
+}
+
+/// Accept only a hostname or IP address with an optional numeric port.
+pub fn canonical_authority_for_scheme(input: &str, scheme: &Scheme) -> Option<String> {
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
     let authority = input.parse::<Authority>().ok()?;
     let host = authority.host();
     // The HTTP authority parser accepts userinfo. The entire value must be host[:port].
@@ -39,8 +50,8 @@ pub fn canonical_authority(input: &str) -> Option<String> {
             return None;
         }
     }
-    // Serialize like the browser, including omission of HTTPS's default port.
-    let url = url::Url::parse(&format!("https://{input}/")).ok()?;
+    // Serialize like the browser, omitting the default port for this scheme.
+    let url = url::Url::parse(&format!("{scheme}://{input}/")).ok()?;
     let host = url.host_str()?;
     Some(match url.port() {
         Some(port) => format!("{host}:{port}"),

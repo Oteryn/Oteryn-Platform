@@ -10,7 +10,12 @@
 {% include "components/thais-guide.html" %}
 <section class="op-panel op-stack">
   <h2>{{ chrome.text("onboarding-guide") }}</h2>
+  {% if chrome.login_mounted %}
   <p>{{ chrome.text("onboarding-start-intro") }}</p>
+  {% else %}
+  <p><a href="/{{ chrome.lang }}/server-information">{{ chrome.text("shell-server") }}</a>
+    {% if let Some(news) = chrome.link("news") %}<a href="{{ news.url }}">{{ news.label }}</a>{% endif %}</p>
+  {% endif %}
 </section>
 {% include "downloads/setup.html" %}
 {% endblock %}

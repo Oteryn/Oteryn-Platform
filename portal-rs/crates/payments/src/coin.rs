@@ -146,8 +146,10 @@ impl CoinOrder {
         match self.code.as_str() {
             crate::order_expiry::CANCELLED_CODE => "cancelled",
             crate::refund_policy::QUEUED_CODE => "coin-refund-queued",
+            crate::refund_policy::EXHAUSTED_CODE => "coin-refund-exhausted",
             crate::refund_policy::PARTIAL_CODE => "coin-refund-partial",
             crate::refund_policy::REFUSED_CODE => "coin-refund-refused",
+            crate::refund_policy::UNPAID_CODE => "coin-refund-unpaid",
             _ => self.state.as_str(),
         }
     }

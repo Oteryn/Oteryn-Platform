@@ -22,6 +22,8 @@ import time
 import tomllib
 import urllib.request
 
+from portal_assets import STATIC_PATHS
+
 ROOT = Path('/opt/oteryn-staging')
 # The only production path this CLI may observe, and only via production_idle().
 PRODUCTION_STATE = Path('/opt/oteryn-oracle/state/actions')
@@ -30,6 +32,7 @@ REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
 HUNT_JOURNAL_CONTRACT = 'OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md'
+STAGING_PORTAL = '/usr/local/bin/staging-portal'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
 DEPLOY_ONLY = '--deploy-only'
 RESULT_CODES = {'passed': 0, 'failed': 1, 'interrupted': 1}
@@ -427,6 +430,31 @@ def build(directory, sha, target):
              '--cpus', '0.3', '--memory', '512m', image, 'check-image'], timeout=120)
 
 
+def browser_preflight(sha):
+    # Import the same base config Playwright uses, inside the verified browser image.
+    probe = """
+const { default: config } = await import('./playwright.config.mjs');
+const { validateCapture } = await import('./ledger/capture.mjs');
+const capture = validateCapture(config.metadata?.ledger);
+process.exitCode = capture.revision === process.argv[1] ? 0 : 1;
+"""
+    name = f'{PROJECT}-qualification_browser_preflight'
+    try:
+        result = run(['docker', 'run', '--rm', '--name', name, '--pull=never',
+                      '--network', 'none', '--read-only', '--user', '10001:10001',
+                      '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
+                      '--cpus', '0.3', '--memory', '512m', '--pids-limit', '64',
+                      '--tmpfs', '/tmp:size=16m,uid=10001,gid=10001,mode=0700',
+                      '--env', 'HOME=/tmp', '--env', f'PORTAL_E2E_BINARY={STAGING_PORTAL}',
+                      image_tag(sha, 'browser'), '--input-type=module', '-e', probe, sha],
+                     check=False, timeout=60)
+    except subprocess.TimeoutExpired:
+        run(['docker', 'container', 'rm', '--force', name], check=False)
+        raise Refusal('staging browser provenance check timed out') from None
+    if result.returncode:
+        raise Refusal('staging browser image cannot provide ledger provenance for the selected SHA')
+
+
 def write(path, content):
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
         stream.write(content)
@@ -777,7 +805,7 @@ def configure(directory, sha):
     })
     env_file(directory, 'browser.env', {
         'PORTAL_E2E_ADMIN_DATABASE_URL': f'postgres://portal:{browser_password}@127.0.0.1:5432/postgres',
-        'PORTAL_E2E_BINARY': '/usr/local/bin/staging-portal',
+        'PORTAL_E2E_BINARY': STAGING_PORTAL,
         'PORTAL_E2E_SCRATCH': '/tmp/portal-e2e',
     })
     env_file(directory, 'pg-tests.env', {
@@ -875,9 +903,14 @@ def character_profile(directory):
 def ready(directory):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
-        connection.request('GET', '/readyz')
-        if connection.getresponse().status != 200:
-            return False
+        for path in ('/readyz', *STATIC_PATHS):
+            connection.request('GET', path)
+            response = connection.getresponse()
+            if response.status != 200:
+                return False
+            # The origin opened the file before returning 200. Bound the
+            # host's probe to response headers and close before the next GET.
+            connection.close()
     except (OSError, http.client.HTTPException):
         return False
     finally:
@@ -940,6 +973,9 @@ def seed(directory, entity, args, *, output=False):
 
 def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     tunnel = tunnel_environment()
+    for service in ('portal', 'portal-public'):
+        compose(directory, 'run', '--rm', '--no-deps', '-T', service, 'check-image',
+                env=tunnel or None, timeout=120)
     if tunnel:
         compose(directory, 'pull', 'cloudflared', env=tunnel)
     # Tear down optional services even when their host configuration was removed.
@@ -968,8 +1004,6 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
         compose(directory, *STAGING_PSQL, data=GAME_LCFA_HANDOFF)
     services = ['portal', 'portal-public', 'worker', 'ingress', 'sample-feed']
     profiles = tunnel.copy()
-    if tunnel:
-        services.append('cloudflared')
     listeners = [name for name in ('character-services', 'staging-gateway')
                  if name in profile.get('services', {})]
     if listeners:
@@ -983,6 +1017,9 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     else:
         compose(directory, 'up', '-d', *services)
     wait_ready(directory)
+    # Publish the tunnel only after the origin serves its static assets.
+    if tunnel:
+        compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'cloudflared', env=profiles)
     write(receipt, '')
 
 
@@ -1279,10 +1316,14 @@ def progress(directory, sha, phase):
         stream.write(phase + '\n')
 
 
-def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
+def build_browser(directory, checkout, sha, crates):
+    """Validate the browser inputs and build the image before the stack is replaced."""
     build_context(checkout, pg=bool(crates))
     progress(directory, sha, 'building browser')
     build(checkout, sha, 'browser')
+
+
+def run_qualification(directory, checkout, sha, spec, crates, password, sensitive, summary):
     progress(directory, sha, 'running Playwright')
     with qualification_database(directory):
         browser_ok, lines = playwright(directory, spec, sensitive)
@@ -1314,6 +1355,10 @@ def deploy(directory, sha, spec, crates, lock):
         production_idle()
         progress(directory, sha, 'building runtime')
         build(checkout, sha, 'runtime')
+        if spec != DEPLOY_ONLY:
+            build_browser(directory, checkout, sha, crates)
+            progress(directory, sha, 'checking browser provenance')
+            browser_preflight(sha)
         progress(directory, sha, 'starting fresh staging stack')
         qualify(sha)
         production_idle()

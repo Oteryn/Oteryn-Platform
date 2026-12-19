@@ -164,9 +164,9 @@ impl GameBoundary {
     /// Compatibility entry point for callers that authenticate with a detached signature.
     pub async fn ingest_receipt(&self, pool: &PgPool, raw: &[u8], signature: &[u8]) -> Result<()> {
         self.verify(raw, signature, 2048)?;
-        self.store_receipt(pool, raw).await
+        self.store_receipt(pool, raw).await.map(|_| ())
     }
-    async fn store_receipt(&self, pool: &PgPool, raw: &[u8]) -> Result<()> {
+    async fn store_receipt(&self, pool: &PgPool, raw: &[u8]) -> Result<AccountId> {
         self.settings.ready()?;
         let receipt = Receipt::parse(raw)?;
         if receipt.source_authority != self.authority {
@@ -179,14 +179,14 @@ impl GameBoundary {
         let (intent_raw, intent_hash, account) = command.ok_or(Error::NoPending)?;
         // An authenticated exact replay of immutable evidence needs no lifecycle locks.
         if replayed_receipt(&mut tx, operation, raw).await? {
-            return Ok(());
+            return Ok(account);
         }
         lock_lifecycle_account(&mut tx, account)
             .await?
             .ok_or(Error::UnknownState)?;
         // Another delivery may have committed while this one waited.
         if replayed_receipt(&mut tx, operation, raw).await? {
-            return Ok(());
+            return Ok(account);
         }
         let current = self.recovery(&mut tx).await?;
         if wire::number(&receipt.decided_at, false)? > now(&mut tx).await?.saturating_add(5) {
@@ -299,7 +299,7 @@ impl GameBoundary {
                 .bind(operation).bind(payload).bind(decided_at).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(account)
     }
     pub async fn ingest_projection(
         &self,
@@ -857,6 +857,46 @@ impl GameBoundary {
         tx.commit().await?;
         Ok(())
     }
+    /// Advisory resync floor for a pending Close committed before the current
+    /// recovery generation: the acknowledged restore plus five seconds of
+    /// source clock uncertainty, rounded up to the next wire second. It
+    /// changes no acceptance rule.
+    async fn resnapshot_floor(&self, pool: &PgPool, account: AccountId) -> Result<Option<i64>> {
+        let mut tx = pool.begin().await?;
+        let generation: Option<String> = sqlx::query_scalar(
+            "SELECT r.recovery_generation
+             FROM account_terminations t
+             JOIN plat3_closure_work w ON w.termination_id=t.id AND w.account_id=t.account_id
+             JOIN plat3_closure_receipts r ON r.operation_id=w.close_operation_id
+             WHERE t.account_id=$1 AND t.cancelled_at IS NULL AND t.finalized_at IS NULL
+               AND w.resolution IS NULL
+               AND convert_from(r.receipt,'UTF8')::jsonb->>'outcome'='COMMITTED'
+             ORDER BY w.generation DESC LIMIT 1",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(generation) = generation else {
+            return Ok(None);
+        };
+        let current = match self.recovery(&mut tx).await {
+            Ok(current) => current,
+            Err(Error::UnknownState) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if wire::number(&generation, true)? >= current {
+            return Ok(None);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT floor(extract(epoch FROM acknowledged_at))::bigint + 6
+             FROM character_restore_notices
+             WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL",
+        )
+        .bind(format!("{current:020}"))
+        .fetch_optional(&mut *tx)
+        .await?)
+    }
+
     async fn proof(
         &self,
         tx: &mut Transaction<'_, Postgres>,

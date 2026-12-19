@@ -462,8 +462,26 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     let operation_status = qualification.as_ref().map(|_| locale.text("status-title"));
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind' IN ('adjust','reverse_transfer') AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
-        .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
+    // Native refunds show their amount at the order's stored currency exponent.
+    let rows = sqlx::query(
+        "SELECT op.id,op.target_id,op.actor_id,op.command,op.review,coin.exponent
+         FROM commerce_operations op
+         LEFT JOIN coin_purchase_orders coin ON coin.payment_intent_id=op.target_id
+             AND op.command->>'kind' IN ('refund','refund_coins')
+         WHERE op.result IS NULL
+           AND ($3::uuid IS NULL OR (op.created_at,op.id)>(
+               SELECT created_at,id FROM commerce_operations WHERE id=$3))
+           AND ((op.command->>'kind' IN ('adjust','reverse_transfer') AND $1)
+                OR (op.command->>'kind' IN ('refund','refund_coins') AND $2)
+                OR (op.command->>'kind'='grant' AND $4))
+         ORDER BY op.created_at,op.id LIMIT 101",
+    )
+    .bind(actions.iter().any(|a| a.key == "adjust"))
+    .bind(actions.iter().any(|a| a.key == "refund"))
+    .bind(filter.after)
+    .bind(actions.iter().any(|a| a.key == "grant"))
+    .fetch_all(&s.pool)
+    .await;
     let mut pending = match rows.and_then(|rows| {
         rows.into_iter()
             .map(|r| {
@@ -494,6 +512,11 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
                 let currency = review.get("currency").and_then(Value::as_str);
+                let exponent = r
+                    .try_get::<Option<i16>, _>("exponent")?
+                    .map(u8::try_from)
+                    .transpose()
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
                 Ok(Pending {
                     id: r.try_get("id")?,
                     target: r.try_get("target_id")?,
@@ -508,7 +531,15 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     refund_amount: amount
                         .filter(|_| matches!(kind, "refund" | "refund_coins"))
                         .zip(currency)
-                        .map(|(amount, currency)| format_refund_amount(amount, currency)),
+                        .map(|(amount, currency)| match exponent {
+                            Some(exponent) => oteryn_payments::coin::Price {
+                                minor_units: amount,
+                                currency: currency.to_owned(),
+                                exponent,
+                            }
+                            .display(),
+                            None => format_refund_amount(amount, currency),
+                        }),
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
@@ -615,12 +646,18 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
             authority: &authority,
             csrf: csrf.map(|value| value.0),
         };
+        let id = request.request_id;
         return match request_refund(&s, guard, request).await {
-            Ok(()) => Redirect::to("/admin/commerce").into_response(),
+            Ok(()) => match recorded_cancellation(&s.pool, id).await {
+                Ok(false) => Redirect::to("/admin/commerce").into_response(),
+                Ok(true) => failure(locale, Error::Cancelled),
+                Err(error) => failure(locale, error.into()),
+            },
             Err(error) => error.response(&chrome),
         };
     }
     match s.submit(context, request).await {
+        Ok(outcome) if outcome.cancelled => failure(locale, Error::Cancelled),
         Ok(_) => match form.wallet_account {
             Some(account) => {
                 Redirect::to(&format!("/admin/commerce/wallet?account={account}")).into_response()
@@ -629,6 +666,17 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         },
         Err(e) => failure(locale, e),
     }
+}
+
+/// A replayed refund request reports the recorded cancellation instead of a fresh acceptance.
+async fn recorded_cancellation(pool: &sqlx::PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(result->>'status' = 'cancelled', false) FROM commerce_operations WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map(|cancelled| cancelled.unwrap_or(false))
 }
 
 async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
@@ -941,7 +989,7 @@ fn approval_error(error: Error) -> staff_actions::Error {
     match error {
         Error::Denied => staff_actions::Error::Forbidden,
         Error::Invalid => staff_actions::Error::Invalid,
-        Error::Conflict => staff_actions::Error::Conflict,
+        Error::Conflict | Error::Cancelled => staff_actions::Error::Conflict,
         Error::RefundPolicy(_) | Error::Disabled | Error::Unavailable | Error::Storage(_) => {
             staff_actions::Error::Unavailable
         }
@@ -1017,6 +1065,7 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+        Error::Cancelled => (StatusCode::CONFLICT, "request-cancelled"),
         Error::Disabled => (StatusCode::NOT_FOUND, "unavailable"),
         Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::ExceedsUnspent { .. }) => {
             (StatusCode::CONFLICT, "refund-spent")

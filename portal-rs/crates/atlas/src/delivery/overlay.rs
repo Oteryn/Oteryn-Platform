@@ -10,9 +10,10 @@ use oteryn_world::{VersionStatus, WorldStore};
 use tokio::{fs::File, io::AsyncReadExt};
 
 use super::Delivery;
-use crate::tiles::Manifest;
+use crate::{tiles::Manifest, web};
 
 const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
+const OVERVIEW_TILE: &str = "0/0/0.webp";
 
 #[derive(Template)]
 #[template(path = "overlay.html", config = "src/delivery/askama.toml")]
@@ -91,7 +92,6 @@ pub(super) async fn render(
             || !(1..=256).contains(&overview.height)
             || overview.columns != 1
             || overview.rows != 1
-            || !manifest.tiles.iter().any(|tile| tile.path == "0/0/0.webp")
         {
             return None;
         }
@@ -110,9 +110,31 @@ pub(super) async fn render(
             })
             .collect();
         if !markers.is_empty() {
+            let Some(tile) = manifest
+                .tiles
+                .iter()
+                .find(|tile| tile.path == OVERVIEW_TILE)
+            else {
+                continue;
+            };
+            if web::read_tile(
+                &directory
+                    .join(commit)
+                    .join(floor.to_string())
+                    .join(OVERVIEW_TILE),
+                &tile.sha256,
+            )
+            .await
+            .is_none()
+            {
+                continue;
+            }
             floors.push(Floor {
                 number: floor,
-                tile: format!("/atlas/tiles/{commit}/{floor}/0/0/0.webp"),
+                tile: format!(
+                    "/atlas/tiles/{commit}/{floor}/{OVERVIEW_TILE}?publication={}",
+                    delivery.version
+                ),
                 width: overview.width,
                 height: overview.height,
                 markers,

@@ -1327,15 +1327,56 @@ async fn r2_native_authorize_when_browser_login_is_unavailable() -> TestResult {
     db.close().await
 }
 
+fn ticket_scope_enabled(pairs: &[(&str, &str)]) -> bool {
+    game_ticket_enabled(|key| {
+        pairs
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| (*value).into())
+    })
+}
+
+const DEVICE_SETTINGS: [(&str, &str); 3] = [
+    ("OTERYN_ENV", "testing"),
+    ("APP_ENV", "testing"),
+    ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+];
+
+const NATIVE_TLS_SETTINGS: [(&str, &str); 3] = [
+    ("OTERYN_NATIVE_TLS_BIND", "127.0.0.1:3443"),
+    ("OTERYN_NATIVE_TLS_CERT_FILE", "cert.pem"),
+    ("OTERYN_NATIVE_TLS_KEY_FILE", "key.pem"),
+];
+
+#[test]
+fn remembered_device_ticket_scope_requires_native_tls() {
+    assert!(!ticket_scope_enabled(&DEVICE_SETTINGS));
+
+    let mut settings = DEVICE_SETTINGS.to_vec();
+    settings.extend(NATIVE_TLS_SETTINGS);
+    assert!(ticket_scope_enabled(&settings));
+
+    for (index, (key, _)) in NATIVE_TLS_SETTINGS.into_iter().enumerate() {
+        let mut incomplete = settings.clone();
+        incomplete.remove(DEVICE_SETTINGS.len() + index);
+        assert!(!ticket_scope_enabled(&incomplete), "missing {key}");
+        incomplete.push((key, " "));
+        assert!(!ticket_scope_enabled(&incomplete), "blank {key}");
+    }
+    settings[DEVICE_SETTINGS.len()].1 = "invalid-bind";
+    assert!(!ticket_scope_enabled(&settings));
+
+    settings.push(("PORTAL_GAME_TICKETS_ENABLED", "true"));
+    assert!(ticket_scope_enabled(&settings));
+}
+
 #[test]
 fn game_ticket_scope_follows_native_deployment_settings() -> TestResult {
-    let enabled = |pairs: &[(&str, &str)]| {
-        game_ticket_enabled(|key| {
-            pairs
-                .iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| (*value).into())
-        })
+    let enabled = ticket_scope_enabled;
+    let with_tls = |settings: &[(&str, &str)]| {
+        let mut settings = settings.to_vec();
+        settings.extend(NATIVE_TLS_SETTINGS);
+        enabled(&settings)
     };
     assert!(!enabled(&[
         ("OTERYN_ENV", "testing"),
@@ -1345,18 +1386,23 @@ fn game_ticket_scope_follows_native_deployment_settings() -> TestResult {
         ("OTERYN_ENV", "testing"),
         ("PORTAL_GAME_TICKETS_ENABLED", "true"),
     ]));
-    assert!(enabled(&[
+    assert!(!enabled(&[
         ("OTERYN_ENV", "preprod"),
         ("APP_ENV", "preproduction"),
         ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
     ]));
-    assert!(!enabled(&[
+    assert!(with_tls(&[
+        ("OTERYN_ENV", "preprod"),
+        ("APP_ENV", "preproduction"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+    ]));
+    assert!(!with_tls(&[
         ("OTERYN_ENV", "testing"),
         ("APP_ENV", "testing"),
         ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
         ("OTERYN_NATIVE_REMEMBERED_DEVICES_IDLE_SECONDS", "0"),
     ]));
-    assert!(!enabled(&[
+    assert!(!with_tls(&[
         ("OTERYN_ENV", "production"),
         ("APP_ENV", "testing"),
         ("PORTAL_GAME_TICKETS_ENABLED", "true"),

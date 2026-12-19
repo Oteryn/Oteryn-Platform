@@ -154,7 +154,7 @@ async fn report(
             query.week,
             &token,
             &state,
-            service.flags.email_delivery(),
+            service.can_opt_in().await.map_err(status)?,
         )
         .map_err(status)?
     } else {
@@ -209,17 +209,16 @@ async fn note(
 ) -> std::result::Result<Response, StatusCode> {
     let (account, token) = actor(&service, &headers).await?;
     let locale = Locale::parse(&lang).map_err(status)?;
+    let selection = format!("/notes?kind={}&id={}", target.kind(), target.id);
     let (revision, body) = service.note_editor(account, target).await.map_err(status)?;
-    Ok(Html(
-        render::note(
-            locale,
-            &token,
-            revision,
-            body.as_deref().unwrap_or_default(),
-        )
-        .map_err(status)?,
+    let html = render::note(
+        locale,
+        &token,
+        revision,
+        body.as_deref().unwrap_or_default(),
     )
-    .into_response())
+    .map_err(status)?;
+    Ok(report_page(locale, StatusCode::OK, html, &selection))
 }
 async fn save_note(
     State(service): State<Reports>,
@@ -348,6 +347,16 @@ async fn weekly_note(
 }
 
 fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: String) -> Response {
+    report_page(
+        locale,
+        status,
+        html,
+        &format!("/weekly-note?week={}", week.start),
+    )
+}
+
+/// The shared footer needs the page's validated selection in the alternate locale.
+fn report_page(locale: Locale, status: StatusCode, html: String, suffix: &str) -> Response {
     let other = match locale {
         Locale::En => "pl",
         Locale::Pl => "en",
@@ -356,8 +365,7 @@ fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: St
     response
         .extensions_mut()
         .insert(oteryn_web::chrome::AlternateUrl(format!(
-            "/{other}/account/journal/reports/weekly-note?week={}",
-            week.start
+            "/{other}/account/journal/reports{suffix}"
         )));
     response
 }

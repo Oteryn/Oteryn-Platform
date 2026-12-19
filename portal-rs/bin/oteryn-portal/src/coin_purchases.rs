@@ -42,33 +42,40 @@ fn configured_router_with(
     host: Arc<dyn CoinHost>,
 ) -> Router {
     let settings = CoinSettings::from_lookup(&lookup);
-    let service = if settings.enabled {
+    let sandbox_enabled = settings.enabled;
+    let sandbox = if sandbox_enabled {
         sandbox_provider().map(|provider| {
             let coins = Arc::new(CoinPurchases::new(
+                pool.clone(),
+                settings,
+                provider.clone(),
+                host.clone(),
+            ));
+            (coins, provider)
+        })
+    } else {
+        None
+    };
+    // Sale selection and settlement have independent configuration.
+    let stripe = StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
+        .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
+        .map(|(settings, provider)| {
+            let coins = Arc::new(CoinPurchases::with_stripe(
                 pool.clone(),
                 settings,
                 provider.clone(),
                 host,
             ));
             (coins, provider)
-        })
-    } else if let Some((settings, provider)) =
-        StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
-            .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
-    {
-        let coins = Arc::new(CoinPurchases::with_stripe(
-            pool.clone(),
-            settings,
-            provider.clone(),
-            host,
-        ));
-        let webhook = provider_webhook::stripe_router(coins.clone(), provider);
-        return checkout_routes(pool, Some(coins)).merge(webhook);
+        });
+    let purchases = if sandbox_enabled {
+        sandbox.as_ref().map(|(coins, _)| coins.clone())
     } else {
-        None
+        stripe.as_ref().map(|(coins, _)| coins.clone())
     };
-    let webhook = provider_webhook::configured_router(pool.clone(), service.clone());
-    checkout_routes(pool, service.map(|(coins, _)| coins)).merge(webhook)
+    let webhook =
+        provider_webhook::configured_router_with_stripe(pool.clone(), sandbox, stripe, lookup);
+    checkout_routes(pool, purchases).merge(webhook)
 }
 
 fn checkout_routes(pool: PgPool, service: Option<Arc<CoinPurchases>>) -> Router {
@@ -293,7 +300,7 @@ impl<P: PurchaseProjection> CoinHost for Host<P> {
 
 // Keep the configured LCFA policy alongside its reader. The crate exposes a
 // pool-backed read, so the purchase adapter rechecks the same evidence locally
-// on the order connection while retaining the feed row through commit.
+// on the purchase connection while retaining the restore and feed locks through commit.
 trait PurchaseProjection: Send + Sync {
     fn reader(&self) -> &lcfa::Projection;
     fn ownership_in<'a>(
@@ -329,6 +336,11 @@ impl FencedProjection {
         character: Uuid,
     ) -> Result<Ownership, sqlx::Error> {
         // The quote or order transaction holds the Character Authority issuance fence.
+        // Restore takes this row exclusively before reopening transfers. Defer
+        // while a restore is active to avoid waiting with other locks held.
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE NOWAIT")
+            .fetch_one(&mut *connection)
+            .await?;
         // LCFA publication and epoch changes lock this row exclusively. Read
         // freshness and the snapshot in a new statement after any lock wait.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")

@@ -31,7 +31,9 @@ accept = Accept invitation
 signup-paused = Registration is temporarily paused. Use this invitation link again when registration reopens.
 login-paused = Sign-in is temporarily unavailable. Use this invitation link again when sign-in returns.
 retry-invitation = Check again
-accept-hint = Only eligible accounts can accept an invitation.
+accept-hint = Accept this invitation to continue to your referrals page.
+accept-hint-returning = Sign in to continue to your referrals page.
+accept-hint-new = Continue to registration. Only eligible new accounts can accept a new-player invitation.
 mail-title = You are invited to Oteryn
 mail-body = A player invited you to Oteryn. Open this link in your browser to continue:
 create-link = Create referral link
@@ -59,3 +61,5 @@ operations-held = Game entitlements on hold
 enabled = Enabled
 disabled = Disabled
 ready = Available
+
+account-login-paused = Sign-in is temporarily unavailable. Try again later.

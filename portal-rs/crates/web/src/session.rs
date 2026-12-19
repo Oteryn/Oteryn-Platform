@@ -116,6 +116,9 @@ impl<T> SessionKey<T> {
             marker: std::marker::PhantomData,
         }
     }
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
 }
 
 struct Record {
@@ -714,7 +717,7 @@ pub async fn rotate_for_mfa(
     .bind(hash(&record.id))
     .bind(hash(&id))
     .bind(&csrf)
-    .bind(sqlx::types::Json(data))
+    .bind(sqlx::types::Json(&data))
     .bind(previous_account)
     .bind(f64::from(
         session
@@ -725,12 +728,38 @@ pub async fn rotate_for_mfa(
     .bind(f64::from(session.config.absolute_seconds))
     .execute(&mut *tx)
     .await?;
-    if changed.rows_affected() != 1 {
+    let session_id = if changed.rows_affected() == 1 {
+        record.session_id
+    } else if previous_account.is_none() {
+        // Email verification can retire the guest row while this login waits
+        // for the account. Start a fresh guest only when that row is gone, not
+        // when another request rotated it or it expired.
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             SELECT $1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),
+                    now()+make_interval(secs=>$6),
+                    jsonb_strip_nulls(jsonb_build_object('oauth_return',$7::jsonb->>'mfa_native_return')) || $7
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$8)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(sqlx::types::Json(data))
+        .bind(record.session_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?
+    } else {
         return Err(sqlx::Error::RowNotFound);
-    }
+    };
     tx.commit().await?;
     inner.record = Some(Record {
-        session_id: record.session_id,
+        session_id,
         id: id.clone(),
         csrf,
         account_id: None,
@@ -750,9 +779,13 @@ pub enum PrivilegeChange {
     /// Clears the browser cookie unless the resolved row now has a replacement token.
     LogoutUnlessRotated,
     Sudo(OffsetDateTime),
-    /// Replaces the identifier and CSRF token without changing the account.
+    /// Replaces the identifier and CSRF token without changing the account or
+    /// granting anything. Only this rotation lets a lost cookie recover.
     Reissue,
-    /// Rotates an anonymous session in place and clears its prior data.
+    /// Like [`Self::Reissue`], for a rotation that a privilege grant follows.
+    /// The previous cookie never recovers it.
+    ReissueBeforeGrant,
+    /// Clears prior anonymous data and rotates the token, or starts fresh if the row was deleted.
     ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
@@ -838,6 +871,75 @@ pub async fn finish_mfa_in(
         },
         data,
     ))
+}
+
+/// Sign the request's guest session in on the caller's transaction, removing
+/// `clear_keys` from its data. Verification can delete the guest row after the
+/// request passed CSRF, so a deleted row is replaced by a fresh authenticated
+/// one; a surviving row with another token was rotated by a competing request.
+pub async fn rotate_guest_login_in_transaction(
+    session: &BrowserSession,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    generation: i64,
+    clear_keys: &[&str],
+) -> Result<CommittedRotation, sqlx::Error> {
+    let inner = session.inner.lock().await;
+    let record = inner
+        .record
+        .as_ref()
+        .filter(|record| record.account_id.is_none())
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let id = random_token()?;
+    let csrf = random_token()?;
+    let changed = sqlx::query(
+        "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,
+             authorization_generation=$5,data=data-$6::text[],sudo_until=NULL,
+             updated_at=clock_timestamp(),ip=$8::text::inet,user_agent_summary=$9
+         WHERE id_hash=$1 AND account_id IS NULL AND csrf_token=$7
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+    )
+    .bind(hash(&record.id))
+    .bind(hash(&id))
+    .bind(&csrf)
+    .bind(account)
+    .bind(generation)
+    .bind(clear_keys)
+    .bind(&record.csrf)
+    .bind(session.ip.map(|ip| ip.to_string()))
+    .bind(&session.agent)
+    .execute(&mut **tx)
+    .await?;
+    let session_id = if changed.rows_affected() == 1 {
+        record.session_id
+    } else {
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,account_id,authorization_generation,ip,
+                  user_agent_summary,idle_expires_at,absolute_expires_at)
+             SELECT $1,$2,$3,$4,$5::text::inet,$6,
+                 now()+make_interval(secs=>$7),now()+make_interval(secs=>$8)
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$9)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(account)
+        .bind(generation)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(record.session_id)
+        .fetch_one(&mut **tx)
+        .await?
+    };
+    Ok(CommittedRotation {
+        session_id,
+        id,
+        csrf,
+        account: Some(account),
+    })
 }
 
 pub async fn rotate_in_transaction(
@@ -1113,6 +1215,9 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     {
         return Err(sqlx::Error::RowNotFound);
     }
+    if matches!(change, PrivilegeChange::Reissue) {
+        allow_rotation_recovery(&mut tx).await?;
+    }
     let id = random_token()?;
     let csrf = random_token()?;
     let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
@@ -1169,9 +1274,31 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?
     };
-    if result.rows_affected() != 1 {
+    let session_id = if result.rows_affected() == 1 {
+        session_id
+    } else if matches!(change, PrivilegeChange::ResetAnonymous) {
+        // Verification can delete the anonymous row after this request passed
+        // CSRF. A surviving stable ID means the row now belongs to another
+        // token or has expired, so only a deleted row starts fresh.
+        sqlx::query_scalar(
+            "INSERT INTO web_sessions
+                 (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at)
+             SELECT $1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)
+             WHERE NOT EXISTS (SELECT 1 FROM web_sessions WHERE session_id=$7)
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(session.ip.map(|ip| ip.to_string()))
+        .bind(&session.agent)
+        .bind(f64::from(session.config.idle_seconds))
+        .bind(f64::from(session.config.absolute_seconds))
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
         return Err(sqlx::Error::RowNotFound);
-    }
+    };
     tx.commit().await?;
     inner.cookie = Some(cookie(&id));
     inner.record = Some(Record {
@@ -1547,6 +1674,128 @@ async fn refresh_session<'e>(
     .await
 }
 
+/// Marks rotations in this transaction as granting nothing, so a lost cookie
+/// may recover them. Every other rotation is never recoverable.
+async fn allow_rotation_recovery(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('oteryn.rotation_recoverable','on',true)")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A browser whose rotated cookie never arrived still presents the previous
+/// token. Shortly after a rotation that neither changed the account nor granted
+/// new privileges, recover once by reissuing the unused successor under a fresh
+/// token. Later reuse of the previous token revokes the successor.
+const ROTATION_GRACE_SECONDS: f64 = 60.0;
+
+async fn recover_lost_rotation(
+    layer: &SessionLayer,
+    presented_hash: &[u8],
+    idle_seconds: i32,
+    allow_recovery: bool,
+) -> Result<Option<(SessionRow, String)>, sqlx::Error> {
+    let candidate: Option<(Uuid, bool, bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT h.successor_id,
+                h.rotated_at>clock_timestamp()-make_interval(secs=>$2),
+                h.recoverable AND h.recovered_at IS NULL,
+                s.account_id
+         FROM web_session_cookie_history h
+         JOIN web_sessions s ON s.session_id=h.successor_id
+         WHERE h.id_hash=$1 AND h.rotated_at IS NOT NULL AND h.expires_at>clock_timestamp()
+           AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()",
+    )
+    .bind(presented_hash)
+    .bind(ROTATION_GRACE_SECONDS)
+    .fetch_optional(&layer.pool)
+    .await?;
+    let Some((successor, in_window, recoverable, account)) = candidate else {
+        return Ok(None);
+    };
+    if in_window && !(recoverable && allow_recovery) {
+        // A concurrent request or a privilege change keeps the conflict response.
+        return Ok(None);
+    }
+    let mut tx = layer.pool.begin().await?;
+    oteryn_db::mutation_budget(&mut tx).await?;
+    if let Some(account) = account {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Lock the successor before its history row, in the order session
+    // updates and their triggers take them.
+    sqlx::query("SELECT 1 FROM web_sessions WHERE session_id=$1 FOR UPDATE")
+        .bind(successor)
+        .execute(&mut *tx)
+        .await?;
+    // Re-evaluate under the row lock: one presentation may recover or revoke.
+    let locked: Option<(bool, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT rotated_at>clock_timestamp()-make_interval(secs=>$2),
+                recoverable AND recovered_at IS NULL, successor_hash
+         FROM web_session_cookie_history
+         WHERE id_hash=$1 AND successor_id=$3 AND rotated_at IS NOT NULL
+           AND successor_hash IS NOT NULL AND expires_at>clock_timestamp()
+         FOR UPDATE",
+    )
+    .bind(presented_hash)
+    .bind(ROTATION_GRACE_SECONDS)
+    .bind(successor)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((in_window, recoverable, successor_hash)) = locked else {
+        return Ok(None);
+    };
+    if !in_window {
+        sqlx::query("DELETE FROM web_sessions WHERE session_id=$1")
+            .bind(successor)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM web_session_cookie_history WHERE id_hash=$1")
+            .bind(presented_hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(None);
+    }
+    if !recoverable || !allow_recovery {
+        return Ok(None);
+    }
+    let id = random_token()?;
+    let csrf = random_token()?;
+    // The successor must still hold the token issued by that rotation, and no
+    // request may have presented it since: otherwise the browser has it.
+    let recovered: Option<SessionRow> = sqlx::query_as(
+        "UPDATE web_sessions s SET id_hash=$3, csrf_token=$4, last_seen_at=now(), updated_at=now(),
+             idle_expires_at=LEAST(s.absolute_expires_at,now()+make_interval(secs=>$5))
+         FROM web_session_cookie_history h
+         WHERE h.id_hash=$1 AND s.session_id=h.successor_id AND s.id_hash=$2
+           AND s.last_seen_at<h.rotated_at AND s.account_id IS NOT NULL
+           AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()
+         RETURNING s.session_id,s.csrf_token,s.account_id",
+    )
+    .bind(presented_hash)
+    .bind(&successor_hash)
+    .bind(hash(&id))
+    .bind(&csrf)
+    .bind(f64::from(idle_seconds))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(recovered) = recovered else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE web_session_cookie_history SET recovered_at=clock_timestamp() WHERE id_hash=$1",
+    )
+    .bind(presented_hash)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((recovered, id)))
+}
+
 async fn run(
     layer: &SessionLayer,
     request: &mut Request,
@@ -1623,8 +1872,27 @@ async fn run(
                 None,
             )
         };
+        let mut row = row;
+        // Recover only on safe methods: a refused unsafe request would consume
+        // recovery without delivering the replacement cookie. A late reuse by
+        // any method still revokes the successor.
+        let safe = matches!(*request.method(), Method::GET | Method::HEAD);
+        if row.is_none()
+            && refresh
+            && let Some((recovered, id)) =
+                recover_lost_rotation(layer, &id_hash, layer.config.idle_seconds, safe).await?
+        {
+            let mut inner = session.inner.lock().await;
+            inner.cookie = Some(cookie(&id));
+            inner.record = Some(Record {
+                session_id: recovered.0,
+                id,
+                csrf: recovered.1,
+                account_id: recovered.2,
+            });
+        }
         session.presented_hash = Some(id_hash);
-        if let Some((session_id, csrf, account_id)) = row {
+        if let Some((session_id, csrf, account_id)) = row.take() {
             session.inner.lock().await.record = Some(Record {
                 session_id,
                 id: id.into(),

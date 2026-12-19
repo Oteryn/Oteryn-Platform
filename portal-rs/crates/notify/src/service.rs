@@ -9,6 +9,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -97,6 +98,8 @@ impl AccountState for DenyAccounts {
 pub enum EmailTemplate {
     NewDevice { device: String },
     PasswordChanged,
+    RecoveryKeyConfirmed,
+    TotpConfirmed,
     News { title: String, body: String },
     Newsletter { title: String, body: String },
     Support { body: String },
@@ -130,6 +133,8 @@ impl EmailTemplate {
         match self {
             Self::NewDevice { .. } => "new-device",
             Self::PasswordChanged => "password-changed",
+            Self::RecoveryKeyConfirmed => "recovery-key-confirmed",
+            Self::TotpConfirmed => "totp-confirmed",
             Self::News { .. } | Self::Newsletter { .. } => "news",
             Self::Support { .. } => "support",
             Self::JournalReminder { .. } => "journal-reminder",
@@ -137,7 +142,10 @@ impl EmailTemplate {
     }
     pub fn category(&self) -> Category {
         match self {
-            Self::NewDevice { .. } | Self::PasswordChanged => Category::Security,
+            Self::NewDevice { .. }
+            | Self::PasswordChanged
+            | Self::RecoveryKeyConfirmed
+            | Self::TotpConfirmed => Category::Security,
             Self::News { .. } | Self::Newsletter { .. } => Category::News,
             Self::Support { .. } => Category::Support,
             Self::JournalReminder { .. } => Category::JournalReminder,
@@ -155,6 +163,11 @@ impl EmailTemplate {
                 format!("{}: {device}", tr("device-login")?),
             ),
             Self::PasswordChanged => (tr("password-changed")?, tr("password-body")?),
+            Self::RecoveryKeyConfirmed => (
+                tr("recovery-key-confirmed")?,
+                tr("recovery-key-confirmed-body")?,
+            ),
+            Self::TotpConfirmed => (tr("totp-confirmed")?, tr("totp-confirmed-body")?),
             Self::News { title, body } | Self::Newsletter { title, body } => {
                 (title.clone(), body.clone())
             }
@@ -639,9 +652,6 @@ impl Notifications {
             return Ok(());
         }
         let category = Category::parse(&category)?;
-        if category == Category::Forum && !crate::forum::deliverable(&self.pool, id).await? {
-            return Ok(());
-        }
         let email = Email {
             id,
             recipient,
@@ -661,22 +671,42 @@ impl Notifications {
         {
             return self.suppress_reminder(id).await;
         }
-        let state = self
-            .accounts
-            .recipient(account, category)
-            .await?
-            .ok_or_else(invalid)?;
+        let state = self.accounts.recipient(account, category).await;
+        let (tx, enabled) = if category == Category::Security {
+            (None, true)
+        } else {
+            // Keep the consent lock through SMTP so withdrawal and dispatch
+            // cannot pass each other. Forum also locks the thread subscription.
+            let mut tx = self.pool.begin().await?;
+            oteryn_db::mutation_budget(&mut tx).await?;
+            let enabled = if category == Category::Forum {
+                crate::forum::deliverable(&mut tx, id).await?
+            } else {
+                let enabled: Option<bool> = outbox::query_scalar(
+                    "SELECT email_enabled FROM account_notification_prefs
+                     WHERE account_id=$1 AND category=$2 FOR SHARE",
+                )
+                .bind(account)
+                .bind(category.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+                enabled == Some(true)
+            };
+            (Some(tx), enabled)
+        };
+        if category == Category::Forum && !enabled {
+            return Ok(());
+        }
+        let state = state?.ok_or_else(invalid)?;
         if state.email != email.recipient {
             return Err(invalid());
         }
-        if category != Category::Security {
-            let enabled: Option<bool> = outbox::query_scalar("SELECT email_enabled FROM account_notification_prefs WHERE account_id=$1 AND category=$2").bind(account).bind(category.as_str()).fetch_optional(&self.pool).await?;
-            if enabled != Some(true) {
-                if reminder.is_some() {
-                    return self.suppress_reminder(id).await;
-                }
-                return Ok(());
+        if !enabled {
+            drop(tx);
+            if reminder.is_some() {
+                return self.suppress_reminder(id).await;
             }
+            return Ok(());
         }
         if category == Category::News
             && let Some(link) = email.unsubscribe.as_deref()
@@ -688,11 +718,19 @@ impl Notifications {
         {
             return Ok(());
         }
-        sender.send(&email).await?;
-        outbox::query("UPDATE email_outbox SET delivered_at=now(),updated_at=now() WHERE id=$1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        let delivered = outbox::query(
+            "UPDATE email_outbox SET delivered_at=statement_timestamp(),updated_at=statement_timestamp()
+             WHERE id=$1",
+        )
+        .bind(id);
+        if let Some(mut tx) = tx {
+            tokio::time::timeout(Duration::from_secs(10), sender.send(&email)).await??;
+            delivered.execute(&mut *tx).await?;
+            tx.commit().await?;
+        } else {
+            sender.send(&email).await?;
+            delivered.execute(&self.pool).await?;
+        }
         Ok(())
     }
 }

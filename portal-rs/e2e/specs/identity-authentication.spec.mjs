@@ -13,8 +13,8 @@ const mfaError = locale => localized(locale,
   'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.',
 );
 const mfaCodeError = locale => localized(locale,
-  'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.',
-  'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.',
+  'The code could not be verified. Try a current authenticator code or an unused recovery code.',
+  'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji albo nieużytego kodu odzyskiwania.',
 );
 
 test('login rejects wrong and closed credentials and renders the rate limit', async ({ page }, info) => {
@@ -139,11 +139,12 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
     ? OTPAuth.URI.parse(provisioning)
     : new OTPAuth.TOTP({ secret: provisioning, algorithm: 'SHA1', digits: 6, period: 30 });
   const enrollmentCode = totp.generate();
-  await submit(page, confirm, { password: account.password, code: enrollmentCode });
+  await submit(page, confirm, { password: account.password, code: enrollmentCode, step_up: key });
 
   const codes = page.getByRole('textbox', { name: t('Recovery code', 'Kod odzyskiwania') });
   await expect(codes.first()).toBeVisible();
   const recovery = await codes.first().inputValue();
+  const second = await codes.nth(1).inputValue();
   await page.locator('main').getByRole('link', { name: t('Sign in', 'Zaloguj się') }).click();
   await signIn(page, locale, account);
   await expect(page).toHaveURL(`${settings}/challenge`);
@@ -175,16 +176,9 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   await submit(page, challenge, { code: recovery });
   await expect(page.locator('main [role=alert]')).toHaveText(mfaCodeError(locale));
 
-  // Sending and redeeming the email code spends two slots in the same MFA
-  // challenge budget. Use another source while keeping the account and challenge.
+  // Another unused recovery code signs in from a separate client source.
   await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
-  const fallbackForm = 'main form[action$="/mfa/email"]';
-  await expect(page.locator(fallbackForm).getByRole('button', { name: t(
-    'Send a fallback code by email', 'Wyślij kod zapasowy e-mailem',
-  ) })).toBeVisible();
-  await submit(page, fallbackForm);
-  const emailCode = await mailLink(page, account.email, /(?:\r?\n){2}[a-f0-9]{64}(?=\r?\n|$)/);
-  await submit(page, challenge, { code: emailCode.trim() });
+  await submit(page, challenge, { code: second });
   await expect(page).toHaveURL(`/${locale}/`);
   await page.setExtraHTTPHeaders({});
 

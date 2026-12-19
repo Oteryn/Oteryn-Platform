@@ -399,7 +399,7 @@ pub async fn complete_with(
                 .execute(&mut *tx)
                 .await?;
             crate::recovery_key::revoke_authorizations(&mut tx, id).await?;
-            recovery_key::revoke_password_replacement_credentials(&mut tx, id).await?;
+            recovery_key::revoke_mailbox_reset_credentials(&mut tx, id).await?;
             crate::email_change::cancel_pending(&mut tx, id).await?;
             sqlx::query("INSERT INTO credential_security_events(account_id,kind) VALUES($1,'password_changed')").bind(id).execute(&mut *tx).await?;
             accepted = true;
@@ -528,7 +528,9 @@ pub async fn issue_key_reissue(
     let id = lock_reset_owner(&mut tx, &email)
         .await?
         .ok_or(Error::Rejected)?;
-    if !live_backup(&mut tx, id, &email, false).await? {
+    // A confirmed key is changed only with the signed-in step-up, so the
+    // backup mailbox is not offered a replacement it could never confirm.
+    if !live_backup(&mut tx, id, &email, false).await? || confirmed_key(&mut tx, id).await? {
         return Err(Error::Rejected);
     }
     let stored: Option<Vec<u8>> =
@@ -567,6 +569,17 @@ pub async fn issue_key_reissue(
         grant,
         recovery_key,
     })
+}
+
+/// Whether the account holds a confirmed, live recovery key.
+async fn confirmed_key(conn: &mut sqlx::PgConnection, id: AccountId) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_recovery_keys WHERE account_id=$1
+           AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL)",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
 }
 
 pub async fn confirm_key_reissue(
@@ -620,6 +633,11 @@ pub async fn confirm_key_reissue(
     {
         return Err(Error::Rejected);
     }
+    // A reissue grant proves only the backup mailbox. It never replaces a
+    // confirmed key; changing that key needs the signed-in step-up.
+    if confirmed_key(&mut tx, id).await? {
+        return Err(Error::Rejected);
+    }
     let consumed = sqlx::query(
         "UPDATE account_password_resets SET key_reissue_grant_hash=NULL,
             key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
@@ -646,6 +664,8 @@ pub async fn confirm_key_reissue(
         .await?;
     recovery_key::revoke_sessions(&mut tx, id).await?;
     tx.commit().await?;
+    recovery_key::security_notice(pool, id, oteryn_notify::EmailTemplate::RecoveryKeyConfirmed)
+        .await;
     Ok(())
 }
 

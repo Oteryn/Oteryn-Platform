@@ -1,5 +1,5 @@
 use super::*;
-use crate::{tiles::Bounds, web};
+use crate::web;
 use axum::{
     Router,
     extract::{Path, Query, State},
@@ -10,7 +10,11 @@ use axum::{
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
 use oteryn_world::{WorldOptions, WorldStore, catalog::CatalogStore};
 use sqlx::PgPool;
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashSet,
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Debug, Clone)]
 struct Service {
@@ -97,28 +101,76 @@ fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-async fn viewer_bounds(service: &Service, data: &Delivery) -> BTreeMap<u8, Bounds> {
-    let mut bounds = BTreeMap::new();
-    let Some(directory) = &service.atlas_directory else {
-        return bounds;
-    };
-    let floors: BTreeSet<_> = data
+fn viewer_coordinates(spawn: &Spawn) -> Option<(u8, u32, u32)> {
+    Some((
+        u8::try_from(spawn.floor).ok()?,
+        u32::try_from(spawn.x).ok()?,
+        u32::try_from(spawn.y).ok()?,
+    ))
+}
+
+async fn viewable_spawns(
+    store: &WorldStore,
+    directory: &FsPath,
+    data: &Delivery,
+) -> BTreeSet<(u8, u32, u32)> {
+    let mut viewable = BTreeSet::new();
+    let mut floors: BTreeMap<u8, BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for (floor, x, y) in data
         .sources
         .iter()
         .flat_map(|source| &source.spawns)
-        .filter_map(|spawn| u8::try_from(spawn.floor).ok())
-        .collect();
-    if !floors.is_empty()
-        && let Ok((version, commit)) = web::active_world(&service.store).await
-        && version == data.version
+        .filter_map(viewer_coordinates)
     {
-        for floor in floors {
-            if let Some(manifest) = web::manifest(directory, &commit, floor).await {
-                bounds.insert(floor, manifest.bounds);
+        floors.entry(floor).or_default().insert((x, y));
+    }
+    if floors.is_empty() {
+        return viewable;
+    }
+    let Ok((version, commit)) = web::active_world(store).await else {
+        return viewable;
+    };
+    if version != data.version {
+        return viewable;
+    }
+    for (floor, points) in floors {
+        let Some(manifest) = web::manifest(directory, &commit, floor).await else {
+            continue;
+        };
+        let Some(level) = manifest.levels.last() else {
+            continue;
+        };
+        // A viewer link without a zoom opens at the finest level, where one
+        // world cell is one pixel. Group points so each required tile is read once.
+        let mut required: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (x, y) in points {
+            if !web::contains(&manifest.bounds, x, y) {
+                continue;
+            }
+            let column = (x - manifest.bounds.min_x) / manifest.tile_size;
+            let row = (y - manifest.bounds.min_y) / manifest.tile_size;
+            if column < level.columns && row < level.rows {
+                let path = format!("{}/{column}/{row}.webp", level.z);
+                required.entry(path).or_default().push((floor, x, y));
+            }
+        }
+        for tile in &manifest.tiles {
+            if required.is_empty() {
+                break;
+            }
+            if let Some((path, points)) = required.remove_entry(&tile.path)
+                && web::read_tile(
+                    &directory.join(&commit).join(floor.to_string()).join(&path),
+                    &tile.sha256,
+                )
+                .await
+                .is_some()
+            {
+                viewable.extend(points);
             }
         }
     }
-    bounds
+    viewable
 }
 
 struct Messages(FluentBundle<FluentResource>);
@@ -182,7 +234,7 @@ async fn page(
         body += &format!("<p>{}</p>", t.text("unavailable"));
         return finish(StatusCode::NOT_FOUND, body);
     }
-    let filters = match query {
+    let mut filters = match query {
         Ok(Query(f)) if f.validate().is_ok() => f,
         _ => {
             body += &t.text("invalid");
@@ -207,6 +259,13 @@ async fn page(
         body += &format!("<p>{}</p>", t.text("version-missing"));
         return finish(StatusCode::NOT_FOUND, body);
     }
+    // The other language edition replays these filters against the same publication.
+    filters.version = Some(snapshot.version);
+    let alternate = oteryn_web::chrome::AlternateUrl::localized(
+        &lang,
+        "/atlas/delivery",
+        &oteryn_web::chrome::query_suffix(&filters),
+    );
     body += &format!(
         "<p>{}: {}</p><p>{}</p><nav aria-label=\"{}\">",
         t.text("version"),
@@ -396,23 +455,33 @@ async fn page(
         } else {
             body += &format!("<p>{}: {}</p>", t.text("sprite"), t.text("unavailable"));
         }
-        if let Some(directory) = &service.atlas_directory
+        let viewable = if let Some(directory) = &service.atlas_directory
             && data.sources.iter().any(|source| !source.spawns.is_empty())
         {
-            match overlay::render(
+            let mut map = overlay::render(
                 &service.store,
                 directory,
                 &data,
                 &t.message("source-map"),
                 &t.message("floor"),
             )
-            .await
+            .await;
+            let mut viewable = viewable_spawns(&service.store, directory, &data).await;
+            // Both outputs must still refer to the active publication after the last asset read.
+            if (map.is_some() || !viewable.is_empty())
+                && service.store.active_version_id().await.ok().flatten() != Some(data.version)
             {
+                map = None;
+                viewable.clear();
+            }
+            match map {
                 Some(map) => body += &map,
                 None => body += &format!("<p>{}</p>", t.text("source-map-unavailable")),
             }
-        }
-        let bounds = viewer_bounds(&service, &data).await;
+            viewable
+        } else {
+            BTreeSet::new()
+        };
         if !creature_only {
             body += &format!("<section><h2>{}</h2>", t.text("shops"));
             if data.shops.is_empty() {
@@ -450,15 +519,20 @@ async fn page(
                     .into_iter()
                     .collect()
             }
+            WikiCreatures::Legacy if !data.sources.is_empty() => {
+                // Check the active version and current approvals in the same read.
+                match service.store.public_snapshot(&["Creature"]).await {
+                    Ok(Some((version, creatures))) if version == data.version => {
+                        creatures.into_iter().map(|creature| creature.key).collect()
+                    }
+                    _ => HashSet::new(),
+                }
+            }
             _ => HashSet::new(),
         };
-        // Legacy results already contain only visible creatures from the Wiki's
-        // legacy source, provided Atlas is still on the active world version.
-        let same_legacy_world = matches!(service.wiki_creatures, WikiCreatures::Legacy)
-            && service.store.active_version_id().await.ok().flatten() == Some(data.version);
         for s in data.sources {
             let name = escape(&s.creature);
-            let creature = if same_legacy_world || wiki_keys.contains(&s.creature) {
+            let creature = if wiki_keys.contains(&s.creature) {
                 format!(
                     "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
                     encode(&s.creature)
@@ -496,12 +570,7 @@ async fn page(
             body += "<ul>";
             for p in s.spawns {
                 let coordinates = format!("({}, {}, {})", p.x, p.y, p.floor);
-                if let (Ok(floor), Ok(x), Ok(y)) = (
-                    u8::try_from(p.floor),
-                    u32::try_from(p.x),
-                    u32::try_from(p.y),
-                ) && bounds.get(&floor).is_some_and(|b| web::contains(b, x, y))
-                {
+                if viewer_coordinates(&p).is_some_and(|point| viewable.contains(&point)) {
                     body += &format!(
                         "<li><a href=\"/{lang}/atlas?x={}&amp;y={}&amp;z={}&amp;version={}\">{} {coordinates}</a></li>",
                         p.x,
@@ -517,7 +586,9 @@ async fn page(
             body += "</ul></article>";
         }
     }
-    finish(StatusCode::OK, body)
+    let mut response = finish(StatusCode::OK, body);
+    response.extensions_mut().insert(alternate);
+    response
 }
 
 #[cfg(test)]

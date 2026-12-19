@@ -1,5 +1,7 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
+
 use oteryn_db::outbox::{self, Job, PgPool};
+use oteryn_minigames::collection_pvp::expiry::TournamentExpiry;
 use oteryn_notify::money_events;
 use oteryn_playerdata::reminders::{Reminders, push};
 use oteryn_playerdata::reports::{self, weekly};
@@ -233,6 +235,7 @@ pub struct Registry {
     coin_refunds: Option<Arc<oteryn_payments::refund_policy::Dispatch>>,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     schedules: BTreeMap<String, i32>,
+    staff_invite_recovery: Option<Arc<dyn Cleanup>>,
     execution_budget: Duration,
     heartbeat_interval: Duration,
     shutdown_budget: Duration,
@@ -242,10 +245,14 @@ impl Default for Registry {
         Self {
             // Keep this producer's mail on rollback builds without an invite
             // consumer. Registering the consumer re-enables claims for the kind.
-            disabled: vec!["email.staff-invite".into()],
+            disabled: vec![
+                "email.staff-invite".into(),
+                "cleanup.staff-invite-rollback".into(),
+            ],
             coin_refunds: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
+            staff_invite_recovery: None,
             execution_budget: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(15),
             shutdown_budget: Duration::from_secs(10),
@@ -278,6 +285,18 @@ impl Registry {
         }
         self.register(kind, Arc::new(CleanupHandler(cleanup)))?;
         self.schedules.insert(kind.into(), seconds);
+        Ok(())
+    }
+    pub(crate) fn enable_staff_invite_recovery(
+        &mut self,
+        cleanup: Arc<dyn Cleanup>,
+    ) -> Result<(), String> {
+        // Drain slots left by earlier releases that know this kind.
+        self.register(
+            "cleanup.staff-invite-rollback",
+            Arc::new(CleanupHandler(cleanup.clone())),
+        )?;
+        self.staff_invite_recovery = Some(cleanup);
         Ok(())
     }
     async fn schedule(&self, pool: &PgPool) -> Result<(), outbox::Error> {
@@ -469,17 +488,57 @@ async fn run_until(
     progress_interval: Duration,
     on_drain: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let recovery = async {
+        if let Some(cleanup) = &registry.staff_invite_recovery {
+            // An older worker can discard an outbox job it doesn't recognize.
+            // Scan at startup and periodically without publishing a recovery slot.
+            loop {
+                let delay =
+                    match tokio::time::timeout(registry.execution_budget, cleanup.clean()).await {
+                        Ok(Ok(())) => Duration::from_secs(60),
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "staff invite recovery failed");
+                            Duration::from_secs(2)
+                        }
+                        Err(_) => {
+                            tracing::warn!("staff invite recovery deadline exceeded");
+                            Duration::from_secs(2)
+                        }
+                    };
+                tokio::time::sleep(delay).await;
+            }
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        biased;
+        result = run_outbox_until(&pool, &registry, shutdown, progress_interval, on_drain) => result,
+        never = recovery => match never {},
+    }
+}
+
+async fn run_outbox_until(
+    pool: &PgPool,
+    registry: &Registry,
+    shutdown: impl Future<Output = ()>,
+    progress_interval: Duration,
+    on_drain: impl FnOnce(),
+) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
     let mut progress_due = tokio::time::Instant::now();
+    let weekly_enabled = registry.schedules.contains_key(weekly::SCHEDULE_JOB)
+        && registry.handlers.contains_key(weekly::DELIVERY_JOB);
+    // Opt-ins are offered only while this connection holds the presence lock.
+    let mut weekly_presence: Option<sqlx::PgConnection> = None;
     loop {
         tokio::select! {
             biased;
             () = &mut shutdown => return Ok(()),
-            result = registry.schedule(&pool) => result?,
+            result = registry.schedule(pool) => result?,
         }
         let claim_started = AtomicBool::new(false);
         let batch =
-            registry.claim_and_deliver(&pool, || claim_started.store(true, Ordering::Relaxed));
+            registry.claim_and_deliver(pool, || claim_started.store(true, Ordering::Relaxed));
         tokio::pin!(batch);
         let count = tokio::select! {
             biased;
@@ -504,8 +563,22 @@ async fn run_until(
             result = &mut batch => result?,
         };
         if tokio::time::Instant::now() >= progress_due {
-            if let Err(error) = oteryn_admin::system::record_worker_heartbeat(&pool).await {
+            if let Err(error) = oteryn_admin::system::record_worker_heartbeat(pool).await {
                 tracing::warn!(%error, "worker progress could not be recorded");
+            }
+            if weekly_enabled {
+                let refresh = async {
+                    if let Some(mut connection) = weekly_presence.take()
+                        && sqlx::Connection::ping(&mut connection).await.is_ok()
+                    {
+                        return Ok(connection);
+                    }
+                    weekly::register_worker(pool).await
+                };
+                match tokio::time::timeout(Duration::from_secs(5), refresh).await {
+                    Ok(Ok(connection)) => weekly_presence = Some(connection),
+                    _ => tracing::warn!("weekly email worker presence could not be recorded"),
+                }
             }
             progress_due = tokio::time::Instant::now() + progress_interval;
         }
@@ -555,6 +628,17 @@ fn register_weekly_reports(
     origin: String,
 ) -> Result<(), String> {
     if !reports.flags.enabled || !reports.flags.weekly_email {
+        registry
+            .disabled
+            .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
+        return Ok(());
+    }
+    // Weekly mail shares the localized unsubscribe routes with operational mail.
+    // Without them only the weekly jobs stop; the rest of the worker keeps running.
+    if !unsubscribe.operational_ready() {
+        tracing::warn!(
+            "weekly report email disabled: OTERYN_NOTIFY_UNSUBSCRIBE_URL must be an HTTPS unsubscribe URL"
+        );
         registry
             .disabled
             .extend([weekly::SCHEDULE_JOB.into(), weekly::DELIVERY_JOB.into()]);
@@ -715,6 +799,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             1,
             Arc::new(oteryn_minigames::league::runtime::FeedJob { pool: pool.clone() }),
         )?;
+    }
+    if let Some(expiry) = TournamentExpiry::configured(pool.clone()) {
+        registry.cleanup(TournamentExpiry::JOB, 60, Arc::new(expiry))?;
     }
     registry.cleanup(
         "cleanup.world-kills",
@@ -928,6 +1015,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         REMINDER_PUSH_JOB,
         oteryn_bazaar::PORTAL_NOTICE_JOB,
         "league.ingest",
+        TournamentExpiry::JOB,
         "identity.email-change",
         "admin.control.expire",
         ENFORCEMENT_EXPIRY_JOB,

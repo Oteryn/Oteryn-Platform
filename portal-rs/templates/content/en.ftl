@@ -61,6 +61,7 @@ discussion-error-forbidden = This account cannot make that discussion change.
 discussion-error-invalid = Check the reply or moderation reason and try again.
 discussion-error-conflict = The reply or article has changed. Reload the page before trying again.
 discussion-error-limit = You can post up to five replies per hour. Try again later.
+discussion-error-stale-form = This form is out of date. Copy your reply below, reload the discussion and send it again.
 archive-count = { $count ->
     [0] { no-results }
     [one] One entry on this page

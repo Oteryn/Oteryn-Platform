@@ -179,6 +179,8 @@ impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::Audit
 /// intent and reversal records include chargebacks even after a prior refund.
 /// Verified provider revisions retain disputes even when closed without a debit.
 /// The verified inbox is visible before application under the same Wallet lock.
+/// A pending or held dispute counts once it can be attributed to a purchase
+/// for this payer, even before capture evidence is recorded.
 pub async fn purchase_trust_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -233,6 +235,27 @@ pub async fn purchase_trust_in(
                AND NOT EXISTS (
                    SELECT FROM pending p WHERE p.action->'Dispute'->>'capture'=p.capture_id
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM coin_purchase_orders o
+                   JOIN stripe_checkouts s ON s.order_id=o.id
+                   JOIN stripe_checkout_requests q ON q.order_id=o.id
+                   JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
+                     AND i.account_id=o.payer_account_id AND i.provider_reference=s.session_id
+                     AND i.amount=q.minor_units AND i.currency=q.currency
+                   JOIN stripe_verified_events e ON e.environment=q.environment AND e.merchant=q.merchant
+                     AND e.effect->>'payment_intent'=s.payment_intent
+                   LEFT JOIN stripe_capture_evidence c ON c.order_id=o.id
+                   WHERE o.payer_account_id=a.id AND q.status='bound'
+                     AND e.outcome IN ('pending','review')
+                     AND e.effect->'action' ? 'Dispute'
+                     AND e.effect->'amount'->>'currency'=q.currency
+                     AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND q.minor_units
+                     AND (c.order_id IS NULL OR (
+                         c.environment=e.environment AND c.merchant=e.merchant
+                         AND c.payment_intent=s.payment_intent
+                         AND c.capture_id=e.effect->'action'->'Dispute'->>'capture'
+                     ))
+               )
                AND $4::bigint <= (SELECT count(*) FROM (
                    SELECT 1 FROM wallet_purchase_lots l
                    JOIN payment_intents i ON i.id=l.credit_operation_id AND i.account_id=l.account_id
@@ -249,6 +272,8 @@ pub async fn purchase_trust_in(
                          SELECT 1 FROM wallet_lot_allocations allocation
                          JOIN wallet_operations refund ON refund.id=allocation.operation_id
                          JOIN audit_log payout ON payout.request_id=refund.id
+                            AND payout.target=l.purchase_id::text
+                            AND NOT (payout.after @> '{\"pre_credit\":true}'::jsonb)
                             AND payout.action='coin_purchase.refund_dispatched'
                          WHERE allocation.purchase_id=l.purchase_id
                            AND refund.reference_id=l.purchase_id
@@ -797,6 +822,9 @@ async fn credit_return(
         .await?;
     }
     // Project paid top-ups using the debt that remains after this return.
-    after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
+    // A net release from reserved to available consumes no headroom.
+    if i128::from(gross) + i128::from(reserved_delta) > 0 {
+        after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
+    }
     Ok(surplus - remaining)
 }

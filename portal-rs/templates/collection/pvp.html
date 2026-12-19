@@ -78,8 +78,8 @@
     <h3>{{ self.label("opponent") }} <code>{{ battle.opponent }}</code></h3>
     <p>{{ self.label(battle.status) }}</p>
     {% if let Some(tournament) = battle.tournament %}<p>{{ self.label("tournament-id") }} <code>{{ tournament }}</code></p>{% endif %}
-    {% if available && battle.incoming %}
-    {% if !decks.is_empty() %}
+    {% if battle.incoming %}
+    {% if available && battle.pinned_decks_current && !decks.is_empty() %}
     <form method="post" class="op-stack">
       {% call auth("accept") %}{% endcall %}
       <input type="hidden" name="id" value="{{ battle.id }}">
@@ -95,7 +95,7 @@
     {% endif %}
     {% if let Some(turn) = battle.turn %}
     <p>{{ self.label("round") }} {{ turn.round }} · {{ self.label("your-health") }} {{ turn.your_health }} · {{ self.label("opponent-health") }} {{ turn.opponent_health }}</p>
-    {% if available && battle.status == "active" %}
+    {% if available && battle.pinned_decks_current && battle.status == "active" %}
     {% if turn.waiting %}
     <p>{{ self.label("waiting") }}</p>
     {% else %}

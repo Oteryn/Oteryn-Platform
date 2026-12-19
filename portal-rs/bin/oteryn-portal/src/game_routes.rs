@@ -504,6 +504,11 @@ impl Routes {
         let get = |key: &str| values.get(key).cloned();
         let on = |key: &str| values.get(key).map(String::as_str) == Some("true");
         let qualified = qualified_environment(environment);
+        let has_dns_binding = |key: &str| {
+            values
+                .get(key)
+                .is_some_and(|san| Identity::dns_san(san).is_ok())
+        };
         let command_settings = character_command_settings(values, qualified, &registry);
         let bindings = registry;
         let valid = bindings.is_ok();
@@ -540,10 +545,7 @@ impl Routes {
         let store_settings = store_settings(
             values,
             environment,
-            valid
-                && values
-                    .get(STORE_IDENTITY)
-                    .is_some_and(|san| Identity::dns_san(san).is_ok()),
+            valid && has_dns_binding(STORE_IDENTITY),
         );
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {
@@ -637,7 +639,8 @@ impl Routes {
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or_default(),
             ),
-        );
+        )
+        .await;
         // The factory adds the Store identity itself and refuses any other in its group.
         let others = bindings
             .into_iter()
@@ -646,16 +649,20 @@ impl Routes {
         let delivery = delivery::http::router(store_delivery, others);
 
         let mut sessions_settings = sessions::Settings::from_lookup(get);
-        sessions_settings.ingest &= valid && qualified;
-        sessions_settings.commands &= valid && qualified;
+        // Journal guards require an identity that this listener can derive.
+        let sessions_available = valid && qualified && has_dns_binding(sessions::IDENTITY);
+        sessions_settings.ingest &= sessions_available;
+        sessions_settings.commands &= sessions_available;
         let sessions = sessions::router(pool.clone(), sessions_settings, identities.clone());
         let mut replay_commands = Router::new();
         for path in sessions::COMMANDS {
             replay_commands = replay_commands.route(path, post_service(sessions.clone()));
         }
         let mut journal_settings = journal::Settings::from_lookup(get);
-        journal_settings.items_ingest &= valid && qualified;
-        journal_settings.progress_ingest &= valid && qualified;
+        journal_settings.items_ingest &=
+            valid && qualified && has_dns_binding(journal::ITEMS_IDENTITY);
+        journal_settings.progress_ingest &=
+            valid && qualified && has_dns_binding(journal::PROGRESS_IDENTITY);
         let journal =
             journal::configured_router(pool.clone(), &journal_settings, identities.clone());
 

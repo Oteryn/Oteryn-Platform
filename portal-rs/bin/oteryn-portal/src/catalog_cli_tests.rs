@@ -121,6 +121,192 @@ async fn activate(db: &Database, revision: &str) -> TestResult {
 }
 
 #[tokio::test]
+async fn catalog_cli_retries_historical_premium_import_without_writes() -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?;
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("historical.json");
+    let raw = std::fs::read_to_string(fixtures().join("price-list.valid.json"))?
+        .replace(r#""unit_kind":"ITEM""#, r#""unit_kind":"PREMIUM_TIME""#);
+    std::fs::write(&file, &raw)?;
+    let path = file.to_str().ok_or("fixture path")?;
+    let revision = hex::encode(Sha256::digest(raw.as_bytes()));
+    let import = command("import", path, db.actor)?;
+    assert_eq!(execute(&db.pool, &import).await, Err("InvalidDocument"));
+    assert_eq!(db.counts().await?, (0, 0, 0, 0));
+
+    // Restore a revision, its offer projection and audit as accepted before
+    // the tuple check. Use a transaction to model an interrupted import.
+    let catalog = oteryn_store::catalog::Catalog::parse(raw.as_bytes())?;
+    let offer_bytes = serde_json::to_vec(&catalog.offers()[0])?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(&revision).bind(raw.as_bytes()).bind(db.actor).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+                 VALUES($1,'test-supply','COINS',25,10,true,$2)")
+        .bind(&revision).bind(&offer_bytes).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'store.catalog.imported',$2,'{}',$3,$4)",
+    )
+    .bind(db.actor)
+    .bind(&revision)
+    .bind(json!({"catalog_revision": revision, "offers": 1}))
+    .bind(Uuid::now_v7())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let other_operator = command("import", path, db.approver)?;
+    let (first, concurrent) = tokio::join!(
+        execute(&db.pool, &import),
+        execute(&db.pool, &other_operator)
+    );
+    assert_eq!(first, Ok(revision.clone()));
+    assert_eq!(concurrent, Ok(revision.clone()));
+    let player = Uuid::now_v7();
+    account(&db.pool, player, "active").await?;
+    assert_eq!(
+        execute(&db.pool, &command("import", path, player)?).await,
+        Err("Denied")
+    );
+
+    let different = raw.replace("test-supply", "new-supply");
+    std::fs::write(&file, &different)?;
+    assert_eq!(execute(&db.pool, &import).await, Err("InvalidDocument"));
+    let stored: (Vec<u8>, Uuid, Vec<u8>) = sqlx::query_as(
+        "SELECT i.canonical_bytes,i.imported_by,o.canonical_bytes
+         FROM store_price_list_imports i JOIN store_offers o USING(catalog_revision)
+         WHERE i.catalog_revision=$1",
+    )
+    .bind(&revision)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, (raw.as_bytes().to_vec(), db.actor, offer_bytes));
+    assert_eq!(db.counts().await?, (1, 0, 0, 1));
+
+    // Even if the lookup finds the digest, different stored bytes cannot
+    // qualify for a replay.
+    let different_revision = hex::encode(Sha256::digest(different.as_bytes()));
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(different_revision).bind(raw.as_bytes()).bind(db.actor).execute(&db.pool).await?;
+    assert_eq!(execute(&db.pool, &import).await, Err("Conflict"));
+    assert_eq!(db.counts().await?, (2, 0, 0, 1));
+    db.close().await
+}
+
+#[tokio::test]
+async fn catalog_cli_refuses_rotation_until_all_native_listeners_stop() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?;
+    let current = import(&db).await?;
+    activate(&db, &current).await?;
+    let next_price_list = std::fs::read_to_string(fixtures().join("price-list.valid.json"))?
+        .replace(r#""unit_price":"25""#, r#""unit_price":"35""#);
+    let store = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let next = store
+        .import(next_price_list.as_bytes(), db.actor, &Access)
+        .await?;
+    assert_ne!(current, next);
+
+    let capability = serde_json::json!({
+        "contract_version": 2,
+        "peer_identity": "store.oteryn.internal",
+        "source_authority": "game",
+        "world_id": Uuid::now_v7(),
+        "catalog_revision": current,
+    });
+    let mut config = std::collections::BTreeMap::from([
+        ("APP_ENV".into(), "testing".into()),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED".into(),
+            "true".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED".into(),
+            "true".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY".into(),
+            "store.oteryn.internal".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY".into(),
+            "game".into(),
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY".into(),
+            capability.to_string(),
+        ),
+    ]);
+    let listener = async |config: &_| {
+        crate::game_routes::Routes::configured(
+            db.pool.clone(),
+            config,
+            oteryn_core::Environment::Testing,
+        )
+        .await
+        .mount(axum::Router::new())
+    };
+    // The flag-off listener stays up throughout. Two enabled listeners must
+    // each release their own session before an independently run CLI can rotate.
+    let flag_off = listener(&config).await;
+    config.insert("OTERYN_COINS_V2_WIRE".into(), "true".into());
+    let first = listener(&config).await;
+    let second = listener(&config).await;
+    // Activation is a request and a second operator's approval; the
+    // approval is the write that the listener pin refuses.
+    let request = request_activation(&db, &next).await?;
+    assert_ne!(request, next);
+    let before = db.counts().await?;
+    let rotate = command("approve", &request, db.approver)?;
+    let denied = command("approve", &request, Uuid::now_v7())?;
+    assert_eq!(execute(&db.pool, &denied).await, Err("Denied"));
+    activate(&db, &current).await?;
+    assert_eq!(execute(&db.pool, &rotate).await, Err("Conflict"));
+    assert_eq!(db.counts().await?, before);
+    assert_eq!(
+        store
+            .active()
+            .await?
+            .ok_or("missing active catalog")?
+            .revision(),
+        current
+    );
+
+    drop(first);
+    assert_eq!(execute(&db.pool, &rotate).await, Err("Conflict"));
+    assert_eq!(db.counts().await?, before);
+    drop(second);
+    // Closing the sockets releases the locks when PostgreSQL processes EOF.
+    let rotated = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            match execute(&db.pool, &rotate).await {
+                Err("Conflict") => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                result => break result,
+            }
+        }
+    })
+    .await?;
+    assert_eq!(rotated, Ok(next.clone()));
+    assert_eq!(
+        store
+            .active()
+            .await?
+            .ok_or("missing active catalog")?
+            .revision(),
+        next
+    );
+    let after = db.counts().await?;
+    assert_eq!((after.0, after.1, after.2), (2, 1, before.2 + 1));
+    assert!(after.3 > before.3);
+    drop(flag_off);
+    db.close().await
+}
+
+#[tokio::test]
 async fn catalog_cli_imports_activates_and_reads_active() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?;

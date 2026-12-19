@@ -10,7 +10,7 @@ use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{
     Language,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionLayer},
+    session::{self, BrowserSession, SessionLayer},
 };
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -275,6 +275,10 @@ async fn refused(
 #[serde(deny_unknown_fields)]
 struct Password {
     password: String,
+    /// Authenticator or backup code with TOTP, otherwise the confirmed
+    /// recovery key; required when either exists.
+    #[serde(default)]
+    step_up: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -282,10 +286,10 @@ struct Empty {}
 async fn confirm(
     service: &Passkeys,
     session: &BrowserSession,
-    input: Password,
+    password: String,
 ) -> Result<oteryn_identity::login::Authorization, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
-    service.confirm_password(account, input.password).await
+    service.confirm_password(account, password).await
 }
 // Each endpoint charges the shared limiter before credential verification.
 macro_rules! endpoint {
@@ -324,10 +328,10 @@ async fn begin_register(
     _: &std::collections::HashMap<String, String>,
     _: &Uri,
 ) -> Result<serde_json::Value, Error> {
-    let account = confirm(service, session, input).await?;
+    let account = confirm(service, session, input.password).await?;
     serde_json::to_value(
         service
-            .begin_registration_authorized(binding, account)
+            .begin_registration_with_step_up(binding, account, &input.step_up)
             .await?,
     )
     .map_err(|_| Error::Refused)
@@ -343,7 +347,18 @@ async fn end_register(
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
     let lang = path.get("lang").ok_or(Error::Refused)?;
-    Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
+    Ok(
+        serde_json::json!({"ok":true, "location":sign_in_path(lang, oteryn_identity::login::enabled())}),
+    )
+}
+/// Where a browser goes once its passkey state changed: password sign-in when
+/// that route exists, otherwise back to the passkey page it came from.
+fn sign_in_path(lang: &str, login_enabled: bool) -> String {
+    if login_enabled {
+        format!("/{lang}/login")
+    } else {
+        format!("/{lang}/account/passkeys")
+    }
 }
 async fn begin_authenticate(
     service: &Passkeys,
@@ -382,32 +397,43 @@ async fn end_authenticate(
                 ))
             }
         })?;
-    let proof = match service.finish_authorized(binding, input).await {
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let proof = match service.finish_authorized_in(&mut tx, binding, input).await {
         Err(Error::Refused) => {
+            // Commit the consumed ceremony so an invalid assertion stays burned.
+            tx.commit().await?;
             crate::login_http::record_failure(&service.pool).await;
             return Err(Error::Refused);
         }
         result => result?,
     };
     let account = proof.account;
-    session
-        .set(crate::mfa_http::PENDING, &String::new())
-        .await?;
-    session.set(crate::mfa_http::GRANT, &String::new()).await?;
-    session::rotate(
+    let rotation = session::rotate_guest_login_in_transaction(
         session,
-        PrivilegeChange::AuthorizedLogin(account, proof.generation()),
+        &mut tx,
+        account,
+        proof.generation(),
+        &[
+            crate::mfa_http::PENDING.name(),
+            crate::mfa_http::GRANT.name(),
+        ],
     )
     .await?;
-    let valid = service.authentication_current(&proof).await;
-    if !matches!(valid, Ok(true)) {
-        session.retire(None).await?;
-        valid?;
-        return Err(Error::Refused);
+    oteryn_identity::sessions::Sessions {
+        pool: service.pool(),
     }
-    crate::sessions_http::complete_login(&service.pool(), session, account)
-        .await
-        .map_err(|_| Error::Refused)?;
+    .record_login_in(
+        &mut tx,
+        &oteryn_identity::sessions::Actor {
+            account,
+            hash: rotation.identity_hash(),
+        },
+    )
+    .await
+    .map_err(|_| Error::Refused)?;
+    // The account and credential locks are held until the session is issued.
+    tx.commit().await?;
+    session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
     if let Some(target) = crate::login_http::selected_return(session, target).await? {
         result["location"] = target.into();
@@ -419,6 +445,8 @@ async fn end_authenticate(
 struct RemovalForm {
     _csrf: String,
     password: String,
+    #[serde(default)]
+    step_up: String,
 }
 
 async fn remove(
@@ -449,6 +477,7 @@ async fn remove(
                 .map_err(|_| Error::Refused)?;
             Password {
                 password: input.password,
+                step_up: input.step_up,
             }
         } else {
             let Json(input) = Json::<Password>::from_request(request, &())
@@ -457,13 +486,19 @@ async fn remove(
             input
         };
         let binding = session.csrf_token().await?;
-        let account = confirm(&service, &session, input).await?;
-        service.remove_authorized(&binding, account, id).await?;
+        let account = confirm(&service, &session, input.password).await?;
+        service
+            .remove_with_step_up(&binding, account, id, &input.step_up)
+            .await?;
         Ok(serde_json::json!({"ok":true}))
     }
     .await;
     if result.is_ok() && browser_form {
-        return Redirect::to(&format!("/{}/login", lang.code())).into_response();
+        return Redirect::to(&sign_in_path(
+            lang.code(),
+            oteryn_identity::login::enabled(),
+        ))
+        .into_response();
     }
     refused(&service, &session, result).await
 }

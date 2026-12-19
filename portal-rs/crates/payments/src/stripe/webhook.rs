@@ -19,6 +19,7 @@ use crate::{
     provider_webhook::{Delivery, Outcome, TOLERANCE_SECONDS, single, unhex},
 };
 
+pub(crate) const SIGNATURE_HEADER: &str = "stripe-signature";
 pub(crate) const MAX_BODY_BYTES: usize = 128 * 1024;
 
 pub(super) fn now() -> Result<i64, Error> {
@@ -374,7 +375,7 @@ struct Binding {
 
 impl Service {
     pub(crate) fn verify(&self, headers: &HeaderMap, body: &[u8]) -> bool {
-        single(headers, "stripe-signature").is_some_and(|signature| {
+        single(headers, SIGNATURE_HEADER).is_some_and(|signature| {
             self.provider
                 .verify_webhook_signature(body, signature.as_bytes())
                 .is_ok()

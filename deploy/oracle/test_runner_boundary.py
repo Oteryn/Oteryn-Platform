@@ -25,6 +25,72 @@ class RunnerBoundary(unittest.TestCase):
         self.assertLess(preflight, stop)
         self.assertLess(stop, migrate)
 
+    def test_manual_web_asset_refusal_leaves_writers_running(self):
+        original = Path(__file__).with_name('prepare-platform.sh').read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'source'
+            oracle = source / 'deploy/oracle'
+            rust = source / 'portal-rs'
+            host = root / 'host'
+            oracle.mkdir(parents=True)
+            rust.mkdir()
+            host.mkdir()
+            (rust / 'Dockerfile').touch()
+            (oracle / 'public-platform.compose.yml').touch()
+            (oracle / 'prepare-platform-witness.sh').touch()
+            secrets = host / 'platform-secrets'
+            secrets.mkdir()
+            for name in ('gateway-token', 'gateway-token.sha256'):
+                (secrets / name).touch()
+            for name in ('platform.env', 'platform-migrate.env'):
+                (host / name).touch(mode=0o600)
+            # Redirect the host identity and paths to a disposable fixture.
+            script = root / 'prepare-platform.sh'
+            script.write_text(original.replace('ROOT=/opt/oteryn-oracle', f'ROOT="{host}"')
+                              .replace('$EUID == 0', f'$EUID == {os.geteuid()}')
+                              .replace("'0 600'", f"'{os.geteuid()} 600'"))
+            docker = root / 'docker'
+            docker.write_text(r'''#!/bin/bash
+if [[ $1 == network ]]; then exit 0; fi
+while [[ $1 != config && $1 != ps && $1 != run && $1 != stop && $1 != up ]]; do shift; done
+printf '%s\n' "$*" >> "$COMMANDS"
+if [[ $* == 'ps --all --quiet platform' ]]; then
+    printf '%s' "$INSTALLED"
+elif [[ $* == 'run --rm -T --no-deps platform check-image' ]]; then
+    cat > "$OVERRIDE"
+    exit "$ASSET_STATUS"
+fi
+''')
+            docker.chmod(0o755)
+            commands, override = root / 'commands', root / 'override.yml'
+            environment = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'],
+                               COMMANDS=str(commands), OVERRIDE=str(override))
+            for installed, legal in (('existing', 'check-signup-legal'),
+                                     ('', 'check-signup-legal-upgrade')):
+                for asset_status in (0, 1):
+                    with self.subTest(existing=bool(installed), asset_status=asset_status):
+                        commands.write_text('')
+                        result = subprocess.run(
+                            ['bash', str(script), str(source)], capture_output=True, text=True,
+                            env=dict(environment, INSTALLED=installed, ASSET_STATUS=str(asset_status)),
+                        )
+                        self.assertEqual(result.returncode, asset_status, result.stderr)
+                        steps = commands.read_text().splitlines()
+                        self.assertEqual(steps[:2], [
+                            'config --quiet', 'run --rm -T --no-deps platform check-image',
+                        ])
+                        self.assertIn('networks: !reset []', override.read_text())
+                        self.assertIn('network_mode: none', override.read_text())
+                        if asset_status:
+                            self.assertEqual(len(steps), 2)
+                        else:
+                            self.assertEqual(steps[2:], [
+                                'ps --all --quiet platform', f'run --rm -T --no-deps worker {legal}',
+                                'stop platform worker', 'run --rm -T --no-deps migrate',
+                                'up -d --no-deps platform worker gateway', 'ps',
+                            ])
+
     def test_platform_witness_uses_a_durable_writable_mount(self):
         compose = Path(__file__).with_name('public-platform.compose.yml')
         environment = dict(os.environ, PLATFORM_IMAGE='platform:fixture', GATEWAY_IMAGE='gateway:fixture')

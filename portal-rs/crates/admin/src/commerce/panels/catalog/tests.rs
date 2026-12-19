@@ -338,6 +338,7 @@ fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
         next_revision: None,
         activation: false,
         browser_checkout_enabled: false,
+        checkout_unit_kinds: vec!["PREMIUM_TIME".into()],
     };
     assert!(
         page.render()?
@@ -350,6 +351,13 @@ fn catalog_browser_checkout_requires_enabled_checkout_and_eligible_offer()
             .contains("<p>Browser Store checkout · Available for purchase</p>")
     );
 
+    page.checkout_unit_kinds = vec!["ITEM".into()];
+    assert!(
+        page.render()?
+            .contains("<p>Browser Store checkout · Unavailable for purchase</p>")
+    );
+
+    page.checkout_unit_kinds = vec!["PREMIUM_TIME".into()];
     page.offers[0].purchasable = false;
     assert!(
         page.render()?

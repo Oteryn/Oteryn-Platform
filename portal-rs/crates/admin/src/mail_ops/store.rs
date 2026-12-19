@@ -17,12 +17,12 @@ pub(super) enum Quota {
 }
 
 pub(super) async fn charge(pool: &PgPool, actor: Uuid, quota: Quota) -> Result<(), Error> {
-    let (name, limit) = match quota {
-        Quota::Read => ("mail-outbox-read", 60_i64),
-        Quota::Change => ("mail-outbox-change", 30),
-        Quota::Batch => ("mail-outbox-batch", 5),
+    let policy = match quota {
+        Quota::Read => crate::staff_quotas::MAIL_OUTBOX_READ,
+        Quota::Change => crate::staff_quotas::MAIL_OUTBOX_CHANGE,
+        Quota::Batch => crate::staff_quotas::MAIL_OUTBOX_BATCH,
     };
-    if let Some(retry_after) = crate::web::charge_staff_quota(pool, actor, name, limit).await? {
+    if let Some(retry_after) = crate::web::charge_staff_quota(pool, actor, policy).await? {
         return Err(Error::Limited(retry_after));
     }
     Ok(())

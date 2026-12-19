@@ -12,7 +12,7 @@ const labels = {
     revoked: 'Wylogowano sesję',
     passkeyError: 'Nie udało się wykonać żądania. Odśwież stronę i spróbuj ponownie.',
     loginError: 'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.',
-    codeError: 'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.',
+    codeError: 'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji albo nieużytego kodu odzyskiwania.',
   },
   en: {
     passkey: 'Sign in with a passkey',
@@ -20,7 +20,7 @@ const labels = {
     revoked: 'Session signed out',
     passkeyError: 'The request could not be completed. Reload the page and try again.',
     loginError: 'The request could not be verified. Check your details and try again.',
-    codeError: 'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.',
+    codeError: 'The code could not be verified. Try a current authenticator code or an unused recovery code.',
   },
 };
 

@@ -69,6 +69,40 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
     assert_eq!(db.count("SELECT count(*) FROM account_roles").await?, 0);
     // A Game runtime catalogue activates under the revision Game quotes.
     let runtime = json!({"file": game_runtime_catalogue().to_string_lossy()});
+    // Simulate a separate listener session holding the active revision while
+    // running the seed command through its actual dispatcher.
+    let mut listener = db.pool.acquire().await?.detach();
+    sqlx::query(
+        "SELECT pg_advisory_lock_shared(29, 'store_active_catalog'::regclass::oid::integer)",
+    )
+    .execute(&mut listener)
+    .await?;
+    for _ in 0..2 {
+        assert!(matches!(
+            db.seed("store-catalog", runtime.clone()).await,
+            Err(SeedError::Conflict(reason))
+                if reason == "native Store listeners still select the active revision"
+        ));
+    }
+    let still_active: String =
+        sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(still_active, revision);
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_catalog_activations")
+            .await?,
+        1
+    );
+    // Import is audited once even if the separately committed activation refuses.
+    assert_eq!(db.count("SELECT count(*) FROM audit_log").await?, 3);
+    let unlocked: bool = sqlx::query_scalar(
+        "SELECT pg_advisory_unlock_shared(29, 'store_active_catalog'::regclass::oid::integer)",
+    )
+    .fetch_one(&mut listener)
+    .await?;
+    assert!(unlocked);
+    drop(listener);
     let out = db.twice("store-catalog", runtime).await?;
     assert_eq!(
         out,
@@ -101,6 +135,71 @@ async fn store_catalog_imports_and_activates_once_under_the_seed_actor() -> Test
         ]
     );
     assert_eq!(db.count("SELECT count(*) FROM audit_log").await?, 4);
+    db.close().await
+}
+
+#[tokio::test]
+async fn store_catalog_seed_retries_historical_premium_import() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let scratch = tempfile::tempdir()?;
+    let file = scratch.path().join("historical.json");
+    let raw = std::fs::read_to_string(price_lists().join("price-list.valid.json"))?
+        .replace(r#""unit_kind":"ITEM""#, r#""unit_kind":"PREMIUM_TIME""#);
+    std::fs::write(&file, &raw)?;
+    let input = json!({"file": file.to_str().ok_or("fixture path")?});
+    assert!(is_bad(db.seed("store-catalog", input.clone()).await));
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_price_list_imports")
+            .await?,
+        0
+    );
+    let revision = hex::encode(Sha256::digest(raw.as_bytes()));
+    let catalog = oteryn_store::catalog::Catalog::parse(raw.as_bytes())?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
+        .bind(&revision).bind(raw.as_bytes()).bind(SEED_ACTOR).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+                 VALUES($1,'test-supply','COINS',25,10,true,$2)")
+        .bind(&revision).bind(serde_json::to_vec(&catalog.offers()[0])?).execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    let out = db.twice("store-catalog", input.clone()).await?;
+    assert_eq!(
+        out,
+        json!({"entity": "store-catalog", "catalogRevision": revision, "offers": 1, "active": true})
+    );
+    let mut disabled = db.settings();
+    disabled.testing_seed = None;
+    assert!(matches!(
+        execute(&db.pool, &disabled, "store-catalog", &input).await,
+        Err(SeedError::Unavailable(_))
+    ));
+    let store = oteryn_store::catalog::CatalogStore::new(
+        db.pool.clone(),
+        oteryn_store::catalog::CatalogFlags { enabled: true },
+    );
+    let active = store
+        .active()
+        .await?
+        .ok_or("historical revision is inactive")?;
+    assert_eq!(active.revision(), revision);
+    assert!(!active.offers()[0].available());
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_price_list_imports")
+            .await?,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM store_offers").await?, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_catalog_activations")
+            .await?,
+        1
+    );
+    let audit: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(audit, ["store.catalog.activated"]);
     db.close().await
 }
 

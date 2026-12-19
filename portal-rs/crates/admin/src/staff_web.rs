@@ -248,11 +248,8 @@ pub(super) fn acceptance_router(pool: PgPool, config: super::PanelConfig) -> Rou
         return Router::new();
     }
     let mut layer = SessionLayer::new(pool.clone());
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .map(|origin| origin.trim_end_matches('/').to_owned())
-        .into_iter()
-        .collect();
+    layer.csrf.trusted_origins =
+        trusted_origins(std::env::var("OTERYN_PUBLIC_ORIGIN").ok().as_deref());
     let csrf = layer.csrf.clone();
     Router::new()
         .route("/{lang}/staff-invitation", get(confirm).post(accept))
@@ -264,6 +261,15 @@ pub(super) fn acceptance_router(pool: PgPool, config: super::PanelConfig) -> Rou
         .route_layer(Extension(config.csrf_origin()))
         .route_layer(middleware::map_response(invitation_headers))
         .with_state(pool)
+}
+
+/// Compare browser Origin headers with the public origin serialized the same
+/// way the browser does, as the public registration forms do.
+fn trusted_origins(configured: Option<&str>) -> Vec<String> {
+    configured
+        .and_then(oteryn_notify::smtp::public_origin)
+        .into_iter()
+        .collect()
 }
 
 async fn invitation_headers(mut response: Response) -> Response {
@@ -294,6 +300,17 @@ struct Confirmation {
     registration_available: bool,
 }
 impl Confirmation {
+    fn sign_in(&mut self, login: bool, signup: bool) {
+        self.registration_available = signup;
+        self.message = if !login {
+            "invite-login-paused"
+        } else if signup {
+            "invite-sign-in"
+        } else {
+            "invite-sign-in-only"
+        };
+    }
+
     fn label(&self, key: &str) -> String {
         text(self.lang, key)
     }
@@ -353,9 +370,11 @@ async fn confirm(
     source: ClientSource,
     Path(lang): Path<String>,
     Query(link): Query<Link>,
-    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
+    onboarding: Option<Extension<oteryn_web::register::OnboardingAvailability>>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
+    let onboarding = oteryn_web::register::OnboardingAvailability::or_available(onboarding);
+    let login = onboarding.login;
     if link.token.is_empty() {
         return Ok(page.response(StatusCode::OK));
     }
@@ -363,8 +382,7 @@ async fn confirm(
         return Ok(page.response(StatusCode::NOT_FOUND));
     }
     let Some(account) = session.account_id().await else {
-        page.message = "invite-sign-in";
-        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
+        page.sign_in(login, onboarding.signup());
         return Ok(page.response(StatusCode::OK));
     };
     if let Err(denial) = check_link(&limiter, source, &link.token).await {
@@ -372,10 +390,12 @@ async fn confirm(
     }
     let (role, enrolled) = match staff::preview(&pool, account, &link.token).await {
         Ok(preview) => preview,
-        Err(error) => return Ok(accept_error(page, error)),
+        Err(error) => {
+            return Ok(accept_error(page, error, login));
+        }
     };
     if !enrolled {
-        return Ok(accept_error(page, InviteError::Mfa));
+        return Ok(accept_error(page, InviteError::Mfa, login));
     }
     page.token = link.token;
     page.role = role;
@@ -393,15 +413,16 @@ async fn accept(
     Extension(limiter): Extension<RateLimiter>,
     source: ClientSource,
     Path(lang): Path<String>,
-    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
+    onboarding: Option<Extension<oteryn_web::register::OnboardingAvailability>>,
     Form(link): Form<Link>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
+    let onboarding = oteryn_web::register::OnboardingAvailability::or_available(onboarding);
+    let login = onboarding.login;
     let (Some(account), Some(session_hash)) =
         (session.account_id().await, session.identity_hash().await)
     else {
-        page.message = "invite-sign-in";
-        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
+        page.sign_in(login, onboarding.signup());
         return Ok(page.response(StatusCode::UNAUTHORIZED));
     };
     if !staff::valid_token(&link.token) {
@@ -412,18 +433,26 @@ async fn accept(
     }
     match staff::accept(&pool, account, &session_hash, &link.token).await {
         Ok(()) => {
+            if !login {
+                page.message = "invite-accepted-paused";
+                return Ok(page.response(StatusCode::OK));
+            }
             page.message = "invite-accepted";
             page.staff_login = format!("{staff_origin}/{lang}/login");
             Ok(page.response(StatusCode::OK))
         }
-        Err(error) => Ok(accept_error(page, error)),
+        Err(error) => Ok(accept_error(page, error, login)),
     }
 }
 
-fn accept_error(mut page: Confirmation, error: InviteError) -> Response {
+fn accept_error(mut page: Confirmation, error: InviteError, login: bool) -> Response {
     let status = match error {
         InviteError::Mfa => {
-            page.message = "invite-mfa";
+            page.message = if login {
+                "invite-mfa"
+            } else {
+                "invite-mfa-paused"
+            };
             StatusCode::FORBIDDEN
         }
         InviteError::Unavailable => StatusCode::NOT_FOUND,
@@ -433,4 +462,36 @@ fn accept_error(mut page: Confirmation, error: InviteError) -> Response {
         }
     };
     page.response(status)
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::trusted_origins;
+
+    #[test]
+    fn invitation_csrf_trusts_the_browser_serialized_public_origin() {
+        for (configured, browser) in [
+            (
+                "https://PORTAL.example.test:443/",
+                "https://portal.example.test",
+            ),
+            ("https://portal.example.test", "https://portal.example.test"),
+            (
+                "https://portal.example.test:8443/",
+                "https://portal.example.test:8443",
+            ),
+            ("http://localhost:80/", "http://localhost"),
+        ] {
+            assert_eq!(trusted_origins(Some(configured)), [browser], "{configured}");
+        }
+        for invalid in [
+            "ftp://portal.example.test",
+            "https://user@portal.example.test",
+            "https://portal.example.test/path",
+            "https://portal.example.test/#fragment",
+        ] {
+            assert!(trusted_origins(Some(invalid)).is_empty(), "{invalid}");
+        }
+        assert!(trusted_origins(None).is_empty());
+    }
 }

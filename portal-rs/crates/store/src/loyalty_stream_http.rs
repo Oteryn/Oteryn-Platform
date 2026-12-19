@@ -76,6 +76,8 @@ pub(super) fn identity_map(
     use oteryn_internal_api::identity_config;
     let locator_enabled =
         identity_config::locator_enabled(|name| values.get(name).map(String::as_str));
+    let analytics_ingest =
+        identity_config::analytics_ingest(|name| values.get(name).map(String::as_str));
     for (key, raw) in values {
         if identity_config::shape(key.as_str(), locator_enabled)
             == Some(identity_config::Shape::Map)
@@ -100,8 +102,11 @@ pub(super) fn identity_map(
         } else if identity_config::shape(key.as_str(), locator_enabled)
             == Some(identity_config::Shape::Single)
         {
+            let Some(identity) = identity_config::single_san(key, raw, analytics_ingest)? else {
+                continue;
+            };
             bindings.push(guard::Binding {
-                identity: guard::Identity::san(raw)?,
+                identity,
                 group: if key == "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_MTLS_CLIENT_IDENTITY" {
                     GROUP.into()
                 } else {

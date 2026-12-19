@@ -530,6 +530,14 @@ async fn news_replacement(
         Some(StatusCode::SERVICE_UNAVAILABLE)
     );
     assert_eq!(attached().await.unwrap(), vec![original; 2]);
+    let replaced_revisions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM editorial_revisions WHERE kind='news' AND snapshot->>'media_id' = $1::text",
+    )
+    .bind(replacement)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(replaced_revisions, 0);
     assert!(read(pool, original, false, false).await.is_ok());
     sqlx::query("UPDATE media SET sha256=$2 WHERE id=$1")
         .bind(replacement)
@@ -554,6 +562,22 @@ async fn news_replacement(
     .await
     .unwrap();
     assert_eq!(audited, 2);
+    let captured: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT n.slug, r.actor FROM editorial_revisions r JOIN news n ON n.id::text = r.object_key
+         WHERE r.kind='news' AND r.locale='' AND r.snapshot->>'media_id' = $1::text
+         ORDER BY n.slug",
+    )
+    .bind(replacement)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        captured,
+        vec![
+            ("media-draft".to_owned(), context.account),
+            ("media-published".to_owned(), context.account),
+        ]
+    );
     assert_eq!(
         read(pool, original, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
@@ -955,6 +979,16 @@ async fn browser_lifecycle(pool: &PgPool) {
             .status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+    // The denial is recorded once per editor and minute for the staff inventory.
+    let denials: Vec<(i64, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT count, limit_threshold, denied FROM web_rate_limits
+         WHERE limiter_name='editorial-media-upload' AND key_hash=sha256(uuid_send($1))",
+    )
+    .bind(actor)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(denials, [(11, Some(10), true)]);
 
     let response = app
         .clone()

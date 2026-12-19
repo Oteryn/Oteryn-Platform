@@ -44,6 +44,181 @@ fn public_routes(pool: PgPool) -> Router {
 }
 
 #[tokio::test]
+async fn postgres_expired_ticket_links_respect_available_sign_in() -> TestResult {
+    const CHILD: &str = "TICKET_SIGN_IN_TEST_MODE";
+    let Ok(mode) = std::env::var(CHILD) else {
+        for mode in ["passkey", "password", "unavailable", "tickets-off"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "staff_host::tests::postgres_expired_ticket_links_respect_available_sign_in",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_ADMIN_HOST", STAFF)
+                .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+                .env("OTERYN_WEBAUTHN_RP_ID", PUBLIC)
+                .env(
+                    "OTERYN_SUPPORT_TICKETS",
+                    (mode != "tickets-off").to_string(),
+                )
+                .env("OTERYN_ACCOUNT_LOGIN", (mode == "password").to_string())
+                .env("OTERYN_ACCOUNT_PASSKEYS", (mode == "passkey").to_string())
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
+                .env(
+                    "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                    format!("https://{PUBLIC}/unsubscribe"),
+                )
+                .status()?;
+            assert!(result.success(), "ticket sign-in mode {mode}");
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let owner: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES ('ticket-owner@example.test','test','active','en',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let ticket: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO tickets(account_id,request_key,category,subject)
+         VALUES ($1,uuidv7(),'account','A private ticket') RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let raw = uuid::Uuid::now_v7().simple().to_string().repeat(2);
+    let session: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                  idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT $1,id,$2,'test',now()+interval '1 hour',now()+interval '1 day',
+                native_security_generation
+         FROM accounts WHERE id=$3 RETURNING session_id",
+    )
+    .bind(oteryn_identity::mfa::digest(&raw))
+    .bind("a".repeat(64))
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let cookie = format!("{COOKIE_NAME}={raw}");
+
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = oteryn_identity::login::enabled();
+    registry.account = true;
+    oteryn_identity::navigation::register(&mut registry);
+    oteryn_support::navigation::register(&mut registry);
+    let app = configured(oteryn_web::register::configured(
+        public_routes(pool.clone())
+            .merge(oteryn_support::tickets::configured_router(pool.clone())?)
+            .merge(crate::login_http::configured_router(pool.clone()))
+            .merge(crate::passkeys_http::configured_router(pool.clone())?)
+            .layer(middleware::from_fn_with_state(
+                Shell {
+                    registry,
+                    sessions: SessionLayer::new(pool.clone()),
+                },
+                shell,
+            )),
+    ))?;
+    let get = async |path: &str, host: &str| -> TestResult<Response> {
+        Ok(app
+            .clone()
+            .oneshot(
+                browser_request(path, host)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?)
+    };
+
+    if mode != "tickets-off" {
+        for lang in ["pl", "en"] {
+            let detail = format!("/{lang}/support/tickets/{ticket}");
+            let response = get(&detail, PUBLIC).await?;
+            assert_eq!(response.status(), StatusCode::OK, "{mode} {detail}");
+            let html = String::from_utf8(to_bytes(response.into_body(), 250_000).await?.to_vec())?;
+            assert!(html.contains("A private ticket"));
+        }
+    }
+    sqlx::query(
+        "UPDATE web_sessions SET idle_expires_at=now()-interval '1 second' WHERE session_id=$1",
+    )
+    .bind(session)
+    .execute(pool)
+    .await?;
+
+    for lang in ["pl", "en"] {
+        let list = format!("/{lang}/support/tickets");
+        for path in [
+            list.clone(),
+            format!("{list}/create"),
+            format!("{list}/{ticket}"),
+            list.clone(), // Replay the same expired bookmark.
+        ] {
+            let response = get(&path, PUBLIC).await?;
+            let case = format!("{mode} {path}");
+            if mode == "tickets-off" {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{case}");
+                assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+            } else if mode == "unavailable" {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{case}");
+                assert!(!response.headers().contains_key(header::LOCATION), "{case}");
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 250_000).await?.to_vec())?;
+                assert!(html.contains(if lang == "en" {
+                    "Sign-in is currently unavailable."
+                } else {
+                    "Logowanie jest obecnie niedostępne."
+                }));
+                assert!(!html.contains("A private ticket"));
+            } else {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER, "{case}");
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let location = response.headers()[header::LOCATION].to_str()?.to_owned();
+                let target = if mode == "passkey" {
+                    "account/passkeys"
+                } else {
+                    "login"
+                };
+                assert_eq!(location, format!("/{lang}/{target}"), "{case}");
+                let sign_in = get(&location, PUBLIC).await?;
+                assert_eq!(sign_in.status(), StatusCode::OK, "{case}");
+                let html =
+                    String::from_utf8(to_bytes(sign_in.into_body(), 250_000).await?.to_vec())?;
+                assert!(html.contains(&format!("lang=\"{lang}\"")), "{case}");
+                assert!(
+                    html.contains(if mode == "passkey" {
+                        "data-passkey=\"authenticate\""
+                    } else {
+                        "name=\"password\""
+                    }),
+                    "{case}"
+                );
+            }
+        }
+        let staff = get(&list, STAFF).await?;
+        assert_eq!(staff.status(), StatusCode::NOT_FOUND, "{mode} staff {list}");
+        if mode == "passkey" {
+            let wrong_host = get(&list, "other.example.test").await?;
+            assert_eq!(wrong_host.status(), StatusCode::FORBIDDEN);
+            assert!(!wrong_host.headers().contains_key(header::LOCATION));
+        }
+    }
+    let tickets: Vec<(uuid::Uuid, i64, bool)> =
+        sqlx::query_as("SELECT id,lock_version,unread_reply FROM tickets")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(tickets, [(ticket, 1, false)]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
@@ -108,6 +283,29 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
 }
 
 #[tokio::test]
+async fn staff_host_admits_the_season_pass_operator_page() -> TestResult {
+    let routes = Router::new().route(
+        "/{lang}/pass/operator",
+        axum::routing::get(|| async { StatusCode::OK }),
+    );
+    let app = layer(routes, panel(true), None);
+    for (path, status) in [
+        ("/en/pass/operator", StatusCode::OK),
+        ("/pl/pass/operator", StatusCode::OK),
+        ("/pass/operator", StatusCode::NOT_FOUND),
+        ("/en/pass/operator/extra", StatusCode::NOT_FOUND),
+        ("/en/pass", StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(browser_request(path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), status, "{path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
@@ -128,6 +326,19 @@ async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
             "/admin",
             StatusCode::NOT_FOUND,
         ),
+        ("http://staff.example.test:80", "/en/", StatusCode::OK),
+        ("http://staff.example.test", "/en/", StatusCode::OK),
+        (
+            "http://staff.example.test:443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "http://user@staff.example.test:80",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        ("ftp://staff.example.test", "/admin", StatusCode::NOT_FOUND),
     ] {
         let app = layer(routes.clone(), panel(true), Some(origin));
         let response = app
@@ -456,6 +667,112 @@ async fn finish_mfa(
     Ok(authenticated_cookie)
 }
 
+/// The portal browser stack, configured from the process environment.
+async fn browser_app(pool: &PgPool, host: &str) -> TestResult<Router> {
+    let identity = PortalIdentity::configured(pool.clone());
+    let app = public_routes(pool.clone())
+        .merge(oteryn_content::news::configured_router(pool.clone())?)
+        .merge(oteryn_forum::router(
+            pool.clone(),
+            &mut oteryn_ui::Registry::default(),
+        )?)
+        .merge(oteryn_admin::web::router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel: true,
+                host: host.to_owned(),
+            },
+            identity.clone(),
+            identity,
+        ))
+        .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
+        .merge(oteryn_admin::web::configured_guard(
+            crate::credentials_http::staff_confirmation_routes(pool.clone()),
+            pool.clone(),
+            oteryn_admin::rbac::Permission::GrantRoles,
+        )?)
+        .merge(
+            oteryn_admin::web::configured_enforcement_confirmation_guard(
+                crate::credentials_http::enforcement_confirmation_routes(pool.clone()),
+                pool.clone(),
+            )?,
+        )
+        .merge(oteryn_admin::console::access::configured_router(
+            pool.clone(),
+        )?);
+    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool.clone()),
+        },
+        shell,
+    ));
+    let app = crate::registration_delivery::admission(app, true, true);
+    let app = configured(oteryn_web::register::configured(app))?;
+    Ok(app)
+}
+
+#[tokio::test]
+async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestResult {
+    const CHILD: &str = "SHARED_HOST_BROWSER_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_shared_host_sign_in_returns_to_admin_destinations",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", PUBLIC)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+            .env("OTERYN_ADMIN_CONSOLE", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_ENV", "testing")
+            .env("APP_ENV", "testing")
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "shared-operator@example.test";
+    let (_, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let mut codes = codes.iter();
+    let app = browser_app(pool, PUBLIC).await?;
+
+    let path = "/admin/roles?view=active";
+    let response = app
+        .clone()
+        .oneshot(browser_request(path, PUBLIC).body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[header::LOCATION].to_str()?;
+    let query = location.strip_prefix("/login?").ok_or("admin sign-in")?;
+    let sign_in = format!("/en/login?{query}");
+    let code = codes.next().ok_or("code")?;
+    finish_mfa(&app, PUBLIC, &sign_in, email, code, path).await?;
+
+    for rejected in [
+        "/en/forum",
+        "//outside.example.test/admin",
+        "https://outside.example.test/admin",
+        "/admin/../en/forum",
+    ] {
+        let query = serde_urlencoded::to_string([("next", rejected)])?;
+        let sign_in = format!("/en/login?{query}");
+        let code = codes.next().ok_or("code")?;
+        finish_mfa(&app, PUBLIC, &sign_in, email, code, "/en/").await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() -> TestResult {
     const CHILD: &str = "STAFF_HOST_BROWSER_TEST_CHILD";
@@ -491,45 +808,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let email = "operator@example.test";
     let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
 
-    let identity = PortalIdentity::configured(pool.clone());
-    let app = public_routes(pool.clone())
-        .merge(oteryn_content::news::configured_router(pool.clone())?)
-        .merge(oteryn_forum::router(
-            pool.clone(),
-            &mut oteryn_ui::Registry::default(),
-        )?)
-        .merge(oteryn_admin::web::router(
-            pool.clone(),
-            panel(true),
-            identity.clone(),
-            identity,
-        ))
-        .merge(crate::login_http::configured_router(pool.clone()))
-        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
-        .merge(oteryn_admin::web::configured_guard(
-            crate::credentials_http::staff_confirmation_routes(pool.clone()),
-            pool.clone(),
-            oteryn_admin::rbac::Permission::GrantRoles,
-        )?)
-        .merge(
-            oteryn_admin::web::configured_enforcement_confirmation_guard(
-                crate::credentials_http::enforcement_confirmation_routes(pool.clone()),
-                pool.clone(),
-            )?,
-        )
-        .merge(oteryn_admin::console::access::configured_router(
-            pool.clone(),
-        )?);
-    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
-    let app = app.layer(middleware::from_fn_with_state(
-        Shell {
-            registry: oteryn_ui::Registry::default(),
-            sessions: SessionLayer::new(pool.clone()),
-        },
-        shell,
-    ));
-    let app = crate::registration_delivery::admission(app, true, true);
-    let app = configured(oteryn_web::register::configured(app))?;
+    let app = browser_app(pool, STAFF).await?;
 
     let response = app
         .clone()
@@ -791,13 +1070,13 @@ async fn staff_links_use_public_origin(
     account: uuid::Uuid,
     cookie: &str,
 ) -> TestResult {
-    let reply: uuid::Uuid = sqlx::query_scalar(
+    let (reply, article): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
         "WITH article AS (
             INSERT INTO news(slug,title,body,published_at)
             VALUES('staff-link-example','Publication','Body',now()) RETURNING id
          )
          INSERT INTO news_discussion_replies(news_id,author_id,body)
-         SELECT id,$1,'Discussion reply' FROM article RETURNING id",
+         SELECT id,$1,'Discussion reply' FROM article RETURNING id,news_id",
     )
     .bind(account)
     .fetch_one(pool)
@@ -827,11 +1106,11 @@ async fn staff_links_use_public_origin(
     for (staff_url, public_path) in [
         (
             format!("/admin/news/discussions/{reply}"),
-            "/en/news/staff-link-example/discussion",
+            format!("/en/news/staff-link-example/discussion?article_id={article}"),
         ),
         (
             format!("/admin/forum/threads/{thread}?lang=en"),
-            "/en/forum/profiles/ExampleAuthor",
+            "/en/forum/profiles/ExampleAuthor".to_owned(),
         ),
     ] {
         let page = app
@@ -850,12 +1129,12 @@ async fn staff_links_use_public_origin(
         );
         let visitor = app
             .clone()
-            .oneshot(browser_request(public_path, PUBLIC).body(Body::empty())?)
+            .oneshot(browser_request(&public_path, PUBLIC).body(Body::empty())?)
             .await?;
         assert_eq!(visitor.status(), StatusCode::OK);
         let blocked = app
             .clone()
-            .oneshot(browser_request(public_path, STAFF).body(Body::empty())?)
+            .oneshot(browser_request(&public_path, STAFF).body(Body::empty())?)
             .await?;
         assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
     }
@@ -995,6 +1274,158 @@ async fn postgres_staff_sanction_confirmation(
         }
     }
     Ok(cookie)
+}
+
+#[tokio::test]
+async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
+    const CHILD: &str = "STAFF_HOST_REAUTH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "staff_host::tests::postgres_staff_host_reauth_replaces_a_stale_proof",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "operator@example.test";
+    let (account, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let identity = PortalIdentity::configured(pool.clone());
+    let app = public_routes(pool.clone())
+        .merge(oteryn_admin::web::router(
+            pool.clone(),
+            panel(true),
+            identity.clone(),
+            identity,
+        ))
+        .merge(crate::login_http::configured_router(pool.clone()));
+    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool.clone()),
+        },
+        shell,
+    ));
+    let app = crate::registration_delivery::admission(app, true, true);
+    let app = configured(oteryn_web::register::configured(app))?;
+    let sign_in = "/en/login?next=%2Fadmin%2Froles";
+    let cookie = finish_mfa(&app, STAFF, sign_in, email, &codes[0], "/admin/roles").await?;
+    let get = |path: &str, cookie: &str| -> TestResult<Request<Body>> {
+        Ok(browser_request(path, STAFF)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())?)
+    };
+    let response = app.clone().oneshot(get(sign_in, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin/roles");
+
+    // The browser session stays live while its staff MFA grant expires.
+    let expired = sqlx::query(
+        "UPDATE account_mfa_tokens SET expires_at=clock_timestamp() WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert!(expired.rows_affected() > 0);
+    let refused = app.clone().oneshot(get("/admin/roles", &cookie)?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    let response = app.clone().oneshot(get(sign_in, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert_staff_layout(&html, "Admin panel sign-in");
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf_token(&html)?),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request(sign_in, STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, format!("https://{STAFF}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let pending = session_cookie(&response)?;
+    assert_ne!(pending, cookie);
+    let response = app
+        .clone()
+        .oneshot(get("/en/mfa/challenge", &pending)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let data = serde_urlencoded::to_string([("_csrf", csrf_token(&html)?), ("code", &codes[1])])?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request("/en/mfa/challenge", STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &pending)
+                .header(header::ORIGIN, format!("https://{STAFF}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(data))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin/roles");
+    let fresh = session_cookie(&response)?;
+    let panel = app.clone().oneshot(get("/admin/roles", &fresh)?).await?;
+    assert_eq!(panel.status(), StatusCode::OK);
+    let stale = app.clone().oneshot(get("/admin/roles", &cookie)?).await?;
+    assert_ne!(stale.status(), StatusCode::OK);
+
+    // A session left behind by a security-generation change is replaced, not used as the actor.
+    let bumped = sqlx::query(
+        "UPDATE web_sessions SET authorization_generation=authorization_generation-1
+         WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert!(bumped.rows_affected() > 0);
+    let response = app.clone().oneshot(get(sign_in, &fresh)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf_token(&html)?),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request(sign_in, STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &fresh)
+                .header(header::ORIGIN, format!("https://{STAFF}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    db.close().await?;
+    Ok(())
 }
 
 async fn enrolled_staff_operator(
@@ -1547,12 +1978,12 @@ async fn check_native_device_controls(
 }
 
 #[tokio::test]
-async fn postgres_shared_host_mfa_returns_only_to_role_confirmation() -> TestResult {
+async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> TestResult {
     const CHILD: &str = "SHARED_STAFF_HOST_BROWSER_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe()?)
             .args([
-                "postgres_shared_host_mfa_returns_only_to_role_confirmation",
+                "postgres_shared_host_mfa_returns_to_validated_admin_destinations",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -1642,15 +2073,21 @@ async fn postgres_shared_host_mfa_returns_only_to_role_confirmation() -> TestRes
         assert_eq!(page.status(), StatusCode::OK);
     }
 
-    // Other staff destinations stay on the public sign-in return.
-    finish_mfa(
-        &app,
-        PUBLIC,
-        "/en/login?next=%2Fadmin%2Fsystem",
-        email,
-        codes.next().ok_or("code")?,
-        "/en/",
-    )
-    .await?;
+    // Other validated admin destinations also survive; rejected ones fall
+    // back to the public sign-in return.
+    for (sign_in, destination) in [
+        ("/en/login?next=%2Fadmin%2Fsystem", "/admin/system"),
+        ("/en/login?next=%2Fen%2Fforum", "/en/"),
+    ] {
+        finish_mfa(
+            &app,
+            PUBLIC,
+            sign_in,
+            email,
+            codes.next().ok_or("code")?,
+            destination,
+        )
+        .await?;
+    }
     Ok(())
 }

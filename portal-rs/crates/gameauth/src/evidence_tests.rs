@@ -604,6 +604,7 @@ async fn db_evidence_password_generation_and_all_persisted_statuses() -> TestRes
                     current_password: "old password".into(),
                     password: "new password".into(),
                     password_confirmation: "new password".into(),
+                    step_up: String::new(),
                 }
             )
             .await?,

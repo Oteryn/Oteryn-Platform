@@ -252,16 +252,40 @@ impl IngestAvailability {
     }
 }
 
+/// The ingest wire of a container without analytics: every operation answers
+/// as disabled and no analytics setting is read. Retention still runs.
+pub fn disabled_router(pool: sqlx::PgPool) -> Result<Router, guard::ConfigError> {
+    let identities = Arc::new(IdentityMap::new(Vec::new())?);
+    start_retention(pool.clone());
+    Ok(router(pool, Config::default(), identities))
+}
+
 /// The TLS adapter uses the same global IdentityMap as every other internal purpose.
 /// Configuration here supplies only a SAN mapping, never a bearer credential.
 pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     router_from_lookup(pool, &|key| std::env::var(key).ok())
 }
 
+/// The staff presentation routes and, separately, the Game ingest wire, which
+/// belongs on the internal listener only.
+pub fn configured_routers(
+    pool: sqlx::PgPool,
+) -> Result<(Router, Router), Box<dyn std::error::Error>> {
+    routers_from_lookup(pool, &|key| std::env::var(key).ok())
+}
+
 fn router_from_lookup(
     pool: sqlx::PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
+    let (presentation, internal) = routers_from_lookup(pool, lookup)?;
+    Ok(internal.merge(presentation))
+}
+
+fn routers_from_lookup(
+    pool: sqlx::PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Router, Router), Box<dyn std::error::Error>> {
     let config = Config::from_lookup(lookup)?;
     // The combined deployment validates supplied ingest settings whenever
     // analytics is active, even if only the presentation routes are enabled.
@@ -272,6 +296,13 @@ fn router_from_lookup(
     let identities = ingest_identities(config.ingest, lookup)?;
     let internal = router(pool.clone(), config.clone(), Arc::new(identities));
     let presentation = web::configured_router(pool.clone(), config)?;
+    start_retention(pool);
+    Ok((presentation, internal))
+}
+
+/// Analytics and audit retention run in every serving container, with or
+/// without the staff panel.
+fn start_retention(pool: sqlx::PgPool) {
     let maintenance = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -281,7 +312,6 @@ fn router_from_lookup(
         }
     });
     audit_retention::start(pool);
-    Ok(internal.merge(presentation))
 }
 
 fn ingest_identities(

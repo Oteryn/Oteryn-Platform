@@ -11,6 +11,9 @@ use webauthn_rs::prelude::*;
 pub struct Passkeys {
     pub pool: PgPool,
     webauthn: Webauthn,
+    /// Verifies authenticator codes for the step-up; without it only backup
+    /// codes satisfy the step-up of a TOTP-enrolled account.
+    pub mfa: Option<crate::mfa::Mfa>,
 }
 #[derive(Debug)]
 pub enum Error {
@@ -75,7 +78,11 @@ impl Passkeys {
             .rp_name("Oteryn")
             .build()
             .map_err(|_| Error::Refused)?;
-        Ok(Self { pool, webauthn })
+        Ok(Self {
+            mfa: crate::mfa::Mfa::configured(pool.clone()).ok(),
+            pool,
+            webauthn,
+        })
     }
     async fn save<'e, T: Serialize>(
         db: impl sqlx::PgExecutor<'e>,
@@ -102,11 +109,21 @@ impl Passkeys {
         purpose: &str,
         account: Option<Uuid>,
     ) -> Result<(T, OffsetDateTime), Error> {
+        Self::consume_on(&self.pool, binding, token, purpose, account).await
+    }
+
+    async fn consume_on<'e, T: serde::de::DeserializeOwned>(
+        executor: impl sqlx::PgExecutor<'e>,
+        binding: &str,
+        token: &str,
+        purpose: &str,
+        account: Option<Uuid>,
+    ) -> Result<(T, OffsetDateTime), Error> {
         if token.len() != 64 || binding.len() != 64 {
             return Err(Error::Refused);
         }
         let row: Option<(Value, Option<Uuid>, bool, OffsetDateTime)> = sqlx::query_as("DELETE FROM passkey_ceremonies WHERE token_hash=$1 AND session_hash=$2 AND purpose=$3 RETURNING state,account_id,expires_at>clock_timestamp(),expires_at")
-            .bind(hash(token)).bind(hash(binding)).bind(purpose).fetch_optional(&self.pool).await?;
+            .bind(hash(token)).bind(hash(binding)).bind(purpose).fetch_optional(executor).await?;
         let Some((state, owner, true, expires_at)) = row else {
             return Err(Error::Refused);
         };
@@ -137,15 +154,30 @@ impl Passkeys {
             .filter(|proof| proof.account == account)
             .ok_or(Error::Refused)
     }
+    /// Adds the first passkey of an account without TOTP or a confirmed
+    /// recovery key; otherwise use [`Self::begin_registration_with_step_up`].
     pub async fn begin_registration_authorized(
         &self,
         binding: &str,
         proof: crate::login::Authorization,
     ) -> Result<Challenge, Error> {
+        self.begin_registration_with_step_up(binding, proof, "")
+            .await
+    }
+    /// `step_up` is an authenticator or backup code when TOTP is enrolled,
+    /// otherwise the confirmed recovery key, when either exists.
+    pub async fn begin_registration_with_step_up(
+        &self,
+        binding: &str,
+        proof: crate::login::Authorization,
+        step_up: &str,
+    ) -> Result<Challenge, Error> {
         let account = proof.account;
+        let prepared = self.prepare(account, step_up).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
+        self.step_up(&mut tx, account, &prepared, step_up).await?;
         let rows: Vec<(Value,)> =
             sqlx::query_as("SELECT credential FROM account_passkeys WHERE account_id=$1")
                 .bind(account)
@@ -269,19 +301,50 @@ impl Passkeys {
         binding: &str,
         input: Completion,
     ) -> Result<Authentication, Error> {
-        let (state, expires_at): (DiscoverableAuthentication, _) = self
+        let (state, expires_at) = self
             .consume(binding, &input.token, "authenticate", None)
             .await?;
-        let response: PublicKeyCredential = decode(input.credential)?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        let proof = self
+            .verify_authentication(&mut tx, input.credential, state, expires_at)
+            .await?;
+        tx.commit().await?;
+        Ok(proof)
+    }
+    /// Consume the assertion on the caller's transaction so browser session
+    /// issuance commits with it. Holds the delivery authority writer prefix and
+    /// the account lock on success. The caller commits a refusal to burn the
+    /// ceremony and rolls back a storage failure so the browser can retry.
+    pub async fn finish_authorized_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        binding: &str,
+        input: Completion,
+    ) -> Result<Authentication, Error> {
+        let (state, expires_at) =
+            Self::consume_on(&mut **tx, binding, &input.token, "authenticate", None).await?;
+        // The anonymous ceremony row is outside the authority prefix; session
+        // issuance after the account lock is not.
+        oteryn_db::admin_delivery::lock_authority_writer(tx).await?;
+        self.verify_authentication(tx, input.credential, state, expires_at)
+            .await
+    }
+    async fn verify_authentication(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        credential: Value,
+        state: DiscoverableAuthentication,
+        expires_at: OffsetDateTime,
+    ) -> Result<Authentication, Error> {
+        let response: PublicKeyCredential = decode(credential)?;
         let (account, credential_id) = self
             .webauthn
             .identify_discoverable_authentication(&response)
             .map_err(|_| Error::Refused)?;
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        eligible(&mut tx, account).await?;
-        live(&mut tx, expires_at).await?;
+        eligible(tx, account).await?;
+        live(tx, expires_at).await?;
         let value: Option<Value> = sqlx::query_scalar("SELECT credential FROM account_passkeys WHERE account_id=$1 AND credential_id=$2 FOR UPDATE")
-            .bind(account).bind(credential_id).fetch_optional(&mut *tx).await?;
+            .bind(account).bind(credential_id).fetch_optional(&mut **tx).await?;
         let mut key: Passkey = decode(value.ok_or(Error::Refused)?)?;
         let result = self
             .webauthn
@@ -291,14 +354,13 @@ impl Passkeys {
             return Err(Error::Refused);
         }
         sqlx::query("UPDATE account_passkeys SET credential=$3,updated_at=now() WHERE account_id=$1 AND credential_id=$2")
-            .bind(account).bind(credential_id).bind(encode(&key)?).execute(&mut *tx).await?;
+            .bind(account).bind(credential_id).bind(encode(&key)?).execute(&mut **tx).await?;
         let generation =
             sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
                 .bind(account)
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
-        audit_tx(&mut tx, Some(account), "passkey.authenticated").await?;
-        tx.commit().await?;
+        audit_tx(tx, Some(account), "passkey.authenticated").await?;
         Ok(Authentication {
             account,
             generation,
@@ -324,17 +386,30 @@ impl Passkeys {
         tx.commit().await?;
         Ok(ids)
     }
+    /// Removes a passkey of an account without TOTP or a confirmed recovery
+    /// key; otherwise use [`Self::remove_with_step_up`].
     pub async fn remove_authorized(
         &self,
         binding: &str,
         proof: crate::login::Authorization,
         id: Uuid,
     ) -> Result<(), Error> {
+        self.remove_with_step_up(binding, proof, id, "").await
+    }
+    pub async fn remove_with_step_up(
+        &self,
+        binding: &str,
+        proof: crate::login::Authorization,
+        id: Uuid,
+        step_up: &str,
+    ) -> Result<(), Error> {
         let account = proof.account;
+        let prepared = self.prepare(account, step_up).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         eligible(&mut tx, account).await?;
         mutation_authorized(&mut tx, binding, account, proof.generation).await?;
+        self.step_up(&mut tx, account, &prepared, step_up).await?;
         let deleted = sqlx::query("DELETE FROM account_passkeys WHERE account_id=$1 AND id=$2")
             .bind(account)
             .bind(id)
@@ -358,6 +433,46 @@ impl Passkeys {
         }
         tx.commit().await?;
         Ok(())
+    }
+    // The recovery-key check runs Argon2, so it happens before any lock.
+    async fn prepare(&self, account: Uuid, proof: &str) -> Result<crate::step_up::Prepared, Error> {
+        if !crate::step_up::may_be_key(proof) {
+            return Ok(crate::step_up::Prepared::default());
+        }
+        let unavailable = |_| {
+            Error::Storage(sqlx::Error::Protocol(
+                "step-up verification unavailable".into(),
+            ))
+        };
+        let argon2 = crate::recovery_key::Argon2Slot::acquire()
+            .await
+            .map_err(unavailable)?;
+        crate::step_up::prepare(&self.pool, &argon2, account, proof)
+            .await
+            .map_err(unavailable)
+    }
+    // Call under the account lock taken by `eligible`.
+    async fn step_up(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        prepared: &crate::step_up::Prepared,
+        proof: &str,
+    ) -> Result<(), Error> {
+        if crate::step_up::verify(
+            tx,
+            self.mfa.as_ref(),
+            account,
+            crate::step_up::Action::Passkey,
+            prepared,
+            proof,
+        )
+        .await?
+        {
+            Ok(())
+        } else {
+            Err(Error::Refused)
+        }
     }
     pub async fn audit(&self, account: Option<Uuid>, action: &str) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;

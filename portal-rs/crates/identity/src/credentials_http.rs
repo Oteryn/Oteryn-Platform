@@ -13,6 +13,7 @@ use oteryn_identity::{
     accounts::Accounts,
     credentials::{self, Credentials, Outcome, PasswordChange},
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
+    login::{BrowserLogin, recovery_completion},
     mfa,
     native_devices::{self, Device, Revocation},
     navigation::{GAME_ENFORCEMENT_CONFIRMATION, SudoReturn},
@@ -20,7 +21,7 @@ use oteryn_identity::{
 use oteryn_web::{
     Language,
     ratelimit::{Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, SessionKey, SessionLayer},
+    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
 use sha2::{Digest, Sha256};
 use std::{net::IpAddr, sync::Arc};
@@ -75,7 +76,10 @@ pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> (Router, b
     };
     let credentials_enabled = oteryn_identity::navigation::sudo_enabled();
     service.enabled = credentials_enabled;
-    (router(service, closure_intake), credentials_enabled)
+    (
+        router(service, closure_intake, oteryn_identity::login::enabled()),
+        credentials_enabled,
+    )
 }
 
 fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
@@ -140,7 +144,7 @@ impl ClosureOnly {
     }
 }
 
-pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
+pub(crate) fn router(service: Credentials, closure_intake: bool, login_enabled: bool) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
@@ -189,10 +193,12 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
             .layer(Extension(closure));
     }
     rate_limited(
-        routes.route_layer(axum::middleware::from_fn_with_state(
-            sessions,
-            session::middleware,
-        )),
+        routes
+            .layer(Extension(BrowserLogin(login_enabled)))
+            .route_layer(axum::middleware::from_fn_with_state(
+                sessions,
+                session::middleware,
+            )),
         service,
     )
 }
@@ -231,7 +237,7 @@ async fn security_landing(Extension(lang): Extension<Language>) -> Redirect {
 
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}{% include \"account/security_navigation.html\" %}{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p><p><label for=\"step-up\">{{ step_up }}</label><br><input class=\"op-input\" id=\"step-up\" name=\"step_up\" autocomplete=\"off\" spellcheck=\"false\" maxlength=\"160\" aria-describedby=\"step-up-help\"></p><p id=\"step-up-help\">{{ step_up_help }}</p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}{% include \"account/security_navigation.html\" %}{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
     ext = "html",
     config = "../../templates/account/lifecycle/askama.toml"
 )]
@@ -241,6 +247,8 @@ struct Page {
     current: String,
     new: String,
     confirm: String,
+    step_up: String,
+    step_up_help: String,
     submit: String,
     csrf: String,
     change: bool,
@@ -279,11 +287,12 @@ async fn page(
     session: BrowserSession,
     security: Option<&Credentials>,
     requires_totp: bool,
+    login_enabled: bool,
     return_to: SudoReturn,
     reference: Option<uuid::Uuid>,
 ) -> Result<Response, StatusCode> {
     let Some(account) = session.account_id().await else {
-        return Ok(redirect("/login"));
+        return signed_out(lang, login_enabled, false);
     };
     let change = security.is_some();
     let security_links = match security {
@@ -308,6 +317,8 @@ async fn page(
         current: text(lang, "current"),
         new: text(lang, "new"),
         confirm: text(lang, "confirm"),
+        step_up: text(lang, "step-up"),
+        step_up_help: text(lang, "step-up-help"),
         submit: text(lang, "submit"),
         csrf: session
             .csrf_token()
@@ -407,6 +418,7 @@ async fn security_links(
 }
 
 async fn show_password(
+    Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -416,6 +428,7 @@ async fn show_password(
         session,
         Some(&service),
         false,
+        login.0,
         SudoReturn::default(),
         None,
     )
@@ -448,6 +461,7 @@ impl SudoQuery {
 }
 
 async fn show_sudo(
+    Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -455,12 +469,21 @@ async fn show_sudo(
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
     let Some(account) = session.account_id().await else {
-        return Ok(redirect("/login"));
+        return signed_out(lang, login.0, false);
     };
     let requires_totp = mfa::confirmed(&service.pool, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    page(lang, session, None, requires_totp, return_to, before).await
+    page(
+        lang,
+        session,
+        None,
+        requires_totp,
+        login.0,
+        return_to,
+        before,
+    )
+    .await
 }
 
 fn sudo_target(
@@ -478,7 +501,13 @@ fn sudo_target(
         uri.path(),
         "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
     ) {
-        return Ok((SudoReturn::StaffRoles, "", None));
+        // The staff invites page returns to itself after the confirmation.
+        let invites = SudoReturn::StaffInvites.query();
+        return Ok(if uri.query() == invites.strip_prefix('?') {
+            (SudoReturn::StaffInvites, invites, None)
+        } else {
+            (SudoReturn::StaffRoles, "", None)
+        });
     }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
         return Ok((SudoReturn::Export, "?continue=account-export", None));
@@ -525,6 +554,8 @@ struct Input {
     password: String,
     #[serde(default)]
     password_confirmation: String,
+    #[serde(default)]
+    step_up: String,
 }
 #[derive(serde::Deserialize)]
 struct SudoInput {
@@ -551,7 +582,7 @@ async fn check(
         .map_err(|e| Box::new(e.response(language, false)))
 }
 async fn change(
-    Extension(lang): Extension<Language>,
+    (Extension(login), Extension(lang)): (Extension<BrowserLogin>, Extension<Language>),
     State(service): State<Credentials>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
@@ -581,12 +612,22 @@ async fn change(
                 current_password: input.current_password,
                 password: input.password,
                 password_confirmation: input.password_confirmation,
+                step_up: input.step_up,
             },
         )
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Outcome::Changed => Ok(redirect("/login")),
+        Outcome::Changed if login.0 => Ok(redirect("/login")),
+        Outcome::Changed => {
+            // No login page to land on: render the outcome and drop the cookie here.
+            // The password change is already committed, so a failed rotation is
+            // logged rather than reported as a failed change.
+            if let Err(error) = session::rotate(&session, PrivilegeChange::Logout).await {
+                tracing::error!(%error, "session rotation failed after password change");
+            }
+            signed_out(lang, false, true)
+        }
         Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
         Outcome::Breached => {
             session
@@ -661,6 +702,7 @@ async fn sudo(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut path = match (return_to, query) {
             (SudoReturn::StaffRoles, "") => "admin/roles/confirm".into(),
+            (SudoReturn::StaffInvites, query) => format!("admin/roles/confirm{query}"),
             (SudoReturn::StaffEnforcement, _) => GAME_ENFORCEMENT_CONFIRMATION.into(),
             _ => format!("account/sudo{query}"),
         };
@@ -716,6 +758,21 @@ fn redirect(path: &str) -> Response {
     let mut response = Redirect::to(path).into_response();
     *response.status_mut() = StatusCode::FOUND;
     response
+}
+fn signed_out(lang: Language, login_enabled: bool, changed: bool) -> Result<Response, StatusCode> {
+    if login_enabled {
+        return Ok(redirect("/login"));
+    }
+    let message = text(lang, "sign-in-unavailable");
+    if !changed {
+        let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+        response
+            .extensions_mut()
+            .insert(oteryn_ui::RefusalMessage(message));
+        return Ok(response);
+    }
+    let title = text(lang, "password-changed");
+    recovery_completion(lang.code(), &title, &message)
 }
 async fn refuse(
     lang: Language,

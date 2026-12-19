@@ -53,10 +53,10 @@ where
     H: AuditHook + 'static,
     C: Accounts + 'static,
 {
-    routes(purchases, others, false, |_, _, _| Router::new())
+    routes(purchases, others, false, |_, _, _| Router::new()).0
 }
 
-pub fn router_with_native<A, B, H, C>(
+pub async fn router_with_native<A, B, H, C>(
     purchases: Purchases<A, B, H, C>,
     others: Vec<Binding>,
     wire_enabled: bool,
@@ -68,7 +68,7 @@ where
     H: AuditHook + 'static,
     C: Accounts + 'static,
 {
-    routes(
+    let (router, state) = routes(
         purchases,
         others,
         wire_enabled,
@@ -93,7 +93,16 @@ where
                 },
             )
         },
-    )
+    );
+    // Pin while idle as well as during requests. A listener started before
+    // its revision is active can acquire the pin on its first fresh request.
+    if state.native_wire
+        && state.purchases.settings().selected_v2().is_some()
+        && state.purchases.ensure_native_catalog().await.is_err()
+    {
+        tracing::warn!("native Store catalog pin unavailable at listener setup");
+    }
+    router
 }
 
 fn routes<A, B, H, C>(
@@ -101,7 +110,7 @@ fn routes<A, B, H, C>(
     mut others: Vec<Binding>,
     wire_enabled: bool,
     issuer: impl FnOnce(Arc<Purchases<A, B, H, C>>, IdentityMap, bool) -> Router,
-) -> Router
+) -> (Router, HttpState<A, B, H, C>)
 where
     A: AccountStateReader + 'static,
     B: TransferBlockCheck + 'static,
@@ -164,14 +173,18 @@ where
         );
         routes = routes.merge(route);
     }
-    routes
+    let routes = routes
         .with_state(state.clone())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             peer::<A, B, H, C>,
         ))
         .layer(middleware::from_fn(no_store))
-        .merge(issuer.layer(middleware::from_fn_with_state(state, peer::<A, B, H, C>)))
+        .merge(issuer.layer(middleware::from_fn_with_state(
+            state.clone(),
+            peer::<A, B, H, C>,
+        )));
+    (routes, state)
 }
 async fn peer<A, B, H, C>(
     State(state): State<HttpState<A, B, H, C>>,

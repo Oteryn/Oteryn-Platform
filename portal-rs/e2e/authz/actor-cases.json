@@ -4,295 +4,295 @@
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "security_admin",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "content_editor",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "support",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "moderator",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "operations",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_viewer",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_support",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_master_senior",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_operator",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_admin",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_dba",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_analyst",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_security",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_release",
     "method": "GET",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "security_admin",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "content_editor",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "support",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "moderator",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "operations",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_viewer",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_support",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_master_senior",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_operator",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_admin",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_dba",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_analyst",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_security",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "game_release",
     "method": "HEAD",
     "path": "/account/security/native-devices",
     "status": 200,
-    "expectation": "route-expectations.json#/541",
-    "source": "crates/identity/src/credentials_http.rs:171"
+    "expectation": "route-expectations.json#/539",
+    "source": "crates/identity/src/credentials_http.rs:174"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/account-closure",
     "status": 200,
-    "expectation": "route-expectations.json#/539",
-    "source": "crates/identity/src/account_lifecycle_http.rs:781"
+    "expectation": "route-expectations.json#/537",
+    "source": "crates/identity/src/account_lifecycle_http.rs:780"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/account-closure",
     "status": 200,
-    "expectation": "route-expectations.json#/539",
-    "source": "crates/identity/src/account_lifecycle_http.rs:781"
+    "expectation": "route-expectations.json#/537",
+    "source": "crates/identity/src/account_lifecycle_http.rs:780"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/audit-evidence",
     "status": 200,
-    "expectation": "route-expectations.json#/467",
-    "source": "crates/admin/src/web.rs:693"
+    "expectation": "route-expectations.json#/465",
+    "source": "crates/admin/src/web.rs:702"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/audit-evidence",
     "status": 200,
-    "expectation": "route-expectations.json#/467",
-    "source": "crates/admin/src/web.rs:693"
+    "expectation": "route-expectations.json#/465",
+    "source": "crates/admin/src/web.rs:702"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/character-cases",
     "status": 200,
-    "expectation": "route-expectations.json#/387",
-    "source": "crates/admin/src/character_cases/web.rs:31"
+    "expectation": "route-expectations.json#/385",
+    "source": "crates/admin/src/character_cases/web.rs:30"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/character-cases",
     "status": 200,
-    "expectation": "route-expectations.json#/387",
-    "source": "crates/admin/src/character_cases/web.rs:31"
+    "expectation": "route-expectations.json#/385",
+    "source": "crates/admin/src/character_cases/web.rs:30"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/charts",
     "status": 200,
-    "expectation": "route-expectations.json#/389",
+    "expectation": "route-expectations.json#/387",
     "source": "crates/admin/src/charts/mod.rs:31"
   },
   {
@@ -300,7 +300,7 @@
     "method": "HEAD",
     "path": "/admin/charts",
     "status": 200,
-    "expectation": "route-expectations.json#/389",
+    "expectation": "route-expectations.json#/387",
     "source": "crates/admin/src/charts/mod.rs:31"
   },
   {
@@ -308,7 +308,7 @@
     "method": "GET",
     "path": "/admin/charts/charts.css",
     "status": 200,
-    "expectation": "route-expectations.json#/390",
+    "expectation": "route-expectations.json#/388",
     "source": "crates/admin/src/charts/mod.rs:32"
   },
   {
@@ -316,7 +316,7 @@
     "method": "HEAD",
     "path": "/admin/charts/charts.css",
     "status": 200,
-    "expectation": "route-expectations.json#/390",
+    "expectation": "route-expectations.json#/388",
     "source": "crates/admin/src/charts/mod.rs:32"
   },
   {
@@ -324,7 +324,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -332,7 +332,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -340,7 +340,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -348,7 +348,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -356,7 +356,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -364,7 +364,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -372,7 +372,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -380,7 +380,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -388,7 +388,7 @@
     "method": "GET",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -396,7 +396,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -404,7 +404,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -412,7 +412,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -420,7 +420,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -428,7 +428,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -436,7 +436,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -444,7 +444,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -452,7 +452,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -460,7 +460,7 @@
     "method": "HEAD",
     "path": "/admin/console/sanctions",
     "status": 403,
-    "expectation": "route-expectations.json#/423",
+    "expectation": "route-expectations.json#/421",
     "source": "crates/admin/src/console/sanctions.rs:296"
   },
   {
@@ -468,7 +468,7 @@
     "method": "GET",
     "path": "/admin/downloads",
     "status": 200,
-    "expectation": "route-expectations.json#/428",
+    "expectation": "route-expectations.json#/426",
     "source": "crates/admin/src/downloads.rs:76"
   },
   {
@@ -476,7 +476,7 @@
     "method": "HEAD",
     "path": "/admin/downloads",
     "status": 200,
-    "expectation": "route-expectations.json#/428",
+    "expectation": "route-expectations.json#/426",
     "source": "crates/admin/src/downloads.rs:76"
   },
   {
@@ -484,7 +484,7 @@
     "method": "GET",
     "path": "/admin/errors",
     "status": 200,
-    "expectation": "route-expectations.json#/430",
+    "expectation": "route-expectations.json#/428",
     "source": "crates/admin/src/errors/mod.rs:24"
   },
   {
@@ -492,7 +492,7 @@
     "method": "HEAD",
     "path": "/admin/errors",
     "status": 200,
-    "expectation": "route-expectations.json#/430",
+    "expectation": "route-expectations.json#/428",
     "source": "crates/admin/src/errors/mod.rs:24"
   },
   {
@@ -500,7 +500,7 @@
     "method": "GET",
     "path": "/admin/hunt-journal",
     "status": 200,
-    "expectation": "route-expectations.json#/367",
+    "expectation": "route-expectations.json#/365",
     "source": "crates/playerdata/src/hunts_web.rs:808"
   },
   {
@@ -508,7 +508,7 @@
     "method": "HEAD",
     "path": "/admin/hunt-journal",
     "status": 200,
-    "expectation": "route-expectations.json#/367",
+    "expectation": "route-expectations.json#/365",
     "source": "crates/playerdata/src/hunts_web.rs:808"
   },
   {
@@ -516,279 +516,279 @@
     "method": "GET",
     "path": "/admin/incidents",
     "status": 200,
-    "expectation": "route-expectations.json#/468",
-    "source": "crates/admin/src/web.rs:697"
+    "expectation": "route-expectations.json#/466",
+    "source": "crates/admin/src/web.rs:706"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/incidents",
     "status": 200,
-    "expectation": "route-expectations.json#/468",
-    "source": "crates/admin/src/web.rs:697"
+    "expectation": "route-expectations.json#/466",
+    "source": "crates/admin/src/web.rs:706"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/mail-outbox",
     "status": 200,
-    "expectation": "route-expectations.json#/460",
-    "source": "crates/admin/src/web.rs:656"
+    "expectation": "route-expectations.json#/458",
+    "source": "crates/admin/src/web.rs:665"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/mail-outbox",
     "status": 200,
-    "expectation": "route-expectations.json#/460",
-    "source": "crates/admin/src/web.rs:656"
+    "expectation": "route-expectations.json#/458",
+    "source": "crates/admin/src/web.rs:665"
   },
   {
     "actor": "security_admin",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "content_editor",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "support",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "operations",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_viewer",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_support",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_master_senior",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_operator",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_admin",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_dba",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_analyst",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_security",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_release",
     "method": "GET",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "security_admin",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "content_editor",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "support",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "operations",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_viewer",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_support",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_master_senior",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_operator",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_admin",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_dba",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_analyst",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_security",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "game_release",
     "method": "HEAD",
     "path": "/admin/moderation/enforcement/appeals",
     "status": 403,
-    "expectation": "route-expectations.json#/454",
-    "source": "crates/admin/src/support_web.rs:181"
+    "expectation": "route-expectations.json#/452",
+    "source": "crates/admin/src/support_web.rs:274"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/native-login",
     "status": 200,
-    "expectation": "route-expectations.json#/461",
-    "source": "crates/admin/src/web.rs:657"
+    "expectation": "route-expectations.json#/459",
+    "source": "crates/admin/src/web.rs:666"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/native-login",
     "status": 200,
-    "expectation": "route-expectations.json#/461",
-    "source": "crates/admin/src/web.rs:657"
+    "expectation": "route-expectations.json#/459",
+    "source": "crates/admin/src/web.rs:666"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/news/discussions",
     "status": 200,
-    "expectation": "route-expectations.json#/513",
-    "source": "crates/content/src/news/discussion/web.rs:60"
+    "expectation": "route-expectations.json#/511",
+    "source": "crates/content/src/news/discussion/web.rs:66"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/news/discussions",
     "status": 200,
-    "expectation": "route-expectations.json#/513",
-    "source": "crates/content/src/news/discussion/web.rs:60"
+    "expectation": "route-expectations.json#/511",
+    "source": "crates/content/src/news/discussion/web.rs:66"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/newsletter",
     "status": 200,
-    "expectation": "route-expectations.json#/434",
+    "expectation": "route-expectations.json#/432",
     "source": "crates/admin/src/newsletter/http.rs:41"
   },
   {
@@ -796,7 +796,7 @@
     "method": "HEAD",
     "path": "/admin/newsletter",
     "status": 200,
-    "expectation": "route-expectations.json#/434",
+    "expectation": "route-expectations.json#/432",
     "source": "crates/admin/src/newsletter/http.rs:41"
   },
   {
@@ -804,240 +804,240 @@
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "security_admin",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "content_editor",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "support",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "moderator",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "operations",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_viewer",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_support",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_master_senior",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_operator",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_admin",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_dba",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_analyst",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_security",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_release",
     "method": "GET",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "security_admin",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "content_editor",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "support",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "moderator",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "operations",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_viewer",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_support",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_master_senior",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_operator",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_admin",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_dba",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_analyst",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_security",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "game_release",
     "method": "HEAD",
     "path": "/admin/operational-mail",
     "status": 403,
-    "expectation": "route-expectations.json#/438",
-    "source": "crates/admin/src/operational_mail/http.rs:25"
+    "expectation": "route-expectations.json#/436",
+    "source": "crates/admin/src/operational_mail/http.rs:26"
   },
   {
     "actor": "platform_admin",
@@ -1045,7 +1045,7 @@
     "path": "/admin/operations/flags",
     "status": 200,
     "expectation": "route-expectations.json#/118",
-    "source": "crates/admin/src/operations/mod.rs:52"
+    "source": "crates/admin/src/operations/mod.rs:63"
   },
   {
     "actor": "platform_admin",
@@ -1053,7 +1053,7 @@
     "path": "/admin/operations/flags",
     "status": 200,
     "expectation": "route-expectations.json#/118",
-    "source": "crates/admin/src/operations/mod.rs:52"
+    "source": "crates/admin/src/operations/mod.rs:63"
   },
   {
     "actor": "platform_admin",
@@ -1061,7 +1061,7 @@
     "path": "/admin/operations/health",
     "status": 200,
     "expectation": "route-expectations.json#/119",
-    "source": "crates/admin/src/operations/mod.rs:54"
+    "source": "crates/admin/src/operations/mod.rs:65"
   },
   {
     "actor": "platform_admin",
@@ -1069,78 +1069,78 @@
     "path": "/admin/operations/health",
     "status": 200,
     "expectation": "route-expectations.json#/119",
+    "source": "crates/admin/src/operations/mod.rs:65"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/rate-limits",
+    "status": 200,
+    "expectation": "route-expectations.json#/120",
+    "source": "crates/admin/src/operations/mod.rs:57"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/rate-limits",
+    "status": 200,
+    "expectation": "route-expectations.json#/120",
+    "source": "crates/admin/src/operations/mod.rs:57"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/rate-limits.csv",
+    "status": 200,
+    "expectation": "route-expectations.json#/121",
+    "source": "crates/admin/src/operations/mod.rs:58"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/rate-limits.csv",
+    "status": 200,
+    "expectation": "route-expectations.json#/121",
+    "source": "crates/admin/src/operations/mod.rs:58"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "GET",
+    "path": "/admin/operations/statistics",
+    "status": 200,
+    "expectation": "route-expectations.json#/122",
+    "source": "crates/admin/src/operations/mod.rs:54"
+  },
+  {
+    "actor": "platform_admin",
+    "method": "HEAD",
+    "path": "/admin/operations/statistics",
+    "status": 200,
+    "expectation": "route-expectations.json#/122",
     "source": "crates/admin/src/operations/mod.rs:54"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
-    "path": "/admin/operations/rate-limits",
-    "status": 200,
-    "expectation": "route-expectations.json#/120",
-    "source": "crates/admin/src/operations/mod.rs:49"
-  },
-  {
-    "actor": "platform_admin",
-    "method": "HEAD",
-    "path": "/admin/operations/rate-limits",
-    "status": 200,
-    "expectation": "route-expectations.json#/120",
-    "source": "crates/admin/src/operations/mod.rs:49"
-  },
-  {
-    "actor": "platform_admin",
-    "method": "GET",
-    "path": "/admin/operations/rate-limits.csv",
-    "status": 200,
-    "expectation": "route-expectations.json#/121",
-    "source": "crates/admin/src/operations/mod.rs:50"
-  },
-  {
-    "actor": "platform_admin",
-    "method": "HEAD",
-    "path": "/admin/operations/rate-limits.csv",
-    "status": 200,
-    "expectation": "route-expectations.json#/121",
-    "source": "crates/admin/src/operations/mod.rs:50"
-  },
-  {
-    "actor": "platform_admin",
-    "method": "GET",
-    "path": "/admin/operations/statistics",
-    "status": 200,
-    "expectation": "route-expectations.json#/122",
-    "source": "crates/admin/src/operations/mod.rs:46"
-  },
-  {
-    "actor": "platform_admin",
-    "method": "HEAD",
-    "path": "/admin/operations/statistics",
-    "status": 200,
-    "expectation": "route-expectations.json#/122",
-    "source": "crates/admin/src/operations/mod.rs:46"
-  },
-  {
-    "actor": "platform_admin",
-    "method": "GET",
     "path": "/admin/public-projections",
     "status": 200,
-    "expectation": "route-expectations.json#/466",
-    "source": "crates/admin/src/web.rs:692"
+    "expectation": "route-expectations.json#/464",
+    "source": "crates/admin/src/web.rs:701"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/public-projections",
     "status": 200,
-    "expectation": "route-expectations.json#/466",
-    "source": "crates/admin/src/web.rs:692"
+    "expectation": "route-expectations.json#/464",
+    "source": "crates/admin/src/web.rs:701"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/referrals",
     "status": 200,
-    "expectation": "route-expectations.json#/486",
+    "expectation": "route-expectations.json#/484",
     "source": "crates/community/src/referrals/operations.rs:37"
   },
   {
@@ -1148,7 +1148,7 @@
     "method": "HEAD",
     "path": "/admin/referrals",
     "status": 200,
-    "expectation": "route-expectations.json#/486",
+    "expectation": "route-expectations.json#/484",
     "source": "crates/community/src/referrals/operations.rs:37"
   },
   {
@@ -1156,7 +1156,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1164,7 +1164,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1172,7 +1172,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1180,7 +1180,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1188,7 +1188,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1196,7 +1196,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1204,7 +1204,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1212,7 +1212,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1220,7 +1220,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1228,7 +1228,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1236,7 +1236,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1244,7 +1244,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1252,7 +1252,7 @@
     "method": "GET",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1260,7 +1260,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1268,7 +1268,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1276,7 +1276,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1284,7 +1284,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1292,7 +1292,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1300,7 +1300,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1308,7 +1308,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1316,7 +1316,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1324,7 +1324,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1332,7 +1332,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1340,7 +1340,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1348,7 +1348,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1356,7 +1356,7 @@
     "method": "HEAD",
     "path": "/admin/staff-invites",
     "status": 403,
-    "expectation": "route-expectations.json#/440",
+    "expectation": "route-expectations.json#/438",
     "source": "crates/admin/src/staff_invites/web.rs:68"
   },
   {
@@ -1364,7 +1364,7 @@
     "method": "GET",
     "path": "/admin/status",
     "status": 200,
-    "expectation": "route-expectations.json#/449",
+    "expectation": "route-expectations.json#/447",
     "source": "crates/admin/src/status/staff.rs:29"
   },
   {
@@ -1372,7 +1372,7 @@
     "method": "HEAD",
     "path": "/admin/status",
     "status": 200,
-    "expectation": "route-expectations.json#/449",
+    "expectation": "route-expectations.json#/447",
     "source": "crates/admin/src/status/staff.rs:29"
   },
   {
@@ -1380,39 +1380,39 @@
     "method": "GET",
     "path": "/admin/store-activation",
     "status": 200,
-    "expectation": "route-expectations.json#/329",
-    "source": "crates/admin/src/commerce/panels/catalog.rs:35"
+    "expectation": "route-expectations.json#/328",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:59"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/store-activation",
     "status": 200,
-    "expectation": "route-expectations.json#/329",
-    "source": "crates/admin/src/commerce/panels/catalog.rs:35"
+    "expectation": "route-expectations.json#/328",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:59"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/store-catalog",
     "status": 200,
-    "expectation": "route-expectations.json#/328",
-    "source": "crates/admin/src/commerce/panels/catalog.rs:28"
+    "expectation": "route-expectations.json#/327",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:52"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/admin/store-catalog",
     "status": 200,
-    "expectation": "route-expectations.json#/328",
-    "source": "crates/admin/src/commerce/panels/catalog.rs:28"
+    "expectation": "route-expectations.json#/327",
+    "source": "crates/admin/src/commerce/panels/catalog.rs:52"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/admin/system",
     "status": 200,
-    "expectation": "route-expectations.json#/457",
+    "expectation": "route-expectations.json#/455",
     "source": "crates/admin/src/system/mod.rs:34"
   },
   {
@@ -1420,7 +1420,7 @@
     "method": "HEAD",
     "path": "/admin/system",
     "status": 200,
-    "expectation": "route-expectations.json#/457",
+    "expectation": "route-expectations.json#/455",
     "source": "crates/admin/src/system/mod.rs:34"
   },
   {
@@ -1428,7 +1428,7 @@
     "method": "GET",
     "path": "/admin/system/data",
     "status": 200,
-    "expectation": "route-expectations.json#/458",
+    "expectation": "route-expectations.json#/456",
     "source": "crates/admin/src/system/mod.rs:35"
   },
   {
@@ -1436,7 +1436,7 @@
     "method": "HEAD",
     "path": "/admin/system/data",
     "status": 200,
-    "expectation": "route-expectations.json#/458",
+    "expectation": "route-expectations.json#/456",
     "source": "crates/admin/src/system/mod.rs:35"
   },
   {
@@ -1444,7 +1444,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1452,7 +1452,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1460,7 +1460,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1468,7 +1468,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1476,7 +1476,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1484,7 +1484,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1492,7 +1492,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1500,7 +1500,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1508,7 +1508,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1516,7 +1516,7 @@
     "method": "GET",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1524,7 +1524,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1532,7 +1532,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1540,7 +1540,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1548,7 +1548,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1556,7 +1556,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1564,7 +1564,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1572,7 +1572,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1580,7 +1580,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1588,7 +1588,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1596,7 +1596,7 @@
     "method": "HEAD",
     "path": "/admin/today",
     "status": 403,
-    "expectation": "route-expectations.json#/489",
+    "expectation": "route-expectations.json#/487",
     "source": "crates/community/src/today/operator.rs:22"
   },
   {
@@ -1604,7 +1604,7 @@
     "method": "GET",
     "path": "/admin/wiki/game-evidence",
     "status": 200,
-    "expectation": "route-expectations.json#/384",
+    "expectation": "route-expectations.json#/382",
     "source": "crates/wiki/src/web.rs:121"
   },
   {
@@ -1612,7 +1612,7 @@
     "method": "HEAD",
     "path": "/admin/wiki/game-evidence",
     "status": 200,
-    "expectation": "route-expectations.json#/384",
+    "expectation": "route-expectations.json#/382",
     "source": "crates/wiki/src/web.rs:121"
   },
   {
@@ -1620,7 +1620,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1628,7 +1628,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1636,7 +1636,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1644,7 +1644,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1652,7 +1652,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1660,7 +1660,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1668,7 +1668,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1676,7 +1676,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1684,7 +1684,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1692,7 +1692,7 @@
     "method": "GET",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1700,7 +1700,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1708,7 +1708,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1716,7 +1716,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1724,7 +1724,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1732,7 +1732,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1740,7 +1740,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1748,7 +1748,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1756,7 +1756,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1764,7 +1764,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1772,7 +1772,7 @@
     "method": "HEAD",
     "path": "/admin/{lang}/world-directories",
     "status": 403,
-    "expectation": "route-expectations.json#/491",
+    "expectation": "route-expectations.json#/489",
     "source": "crates/community/src/world_directories.rs:99"
   },
   {
@@ -1844,7 +1844,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1852,7 +1852,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1860,7 +1860,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1868,7 +1868,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1876,7 +1876,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1884,7 +1884,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1892,7 +1892,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1900,7 +1900,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1908,7 +1908,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1916,7 +1916,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1924,7 +1924,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1932,7 +1932,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1940,7 +1940,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1948,7 +1948,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1956,7 +1956,7 @@
     "method": "GET",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1964,7 +1964,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1972,7 +1972,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1980,7 +1980,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1988,7 +1988,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -1996,7 +1996,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2004,7 +2004,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2012,7 +2012,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2020,7 +2020,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2028,7 +2028,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2036,7 +2036,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2044,7 +2044,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2052,7 +2052,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2060,7 +2060,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2068,7 +2068,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2076,7 +2076,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/bazaar/history",
     "status": 200,
-    "expectation": "route-expectations.json#/475",
+    "expectation": "route-expectations.json#/473",
     "source": "crates/bazaar/src/history/mod.rs:30"
   },
   {
@@ -2084,7 +2084,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2092,7 +2092,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2100,7 +2100,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2108,7 +2108,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2116,7 +2116,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2124,7 +2124,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2132,7 +2132,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2140,7 +2140,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2148,7 +2148,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2156,7 +2156,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2164,7 +2164,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2172,7 +2172,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2180,7 +2180,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2188,7 +2188,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2196,7 +2196,7 @@
     "method": "GET",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2204,7 +2204,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2212,7 +2212,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2220,7 +2220,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2228,7 +2228,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2236,7 +2236,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2244,7 +2244,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2252,7 +2252,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2260,7 +2260,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2268,7 +2268,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2276,7 +2276,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2284,7 +2284,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2292,7 +2292,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2300,7 +2300,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2308,7 +2308,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2316,7 +2316,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/display",
     "status": 200,
-    "expectation": "route-expectations.json#/476",
+    "expectation": "route-expectations.json#/474",
     "source": "crates/characters/src/overview/display.rs:50"
   },
   {
@@ -2324,7 +2324,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2332,7 +2332,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2340,7 +2340,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2348,7 +2348,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2356,7 +2356,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2364,7 +2364,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2372,7 +2372,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2380,7 +2380,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2388,7 +2388,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2396,7 +2396,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2404,7 +2404,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2412,7 +2412,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2420,7 +2420,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2428,7 +2428,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2436,7 +2436,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2444,7 +2444,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2452,7 +2452,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2460,7 +2460,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2468,7 +2468,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2476,7 +2476,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2484,7 +2484,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2492,7 +2492,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2500,7 +2500,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2508,7 +2508,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2516,7 +2516,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2524,7 +2524,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2532,7 +2532,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2540,7 +2540,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2548,7 +2548,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2556,7 +2556,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal",
     "status": 200,
-    "expectation": "route-expectations.json#/370",
+    "expectation": "route-expectations.json#/368",
     "source": "crates/playerdata/src/progress/web.rs:69"
   },
   {
@@ -2564,7 +2564,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2572,7 +2572,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2580,7 +2580,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2588,7 +2588,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2596,7 +2596,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2604,7 +2604,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2612,7 +2612,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2620,7 +2620,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2628,7 +2628,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2636,7 +2636,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2644,7 +2644,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2652,7 +2652,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2660,7 +2660,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2668,7 +2668,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2676,7 +2676,7 @@
     "method": "GET",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2684,7 +2684,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2692,7 +2692,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2700,7 +2700,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2708,7 +2708,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2716,7 +2716,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2724,7 +2724,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2732,7 +2732,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2740,7 +2740,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2748,7 +2748,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2756,7 +2756,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2764,7 +2764,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2772,7 +2772,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2780,7 +2780,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2788,7 +2788,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2796,7 +2796,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/journal/items",
     "status": 200,
-    "expectation": "route-expectations.json#/368",
+    "expectation": "route-expectations.json#/366",
     "source": "crates/playerdata/src/items/web.rs:116"
   },
   {
@@ -2804,7 +2804,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2812,7 +2812,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2820,7 +2820,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2828,7 +2828,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2836,7 +2836,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2844,7 +2844,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2852,7 +2852,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2860,7 +2860,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2868,7 +2868,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2876,7 +2876,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2884,7 +2884,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2892,7 +2892,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2900,7 +2900,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2908,7 +2908,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2916,7 +2916,7 @@
     "method": "GET",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2924,7 +2924,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2932,7 +2932,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2940,7 +2940,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2948,7 +2948,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2956,7 +2956,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2964,7 +2964,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2972,7 +2972,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2980,7 +2980,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2988,7 +2988,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -2996,7 +2996,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -3004,7 +3004,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -3012,7 +3012,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -3020,7 +3020,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -3028,7 +3028,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -3036,7 +3036,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/profile",
     "status": 200,
-    "expectation": "route-expectations.json#/162",
+    "expectation": "route-expectations.json#/161",
     "source": "crates/identity/src/profile_http.rs:34"
   },
   {
@@ -3044,7 +3044,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3052,7 +3052,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3060,7 +3060,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3068,7 +3068,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3076,7 +3076,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3084,7 +3084,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3092,7 +3092,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3100,7 +3100,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3108,7 +3108,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3116,7 +3116,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3124,7 +3124,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3132,7 +3132,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3140,7 +3140,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3148,7 +3148,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3156,7 +3156,7 @@
     "method": "GET",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3164,7 +3164,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3172,7 +3172,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3180,7 +3180,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3188,7 +3188,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3196,7 +3196,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3204,7 +3204,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3212,7 +3212,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3220,7 +3220,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3228,7 +3228,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3236,7 +3236,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3244,7 +3244,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3252,7 +3252,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3260,7 +3260,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3268,7 +3268,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3276,7 +3276,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/sanctions",
     "status": 200,
-    "expectation": "route-expectations.json#/562",
+    "expectation": "route-expectations.json#/560",
     "source": "crates/support/src/appeals/web.rs:44"
   },
   {
@@ -3284,7 +3284,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3292,7 +3292,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3300,7 +3300,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3308,7 +3308,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3316,7 +3316,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3324,7 +3324,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3332,7 +3332,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3340,7 +3340,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3348,7 +3348,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3356,7 +3356,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3364,7 +3364,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3372,7 +3372,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3380,7 +3380,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3388,7 +3388,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3396,7 +3396,7 @@
     "method": "GET",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3404,7 +3404,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3412,7 +3412,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3420,7 +3420,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3428,7 +3428,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3436,7 +3436,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3444,7 +3444,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3452,7 +3452,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3460,7 +3460,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3468,7 +3468,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3476,7 +3476,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3484,7 +3484,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3492,7 +3492,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3500,7 +3500,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3508,7 +3508,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3516,7 +3516,7 @@
     "method": "HEAD",
     "path": "/{lang}/account/stats-watches",
     "status": 200,
-    "expectation": "route-expectations.json#/558",
+    "expectation": "route-expectations.json#/556",
     "source": "crates/stats/src/watch/web.rs:52"
   },
   {
@@ -3524,479 +3524,479 @@
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "security_admin",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "content_editor",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "support",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "moderator",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "operations",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_viewer",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_support",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_master_senior",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_operator",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_admin",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_dba",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_analyst",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_security",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_release",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "security_admin",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "content_editor",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "support",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "moderator",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "operations",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_viewer",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_support",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_master_senior",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_operator",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_admin",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_dba",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_analyst",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_security",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "game_release",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note",
     "status": 200,
-    "expectation": "route-expectations.json#/380",
-    "source": "crates/playerdata/src/reports/http.rs:479"
+    "expectation": "route-expectations.json#/378",
+    "source": "crates/playerdata/src/reports/http.rs:487"
   },
   {
     "actor": "platform_admin",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "security_admin",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "content_editor",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "support",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "moderator",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "operations",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_viewer",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_support",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_master_senior",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_operator",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_admin",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_dba",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_analyst",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_security",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_release",
     "method": "GET",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "platform_admin",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "security_admin",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "content_editor",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "support",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "moderator",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "operations",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_viewer",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_support",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_master_senior",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_operator",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_admin",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_dba",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_analyst",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_security",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   },
   {
     "actor": "game_release",
     "method": "HEAD",
     "path": "/{locale}/account/journal/reports/weekly-note/export",
     "status": 200,
-    "expectation": "route-expectations.json#/382",
-    "source": "crates/playerdata/src/reports/http.rs:486"
+    "expectation": "route-expectations.json#/380",
+    "source": "crates/playerdata/src/reports/http.rs:494"
   }
 ]

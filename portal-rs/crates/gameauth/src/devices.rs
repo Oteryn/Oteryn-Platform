@@ -139,7 +139,7 @@ impl Settings {
     }
 }
 pub(crate) fn configured_available(lookup: impl Fn(&str) -> Option<String>) -> bool {
-    http::configured_settings(lookup).check().is_ok()
+    http::configured_settings(&lookup).check().is_ok() && tls::is_configured(lookup)
 }
 /// Exporting a credential is an explicit response operation; Debug is redacted.
 pub struct Credential {

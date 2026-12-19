@@ -417,13 +417,17 @@ impl<S: KeyStorage> Keyring<S> {
             .iter()
             .find(|r| r.state == KeyState::Active)
     }
-    pub(crate) fn check_active_key(
+    pub(crate) fn check_signing_ready(
         &self,
         now: u64,
         trust: &dyn SigningTrust,
     ) -> Result<(), KeyError> {
         self.enabled()?;
-        self.trusted_active(now, trust).map(|_| ())
+        self.trusted_active(now, trust)?;
+        // Exercise the same atomic write as issuance with the existing custody
+        // bytes. A failed rewrite cannot leave a different key state or expiry.
+        let bytes = self.storage.load()?.ok_or(KeyError::InvalidState)?;
+        self.storage.save(&bytes)
     }
     pub fn state(&self, kid: &str) -> Option<KeyState> {
         self.state
@@ -607,7 +611,7 @@ impl<S: KeyStorage> Keyring<S> {
     }
     /// Check whether custody holds an active key trusted by the current snapshot.
     pub(crate) fn check_active(&self, trust: &TrustSnapshot) -> Result<(), KeyError> {
-        self.check_active_key(trust.observed_at(), trust)
+        self.check_signing_ready(trust.observed_at(), trust)
     }
     fn trusted_active(&self, now: u64, trust: &dyn SigningTrust) -> Result<&Record, KeyError> {
         let record = self.active_record().ok_or(KeyError::InvalidState)?;

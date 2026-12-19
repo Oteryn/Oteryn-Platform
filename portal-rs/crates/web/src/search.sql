@@ -15,7 +15,7 @@ WITH documents AS (
  UNION ALL
  SELECT 'events',t.slug,t.title,t.summary || ' ' || t.body FROM events e
  JOIN event_translations t ON t.event_id=e.id AND t.locale=$1
- WHERE e.status='published' AND e.published_by IS NOT NULL
+ WHERE event_is_public(e.status, e.published_by, e.starts_at, statement_timestamp())
  UNION ALL
  SELECT 'wiki',r.slug,r.title,r.summary || ' ' || r.markdown FROM wiki_guides g
  JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version AND r.locale=$1

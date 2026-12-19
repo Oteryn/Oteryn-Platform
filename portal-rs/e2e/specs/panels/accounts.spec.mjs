@@ -53,7 +53,7 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
       const selector = `form:has(button[value="${operation}"])`;
       const csrf = await admin.page.locator(selector).locator('input[name=_csrf]').inputValue();
       const body = value ?? nextEmail;
-      const submission = operation === 'note'
+      const submission = operation === 'note' || operation === 'account-email'
         ? {submission: await admin.page.locator(selector).locator('[name=submission]').inputValue()}
         : {};
       await csrfRejected(admin.page, path, {action: operation, body, reason, ...submission});
@@ -204,7 +204,7 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
       ['account-email', `${unique()}@example.test`],
     ]) {
       expect((await post(admin.page, protectedPath, {
-        action: operation, body, reason, _csrf: csrf,
+        action: operation, body, reason, _csrf: csrf, submission: randomUUID(),
       })).status()).toBe(403);
     }
     expect(await query('SELECT status,email FROM accounts WHERE id=$1', [protectedAccount.id]))
@@ -226,7 +226,7 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
     await expect(admin.page.locator('button[value=review-flag],button[value=account-status],button[value=account-email]')).toHaveCount(0);
     for (const [operation, value] of actions.slice(1)) {
       expect((await post(admin.page, path, {
-        action: operation, body: value ?? nextEmail, reason, _csrf: csrf,
+        action: operation, body: value ?? nextEmail, reason, _csrf: csrf, submission: randomUUID(),
       })).status()).toBe(403);
     }
   } finally {

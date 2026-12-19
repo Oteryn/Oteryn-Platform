@@ -8,8 +8,10 @@ the arm64 image artifact of the same qualified Game run on stdin. Host
 secrets/configuration, World content, custody and the incarnation controller
 remain separately installed.
 """
+import datetime as dt
 import fcntl
 import hashlib
+import importlib
 import ipaddress
 import json
 import os
@@ -25,6 +27,7 @@ import urllib.request
 import zipfile
 
 import maintenance
+from portal_assets import STATIC_PATHS
 
 ROOT = Path('/opt/oteryn-oracle')
 STATE = ROOT / 'state/actions'
@@ -354,7 +357,7 @@ def release_probes(containers, deadline, *, with_worker=True):
         if not isinstance(started, str) or not started:
             raise ValueError('worker start timestamp is missing')
     role_ready('portal', deadline, '--require-signup')
-    for path in ('/readyz', '/en/register', '/pl/register'):
+    for path in ('/readyz', '/en/register', '/pl/register', *STATIC_PATHS):
         http_ready(address, PORTAL_HTTP_PORT, path, deadline)
     if with_worker:
         role_ready('portal-worker', deadline, started)
@@ -372,7 +375,9 @@ def predecessor_sample(image_id, deadline):
     roles = [containers[name] for name in PORTAL_APPS]
     if any(info['Image'] != image_id for info in roles):
         raise ValueError('running image differs from retained predecessor')
-    http_ready(portal_address(containers['portal']), PORTAL_HTTP_PORT, '/readyz', deadline)
+    address = portal_address(containers['portal'])
+    for path in ('/readyz', *STATIC_PATHS):
+        http_ready(address, PORTAL_HTTP_PORT, path, deadline)
     return platform_sample(roles)
 
 
@@ -492,11 +497,17 @@ def platform_deploy(directory, sha, run_id, attempt):
     reauthorize('platform', sha, run_id, attempt)
     current = portal_compose()
     signup_check = ['run', '--rm', '-T', '--no-deps', 'portal', 'check-signup-legal']
-    # Check the qualified image with the live configuration before the outage.
-    with tempfile.TemporaryDirectory(prefix='portal-signup-', dir=STATE) as temporary:
+    # Keep the web service's environment, user, workdir, and mounts. The
+    # asset probe does not need networking or the running portal's address.
+    with tempfile.TemporaryDirectory(prefix='portal-preflight-', dir=STATE) as temporary:
         override = Path(temporary) / 'candidate.json'
         atomic(override, json.dumps({'services': {'portal': {'image': image}}}))
-        run(current + ['-f', str(override)] + signup_check, timeout=120)
+        candidate = current + ['-f', str(override)]
+        offline = Path(temporary) / 'offline.yml'
+        atomic(offline, 'services:\n  portal:\n    networks: !reset []\n    network_mode: none\n')
+        run(candidate + ['-f', str(offline), 'run', '--rm', '-T', '--no-deps',
+                         '--pull', 'never', 'portal', 'check-image'], timeout=120)
+        run(candidate + signup_check, timeout=120)
 
     maintenance.await_window()
     maintenance.edge_preflight(run)
@@ -523,7 +534,15 @@ def platform_deploy(directory, sha, run_id, attempt):
     try:
         stop_platform(current)
         journal('platform', sha, 'writers_stopped')
-        database.backup(backup, durable_replace)
+        backup_started = dt.datetime.now(dt.timezone.utc)
+
+        def publish_restore_point(source, destination):
+            durable_replace(source, destination)
+            offsite = importlib.import_module('offsite-backup')
+            offsite.preserve_platform_base(destination, backup_started, dt.datetime.now(dt.timezone.utc),
+                                           durable_replace)
+
+        database.backup(backup, publish_restore_point)
         journal('platform', sha, 'backed_up')
         reauthorize('platform', sha, run_id, attempt)
         for path, _, after in texts:

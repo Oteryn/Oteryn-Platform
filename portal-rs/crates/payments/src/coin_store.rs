@@ -362,7 +362,26 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
+        order_columns!("code")
+    };
+    ($code:expr) => {
+        concat!(
+            "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,",
+            $code,
+            ",sandbox_expired_at IS NOT NULL AS sandbox_expired,environment,
+         CASE WHEN checkout_url IS NOT NULL AND environment LIKE 'stripe:%' THEN (
+             SELECT q.maturity_policy->>'stripe_merchant'
+             FROM coin_purchase_quotes q
+             WHERE q.id=coin_purchase_orders.quote_id AND (
+                 coin_purchase_orders.stripe_checkout_started_at IS NULL OR EXISTS (
+                     SELECT 1 FROM stripe_checkout_requests r
+                     WHERE r.order_id=coin_purchase_orders.id
+                       AND r.environment=coin_purchase_orders.environment
+                       AND r.merchant=q.maturity_policy->>'stripe_merchant'
+                 )
+             )
+         ) END AS checkout_merchant"
+        )
     };
 }
 
@@ -373,12 +392,19 @@ struct OrderRow {
     intent: Uuid,
     sandbox_expired: bool,
     environment: String,
+    checkout_merchant: Option<String>,
 }
 
 pub(crate) struct CheckoutStatus {
     pub(crate) order: CoinOrder,
     pub(crate) bound: bool,
     pub(crate) sandbox_actions: bool,
+    pub(crate) can_pay: bool,
+    pub(crate) retry_credit: bool,
+}
+
+pub(super) struct SandboxDecision {
+    record_capture: bool,
 }
 
 fn stripe_environment(environment: &str) -> bool {
@@ -413,6 +439,7 @@ fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
         payer: row.try_get("payer_account_id")?,
         intent: row.try_get("payment_intent_id")?,
         sandbox_expired: row.try_get("sandbox_expired")?,
+        checkout_merchant: row.try_get("checkout_merchant")?,
         order: CoinOrder {
             version: VERSION,
             order_id: row.try_get("id")?,
@@ -697,12 +724,34 @@ impl CoinPurchases {
     ) -> Result<bool, CoinError> {
         let (restriction, has_policy) = self.payment_eligibility(payer, order).await?;
         match restriction {
-            None => Ok(has_policy),
+            None => {
+                self.require_payment_window(payer, order, stage, session)
+                    .await?;
+                Ok(has_policy)
+            }
             Some(reason) => {
                 self.refused(payer, order, stage, &reason, session).await?;
                 Err(CoinError::Conflict)
             }
         }
+    }
+
+    async fn require_payment_window(
+        &self,
+        payer: Uuid,
+        order: Uuid,
+        stage: &str,
+        session: Option<&BrowserSession>,
+    ) -> Result<(), CoinError> {
+        if crate::order_expiry::payment_admission_time(&self.pool, order)
+            .await?
+            .is_none()
+        {
+            self.refused(payer, order, stage, "unpaid_24h", session)
+                .await?;
+            return Err(CoinError::Conflict);
+        }
+        Ok(())
     }
 
     /// An identical replay returns the current order; any changed binding is
@@ -753,6 +802,13 @@ impl CoinPurchases {
         self.enabled()?;
         let mut connection = self.pool.acquire().await?;
         self.recent_orders(&mut connection, payer, true).await
+    }
+
+    /// Read the payer's recent orders independently of quote issuance.
+    pub(crate) async fn native_orders(&self, payer: Uuid) -> Result<Vec<CoinOrder>, CoinError> {
+        self.enabled()?;
+        let mut connection = self.pool.acquire().await?;
+        self.recent_orders(&mut connection, payer, false).await
     }
 
     pub(crate) async fn browser_quote(
@@ -932,7 +988,13 @@ impl CoinPurchases {
     ) -> Result<Vec<CoinOrder>, CoinError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(),
+            // Browser reads show an exhausted refund delivery; the native
+            // order wire keeps the stored code.
+            order_columns!(concat!(
+                "CASE WHEN $3 AND ",
+                crate::refund_policy::refund_delivery_exhausted!("coin_purchase_orders"),
+                " THEN 'COIN_ORDER_REFUND_EXHAUSTED' ELSE code END AS code"
+            )),
             " FROM coin_purchase_orders WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL) ORDER BY created_at DESC, id DESC LIMIT $2"
         ))
         .bind(payer)
@@ -1057,7 +1119,13 @@ impl CoinPurchases {
     }
 
     fn public_order(&self, mut row: OrderRow) -> CoinOrder {
-        if !self.checkout_available(&row) {
+        // A fresh Stripe checkout uses the quote's merchant. Once started, it
+        // also needs a durable checkout request for that same merchant.
+        let merchant_matches = self
+            .provider
+            .merchant()
+            .is_none_or(|merchant| row.checkout_merchant.as_deref() == Some(merchant));
+        if !self.checkout_available(&row) || !merchant_matches {
             row.order.checkout_url = None;
         }
         row.order
@@ -1077,6 +1145,27 @@ impl CoinPurchases {
     /// webhook settlement and reversal.
     pub async fn reconcile(&self, payer: Uuid, request: Uuid) -> Result<CoinOrder, CoinError> {
         self.reconcile_with_session(payer, request, None).await
+    }
+
+    async fn has_retryable_settlement(
+        connection: &mut PgConnection,
+        order: &OrderRow,
+        provider: &str,
+    ) -> Result<bool, CoinError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
+             ) AND NOT EXISTS (
+                SELECT FROM coin_purchase_reversals WHERE order_id=$3
+             ) AND NOT EXISTS (
+                SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
+             )",
+        )
+        .bind(order.intent)
+        .bind(provider)
+        .bind(order.order.order_id)
+        .fetch_one(connection)
+        .await?)
     }
 
     pub(crate) async fn reconcile_with_session(
@@ -1144,21 +1233,9 @@ impl CoinPurchases {
         {
             return Err(CoinError::Conflict);
         }
-        let verified: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT FROM payment_events WHERE intent_id=$1 AND provider=$2 AND state='succeeded'
-             ) AND NOT EXISTS (
-                SELECT FROM coin_purchase_reversals WHERE order_id=$3
-             ) AND NOT EXISTS (
-                SELECT FROM stripe_pre_credit_refunds WHERE order_id=$3 AND outcome IS DISTINCT FROM 'refused'
-             )",
-        )
-        .bind(order.intent)
-        .bind(provider)
-        .bind(order.order.order_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !verified || self.try_credit(&mut tx, &order).await?.is_some() {
+        if !Self::has_retryable_settlement(&mut tx, &order, provider).await?
+            || self.try_credit(&mut tx, &order).await?.is_some()
+        {
             return Err(CoinError::Conflict);
         }
         let reconciled = Self::finish_order(&mut tx, &order, OrderState::Paid, false).await?;
@@ -1203,9 +1280,6 @@ impl CoinPurchases {
             return self.replay(payer, existing, request, session).await;
         }
         self.checkout_configured()?;
-        if let Some(character) = request.character_id {
-            self.owned(payer, character).await?;
-        }
         let row = match self.insert_order(payer, request, session).await? {
             Created::Inserted(row) => row,
             Created::Existing(row) => return self.replay(payer, row, request, session).await,
@@ -1217,7 +1291,7 @@ impl CoinPurchases {
                 return Err(CoinError::Unauthorized);
             }
         }
-        Ok(row.order)
+        Ok(self.public_order(row))
     }
 
     async fn insert_order(
@@ -1226,6 +1300,10 @@ impl CoinPurchases {
         request: &CoinOrderRequest,
         session: Option<&BrowserSession>,
     ) -> Result<Created, CoinError> {
+        let ownership = match request.character_id {
+            Some(character) => self.owned(payer, character).await,
+            None => Ok(()),
+        };
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         if request.character_id.is_some() {
             // Match Character Authority's lock order before taking the account,
@@ -1233,12 +1311,13 @@ impl CoinPurchases {
             lock_character_issuance(&mut tx).await?;
             lock_character_purchase_account(&mut tx, payer).await?;
         }
-        if let Some(reason) = self.restriction(&mut tx, payer).await? {
-            tx.rollback().await?;
-            self.refused(payer, request.request_id, "order", &reason, session)
-                .await?;
-            return Err(CoinError::Conflict);
-        }
+        // Keep the host's account lock ahead of the payer lock. An eligibility
+        // refusal applies only after checking for an order committed during the wait.
+        let restriction = if ownership.is_ok() {
+            self.restriction(&mut tx, payer).await
+        } else {
+            Ok(None)
+        };
         // Share the payer lock with issuance; replays bypass allocation budgets.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 90105))")
             .bind(payer)
@@ -1254,7 +1333,15 @@ impl CoinPurchases {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(prior) = prior {
+            tx.rollback().await?;
             return Ok(Created::Existing(order_row(&prior)?));
+        }
+        ownership?;
+        if let Some(reason) = restriction? {
+            tx.rollback().await?;
+            self.refused(payer, request.request_id, "order", &reason, session)
+                .await?;
+            return Err(CoinError::Conflict);
         }
         // A reversal records its hold under the wallet row lock: share it, then
         // recheck, so a hold committed while this create waited is not missed.
@@ -1394,21 +1481,53 @@ impl CoinPurchases {
         &self,
         payer: Uuid,
         order: Uuid,
-        session: &BrowserSession,
     ) -> Result<CheckoutStatus, CoinError> {
         self.enabled()?;
-        let row = self.find_order(payer, order).await?;
-        let bound = self.checkout_binding(&row).await?;
-        let sandbox_actions =
-            bound && self.sandbox_enabled() && row.order.state == OrderState::AwaitingPayment;
-        if sandbox_actions {
-            self.payable(payer, order, "checkout", Some(session))
-                .await?;
+        let mut row = self.find_order(payer, order).await?;
+        if row.order.code == crate::refund_policy::QUEUED_CODE {
+            let exhausted: bool = sqlx::query_scalar(concat!(
+                "SELECT EXISTS (SELECT FROM coin_purchase_orders o WHERE o.id=$1 AND ",
+                crate::refund_policy::refund_delivery_exhausted!("o"),
+                ")"
+            ))
+            .bind(order)
+            .fetch_one(&self.pool)
+            .await?;
+            if exhausted {
+                crate::refund_policy::EXHAUSTED_CODE.clone_into(&mut row.order.code);
+            }
         }
+        let bound = self.checkout_binding(&row).await?;
+        let payment_open = bound
+            && row.order.state == OrderState::AwaitingPayment
+            && crate::order_expiry::payment_admission_time(&self.pool, order)
+                .await?
+                .is_some();
+        // A held or restricted payer can still read the status; only the
+        // payment actions depend on current payment eligibility.
+        let can_pay =
+            payment_open && matches!(self.payment_eligibility(payer, order).await?, (None, _));
+        let sandbox_actions = can_pay && self.sandbox_enabled();
+        // A hosted checkout offers the retry only for a verified settlement
+        // that a credit retry can still complete.
+        let retry_credit = bound
+            && row.order.state == OrderState::Processing
+            && row.order.review_required
+            && row.order.receipt_id.is_none()
+            && (self.sandbox_enabled()
+                || (self.coin_maturity
+                    && Self::has_retryable_settlement(
+                        &mut *self.pool.acquire().await?,
+                        &row,
+                        self.provider.name(),
+                    )
+                    .await?));
         Ok(CheckoutStatus {
             order: row.order,
             bound,
             sandbox_actions,
+            can_pay,
+            retry_credit,
         })
     }
 
@@ -1471,9 +1590,13 @@ impl CoinPurchases {
             }
             self.issuance_enabled()?;
             self.payable(payer, order, "checkout", session).await?;
-            self.ensure_intent_with_session(&row, session)
-                .await
-                .map_err(CoinError::from_payment_session)?;
+            if let Err(error) = self.ensure_intent_with_session(&row, session).await {
+                if matches!(error, Error::IllegalTransition) {
+                    self.require_payment_window(payer, order, "checkout", session)
+                        .await?;
+                }
+                return Err(CoinError::from_payment_session(error));
+            }
             if let CoinProvider::Stripe(provider) = &self.provider {
                 row = self.find_order(payer, order).await?;
                 if row.order.state == OrderState::AwaitingPayment {
@@ -1544,28 +1667,38 @@ impl CoinPurchases {
             .sign(&body)
             .map_err(|_| CoinError::Unavailable)?;
         let outcome = self
-            .webhook_with_sandbox_capture(&body, &signature, paid && has_policy, session)
+            .webhook_with_sandbox_decision(
+                &body,
+                &signature,
+                Some(SandboxDecision {
+                    record_capture: paid && has_policy,
+                }),
+                session,
+            )
             .await;
         let row = self.find_order(payer, order).await?;
         if matches!(outcome, Err(Error::SessionExpired)) {
             return Err(CoinError::Unauthorized);
         }
-        if outcome.is_err() && row.order.state == OrderState::AwaitingPayment {
+        if let Err(error) = outcome
+            && row.order.state == OrderState::AwaitingPayment
+        {
+            if matches!(error, Error::IllegalTransition) {
+                self.require_payment_window(payer, order, "sandbox_payment", session)
+                    .await?;
+            }
             return Err(CoinError::Unavailable);
         }
         Ok(row.order)
     }
 
-    pub(crate) async fn sandbox_reconcile(
+    pub(crate) async fn reconcile_checkout(
         &self,
         payer: Uuid,
         order: Uuid,
         session: &BrowserSession,
     ) -> Result<(), CoinError> {
         self.enabled()?;
-        if !self.sandbox_enabled() {
-            return Err(CoinError::Forbidden);
-        }
         let row = self.find_order(payer, order).await?;
         self.reconcile_with_session(payer, row.order.request_id, Some(session))
             .await?;
@@ -1578,29 +1711,20 @@ impl CoinPurchases {
     /// `chargeback` reverse that credit once. A refused delivery whose payload
     /// differs from its event ID's record or from the order's binding is audited.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
-        self.webhook_with_sandbox_capture(body, signature, false, None)
+        self.webhook_with_sandbox_decision(body, signature, None, None)
             .await
     }
 
-    async fn webhook_with_sandbox_capture(
+    async fn webhook_with_sandbox_decision(
         &self,
         body: &[u8],
         signature: &[u8],
-        sandbox_capture: bool,
+        sandbox_decision: Option<SandboxDecision>,
         session: Option<&BrowserSession>,
     ) -> Result<WebhookOutcome, Error> {
         let event = self.verified(body, signature)?;
         let mut tx = self.pool.begin().await?;
-        let captured_at = if sandbox_capture {
-            Some(
-                sqlx::query_scalar("SELECT clock_timestamp()")
-                    .fetch_one(&mut *tx)
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let outcome = self.apply_in(&mut tx, &event, captured_at).await;
+        let outcome = self.apply_in(&mut tx, &event, sandbox_decision).await;
         if matches!(outcome, Ok(_) | Err(Error::InvalidInput)) {
             if let Some(session) = session
                 && !session.live_in(&mut tx).await?
@@ -1642,12 +1766,12 @@ impl CoinPurchases {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         event: &CoinEvent,
-        captured_at: Option<OffsetDateTime>,
+        sandbox_decision: Option<SandboxDecision>,
     ) -> Result<WebhookOutcome, Error> {
         sqlx::query("SAVEPOINT coin_purchase_event")
             .execute(&mut **tx)
             .await?;
-        let outcome = self.apply(tx, event, captured_at).await;
+        let outcome = self.apply(tx, event, sandbox_decision).await;
         let end = if outcome.is_ok() {
             "RELEASE SAVEPOINT coin_purchase_event"
         } else {
@@ -1717,7 +1841,7 @@ impl CoinPurchases {
         &self,
         tx: &mut Transaction<'static, Postgres>,
         event: &CoinEvent,
-        captured_at: Option<OffsetDateTime>,
+        sandbox_decision: Option<SandboxDecision>,
     ) -> Result<WebhookOutcome, Error> {
         let provider = self.provider.name();
         let prepared_account =
@@ -1798,6 +1922,19 @@ impl CoinPurchases {
                 .await?;
             }
             EventState::Succeeded | EventState::Failed => {
+                // A payer decision is admitted only inside the payment window,
+                // sampled under the order lock.
+                let captured_at = if let Some(decision) = sandbox_decision {
+                    let admitted_at = crate::order_expiry::payment_admission_time(
+                        &mut **tx,
+                        order.order.order_id,
+                    )
+                    .await?
+                    .ok_or(Error::IllegalTransition)?;
+                    decision.record_capture.then_some(admitted_at)
+                } else {
+                    None
+                };
                 if let Some(captured_at) = captured_at {
                     sqlx::query(
                         "UPDATE coin_purchase_orders SET sandbox_captured_at=$2
@@ -2084,8 +2221,9 @@ impl CoinPurchases {
     /// - Credited order: unwind cancellable holds, debit available coins up to
     ///   the original credit and hold the payer for any shortfall. A chargeback
     ///   after a refund advances the state without a new money effect.
-    /// - Not yet credited: the reversal is recorded, the order is held in
-    ///   `processing` for review and a later settlement is fenced.
+    /// - Not yet credited: a full Stripe refund closes a held capture when
+    ///   there is no local refund booking. Other reversals stay in review.
+    ///   The reversal record fences later settlement in both cases.
     async fn reverse(
         &self,
         tx: &mut Transaction<'static, Postgres>,
@@ -2114,15 +2252,55 @@ impl CoinPurchases {
             {
                 return Err(Error::IllegalTransition);
             }
-            sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1 AND state NOT IN ($2,'chargeback')")
+            let closes_held_capture = reversal.is_none()
+                && event.state == EventState::Refunded
+                && self.provider.merchant().is_some()
+                && current == "succeeded"
+                && order.order.state == OrderState::Processing
+                && order.order.review_required
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT FROM stripe_pre_credit_refunds
+                     WHERE order_id=$1 AND outcome IS DISTINCT FROM 'refused')",
+                )
+                .bind(order.order.order_id)
+                .fetch_one(&mut **tx)
+                .await?;
+            let advanced = sqlx::query("UPDATE payment_intents SET state=$2, updated_at=now() WHERE id=$1 AND state NOT IN ($2,'chargeback')")
                 .bind(event.intent_id).bind(event.state.as_str())
-                .execute(&mut **tx).await?;
+                .execute(&mut **tx).await?.rows_affected() > 0;
+            if advanced
+                && reversal.is_some()
+                && event.state == EventState::Chargeback
+                && order.order.state == OrderState::Refunded
+            {
+                // A chargeback also closes a held capture that a refund already closed.
+                sqlx::query(
+                    "UPDATE coin_purchase_orders SET state='chargeback', revision=revision+1,
+                        code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT', updated_at=now()
+                     WHERE id=$1 AND state='refunded'",
+                )
+                .bind(order.order.order_id)
+                .execute(&mut **tx)
+                .await?;
+            }
             if reversal.is_none() {
                 self.record_reversal(tx, key, event, order, kind, ("fenced", 0))
                     .await?;
-                sqlx::query("UPDATE coin_purchase_orders SET state='processing', revision=revision+1, checkout_url=NULL, code=$2, review_required=true, updated_at=now() WHERE id=$1")
-                    .bind(order.order.order_id).bind(REVERSAL_REVIEW_CODE)
-                    .execute(&mut **tx).await?;
+                let (state, code) = if closes_held_capture {
+                    (OrderState::Refunded, "COIN_ORDER_REFUNDED_BEFORE_CREDIT")
+                } else {
+                    (OrderState::Processing, REVERSAL_REVIEW_CODE)
+                };
+                sqlx::query(
+                    "UPDATE coin_purchase_orders SET state=$2, revision=revision+1,
+                        checkout_url=NULL, code=$3, review_required=$4, updated_at=now() WHERE id=$1",
+                )
+                .bind(order.order.order_id)
+                .bind(state.as_str())
+                .bind(code)
+                .bind(!closes_held_capture)
+                .execute(&mut **tx)
+                .await?;
             }
             return Ok(());
         }
@@ -2384,6 +2562,10 @@ pub(crate) async fn sandbox_receipt_in(
 }
 
 #[cfg(test)]
+#[path = "coin_store_replay_tests.rs"]
+mod replay_tests;
+
+#[cfg(test)]
 pub(super) mod cutover_tests {
     use super::*;
     use crate::{PaymentEvent, coin::parse_packages};
@@ -2430,8 +2612,13 @@ pub(super) mod cutover_tests {
     }
 
     impl CoinHost for Host {
-        fn payer<'a>(&'a self, _: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
-            Box::pin(async { Err(CoinError::Unauthorized) })
+        fn payer<'a>(&'a self, bearer: &'a str) -> HostFuture<'a, Result<Uuid, CoinError>> {
+            Box::pin(async move {
+                bearer
+                    .strip_prefix("fixture-")
+                    .and_then(crate::coin::canonical_id)
+                    .ok_or(CoinError::Unauthorized)
+            })
         }
 
         fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
@@ -2525,16 +2712,16 @@ pub(super) mod cutover_tests {
         }
     }
 
-    struct Fixture {
+    pub(super) struct Fixture {
         admin: PgPool,
-        pool: PgPool,
+        pub(super) pool: PgPool,
         schema: String,
-        payer: Uuid,
-        service: CoinPurchases,
+        pub(super) payer: Uuid,
+        pub(super) service: CoinPurchases,
     }
 
     impl Fixture {
-        async fn open() -> TestResult<Self> {
+        pub(super) async fn open() -> TestResult<Self> {
             let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
             let admin = PgPool::connect(&url).await?;
             let schema = format!("coin_cutover_{}", Uuid::now_v7().simple());
@@ -2585,7 +2772,7 @@ pub(super) mod cutover_tests {
             })
         }
 
-        async fn close(self) -> TestResult {
+        pub(super) async fn close(self) -> TestResult {
             self.pool.close().await;
             oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
             Ok(())
@@ -3202,18 +3389,20 @@ pub(super) mod cutover_tests {
         .bind(row.order.order_id)
         .execute(&fixture.pool)
         .await?;
-        let mut statuses = Vec::new();
-        for method in ["GET", "HEAD", "POST"] {
+        for (method, expected) in [
+            ("GET", StatusCode::OK),
+            ("HEAD", StatusCode::OK),
+            ("POST", StatusCode::CONFLICT),
+        ] {
             let request = if method == "POST" {
                 post(&csrf, "pay")?
             } else {
                 read(method)?
             };
             let response = app.clone().oneshot(request).await?;
-            statuses.push(response.status());
+            assert_eq!(response.status(), expected, "{method}");
             assert!(!has_intent().await?);
         }
-        assert_eq!(statuses, [StatusCode::CONFLICT; 3], "GET, HEAD, POST");
         sqlx::query("DELETE FROM coin_purchase_holds WHERE account_id=$1")
             .bind(payer)
             .execute(&fixture.pool)
@@ -3268,8 +3457,8 @@ pub(super) mod cutover_tests {
             Arc::new(Host(fixture.pool.clone())),
         );
         let app = crate::coin_http::router(fixture.pool.clone(), Some(Arc::new(service)));
-        let get = async || -> TestResult<String> {
-            let request = Request::get(&path)
+        let get = async |lang: &str| -> TestResult<String> {
+            let request = Request::get(format!("{path}?lang={lang}"))
                 .header(header::COOKIE, &cookie)
                 .body(Body::empty())?;
             let response = app.clone().oneshot(request).await?;
@@ -3306,7 +3495,7 @@ pub(super) mod cutover_tests {
             .fetch_one(&fixture.pool)
         };
 
-        assert_actions(&get().await?, true);
+        assert_actions(&get("en").await?, true);
         assert!(!has_intent().await?);
         let hold = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO coin_purchase_holds(account_id,order_id,reason)
@@ -3317,25 +3506,26 @@ pub(super) mod cutover_tests {
         .fetch_one(&fixture.pool)
         .await?;
 
-        let held = Request::get(&path)
-            .header(header::COOKIE, &cookie)
-            .body(Body::empty())?;
-        let response = app.clone().oneshot(held).await?;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let html = String::from_utf8(to_bytes(response.into_body(), 16 * 1024).await?.to_vec())?;
-        assert_actions(&html, false);
+        // A held payer can still read the status; only the actions are hidden.
+        for (lang, state) in [("en", "Awaiting payment"), ("pl", "Oczekuje na płatność")] {
+            let html = get(lang).await?;
+            assert!(html.contains(&format!("<dd data-payment-state>{state}</dd>")));
+            assert!(html.contains(&row.order.order_id.to_string()));
+            assert_actions(&html, false);
+        }
         assert!(!has_intent().await?);
-        assert_eq!(refusal_count().await?, 1);
+        assert_eq!(refusal_count().await?, 0);
         for action in ["pay", "fail"] {
             let response = app.clone().oneshot(post(&csrf, action)?).await?;
             assert_eq!(response.status(), StatusCode::CONFLICT);
         }
-        assert_eq!(refusal_count().await?, 3);
+        assert_eq!(refusal_count().await?, 2);
         assert_eq!(
             fixture.service.order(payer, request.request_id).await?,
             row.order
         );
         assert!(!has_intent().await?);
+        assert_eq!(fixture.service.balance(payer).await?.available_coins, 0);
 
         let mut tx = fixture.pool.begin().await?;
         assert!(
@@ -3344,7 +3534,7 @@ pub(super) mod cutover_tests {
                 .is_some()
         );
         tx.commit().await?;
-        assert_actions(&get().await?, true);
+        assert_actions(&get("pl").await?, true);
         assert!(!has_intent().await?);
         for (token, action, status) in [
             ("bad", "pay", StatusCode::FORBIDDEN),

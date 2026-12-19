@@ -30,6 +30,11 @@ const KINDS: &[(&str, &str)] = &[
     ("email.password-reset", "mail-reset"),
     ("notify.new-device", "mail-new-device"),
     ("notify.password-changed", "mail-password-changed"),
+    (
+        "notify.recovery-key-confirmed",
+        "mail-recovery-key-confirmed",
+    ),
+    ("notify.totp-confirmed", "mail-totp-confirmed"),
     ("notify.news", "mail-news"),
     ("notify.support", "mail-support"),
     ("notify.security", "mail-security"),

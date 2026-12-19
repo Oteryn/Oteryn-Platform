@@ -375,6 +375,62 @@ async fn check_public_router_session_deadlines(expected_idle: i32) -> TestResult
 }
 
 #[tokio::test]
+async fn database_anonymous_reset_starts_fresh_only_after_deletion() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let layer = SessionLayer::new(db.pool.clone());
+    let winner = BrowserSession::new(db.pool.clone(), layer.config, None, "");
+    let csrf = winner.csrf_token().await?;
+    let old_cookie = winner.inner.lock().await.cookie.clone().ok_or("cookie")?;
+    let presented = old_cookie.split(';').next().ok_or("token")?.to_owned();
+    let admitted = || -> Result<HttpRequest<Body>, axum::http::Error> {
+        HttpRequest::builder()
+            .header(header::COOKIE, &presented)
+            .body(Body::empty())
+    };
+    let stale = run(&layer, &mut admitted()?, true).await?;
+    assert_eq!(stale.existing_csrf_token().await, Some(csrf));
+
+    // A row another request rotated still exists, so the stale copy is refused.
+    rotate(&winner, PrivilegeChange::ResetAnonymous).await?;
+    assert!(matches!(
+        rotate(&stale, PrivilegeChange::ResetAnonymous).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    let stored_hashes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id_hash FROM web_sessions")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(
+        stored_hashes,
+        vec![winner.identity_hash().await.ok_or("hash")?]
+    );
+
+    // After deletion the admitted request starts a fresh anonymous session.
+    let rotated = winner.inner.lock().await.cookie.clone().ok_or("cookie")?;
+    let presented = rotated.split(';').next().ok_or("token")?.to_owned();
+    let admitted = run(
+        &layer,
+        &mut HttpRequest::builder()
+            .header(header::COOKIE, &presented)
+            .body(Body::empty())?,
+        true,
+    )
+    .await?;
+    sqlx::query("DELETE FROM web_sessions")
+        .execute(&db.pool)
+        .await?;
+    rotate(&admitted, PrivilegeChange::ResetAnonymous).await?;
+    let fresh = admitted.identity_hash().await.ok_or("hash")?;
+    let stored: Vec<(Vec<u8>, Option<Uuid>)> =
+        sqlx::query_as("SELECT id_hash,account_id FROM web_sessions")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(stored, vec![(fresh, None)]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -1508,4 +1564,322 @@ async fn authorized_login_refuses_guest_expired_while_waiting_for_row_lock() -> 
     assert_eq!(guest, Some((None, csrf, deadline)));
     assert_eq!(session.account_id().await, None);
     Ok(())
+}
+
+async fn session_token(session: &BrowserSession) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(session
+        .inner
+        .lock()
+        .await
+        .record
+        .as_ref()
+        .ok_or("missing session token")?
+        .id
+        .clone())
+}
+
+async fn form_with(app: &Router, token: &str) -> Result<Response, Box<dyn std::error::Error>> {
+    Ok(app
+        .clone()
+        .oneshot(
+            HttpRequest::get("/form")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+                .body(Body::empty())?,
+        )
+        .await?)
+}
+
+fn issued_token(response: &Response) -> Option<String> {
+    let cookie = response.headers().get(header::SET_COOKIE)?.to_str().ok()?;
+    cookie
+        .split(';')
+        .next()?
+        .strip_prefix(&format!("{COOKIE_NAME}="))
+        .map(str::to_owned)
+}
+
+async fn session_account(pool: &PgPool, token: &str) -> Result<Option<Option<Uuid>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE id_hash=$1")
+        .bind(hash(token))
+        .fetch_optional(pool)
+        .await
+}
+
+/// Signs in, then reissues the cookie. Returns the signed-in token whose
+/// successor never reached the browser, and that successor.
+async fn lost_reissue(
+    pool: &PgPool,
+    account: Uuid,
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let session = BrowserSession::new(pool.clone(), SessionConfig::default(), None, "");
+    session.csrf_token().await?;
+    rotate(&session, PrivilegeChange::Login(account)).await?;
+    let previous = session_token(&session).await?;
+    rotate(&session, PrivilegeChange::Reissue).await?;
+    Ok((previous, session_token(&session).await?))
+}
+
+#[tokio::test]
+async fn lost_reissued_cookie_recovers_once_within_grace() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, lost) = lost_reissue(&db.pool, account).await?;
+
+    let recovered = form_with(&app, &previous).await?;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let fresh = issued_token(&recovered).ok_or("recovery must issue a cookie")?;
+    assert_ne!(fresh, previous);
+    assert_ne!(fresh, lost);
+    assert_eq!(
+        session_account(&db.pool, &fresh).await?,
+        Some(Some(account))
+    );
+    assert_eq!(session_account(&db.pool, &lost).await?, None);
+
+    // The previous token recovers only once and never revokes inside the window.
+    let replay = form_with(&app, &previous).await?;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&replay).is_none());
+    let current = form_with(&app, &fresh).await?;
+    assert_eq!(current.status(), StatusCode::OK);
+    assert!(issued_token(&current).is_none());
+    assert_eq!(
+        session_account(&db.pool, &fresh).await?,
+        Some(Some(account))
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn unsafe_request_with_previous_cookie_leaves_recovery_for_a_read() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, lost) = lost_reissue(&db.pool, account).await?;
+
+    let post = app
+        .clone()
+        .oneshot(
+            HttpRequest::post("/form")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={previous}"))
+                .header(header::ORIGIN, "https://portal.test")
+                .body(Body::from("payload"))?,
+        )
+        .await?;
+    assert_ne!(post.status(), StatusCode::OK);
+    assert!(issued_token(&post).is_none());
+    assert_eq!(session_account(&db.pool, &lost).await?, Some(Some(account)));
+
+    let recovered = form_with(&app, &previous).await?;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let fresh = issued_token(&recovered).ok_or("recovery must issue a cookie")?;
+    assert_eq!(
+        session_account(&db.pool, &fresh).await?,
+        Some(Some(account))
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn late_unsafe_request_with_previous_cookie_revokes_successor() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, successor) = lost_reissue(&db.pool, account).await?;
+    sqlx::query(
+        "UPDATE web_session_cookie_history SET rotated_at=rotated_at-interval '2 minutes'
+         WHERE id_hash=$1",
+    )
+    .bind(hash(&previous))
+    .execute(&db.pool)
+    .await?;
+
+    app.clone()
+        .oneshot(
+            HttpRequest::post("/form")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={previous}"))
+                .header(header::ORIGIN, "https://portal.test")
+                .body(Body::from("payload"))?,
+        )
+        .await?;
+    assert_eq!(session_account(&db.pool, &successor).await?, None);
+    db.close().await
+}
+
+#[tokio::test]
+async fn only_a_plain_reissue_lets_the_previous_cookie_recover() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+    session.csrf_token().await?;
+    rotate(&session, PrivilegeChange::Login(account)).await?;
+
+    let previous = session_token(&session).await?;
+    rotate(&session, PrivilegeChange::ReissueBeforeGrant).await?;
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&late).is_none());
+
+    let previous = session_token(&session).await?;
+    let mut tx = db.pool.begin().await?;
+    reissue_in_transaction(&mut tx, account, &hash(&previous), None).await?;
+    tx.commit().await?;
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&late).is_none());
+    let recoverable: bool =
+        sqlx::query_scalar("SELECT recoverable FROM web_session_cookie_history WHERE id_hash=$1")
+            .bind(hash(&previous))
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!recoverable);
+    db.close().await
+}
+
+/// Applies `change` to the successor after its rotation, then presents the
+/// previous cookie inside the grace window.
+async fn previous_cookie_after_successor_update(change: &'static str) -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, successor) = lost_reissue(&db.pool, account).await?;
+    let updated = sqlx::query(change)
+        .bind(hash(&successor))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(updated.rows_affected(), 1);
+
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT, "{change}");
+    assert!(issued_token(&late).is_none(), "{change}");
+    assert_eq!(
+        session_account(&db.pool, &successor).await?,
+        Some(Some(account))
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn successor_session_data_change_ends_recovery() -> TestResult {
+    previous_cookie_after_successor_update(
+        "UPDATE web_sessions SET data=data||jsonb_build_object('mfa_grant','granted','admin_control_step_up',true),updated_at=clock_timestamp() WHERE id_hash=$1",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn successor_sudo_change_ends_recovery() -> TestResult {
+    previous_cookie_after_successor_update("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '5 minutes',updated_at=clock_timestamp() WHERE id_hash=$1")
+        .await
+}
+
+#[tokio::test]
+async fn successor_authorization_change_ends_recovery() -> TestResult {
+    previous_cookie_after_successor_update(
+        "UPDATE web_sessions SET authorization_generation=coalesce(authorization_generation,0)+1,updated_at=clock_timestamp() WHERE id_hash=$1",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn delivered_successor_is_not_recovered_by_previous_cookie() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, successor) = lost_reissue(&db.pool, account).await?;
+    // The browser received the successor and used it.
+    assert_eq!(form_with(&app, &successor).await?.status(), StatusCode::OK);
+
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&late).is_none());
+    assert_eq!(
+        session_account(&db.pool, &successor).await?,
+        Some(Some(account))
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn previous_cookie_outside_grace_revokes_successor() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, successor) = lost_reissue(&db.pool, account).await?;
+    sqlx::query(
+        "UPDATE web_session_cookie_history SET rotated_at=rotated_at-interval '2 minutes'
+         WHERE id_hash=$1",
+    )
+    .bind(hash(&previous))
+    .execute(&db.pool)
+    .await?;
+
+    let reused = form_with(&app, &previous).await?;
+    assert_ne!(reused.status(), StatusCode::CONFLICT);
+    assert_eq!(session_account(&db.pool, &successor).await?, None);
+    if let Some(issued) = issued_token(&reused) {
+        assert_eq!(session_account(&db.pool, &issued).await?, Some(None));
+    }
+    assert!(
+        form_with(&app, &successor)
+            .await?
+            .headers()
+            .get(header::SET_COOKIE)
+            .is_some()
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn sign_in_and_sudo_rotations_never_transfer_to_previous_cookie() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+
+    // An anonymous cookie that was replaced at sign-in cannot gain the account.
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+    session.csrf_token().await?;
+    let anonymous = session_token(&session).await?;
+    rotate(&session, PrivilegeChange::Login(account)).await?;
+    let signed_in = session_token(&session).await?;
+    let stale = form_with(&app, &anonymous).await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&stale).is_none());
+    assert_eq!(
+        session_account(&db.pool, &signed_in).await?,
+        Some(Some(account))
+    );
+
+    // A cookie from before a sudo grant cannot obtain the elevated session.
+    rotate(
+        &session,
+        PrivilegeChange::Sudo(OffsetDateTime::now_utc() + std::time::Duration::from_secs(300)),
+    )
+    .await?;
+    let elevated = session_token(&session).await?;
+    let stale = form_with(&app, &signed_in).await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&stale).is_none());
+    assert_eq!(
+        session_account(&db.pool, &elevated).await?,
+        Some(Some(account))
+    );
+
+    // Outside the window the replaced anonymous cookie revokes, but never signs in.
+    sqlx::query(
+        "UPDATE web_session_cookie_history SET rotated_at=rotated_at-interval '2 minutes'
+         WHERE id_hash=$1",
+    )
+    .bind(hash(&anonymous))
+    .execute(&db.pool)
+    .await?;
+    let reused = form_with(&app, &anonymous).await?;
+    assert_ne!(reused.status(), StatusCode::CONFLICT);
+    if let Some(issued) = issued_token(&reused) {
+        assert_eq!(session_account(&db.pool, &issued).await?, Some(None));
+    }
+    assert_eq!(session_account(&db.pool, &elevated).await?, None);
+    db.close().await
 }

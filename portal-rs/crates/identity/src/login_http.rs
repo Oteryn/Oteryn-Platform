@@ -1,5 +1,5 @@
 //! Binary composition adapter: keeps identity independent of the web crate.
-use crate::staff_host::{self, StaffHost};
+use crate::staff_host::{self, SharedStaffHost, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -213,7 +213,7 @@ pub(crate) type RecoverySurface = (
 async fn show(
     (Extension(language), Extension(session)): LoginBrowser,
     uri: Uri,
-    headers: HeaderMap,
+    (headers, shared): (HeaderMap, Option<Extension<SharedStaffHost>>),
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
     (links, flags): RecoverySurface,
@@ -232,6 +232,7 @@ async fn show(
     }
     if staff.is_none() && target.is_none() {
         remember_weekly_report(&session, &uri).await?;
+        remember_staff_return(&session, &uri, shared.is_some()).await?;
     }
     session
         .csrf_token()
@@ -481,13 +482,11 @@ async fn establish(
     target: Option<String>,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
-    session
-        .set(LOGIN_FAILED, &false)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    session::rotate(
+    rotate_password_session(
         session,
-        PrivilegeChange::AuthorizedLogin(id, proof.generation),
+        id,
+        proof.generation,
+        session.set(LOGIN_FAILED, &false),
     )
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -515,6 +514,28 @@ async fn establish(
         return Ok(staff_host::login_destination(staff.destination()));
     }
     complete_return(language, session, target).await
+}
+
+/// Complete rotation from the guest session admitted by CSRF. Verification
+/// may delete it before either the local state write or the rotation.
+pub(super) async fn rotate_password_session(
+    session: &BrowserSession,
+    account: uuid::Uuid,
+    generation: i64,
+    clear: impl Future<Output = Result<(), sqlx::Error>>,
+) -> Result<(), sqlx::Error> {
+    let change = PrivilegeChange::AuthorizedLogin(account, generation);
+    let result = match clear.await {
+        Ok(()) => session::rotate(session, change).await,
+        Err(error) => Err(error),
+    };
+    if !matches!(result, Err(sqlx::Error::RowNotFound)) {
+        return result;
+    }
+    // ResetAnonymous starts fresh only when the old guest was deleted.
+    // A surviving rotated or expired row fails that check.
+    session::rotate(session, PrivilegeChange::ResetAnonymous).await?;
+    session::rotate(session, change).await
 }
 #[derive(Clone, Copy)]
 struct LoginAvailability(bool);
@@ -580,6 +601,7 @@ async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::E
 }
 fn accepted_return(target: &str) -> bool {
     login::authorize_return(target)
+        || oteryn_admin::web::admin_return_path(target).is_some()
         || oteryn_payments::coin::is_checkout_return(target)
         || create_return(target)
         || login::weekly_report_return(target)
@@ -601,6 +623,31 @@ pub(crate) async fn remember_weekly_report(
     {
         session
             .set(RETURN, &Some(query.report))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+/// A public host that also serves the staff panel keeps a validated admin
+/// destination across sign-in; other values fall back to the default page.
+pub(crate) async fn remember_staff_return(
+    session: &BrowserSession,
+    uri: &Uri,
+    shared: bool,
+) -> Result<(), StatusCode> {
+    #[derive(serde::Deserialize)]
+    struct StaffReturn {
+        next: String,
+    }
+
+    if shared
+        && let Some(Ok(query)) = uri.query().map(serde_urlencoded::from_str::<StaffReturn>)
+        && let Some(target) = oteryn_admin::web::admin_return_path(&query.next)
+        && session.account_id().await.is_none()
+    {
+        session
+            .set(RETURN, &Some(target.to_owned()))
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }

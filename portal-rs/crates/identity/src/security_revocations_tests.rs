@@ -3,6 +3,16 @@ use axum::body::to_bytes;
 use oteryn_internal_api::guard::VerifiedClient;
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
+
+/// Mirror the configured router over explicit settings.
+fn router_from_config(pool: PgPool, vars: Vec<(String, String)>) -> Router {
+    let (settings, identities) = qualified(|key| {
+        vars.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    });
+    router(pool, settings, Arc::new(identities))
+}
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const REQUEST: &[u8] =
     include_bytes!("../../../../docs/contracts/fixtures/security-revocation-v1/request.json");
@@ -278,6 +288,56 @@ async fn page(db: &Database, after: Option<i64>, limit: i64) -> TestResult<serde
 }
 #[tokio::test]
 async fn security_revocation_export_fixtures_match() -> TestResult {
+    let configured = |pool, route_enabled: &str, ingest: &str, analytics: &str| {
+        router_from_config(
+            pool,
+            vec![
+                (
+                    "PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED".into(),
+                    route_enabled.into(),
+                ),
+                (IDENTITY_KEY.into(), SAN.into()),
+                ("OTERYN_ADMIN_ANALYTICS_INGEST".into(), ingest.into()),
+                ("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), analytics.into()),
+            ],
+        )
+    };
+    for (route, ingest, analytics, peer, expected) in [
+        ("true", "false", "", Some(SAN), StatusCode::BAD_REQUEST),
+        (
+            "true",
+            "false",
+            "",
+            Some("unrelated.test"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "false",
+            "false",
+            "",
+            Some(SAN),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "true",
+            "true",
+            "",
+            Some(SAN),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "true",
+            "false",
+            SAN,
+            Some(SAN),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let response = configured(lazy_pool()?, route, ingest, analytics)
+            .oneshot(request("{}", peer)?)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -294,7 +354,7 @@ async fn security_revocation_export_fixtures_match() -> TestResult {
     );
     sqlx::query("INSERT INTO identity_security_revocations(position,revocation_id,account_id,native_security_generation,cause,effective_at_ms) VALUES (1,'019a0000-0000-7000-8000-000000000011','019a0000-0000-7000-8000-000000000002',2,1,1700000000000)")
         .execute(&db.pool).await?;
-    let response = app(db.pool.clone(), true)?
+    let response = configured(db.pool.clone(), "true", "false", "")
         .oneshot(request(REQUEST, Some(SAN))?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);

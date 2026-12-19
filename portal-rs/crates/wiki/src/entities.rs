@@ -418,10 +418,7 @@ impl Filters {
         !self.kind.is_empty() || !self.category.is_empty() || !self.classification.is_empty()
     }
 
-    fn suffix(&self, search: bool) -> String {
-        if !search {
-            return String::new();
-        }
+    fn suffix(&self) -> String {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         query.extend_pairs(
             [
@@ -679,11 +676,17 @@ async fn collect(
     }
     Ok(rows)
 }
+enum ListingRoute {
+    Home,
+    Search,
+    Kind(String),
+}
+
 async fn listing(
     state: &EntityState,
     lang: &'static str,
     mut filters: Filters,
-    search: bool,
+    route: ListingRoute,
 ) -> Response {
     if !state.enabled {
         return error(StatusCode::NOT_FOUND, lang);
@@ -691,6 +694,18 @@ async fn listing(
     if let Err(status) = filters.validate() {
         return error(status, lang);
     }
+    // The language switch keeps the request's own filters; the kind route supplies its kind.
+    let suffix = filters.suffix();
+    let search = matches!(route, ListingRoute::Search);
+    let route = match route {
+        ListingRoute::Home => "/wiki".into(),
+        ListingRoute::Search => "/wiki/search".into(),
+        ListingRoute::Kind(kind) => {
+            let route = format!("/wiki/{kind}");
+            filters.kind = kind;
+            route
+        }
+    };
     let filtered = filters.has_entity_filters();
     let empty_search = search && filters.q.is_empty() && !filtered;
     let selected = state.selection().await;
@@ -788,16 +803,8 @@ async fn listing(
     } else {
         t(lang, &filters.kind)
     };
-    let route = if search {
-        "/wiki/search".into()
-    } else if filters.kind.is_empty() {
-        "/wiki".into()
-    } else {
-        format!("/wiki/{}", filters.kind)
-    };
     let next = if number < 1000 { next } else { 0 };
     let per_type = !search && !filters.kind.is_empty();
-    let suffix = filters.suffix(search);
     let other = if lang == "en" { "pl" } else { "en" };
     let alternate = format!("/{other}{route}{suffix}");
     let mut response = render(Listing {
@@ -855,15 +862,14 @@ async fn list(
             Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
         }
     }
-    let mut filters = match query {
+    let filters = match query {
         Ok(Query(v)) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST, lang),
     };
     if !filters.kind.is_empty() && filters.kind != kind {
         return error(StatusCode::BAD_REQUEST, lang);
     }
-    filters.kind = kind;
-    listing(&state, lang, filters, false).await
+    listing(&state, lang, filters, ListingRoute::Kind(kind)).await
 }
 async fn dispatch(
     State(state): State<EntityState>,
@@ -965,7 +971,12 @@ async fn dispatch_listing(
         Ok(Query(v)) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST, lang),
     };
-    let mut response = listing(&state, lang, filters, search).await;
+    let route = if search {
+        ListingRoute::Search
+    } else {
+        ListingRoute::Home
+    };
+    let mut response = listing(&state, lang, filters, route).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),

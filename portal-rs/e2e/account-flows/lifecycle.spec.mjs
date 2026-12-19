@@ -141,12 +141,33 @@ test('verified account lifecycle from signup to personal data download', async (
     }
   });
 
+  const renewedCodes = [];
   const updated = await test.step('Change the primary e-mail through account settings and confirm by mail', async () => {
-    await waitForAccountLoginBudget(account.email, 2);
+    await waitForAccountLoginBudget(account.email, 3);
     await rejectPassword(account.email, account.password);
-    const recovered = { ...account, password: resetPassword };
+    const recovered = { ...account, password: resetPassword, totpSecret: undefined };
+    // The authenticator was confirmed minutes before the e-mailed reset, and no
+    // second factor was older, so the reset removed it and its recovery codes.
     await login(page, lang, recovered);
-    await finishChallenge(page, lang, recovered, recoveryCodes[1]);
+    await expectSignedIn(page, lang, recovered);
+    expect(await query(`
+      SELECT a.login_mfa_required,
+        (SELECT count(*)::int FROM account_mfa_totp m WHERE m.account_id=a.id) AS authenticators,
+        (SELECT count(*)::int FROM account_recovery_codes c WHERE c.account_id=a.id) AS codes
+      FROM accounts a WHERE a.id=$1
+    `, [account.id])).toEqual([{ login_mfa_required: false, authenticators: 0, codes: 0 }]);
+
+    // Enroll again; the next sign-in is challenged with the new authenticator.
+    await page.goto(`/${lang}/mfa`);
+    await submit(page, 'main form[action$="/mfa/enroll"]', { password: recovered.password });
+    recovered.totpSecret = (await page.locator('main .op-prose').innerText()).trim();
+    const renewed = new TOTP({ secret: recovered.totpSecret, algorithm: 'SHA1', digits: 6, period: 30 });
+    await submit(page, 'main form[action$="/mfa/confirm"]', { password: recovered.password, code: renewed.generate() });
+    const codes = page.locator('main textarea[readonly]');
+    await expect(codes).toHaveCount(8);
+    renewedCodes.push(...await codes.allTextContents());
+    await login(page, lang, recovered);
+    await finishChallenge(page, lang, recovered, renewedCodes[0]);
 
     // A confirmed recovery key permits immediate application after e-mail proof.
     await page.goto(`/${lang}/account/recovery-key`);
@@ -185,7 +206,7 @@ test('verified account lifecycle from signup to personal data download', async (
 
   const finalAccount = await test.step('Change the password in settings and sign in with the new credentials', async () => {
     await login(page, lang, updated);
-    await finishChallenge(page, lang, updated, recoveryCodes[2]);
+    await finishChallenge(page, lang, updated, renewedCodes[1]);
     await enableSudo(page, lang, updated);
     await page.goto(`/${lang}/password/change`);
     const next = await seedPasswordRange('replay');
@@ -199,7 +220,7 @@ test('verified account lifecycle from signup to personal data download', async (
     await rejectPassword(updated.email, updated.password);
     const final = { ...updated, password: next };
     await login(page, lang, final);
-    await finishChallenge(page, lang, final, recoveryCodes[3]);
+    await finishChallenge(page, lang, final, renewedCodes[2]);
     return final;
   });
 

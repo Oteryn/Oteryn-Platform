@@ -7,7 +7,12 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_admin::web::PanelConfig;
-use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig, staff_host::canonical_authority};
+use oteryn_web::{
+    Language,
+    chrome::{PasskeySignInAvailable, Shell},
+    csrf::CsrfConfig,
+    staff_host::canonical_authority_for_scheme,
+};
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -15,6 +20,10 @@ pub(crate) struct StaffHost {
     origin: String,
     destination: Option<String>,
 }
+
+/// Marks requests to a public host that also serves the staff panel.
+#[derive(Clone, Copy)]
+pub(crate) struct SharedStaffHost;
 
 #[derive(Deserialize)]
 struct LoginQuery {
@@ -33,7 +42,7 @@ pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Erro
     Ok(layer(app, config, public.as_deref()))
 }
 
-/// Role confirmation requested by this login on a host shared with the public site.
+/// Admin destination requested by this login on a host shared with the public site.
 #[derive(Clone)]
 pub(crate) struct SharedStaffReturn(Option<String>);
 
@@ -50,11 +59,9 @@ impl SharedStaffReturn {
     }
 }
 
-/// The shared host keeps public sign-in; only role confirmation returns survive it.
+/// The shared host keeps public sign-in; validated admin destinations survive it.
 pub(crate) fn shared_return_path(target: &str) -> Option<&str> {
-    let target = oteryn_admin::web::admin_return_path(target)?;
-    let path = target.split_once('?').map_or(target, |(path, _)| path);
-    matches!(path, "/en/admin/roles/confirm" | "/pl/admin/roles/confirm").then_some(target)
+    oteryn_admin::web::admin_return_path(target)
 }
 
 async fn shared_boundary(
@@ -81,19 +88,31 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
     else {
         return false;
     };
-    matches!(origin.scheme_str(), Some("https" | "http"))
-        && origin.path() == "/"
+    let Some(scheme) = origin.scheme() else {
+        return false;
+    };
+    // The panel host names an authority; read its default port in the public
+    // origin's scheme so both sides normalize the same way.
+    origin.path() == "/"
         && origin.query().is_none()
         && origin
             .authority()
-            .and_then(|authority| canonical_authority(authority.as_str()))
-            .zip(canonical_authority(host))
+            .and_then(|authority| canonical_authority_for_scheme(authority.as_str(), scheme))
+            .zip(canonical_authority_for_scheme(host, scheme))
             .is_some_and(|(public, staff)| public == staff)
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
-    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
+    if !config.admin_panel {
         return app;
+    }
+    if shares_public_host(&config.host, public_origin) {
+        return app.layer(middleware::from_fn(
+            async |mut request: Request, next: Next| {
+                request.extensions_mut().insert(SharedStaffHost);
+                next.run(request).await
+            },
+        ));
     }
     app.layer(middleware::from_fn_with_state(config, boundary))
 }
@@ -109,6 +128,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path)
+        || matches!(path, "/en/pass/operator" | "/pl/pass/operator")
         || (unlocalized(path) == "/account/sudo"
             && crate::credentials_http::is_sanction_confirmation(request.uri()))
     {
@@ -164,7 +184,6 @@ fn auth_path(path: &str) -> bool {
             | "/logout"
             | "/mfa/login"
             | "/mfa/challenge"
-            | "/mfa/email"
             | "/mfa/disable"
             | "/mfa"
             | "/mfa/enroll"
@@ -183,6 +202,12 @@ pub(crate) async fn shell(
     next: Next,
 ) -> Response {
     let Some(staff) = request.extensions().get::<StaffHost>() else {
+        if matches!(*request.method(), Method::GET | Method::HEAD)
+            && !shell.registry.login
+            && crate::passkeys_http::sign_in_available(request.uri(), request.headers())
+        {
+            request.extensions_mut().insert(PasskeySignInAvailable);
+        }
         return oteryn_content::discovery::shell(State(shell), request, next).await;
     };
     let origin = staff.origin.clone();

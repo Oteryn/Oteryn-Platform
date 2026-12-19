@@ -1,7 +1,9 @@
 //! Operator command `oteryn-portal commerce-refunds-reconcile [--dry-run] --actor <uuid>`
 //! (Issue #1922). Revives unsettled commerce refunds whose outbox job is dead
 //! through `oteryn_admin::commerce::reconcile_dead_refunds`; `--dry-run` only
-//! lists them. Prints one line per refund on stdout; errors are one JSON object
+//! lists them. The confirm-unpaid action settles an expired Stripe booking
+//! after checking operator evidence and authenticated provider readback.
+//! Prints one line per refund on stdout; errors are one JSON object
 //! on stderr and never carry configuration values or the database URL.
 use oteryn_admin::commerce::{self, DeadRefund};
 use serde_json::json;
@@ -79,11 +81,73 @@ pub async fn execute(pool: &PgPool, command: &Command) -> Result<Vec<String>, &'
         .collect())
 }
 
+const CONFIRM_USAGE: &str = "usage: oteryn-portal commerce-refunds-reconcile confirm-unpaid --actor <uuid> --job <uuid> --evidence <reference>";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConfirmUnpaid<'a> {
+    actor: Uuid,
+    job: Uuid,
+    evidence: &'a str,
+}
+
+fn parse_confirmation(args: &[String]) -> Result<ConfirmUnpaid<'_>, &'static str> {
+    let [actor_flag, actor, job_flag, job, evidence_flag, evidence] = args else {
+        return Err(CONFIRM_USAGE);
+    };
+    if actor_flag != "--actor" || job_flag != "--job" || evidence_flag != "--evidence" {
+        return Err(CONFIRM_USAGE);
+    }
+    let actor = actor.parse::<Uuid>().map_err(|_| "Denied")?;
+    if actor.is_nil() {
+        return Err("Denied");
+    }
+    let job = job.parse::<Uuid>().map_err(|_| "Invalid")?;
+    if job.is_nil() {
+        return Err("Invalid");
+    }
+    oteryn_payments::refund_policy::validate_evidence_reference(evidence).map_err(|_| "Invalid")?;
+    Ok(ConfirmUnpaid {
+        actor,
+        job,
+        evidence,
+    })
+}
+
+async fn confirm_unpaid(
+    pool: &PgPool,
+    command: ConfirmUnpaid<'_>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, &'static str> {
+    commerce::close_expired_coin_refund(pool, command.actor, command.job, command.evidence, lookup)
+        .await
+        .map_err(|error| match error {
+            commerce::Error::Disabled => "Disabled",
+            commerce::Error::Invalid => "Invalid",
+            commerce::Error::Conflict => "Conflict",
+            _ => error_code(&error),
+        })?;
+    Ok(vec![format!("job={} action=closed_unpaid", command.job)])
+}
+
 async fn run(args: &[String]) -> Result<Vec<String>, &'static str> {
-    let command = parse_args(args)?;
+    enum Action<'a> {
+        Confirm(ConfirmUnpaid<'a>),
+        Revive(Command),
+    }
+    let action = match args {
+        [action, rest @ ..] if action == "confirm-unpaid" => {
+            Action::Confirm(parse_confirmation(rest)?)
+        }
+        _ => Action::Revive(parse_args(args)?),
+    };
     let config = oteryn_core::Config::from_env().map_err(|_| "Configuration")?;
     let pool = oteryn_db::lazy_pool(config.database_url()).map_err(|_| "Database")?;
-    let result = execute(&pool, &command).await;
+    let result = match action {
+        Action::Confirm(command) => {
+            confirm_unpaid(&pool, command, |key| std::env::var(key).ok()).await
+        }
+        Action::Revive(command) => execute(&pool, &command).await,
+    };
     pool.close().await;
     result
 }
