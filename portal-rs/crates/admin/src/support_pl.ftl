@@ -13,6 +13,7 @@ clear_moderator_notes = Usuń dotychczasowe prywatne notatki
 appeal_status = Status odwołania
 choose_decision = Wybierz rozstrzygnięcie
 appeal_outcome = Publiczny wynik odwołania
+appeal_outcome_hint = Podaj uzasadnienie przy przyjęciu lub odrzuceniu odwołania. W trakcie rozpatrywania uzasadnienie jest opcjonalne.
 reply = Dodaj odpowiedź lub notatkę
 ticket_status = Zmień status zgłoszenia
 moderate = Moderuj zgłoszenie
@@ -46,7 +47,7 @@ appeal-reviewing = Odwołanie w trakcie rozpatrywania
 appeal-accepted = Odwołanie uwzględnione
 appeal-rejected = Odwołanie odrzucone
 forum-post = Zobacz wpis na forum
-appeal_invalid = Wybierz, czy utrzymać, czy uchylić sankcję, i wpisz uzasadnienie decyzji. Uzasadnienie nie może być puste ani przekraczać 4000 znaków.
+appeal_invalid = Wybierz rozstrzygnięcie i wpisz najwyżej 4000 znaków. Uzasadnienie nie może być puste, gdy odwołanie zostaje przyjęte lub odrzucone.
 appeal_return = Wróć do odwołania
 
 enforcement = Kary platformy

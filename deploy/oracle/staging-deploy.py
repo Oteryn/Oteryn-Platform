@@ -815,8 +815,9 @@ def configure(directory, sha):
     portal.update(character)
     if listener.get('x-game-lcfa'):
         portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'] = character['OTERYN_LCFA_SOURCE_AUTHORITY']
-    env_file(directory, 'portal.env', portal)
     origin = public_origin()
+    portal['OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'] = origin
+    env_file(directory, 'portal.env', portal)
     host = origin.split('://', 1)[1]
     admin = admin_origin(origin)
     # Override the loopback staff settings inherited from portal.env: staff only

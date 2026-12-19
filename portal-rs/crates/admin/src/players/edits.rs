@@ -24,9 +24,16 @@ impl Settings {
     ) -> Self {
         let security_edits =
             lookup("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED").as_deref() == Some("true");
+        // The worker compares the origin stored with the notice verbatim.
         Self {
             status: security_edits,
-            email_origin: security_edits.then(delivery_origin).flatten(),
+            email_origin: security_edits
+                .then(delivery_origin)
+                .flatten()
+                .filter(|origin| {
+                    lookup("OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN")
+                        .is_none_or(|worker_origin| worker_origin == *origin)
+                }),
         }
     }
 }

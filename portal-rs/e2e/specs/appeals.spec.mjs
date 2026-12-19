@@ -177,6 +177,10 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const outcomeField = form.locator('[name=appeal_outcome]');
       await expect(outcomeField).toHaveJSProperty('required', false);
       await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(outcomeField).toHaveAttribute('aria-describedby', 'appeal-outcome-hint');
+      await expect(staff.page.locator('#appeal-outcome-hint')).toContainText(
+        lang === 'pl' ? 'W trakcie rozpatrywania uzasadnienie jest opcjonalne.' : 'An outcome is optional for Under review.',
+      );
       await expect(selector).toHaveJSProperty('required', true);
       await expect(selector.locator('option[value=reviewing]')).toHaveCount(1);
       await expect(selector).toHaveValue('');
@@ -241,9 +245,11 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
           : 'The appeal could not be accepted. Return to the appeal for its current status and requirements.';
         expect(await repeated.text()).toContain(`<p>${refused}</p><a href="${staffPath}">`);
       } else {
-        expect(await repeated.text()).toBe(lang === 'pl'
+        const refusal = lang === 'pl'
           ? 'Rekord się zmienił lub ta czynność jest już niedostępna. Odśwież stronę i spróbuj ponownie.'
-          : 'The record changed or this action is no longer available. Reload the record and try again.');
+          : 'The record changed or this action is no longer available. Reload the record and try again.';
+        const back = lang === 'pl' ? 'Wróć do odwołania' : 'Back to appeal';
+        expect(await repeated.text()).toContain(`<p>${refusal}</p><a href="${staffPath}">${back}</a>`);
       }
       const decisionLabel = decision === 'accepted'
         ? (lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted')

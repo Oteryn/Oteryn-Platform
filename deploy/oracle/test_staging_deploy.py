@@ -1348,6 +1348,24 @@ class StagingDeploy(unittest.TestCase):
             staging.test_accounts()
         self.assertTrue(path.is_symlink())
 
+    def test_staff_email_guard_uses_the_deployed_worker_origin(self):
+        staging = self.staging
+        guard = 'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'
+        setting = 'OTERYN_PUBLIC_ORIGIN'
+        for origin in (staging.ORIGIN, 'https://staging.example.com'):
+            with self.subTest(origin=origin):
+                if origin != staging.ORIGIN:
+                    (self.root / 'public-origin').write_text(origin + '\n')
+                with patch.object(staging, 'env_file') as write_env, \
+                        patch.object(staging, 'test_accounts', return_value={}):
+                    staging.configure(self.root, SHA)
+                settings = {args[1]: args[2] for args, _ in write_env.call_args_list}
+                self.assertEqual(settings['worker.env'][setting], origin)
+                self.assertEqual(settings['portal.env'][setting], staging.ORIGIN)
+                self.assertEqual(settings['portal.env'][guard], origin)
+                self.assertEqual(settings['public.env'].get(guard, settings['portal.env'][guard]), origin)
+                self.assertEqual(settings['public.env'][setting], origin)
+
     def test_worker_email_links_use_public_origin(self):
         staging = self.staging
         compose = (HERE / 'staging.compose.yml').read_text()

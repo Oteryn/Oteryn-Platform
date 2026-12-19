@@ -198,7 +198,7 @@ pub(crate) async fn create(
     actor: CheckContext,
     key: &InvitationKey,
     input: NewInvitation<'_>,
-) -> Result<Uuid, InviteError> {
+) -> Result<Option<Uuid>, InviteError> {
     let email = email_address(input.email)?;
     if !(1..=7).contains(&input.days) || input.role.is_nil() || !matches!(input.locale, "pl" | "en")
     {
@@ -215,21 +215,25 @@ pub(crate) async fn create(
     if own_email == email || !can_delegate(&mut tx, actor.account, input.role).await? {
         return Err(Error::Denied.into());
     }
-    let id = match crate::create_receipt::reserve(
+    // Keep the stored fingerprint compatible with forms issued before locale-independent replay.
+    let other_locale = if input.locale == "en" { "pl" } else { "en" };
+    let id = match crate::create_receipt::reserve_with_alternative(
         &mut tx,
         "staff_invitation",
         actor.account,
         input.request_key,
         json!([email, input.role, input.days, input.locale]),
+        Some(json!([email, input.role, input.days, other_locale])),
     )
     .await
     .map_err(|error| match error {
-        crate::create_receipt::Error::Invalid => InviteError::Rbac(Error::InvalidInput),
-        crate::create_receipt::Error::Conflict => InviteError::Duplicate,
+        crate::create_receipt::Error::Invalid | crate::create_receipt::Error::Conflict => {
+            InviteError::Rbac(Error::InvalidInput)
+        }
         crate::create_receipt::Error::Storage(error) => error.into(),
     })? {
         crate::create_receipt::Receipt::Fresh(id) => id,
-        crate::create_receipt::Receipt::Replay(id) => return Ok(id),
+        crate::create_receipt::Receipt::Replay(id) => return Ok((!id.is_nil()).then_some(id)),
     };
     let (policy, limit, window_seconds) = STAFF_INVITATION_ISSUANCE;
     let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
@@ -301,7 +305,7 @@ pub(crate) async fn create(
     .await?;
     crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite).await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 pub(crate) type PendingInvitation = (Uuid, String, String, String);

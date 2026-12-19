@@ -155,14 +155,7 @@ impl PanelConfig {
     }
 
     pub fn matches_host(&self, headers: &axum::http::HeaderMap) -> bool {
-        let mut hosts = headers.get_all(header::HOST).iter();
-        self.admin_panel
-            && !self.host.is_empty()
-            && hosts
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| self.matches_authority(value))
-            && hosts.next().is_none()
+        self.admin_panel && oteryn_web::staff_host::matches(headers, &self.host)
     }
 
     fn landing_url(&self) -> Option<String> {
@@ -171,11 +164,8 @@ impl PanelConfig {
     }
 
     pub fn matches_authority(&self, authority: &str) -> bool {
-        https_authority(&self.host)
-            .zip(https_authority(authority))
-            .is_some_and(|((expected, expected_port), (host, port))| {
-                expected_port == port && expected.eq_ignore_ascii_case(host)
-            })
+        oteryn_web::staff_host::canonical_authority(authority)
+            .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
     }
 
     pub fn csrf_origin(&self) -> String {

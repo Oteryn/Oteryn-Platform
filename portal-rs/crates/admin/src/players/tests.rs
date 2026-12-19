@@ -2600,6 +2600,9 @@ async fn postgres_staff_email_requires_worker_delivery() {
             "invalid-origin",
             "disabled",
             "ready",
+            "matched-worker",
+            "split-host",
+            "invalid-worker-origin",
         ] {
             let mut test = std::process::Command::new(std::env::current_exe().unwrap());
             test.args([
@@ -2638,6 +2641,20 @@ async fn postgres_staff_email_requires_worker_delivery() {
                 },
             )
             .env_remove("OTERYN_SMTP_PORT");
+            const WORKER_ORIGIN: &str = "OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN";
+            test.env_remove(WORKER_ORIGIN);
+            match case {
+                "matched-worker" => {
+                    test.env(WORKER_ORIGIN, ORIGIN);
+                }
+                "split-host" => {
+                    test.env(WORKER_ORIGIN, "https://localhost:18443");
+                }
+                "invalid-worker-origin" => {
+                    test.env(WORKER_ORIGIN, "");
+                }
+                _ => {}
+            }
             if case == "missing-smtp" {
                 test.env_remove("OTERYN_SMTP_HOST");
             }
@@ -2672,7 +2689,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
     assert_eq!(page.status(), StatusCode::OK);
     let html = to_bytes(page.into_body(), 100_000).await.unwrap();
     let html = std::str::from_utf8(&html).unwrap();
-    let ready = case == "ready";
+    let ready = matches!(case.as_str(), "ready" | "matched-worker");
     assert_eq!(html.contains("value=\"account-email\""), ready, "{case}");
     assert!(html.contains("value=\"account-status\""), "{case}");
     let csrf = html

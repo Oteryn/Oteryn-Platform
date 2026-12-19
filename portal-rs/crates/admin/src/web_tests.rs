@@ -69,6 +69,58 @@ async fn request(app: Router, path: &str, host: &str) -> Response {
     .await
     .unwrap()
 }
+#[tokio::test]
+async fn admin_route_accepts_equivalent_https_authorities_and_refuses_other_hosts() {
+    let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    let enabled = app(pool.clone(), None, true);
+    let disabled = app(pool.clone(), None, false);
+    let ipv6 = router(
+        pool,
+        PanelConfig {
+            admin_panel: true,
+            host: "[::1]".into(),
+        },
+        Identity(None),
+        Identity(None),
+    );
+    for (router, hosts, status) in [
+        (&enabled, &["STAFF.test:443"][..], StatusCode::SEE_OTHER),
+        (&enabled, &["staff.test:8443"], StatusCode::NOT_FOUND),
+        (&enabled, &["public.test:443"], StatusCode::NOT_FOUND),
+        (
+            &enabled,
+            &["fixture-user@staff.test:443"],
+            StatusCode::NOT_FOUND,
+        ),
+        (&enabled, &["staff.test:"], StatusCode::NOT_FOUND),
+        (
+            &enabled,
+            &["staff.test:443", "staff.test"],
+            StatusCode::NOT_FOUND,
+        ),
+        (&enabled, &[], StatusCode::NOT_FOUND),
+        (&disabled, &["staff.test:443"], StatusCode::NOT_FOUND),
+        (&ipv6, &["[0:0:0:0:0:0:0:1]:443"], StatusCode::SEE_OTHER),
+    ] {
+        let mut request = Request::get("/admin");
+        for host in hosts {
+            request = request.header(header::HOST, *host);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{hosts:?}");
+        if status == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()[header::LOCATION], "/login?next=%2Fadmin");
+        } else {
+            assert!(!response.headers().contains_key(header::LOCATION));
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+}
+
 #[test]
 fn panel_config_accepts_only_host_and_optional_port() {
     let configured = |host: &str, enabled: bool| {
