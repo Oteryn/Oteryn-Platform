@@ -55,7 +55,7 @@
 <dt>{{ chrome.text("commerce-reconciliation") }}</dt>
 <dd>{% call review_status(p.requires_review, p.reviewed_at) %}{% endcall %}</dd>
 </dl>
-{% call review_form("id", p.id, p.review_version) %}{% endcall %}
+{% call review_form("id", p.id, version) %}{% endcall %}
 {% endif %}
 </article>
 {% when ReviewRow::Checkout with (o) %}

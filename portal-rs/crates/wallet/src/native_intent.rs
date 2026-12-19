@@ -300,25 +300,27 @@ impl IssueRequest {
         if !within_budget {
             return Ok(v2::result(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
         }
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            "SELECT intent_id FROM wallet_coin_wire_intents WHERE operation_id=$1",
+        let existing: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT intent_id, session_id FROM wallet_coin_wire_intents
+             WHERE operation_id=$1 AND native_factor IS NOT NULL",
         )
         .bind(scope.operation)
         .fetch_optional(&mut *tx)
         .await?;
-        let intent = existing.unwrap_or_else(Uuid::now_v7);
+        let (intent, original_session) =
+            existing.unwrap_or_else(|| (Uuid::now_v7(), self.session.family));
         let Value::Object(members) = self.value else {
             return Err(Refusal::InvalidIdentifier.into());
         };
-        let request_with_proof = |intent| {
+        let request_with_proof = |intent, session| {
             let mut fields = members.clone();
             fields.push(("intent_id".into(), text(intent)));
-            fields.push(("session_id".into(), text(self.session.family)));
+            fields.push(("session_id".into(), text(session)));
             let value = Value::Object(fields);
             let bytes = canonical::encode(&value).map_err(|_| Refusal::InvalidIdentifier)?;
             Ok::<_, Error>((value, bytes))
         };
-        let (mut value, bytes) = request_with_proof(intent)?;
+        let (mut value, bytes) = request_with_proof(intent, original_session)?;
         let binding = op_auth::Binding {
             operation: scope.operation,
             effect: op_auth::Effect::BrowserTransfer,
@@ -329,12 +331,7 @@ impl IssueRequest {
         };
         if existing.is_none() {
             // The mutation evaluates recovery with the actual funding policy and balance.
-            let step_up = binding.needs_step_up(&mut tx).await?;
-            let factor = match (step_up, totp) {
-                (false, _) => "none",
-                (true, true) => "totp",
-                (true, false) => "email",
-            };
+            let factor = confirmation_factor(&mut tx, &binding, totp).await?;
             let email = confirmation_token(&mut tx, factor).await?;
             let inserted = sqlx::query(
                 "INSERT INTO wallet_coin_wire_intents
@@ -367,11 +364,10 @@ impl IssueRequest {
                 op_auth::enqueue_confirmation(&mut tx, &binding, code).await?;
             }
         }
-        let (factor, mut ready, live, renewable): (String, bool, bool, bool) = sqlx::query_as(
+        let (mut factor, mut ready, live): (String, bool, bool) = sqlx::query_as(
             "SELECT native_factor, confirmed_at IS NOT NULL,
-                    consumed_at IS NOT NULL OR (expires_at>clock_timestamp() AND security_generation=$9),
-                    consumed_at IS NULL AND security_generation=$9
-                      AND maturity_eligible_at IS NOT NULL AND route IN ('transfers','market/offers')
+                    session_id=$9 AND (consumed_at IS NOT NULL OR
+                        (expires_at>clock_timestamp() AND security_generation=$10))
              FROM wallet_coin_wire_intents
              WHERE operation_id=$1 AND intent_id=$2 AND route=$3 AND publisher=$4 AND account_id=$5
                AND session_id=$6 AND request_digest=sha256($7)
@@ -383,30 +379,63 @@ impl IssueRequest {
         .bind(scope.route)
         .bind(self.publisher.as_bytes())
         .bind(scope.account)
-        .bind(self.session.family)
+        .bind(original_session)
         .bind(&bytes)
         .bind(self.buyer)
+        .bind(self.session.family)
         .bind(generation)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Refusal::IdempotencyConflict)?;
         if !live {
+            // Reconstruct the original signed bytes above before allowing the
+            // same operation to rotate to a different authorization session.
+            let renewable: bool = sqlx::query_scalar(
+                "SELECT consumed_at IS NULL AND security_generation=$2
+                    AND NOT EXISTS (SELECT FROM wallet_operations w WHERE w.id=i.operation_id)
+                    AND route IN ('transfers','market/offers')
+                    AND (maturity_eligible_at IS NOT NULL OR recovery_retry_at IS NOT NULL)
+                    AND (CASE WHEN session_id=$3 THEN expires_at<=clock_timestamp()
+                              ELSE NOT EXISTS (
+                                SELECT FROM oauth_token_families f JOIN accounts a ON a.id=f.account_id
+                                WHERE f.id=i.session_id AND a.id=i.account_id
+                                  AND f.revoked_at IS NULL AND f.expires_at>clock_timestamp()
+                                  AND f.native_generation=a.native_security_generation
+                                  AND f.game_generation=a.game_auth_generation
+                              ) END)
+                 FROM wallet_coin_wire_intents i WHERE operation_id=$1",
+            )
+            .bind(scope.operation)
+            .bind(generation)
+            .bind(self.session.family)
+            .fetch_one(&mut *tx)
+            .await?;
             if !renewable {
-                return Err(Refusal::AuditDenied.into());
+                return Err(if original_session == self.session.family {
+                    Refusal::AuditDenied
+                } else {
+                    Refusal::IdempotencyConflict
+                }
+                .into());
             }
             let renewed_intent = Uuid::now_v7();
-            let (renewed_value, renewed_bytes) = request_with_proof(renewed_intent)?;
+            let (renewed_value, renewed_bytes) =
+                request_with_proof(renewed_intent, self.session.family)?;
+            factor = confirmation_factor(&mut tx, &binding, totp).await?.into();
             let email = confirmation_token(&mut tx, &factor).await?;
             ready = sqlx::query_scalar(
                 "UPDATE wallet_coin_wire_intents
                  SET intent_id=$2,request_digest=sha256($3),expires_at=clock_timestamp()+interval '10 minutes',
-                     confirmation_digest=sha256(convert_to($4::uuid::text,'UTF8')),
-                     confirmed_at=CASE WHEN native_factor='none' THEN clock_timestamp() END
+                     session_id=$4,native_factor=$5,
+                     confirmation_digest=sha256(convert_to($6::uuid::text,'UTF8')),
+                     confirmed_at=CASE WHEN $5='none' THEN clock_timestamp() END
                  WHERE operation_id=$1 RETURNING confirmed_at IS NOT NULL",
             )
             .bind(scope.operation)
             .bind(renewed_intent)
             .bind(renewed_bytes)
+            .bind(self.session.family)
+            .bind(&factor)
             .bind(email)
             .fetch_one(&mut *tx)
             .await?;
@@ -467,6 +496,18 @@ impl IssueRequest {
     }
 }
 
+async fn confirmation_factor(
+    db: &mut PgConnection,
+    binding: &op_auth::Binding<'_>,
+    totp: bool,
+) -> Result<&'static str, Error> {
+    Ok(match (binding.needs_step_up(db).await?, totp) {
+        (false, _) => "none",
+        (true, true) => "totp",
+        (true, false) => "email",
+    })
+}
+
 async fn confirmation_token(db: &mut PgConnection, factor: &str) -> Result<Option<Uuid>, Error> {
     if factor != "email" {
         return Ok(None);
@@ -505,12 +546,12 @@ impl Proof<'_> {
         tx: &mut Transaction<'_, Postgres>,
         replay: bool,
     ) -> Result<bool, Error> {
-        self.apply(tx, if replay { "replay" } else { "check" }, None)
+        self.apply(tx, if replay { "replay" } else { "check" }, None, false)
             .await
     }
 
     pub async fn consume(&self, tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
-        self.apply(tx, "consume", None).await
+        self.apply(tx, "consume", None, false).await
     }
 
     pub(crate) async fn retain_maturity(
@@ -518,7 +559,39 @@ impl Proof<'_> {
         db: &mut PgConnection,
         refusal: (i64, time::OffsetDateTime),
     ) -> Result<bool, Error> {
-        self.apply(db, "maturity", Some(refusal)).await
+        self.apply(db, "maturity", Some(refusal), false).await
+    }
+
+    /// The mutation already verified the live proof under the operation lock.
+    /// The wallet transaction rolled back, so repeat binding and session checks
+    /// before retaining the refusal. Time spent rolling back must not lose it.
+    pub(crate) async fn retain_timed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        refusal: (i64, time::OffsetDateTime),
+        recovery: bool,
+    ) -> Result<bool, Error> {
+        lock_operation_in(tx, self.operation).await?;
+        if !crate::value_eligible_in(tx, self.account).await? {
+            return Ok(false);
+        }
+        if !recovery {
+            return self.apply(tx, "maturity", Some(refusal), true).await;
+        }
+        if !self.apply(tx, "check", None, true).await? {
+            return Ok(false);
+        }
+        Ok(sqlx::query(
+            "UPDATE wallet_coin_wire_intents
+             SET recovery_retry_at=COALESCE(recovery_retry_at,$2)
+             WHERE operation_id=$1",
+        )
+        .bind(self.operation)
+        .bind(refusal.1)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+            == 1)
     }
 
     async fn apply(
@@ -526,6 +599,7 @@ impl Proof<'_> {
         db: &mut PgConnection,
         action: &str,
         refusal: Option<(i64, time::OffsetDateTime)>,
+        checked_before_rollback: bool,
     ) -> Result<bool, Error> {
         let (transferable, eligible_at) = refusal.unzip();
         Ok(sqlx::query_scalar(
@@ -535,12 +609,13 @@ impl Proof<'_> {
                    AND i.request_digest=sha256($5) AND i.intent_id=$6 AND i.session_id=$7
                    AND (i.native_factor IS NULL OR i.confirmed_at IS NOT NULL)
                    AND (($10='replay' AND i.consumed_at IS NOT NULL)
-                     OR ($10<>'replay' AND i.consumed_at IS NULL AND i.expires_at>clock_timestamp()
+                     OR ($10<>'replay' AND i.consumed_at IS NULL AND ($11 OR i.expires_at>clock_timestamp())
                        AND i.security_generation=a.native_security_generation))
+                   AND (NOT $11 OR NOT EXISTS(SELECT FROM wallet_operations o WHERE o.id=$1))
                    AND EXISTS(
                      SELECT FROM oauth_token_families f
                      WHERE f.id=$7 AND f.account_id=a.id AND f.revoked_at IS NULL
-                       AND f.expires_at>clock_timestamp()
+                       AND ($11 OR f.expires_at>clock_timestamp())
                        AND f.native_generation=a.native_security_generation
                        AND f.game_generation=a.game_auth_generation
                        AND (i.native_factor IS NULL OR f.scope='game:account-services')
@@ -551,7 +626,7 @@ impl Proof<'_> {
                      maturity_transferable=COALESCE(i.maturity_transferable,$8),
                      maturity_eligible_at=COALESCE(i.maturity_eligible_at,$9)
                  FROM proof WHERE i.operation_id=proof.operation_id AND i.consumed_at IS NULL
-                   AND i.expires_at>clock_timestamp() AND $10 IN ('consume','maturity')
+                   AND ($11 OR i.expires_at>clock_timestamp()) AND $10 IN ('consume','maturity')
                  RETURNING i.operation_id
              )
              SELECT CASE WHEN $10 IN ('consume','maturity') THEN EXISTS(SELECT FROM applied)
@@ -567,6 +642,7 @@ impl Proof<'_> {
         .bind(transferable)
         .bind(eligible_at)
         .bind(action)
+        .bind(checked_before_rollback)
         .fetch_one(db)
         .await?)
     }

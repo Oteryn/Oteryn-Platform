@@ -342,7 +342,11 @@ impl Operator<'_> {
     }
 }
 
-pub(crate) async fn operator(StaffLocale { lang, alternate }: StaffLocale) -> Response {
+pub(crate) async fn operator(
+    StaffLocale {
+        lang, alternate, ..
+    }: StaffLocale,
+) -> Response {
     match Text::new(lang) {
         Ok(text) => language_page(
             Operator {
