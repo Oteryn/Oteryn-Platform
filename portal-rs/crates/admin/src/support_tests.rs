@@ -221,12 +221,11 @@ impl Backend for TestBackend {
                 }),
             },
             Some(CharacterEnforcement {
-                typed: true,
+                staff_editable: true,
                 character_id: Uuid::now_v7(),
                 profile: EnforcementProfile::Mute,
                 outcome,
                 confirmed: crate::console::enforcement::StateLabel::Unconfirmed,
-                managed_by_console: false,
                 game_appeal: None,
             }),
         ))

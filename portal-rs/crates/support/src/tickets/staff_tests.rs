@@ -508,7 +508,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         if scenario == Some("issue") {
             fixture.issuance(staff).await?;
         } else {
-            fixture.detail().await?;
+            fixture.detail(&lookup).await?;
         }
         pool.close().await;
         oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
@@ -2735,21 +2735,27 @@ impl CharacterStaff {
         Ok(())
     }
 
-    async fn detail(&self) -> TestResult {
+    async fn detail(&self, lookup: &dyn Fn(&str) -> Option<String>) -> TestResult {
+        const EDIT: &str = r#"value="character_sanction""#;
         let local = Uuid::now_v7();
         let exported = Uuid::now_v7();
         let legacy = Uuid::now_v7();
+        let expired = Uuid::now_v7();
         let character = Uuid::now_v7();
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let end = now + 3600;
-        for (id, local_only) in [(local, true), (exported, false)] {
+        for (id, local_only, start, end) in [
+            (local, true, now, end),
+            (exported, false, now, end),
+            (expired, true, now - 120, now - 60),
+        ] {
             sqlx::query(
                 "INSERT INTO support_enforcement_decisions
                    (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,
-                    effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
-                 VALUES ($1,$2,$3,'MUTE',1,CASE WHEN $4 THEN NULL ELSE 1 END,$4,false,$5,$6,7,42,'Decision')"
+                    effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason,moderator_notes)
+                 VALUES ($1,$2,$3,'MUTE',1,CASE WHEN $4 THEN NULL ELSE 1 END,$4,false,$5,$6,7,42,'Decision','Staff notes')"
             ).bind(id).bind(self.owner).bind(character).bind(local_only)
-                .bind(now*1000).bind(end*1000).execute(&self.pool).await?;
+                .bind(start*1000).bind(end*1000).execute(&self.pool).await?;
         }
         for id in [exported, legacy] {
             sqlx::query("SELECT support_sanction_export_append($1,$2,$3,1::smallint,42,'Decision',$4,$5,false)")
@@ -2807,10 +2813,33 @@ impl CharacterStaff {
 
         let page = self.get(&local.to_string()).await?;
         assert!(page.contains("Platform only"));
-        assert!(page.contains(r#"value="character_sanction""#));
+        assert!(page.contains(EDIT));
+        assert!(page.contains(">Staff notes</textarea>"));
+        assert!(!self.get(&expired.to_string()).await?.contains(EDIT));
         assert!(!page.contains(r#"value="sanction""#));
         let page = self.get(&exported.to_string()).await?;
         assert!(page.contains("Game applied the sanction"));
+        assert!(page.contains(EDIT));
+        let profile_disabled = configured_staff_router_from(
+            self.pool.clone(),
+            &|key| match key {
+                "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["JAIL"]"#.into()),
+                _ => lookup(key),
+            },
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        let response = profile_disabled
+            .oneshot(
+                Request::get(format!("/admin/moderation/enforcement/{exported}"))
+                    .header("host", &self.host)
+                    .header("cookie", &self.cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(!html.contains(EDIT));
         assert!(page.contains("Platform decision"));
         let page = self.get(&legacy.to_string()).await?;
         assert!(page.contains("Awaiting Game confirmation"));
@@ -2838,6 +2867,18 @@ impl CharacterStaff {
             self.post(local, &form(1, character)).await?,
             StatusCode::SEE_OTHER
         );
+        let expired_edit = form(1, character).replace("status=revoked", "status=active");
+        assert_eq!(
+            self.post(expired, &expired_edit).await?,
+            StatusCode::CONFLICT
+        );
+        let notes: Option<String> = sqlx::query_scalar(
+            "SELECT moderator_notes FROM support_enforcement_decisions WHERE id=$1",
+        )
+        .bind(local)
+        .fetch_one(&self.pool)
+        .await?;
+        assert_eq!(notes.as_deref(), Some("Staff notes"));
         let revoked: (bool, i64, Option<i64>) = sqlx::query_as(
             "SELECT revoked,revision,command_revision FROM support_enforcement_decisions WHERE id=$1",
         ).bind(local).fetch_one(&self.pool).await?;

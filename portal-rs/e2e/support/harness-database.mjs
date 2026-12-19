@@ -13,10 +13,14 @@ const fixtureDdl = Object.freeze({
   restrictAccess: 'REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC',
 });
 
-export async function fixtureStatement(query, operation, name, verifier = null) {
-  if (!/^portal_e2e_[a-f0-9]{12}(?:_tests|_queries)?$/.test(name)) {
+function validateFixtureDatabaseName(name) {
+  if (!/^portal_e2e_(?:[a-f0-9]{12}(?:_tests|_queries)?|gap54_[a-f0-9]{12})$/.test(name)) {
     throw new Error('Invalid disposable database name');
   }
+}
+
+export async function fixtureStatement(query, operation, name, verifier = null) {
+  validateFixtureDatabaseName(name);
   if (!Object.hasOwn(fixtureDdl, operation)) throw new Error('Unknown fixture database operation');
   // Utility statements lack bind parameters. PostgreSQL quotes these bound
   // identifiers and literals before the fixture executes the statement.
@@ -68,7 +72,7 @@ export async function removeDatabase(adminURL, dbName, onRetry = () => {}, {
   retryTimeout = 15_000,
   afterDrop,
 } = {}) {
-  if (!/^portal_e2e_[a-f0-9]{12}$/.test(dbName)) throw new Error('Invalid disposable database name');
+  validateFixtureDatabaseName(dbName);
   const signal = AbortSignal.timeout(9_000 + retryTimeout);
   const drop = statementTimeout => withAdminConnection(adminURL, async admin => {
     await lockDatabaseName(admin, dbName);
@@ -88,4 +92,37 @@ export async function removeDatabase(adminURL, dbName, onRetry = () => {}, {
     onRetry();
     await drop(retryTimeout);
   }
+}
+
+export async function allocateDisposableDatabase(adminURL, name, { signal } = {}) {
+  validateFixtureDatabaseName(name);
+  const release = () => removeDatabase(adminURL, name);
+  let createRequested = false;
+  try {
+    await withAdminConnection(adminURL, async admin => {
+      await lockDatabaseName(admin, name);
+      const existing = await admin.query('SELECT 1 FROM pg_database WHERE datname=$1', [name]);
+      if (existing.rowCount !== 0) throw new Error('Disposable database name already exists');
+      const ddl = await fixtureStatement(admin.query.bind(admin), 'createDatabase', name);
+      signal?.throwIfAborted();
+      createRequested = true;
+      try {
+        await admin.query(ddl);
+      } catch (error) {
+        // A server refusal leaves no database. A disconnect can hide a committed CREATE.
+        if (error.severity === 'ERROR') createRequested = false;
+        throw error;
+      }
+    }, { signal });
+  } catch (error) {
+    if (createRequested) {
+      try {
+        await release();
+      } catch (cleanupError) {
+        throw new Error(`Failed to reconcile disposable database ${name}`, { cause: cleanupError });
+      }
+    }
+    throw error;
+  }
+  return { url: new URL('/' + name, adminURL), release };
 }
