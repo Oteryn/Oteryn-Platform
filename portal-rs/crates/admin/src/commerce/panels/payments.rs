@@ -29,7 +29,7 @@ use oteryn_ui::Chrome;
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -153,9 +153,23 @@ impl Payment {
         })
     }
 
+    // Bind the policy result when the ledger alone cannot determine the
+    // refund status. The queue also reads the ledger digest from old reviews.
+    fn form_version(&self, refund_key: &str) -> String {
+        if self.refund_status().is_some()
+            || (self.order_coins.is_none() && (self.credited || self.provider != "test"))
+        {
+            return self.review_version.clone();
+        }
+        let mut digest = Sha256::new();
+        digest.update(self.review_version.as_bytes());
+        digest.update(refund_key.as_bytes());
+        hex::encode(digest.finalize())
+    }
+
     async fn refund_key(
         &self,
-        pool: &PgPool,
+        conn: &mut PgConnection,
         legacy: bool,
         native: Option<&Dispatch>,
     ) -> Result<&'static str, Error> {
@@ -177,13 +191,12 @@ impl Payment {
         if !legacy && native.is_none() {
             return Ok(DISABLED);
         }
-        let mut tx = pool.begin().await?;
-        crate::rbac::mutation_budget(&mut tx).await?;
+        crate::rbac::mutation_budget(conn).await?;
         sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
             .bind(self.account_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        let route = refund_route_in(&mut tx, self.id, &Command::Refund)
+        let route = refund_route_in(conn, self.id, &Command::Refund)
             .await
             .map_err(|_| Error::Unavailable)?;
         let key = match route {
@@ -192,24 +205,21 @@ impl Payment {
                 Some(policy) => {
                     // Start at the smallest lot debit worth one currency minor unit.
                     let minimum = (coins - 1) / self.amount + 1;
-                    if policy
-                        .preview_in(&mut tx, self.id, Some(minimum))
+                    // Preview can provision an empty Wallet row. Keep any
+                    // preview writes out of the enclosing transaction.
+                    let mut preview = conn.begin().await?;
+                    let eligible = policy
+                        .preview_in(&mut preview, self.id, Some(minimum))
                         .await
-                        .is_ok()
-                    {
-                        ELIGIBLE
-                    } else {
-                        INELIGIBLE
-                    }
+                        .is_ok();
+                    preview.rollback().await?;
+                    if eligible { ELIGIBLE } else { INELIGIBLE }
                 }
                 None => DISABLED,
             },
             RefundRoute::SandboxPreCredit => DISABLED,
             RefundRoute::Legacy => INELIGIBLE,
         };
-        // Preview acquires the domain ledger locks and can provision an empty
-        // Wallet row. A GET never persists any write made by the preview.
-        tx.rollback().await?;
         Ok(key)
     }
 
@@ -431,7 +441,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     LEFT JOIN LATERAL (
         SELECT updated_at FROM commerce_operations
         WHERE target_id=p.id AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
-          AND result->>'review_version'=version.observed
+          AND COALESCE(result->>'evidence_version',result->>'review_version')=version.observed
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
     CROSS JOIN LATERAL (
@@ -548,10 +558,19 @@ async fn load_rows(
     filter: &Filter,
     subject: Option<Subject>,
     queue: bool,
-) -> Result<Vec<ReviewRow>, sqlx::Error> {
+    refunds: (bool, Option<&Dispatch>),
+) -> Result<(Vec<ReviewRow>, &'static str), Error> {
     // Keep a shared snapshot so a bind between reads cannot hide an order.
+    // A payment detail derives its form version and displayed eligibility
+    // from the same snapshot. Its preview can write, so the snapshot is not
+    // read-only there and is always rolled back.
+    let detail = matches!(subject, Some(Subject::Payment(_)));
     let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .begin_with(if detail {
+            "BEGIN ISOLATION LEVEL REPEATABLE READ"
+        } else {
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+        })
         .await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     let mut rows = Vec::new();
@@ -578,9 +597,17 @@ async fn load_rows(
         .await?;
         rows.extend(checkouts.into_iter().map(ReviewRow::Checkout));
     }
-    tx.commit().await?;
+    let mut refund_key = "";
+    if let (true, Some(ReviewRow::Payment(row))) = (detail, rows.first()) {
+        refund_key = row.refund_key(&mut tx, refunds.0, refunds.1).await?;
+    }
+    tx.rollback().await?;
     rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.sort_key()));
-    Ok(rows)
+    Ok((rows, refund_key))
+}
+
+fn legacy_refunds_enabled() -> bool {
+    payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED")
 }
 
 #[derive(Template)]
@@ -601,6 +628,7 @@ struct Page {
     request_id: Uuid,
     refunds: bool,
     refund_key: &'static str,
+    version: String,
 }
 
 pub(in crate::commerce) async fn review(
@@ -623,10 +651,13 @@ pub(in crate::commerce) async fn review(
         _ => return Error::Invalid.response(&chrome),
     };
     let detail = subject.is_some();
-    let mut rows = match load_rows(&pool, &filter, subject, queue).await {
-        Ok(rows) => rows,
-        Err(_) => return oteryn_ui::error(&chrome, StatusCode::SERVICE_UNAVAILABLE),
-    };
+    let legacy = legacy_refunds_enabled();
+    let native = native.as_ref().map(|policy| &policy.0);
+    let (mut rows, refund_key) =
+        match load_rows(&pool, &filter, subject, queue, (legacy, native)).await {
+            Ok(review) => review,
+            Err(error) => return error.response(&chrome),
+        };
     if detail && rows.is_empty() {
         return oteryn_ui::error(&chrome, StatusCode::NOT_FOUND);
     }
@@ -644,16 +675,11 @@ pub(in crate::commerce) async fn review(
     } else {
         String::new()
     };
-    let legacy = payment_actions_enabled() && enabled("OTERYN_REFUNDS_ENABLED");
-    let native = native.as_ref().map(|policy| &policy.0);
     let locale = Locale(if chrome.lang == "en" { "en" } else { "pl" });
-    let mut refund_key = "";
-    if let (true, Some(ReviewRow::Payment(row))) = (detail, rows.first()) {
-        refund_key = match row.refund_key(&pool, legacy, native).await {
-            Ok(key) => key,
-            Err(error) => return error.response(&chrome),
-        };
-    }
+    let version = match (detail, rows.first()) {
+        (true, Some(ReviewRow::Payment(row))) => row.form_version(refund_key),
+        _ => String::new(),
+    };
     render(&Page {
         locale,
         chrome,
@@ -669,6 +695,7 @@ pub(in crate::commerce) async fn review(
             && (legacy || native.is_some())
             && refund_key != "commerce-refund-disabled",
         refund_key,
+        version,
     })
 }
 
@@ -684,7 +711,7 @@ pub(in crate::commerce) struct ReviewForm {
 pub(in crate::commerce) async fn record_review(
     State(pool): State<PgPool>,
     uri: OriginalUri,
-    chrome: Option<Extension<Chrome>>,
+    (chrome, native): (Option<Extension<Chrome>>, Option<Extension<Dispatch>>),
     headers: HeaderMap,
     (Extension(actor), Extension(authority), csrf): StaffMutation,
     Query(query): Query<Language>,
@@ -735,12 +762,13 @@ pub(in crate::commerce) async fn record_review(
         Err(error) => return Error::from(error).response(&chrome),
     };
     let hash = hex::encode(Sha256::digest(REVIEWED.as_bytes()));
+    let legacy = legacy_refunds_enabled();
     let result = staff_actions::run(
         &pool,
         Guard { actor, authority: &authority, csrf: csrf.map(|value| value.0) },
         Action { permission: Permission::ReconcilePayments, reason: &reason, reason_codes: &[REVIEWED], step_up: StepUp::SessionMfa },
         || Ok((vec![payer], (hash, version))),
-        |conn, (hash, version)| Box::pin(async move {
+        move |conn, (hash, version)| Box::pin(async move {
             // Bind retries to the recorded decision. A new review still has
             // to match the current evidence for the selected subject.
             let replay: Option<(bool, Option<String>)> = sqlx::query_as(
@@ -775,7 +803,10 @@ pub(in crate::commerce) async fn record_review(
                 );
                 return if same_intent { Ok(None) } else { Err(Error::Conflict) };
             }
-            if observed.review_version != version {
+            // The form binds the refund eligibility shown to staff when the
+            // ledger evidence alone does not determine it.
+            let refund_key = observed.refund_key(conn, legacy, native.as_ref().map(|policy| &policy.0)).await?;
+            if observed.form_version(refund_key) != version {
                 return Err(Error::Conflict);
             }
             let state: IntentState = serde_json::from_value(serde_json::Value::String(observed.state.clone()))
@@ -783,10 +814,11 @@ pub(in crate::commerce) async fn record_review(
             let inserted = sqlx::query(
                 "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result,created_at,updated_at)
                  VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',$4,false,
-                        jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,
-                                           'review_version',$6::text,'intent_updated_at',$7::text),statement_timestamp(),statement_timestamp())
+                        jsonb_strip_nulls(jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,
+                                           'review_version',$6::text,'intent_updated_at',$7::text,
+                                           'evidence_version',NULLIF($8::text,$6::text))),statement_timestamp(),statement_timestamp())
                  ON CONFLICT DO NOTHING"
-            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version).bind(observed.intent_updated_at)
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version).bind(observed.intent_updated_at).bind(&observed.review_version)
                 .execute(&mut *conn).await?.rows_affected();
             if inserted == 0 {
                 return Err(Error::Conflict);
