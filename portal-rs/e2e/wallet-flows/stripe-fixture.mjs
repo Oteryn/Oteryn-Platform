@@ -41,6 +41,7 @@ export const test = browserTest.extend({
         OTERYN_DATABASE_URL: database,
         OTERYN_BIND: `127.0.0.1:${port}`,
         OTERYN_INTERNAL_TLS_BIND: '127.0.0.1:0',
+        OTERYN_NATIVE_TLS_BIND: '127.0.0.1:0',
         PORTAL_NATIVE_ADMISSION_BIND: '127.0.0.1:0',
         PORTAL_COIN_PURCHASES_ENABLED: 'false',
         OTERYN_STRIPE_ENABLED: 'true',
@@ -51,6 +52,7 @@ export const test = browserTest.extend({
         // Checkout and the reconciliation worker use the same payments gate.
         OTERYN_REFUNDS_ENABLED: 'false',
         OTERYN_PAYMENTS_ENABLED: 'true',
+        OTERYN_COIN_MATURITY_ENABLED: 'true',
       };
       closeBrowser = await startOutboxBrowser({
         upstreamPort: port, caFile, env,

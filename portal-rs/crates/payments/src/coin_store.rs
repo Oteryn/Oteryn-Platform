@@ -188,7 +188,7 @@ impl From<sqlx::Error> for CoinError {
     }
 }
 
-/// Payer-wide allowance for retained quotes and issuance in a rolling hour.
+/// Allowance for retained quotes and issuance per payer and provider scope in a rolling hour.
 /// Consumed quotes count while recent or attached to an unpaid order.
 pub const MAX_OUTSTANDING_QUOTES: i64 = 100;
 /// Maximum expired, unconsumed quotes pruned by one catalogue request.
@@ -831,7 +831,7 @@ impl CoinPurchases {
             .ok_or(CoinError::Invalid)
     }
 
-    /// Issues independent quotes within a bounded payer-wide allowance, then
+    /// Issues independent quotes within a bounded payer and provider allowance, then
     /// reuses matching live quotes. Expired unused quotes are pruned in batches.
     pub async fn catalogue(
         &self,
@@ -897,8 +897,23 @@ impl CoinPurchases {
         }
         sqlx::query("DELETE FROM coin_purchase_quotes WHERE id IN (SELECT q.id FROM coin_purchase_quotes q WHERE q.payer_account_id=$1 AND q.consumed_at IS NULL AND q.expires_at<=clock_timestamp() AND q.created_at<=clock_timestamp()-interval '1 hour' AND NOT EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=q.id) ORDER BY q.created_at,q.id LIMIT $2 FOR UPDATE OF q)")
             .bind(payer).bind(QUOTE_PRUNE_BATCH).execute(&mut *tx).await?;
-        let mut outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_quotes WHERE payer_account_id=$1 AND (consumed_at IS NULL OR created_at>clock_timestamp()-interval '1 hour' OR EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=coin_purchase_quotes.id AND o.state IN ('awaiting_payment','processing'))) LIMIT $2) q")
-            .bind(payer).bind(MAX_OUTSTANDING_QUOTES).fetch_one(&mut *tx).await?;
+        let mut outstanding: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                SELECT 1 FROM coin_purchase_quotes q
+                WHERE q.payer_account_id=$1 AND q.environment=$2
+                  AND (q.maturity_policy->>'stripe_merchant') IS NOT DISTINCT FROM $3
+                  AND (q.consumed_at IS NULL OR q.created_at>clock_timestamp()-interval '1 hour'
+                       OR EXISTS (SELECT FROM coin_purchase_orders o
+                                  WHERE o.quote_id=q.id AND o.state IN ('awaiting_payment','processing')))
+                LIMIT $4
+             ) outstanding",
+        )
+        .bind(payer)
+        .bind(&self.settings.environment)
+        .bind(self.provider.merchant())
+        .bind(MAX_OUTSTANDING_QUOTES)
+        .fetch_one(&mut *tx)
+        .await?;
         // A refused catalogue retains cleanup but issues no partial catalogue.
         sqlx::query("SAVEPOINT quote_issuance")
             .execute(&mut *tx)
@@ -1406,8 +1421,21 @@ impl CoinPurchases {
         if !live {
             return Err(CoinError::Conflict);
         }
-        let unpaid: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_orders WHERE payer_account_id=$1 AND state IN ('awaiting_payment','processing') LIMIT $2) o")
-            .bind(payer).bind(MAX_OUTSTANDING_QUOTES).fetch_one(&mut *tx).await?;
+        let unpaid: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                SELECT 1 FROM coin_purchase_orders o JOIN coin_purchase_quotes q ON q.id=o.quote_id
+                WHERE o.payer_account_id=$1 AND o.environment=$2
+                  AND (q.maturity_policy->>'stripe_merchant') IS NOT DISTINCT FROM $3
+                  AND o.state IN ('awaiting_payment','processing')
+                LIMIT $4
+             ) unpaid",
+        )
+        .bind(payer)
+        .bind(&self.settings.environment)
+        .bind(self.provider.merchant())
+        .bind(MAX_OUTSTANDING_QUOTES)
+        .fetch_one(&mut *tx)
+        .await?;
         if unpaid >= MAX_OUTSTANDING_QUOTES {
             return Err(CoinError::Unavailable);
         }
@@ -1523,7 +1551,7 @@ impl CoinPurchases {
                     )
                     .await?));
         Ok(CheckoutStatus {
-            order: row.order,
+            order: self.public_order(row),
             bound,
             sandbox_actions,
             can_pay,
@@ -1573,7 +1601,7 @@ impl CoinPurchases {
 
     /// The hosted page can start checkout. A verified event settles payment.
     pub async fn checkout(&self, payer: Uuid, order: Uuid) -> Result<CoinOrder, CoinError> {
-        Ok(self.checkout_row(payer, order, None).await?.order)
+        Ok(self.public_order(self.checkout_row(payer, order, None).await?))
     }
 
     async fn checkout_row(
@@ -1880,6 +1908,19 @@ impl CoinPurchases {
             if !same {
                 return Err(Error::InvalidInput);
             }
+        }
+        let current: String = intent.try_get("state")?;
+        if self.provider.merchant().is_some()
+            && event.state == EventState::Succeeded
+            && current == "succeeded"
+            && order.order.state == OrderState::Processing
+            && order.order.review_required
+            && order.order.receipt_id.is_none()
+            && self.resume_missing_capture(tx, &order, event).await?
+        {
+            return Ok(WebhookOutcome::Applied);
+        }
+        if inserted == 0 {
             return Ok(WebhookOutcome::Replay);
         }
         if (order.sandbox_expired && event.state != EventState::Pending)
@@ -1899,7 +1940,6 @@ impl CoinPurchases {
             .await?;
             return Ok(WebhookOutcome::Applied);
         }
-        let current: String = intent.try_get("state")?;
         // The order lock serializes every reversal of this order.
         let reversal: Option<(String, String)> =
             sqlx::query_as("SELECT kind,outcome FROM coin_purchase_reversals WHERE order_id=$1")
@@ -1953,6 +1993,54 @@ impl CoinPurchases {
             EventState::Pending => return Err(Error::IllegalTransition),
         }
         Ok(WebhookOutcome::Applied)
+    }
+
+    /// Recheck a payment held for missing capture evidence once that evidence
+    /// is available. The binding and wallet checks also apply on recovery.
+    async fn resume_missing_capture(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        order: &OrderRow,
+        event: &CoinEvent,
+    ) -> Result<bool, Error> {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM stripe_capture_evidence WHERE order_id=$1)
+                AND EXISTS (
+                    SELECT FROM audit_log WHERE request_id=$2 AND action='coin_purchase.payment_held'
+                      AND after->>'reason'='purchase_capture_or_policy_missing'
+                      AND after->>'order_id'=$1::text
+                )",
+        )
+        .bind(order.order.order_id)
+        .bind(order.intent)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !ready
+            || !Self::has_retryable_settlement(tx, order, self.provider.name())
+                .await
+                .map_err(host_error)?
+            || self
+                .try_credit(tx, order)
+                .await
+                .map_err(host_error)?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let paid = Self::finish_order(tx, order, OrderState::Paid, false)
+            .await
+            .map_err(host_error)?;
+        audit(
+            tx,
+            None,
+            "coin_purchase.payment_reconciled",
+            &order.order.order_id.to_string(),
+            order.intent,
+            json!({"state": order.order.state}),
+            json!({"state": paid.state, "receipt_id": paid.receipt_id, "event_id": event.event_id}),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// `paid` or `failed`. A payer no longer eligible (restricted, closed,
@@ -4100,6 +4188,77 @@ pub(super) mod cutover_tests {
             db.close().await?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_sandbox_refund_acknowledges_settlement_from_final_lease() -> TestResult {
+        use crate::refund_policy::Dispatch;
+        use oteryn_db::outbox::{self, Cleanup};
+
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = true;
+        let purchases = crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(db.pool.clone())),
+        )
+        .with_test_maturity()
+        .with_test_refunds("testing");
+        let order = purchases
+            .create_order(db.payer, &db.request().await?)
+            .await?;
+        purchases
+            .sandbox_complete(db.payer, order.order_id, true)
+            .await?;
+        let request = Uuid::now_v7();
+        assert_eq!(
+            purchases
+                .refund_order(db.payer, order.order_id, request, 0)
+                .await,
+            Err(crate::refund_policy::Refusal::InvalidAmount)
+        );
+        purchases
+            .refund_order(db.payer, order.order_id, request, 40)
+            .await?;
+
+        let job = outbox::claim(&db.pool, 1, 60).await?.remove(0);
+        let dispatch = Dispatch::for_checkout(db.pool.clone(), "testing".into(), None);
+        sqlx::query("UPDATE outbox SET max_attempts=attempts WHERE id=$1")
+            .bind(job.id)
+            .execute(&db.pool)
+            .await?;
+        dispatch.clean().await?;
+        dispatch.deliver(&job).await?;
+        dispatch.clean().await?;
+
+        let status = async || -> Result<(String, i32, bool), sqlx::Error> {
+            sqlx::query_as("SELECT state,attempts,leased_until IS NOT NULL FROM outbox WHERE id=$1")
+                .bind(job.id)
+                .fetch_one(&db.pool)
+                .await
+        };
+        assert_eq!(status().await?, ("running".into(), job.attempts, true));
+        sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+            .bind(job.id)
+            .execute(&db.pool)
+            .await?;
+        let other = Dispatch::for_checkout(db.pool.clone(), "preprod".into(), None);
+        other.clean().await?;
+        assert_eq!(status().await?, ("running".into(), job.attempts, true));
+
+        dispatch.clean().await?;
+        dispatch.clean().await?;
+        assert_eq!(status().await?, ("done".into(), job.attempts, false));
+        let dispositions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE request_id=$1
+             AND action='coin_purchase.refund_dispatched'",
+        )
+        .bind(request)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(dispositions, 1);
+        db.close().await
     }
 
     #[tokio::test]

@@ -56,7 +56,13 @@
     {% if orders.is_empty() %}<p>{{ locale.text("sandbox-no-orders") }}</p>{% endif %}
     {% for order in orders %}
     <article class="op-card op-stack">
-      <h3><a href="/native-account/coin-checkout/{{ order.order_id }}?lang={{ locale.0 }}">{{ locale.text("sandbox-order") }}</a></h3>
+      <h3>
+        {% if order.checkout_url.is_some() || order.state.as_str() != "awaiting_payment" %}
+        <a href="/native-account/coin-checkout/{{ order.order_id }}?lang={{ locale.0 }}">{{ locale.text("sandbox-order") }}</a>
+        {% else %}
+        {{ locale.text("sandbox-order") }}
+        {% endif %}
+      </h3>
       <dl>
         <dt>{{ locale.text("sandbox-coins") }}</dt><dd>{{ order.coins }}</dd>
         <dt>{{ locale.text("amount") }}</dt><dd>{{ order.price.display() }}</dd>
