@@ -4102,16 +4102,8 @@
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
+              "admin.access",
+              "admin.analytics.view"
             ]
           }
         }
@@ -4127,16 +4119,8 @@
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
+              "admin.access",
+              "admin.analytics.view"
             ]
           },
           "implicitFrom": "GET"
@@ -4153,16 +4137,8 @@
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
+              "admin.access",
+              "admin.analytics.view"
             ]
           }
         }
@@ -4178,16 +4154,8 @@
           "guard": {
             "kind": "staff",
             "all": [
-              "admin.access"
-            ],
-            "anyAll": [
-              [
-                "admin.analytics.view"
-              ],
-              [
-                "game.analytics.read",
-                "game.analytics.player"
-              ]
+              "admin.access",
+              "admin.analytics.view"
             ]
           },
           "implicitFrom": "GET"
