@@ -1589,11 +1589,126 @@ class StagingDeploy(unittest.TestCase):
                 patch.object(staging.time, 'sleep'), self.assertRaisesRegex(ValueError, 'deadline'):
             staging.wait_ready(self.root, 1)
 
+    def test_status_checks_the_live_tunnel_connector(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory / 'tunnel-profile', 'enabled\n')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        worker, connector = '1' * 64, '2' * 64
+        started = '2026-11-29T00:00:00Z'
+        tunnel = {'COMPOSE_PROFILES': 'edge-tunnel'}
+        state = 'connected'
+
+        def compose(directory, *args, **kwargs):
+            if args[-1] == 'cloudflared':
+                self.assertEqual(kwargs['env'], tunnel)
+                if args[0] == 'ps':
+                    return '' if state == 'missing' else connector
+            if args[-1] == 'worker' and args[0] == 'ps':
+                return worker
+            return ''
+
+        def run(args, **kwargs):
+            if args[:3] == ['docker', 'exec', connector]:
+                self.assertEqual(args[3:], ['cloudflared', 'tunnel', '--metrics',
+                                            '127.0.0.1:20241', 'ready'])
+                if state != 'connected':
+                    raise subprocess.CalledProcessError(1, args)
+            if args[:2] == ['docker', 'inspect']:
+                return started
+            return subprocess.CompletedProcess([], 0)
+
+        http = self.enterContext(patch.object(staging.http.client, 'HTTPConnection'))
+        http.return_value.getresponse.return_value.status = 200
+        with patch.object(staging, 'compose', side_effect=compose), \
+                patch.object(staging, 'run', side_effect=run), \
+                patch.object(staging, 'character_profile', return_value={}):
+            for state in ('missing', 'stopped', 'disconnected'):
+                with self.subTest(state=state), patch('sys.stdout', new=io.StringIO()) as out:
+                    self.assertEqual(staging.observe('status', SHA), 1)
+                    self.assertIn('"ready": false', out.getvalue())
+                    # The recorded result stays readable without the live check.
+                    self.assertEqual(staging.observe('logs', SHA), 0)
+            state = 'connected'
+            with patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(staging.observe('status', SHA), 0)
+            # The origin wait runs before the connector is published.
+            state = 'missing'
+            self.assertTrue(staging.ready(directory, tunnel=False))
+
+    def test_retained_legacy_stack_checks_its_original_tunnel_profile(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        ids = {'worker': '1' * 64, 'portal-public': '2' * 64}
+        setting = 'enabled'
+
+        def inspect(args, **kwargs):
+            if args[-1] == ids['portal-public']:
+                self.assertIn('OTERYN_TRUSTED_PROXY_MODE=cloudflare-tunnel', args[-2])
+                return setting
+            return 'worker-started'
+
+        http = self.enterContext(patch.object(staging.http.client, 'HTTPConnection'))
+        http.return_value.getresponse.return_value.status = 200
+        self.enterContext(patch.object(staging.os, 'geteuid', return_value=0))
+        with patch.object(staging, 'compose', side_effect=lambda *args, **kw: ids.get(args[-1], '')) as compose, \
+                patch.object(staging, 'run', side_effect=inspect), \
+                patch.object(staging, 'character_profile', return_value={}), \
+                patch('sys.stdout', new=io.StringIO()):
+            self.assertEqual(staging.main(['status', SHA]), 1)
+            self.assertEqual(compose.call_args.args[-1], 'cloudflared')
+            compose.reset_mock()
+            setting = ''
+            self.assertEqual(staging.main(['status', SHA]), 0)
+            self.assertNotIn('cloudflared', [item.args[-1] for item in compose.call_args_list])
+
+    def test_status_does_not_report_a_stack_under_replacement(self):
+        staging = self.staging
+        parent = self.root / 'run'
+        old = parent / SHA
+        old.mkdir(parents=True)
+        staging.progress(old, SHA, 'passed')
+        staging.write(parent / 'current', SHA + '\n')
+        directory = parent / ('b' * 40)
+        directory.mkdir()
+        observed = []
+
+        def compose(path, *args, **kwargs):
+            if args[0] in ('down', 'up'):
+                with patch('sys.stdout', new=io.StringIO()) as out:
+                    observed.append((args[0], staging.observe('status', SHA),
+                                     json.loads(out.getvalue().splitlines()[0])))
+            return ''
+
+        with patch.object(staging, 'tunnel_environment', return_value={}), \
+                patch.object(staging, 'compose', side_effect=compose), patch.object(staging, 'run'), \
+                patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'), \
+                patch.object(staging, 'seed_accounts'), \
+                patch.object(staging, 'character_profile', return_value={}), \
+                patch.object(staging, 'ready', return_value=True):
+            staging.replace_stack(directory, 'b' * 40, 'smtp', {}, b'sample SQL')
+            self.assertTrue(observed)
+            for phase, code, live in observed:
+                with self.subTest(phase=phase):
+                    self.assertEqual(code, 1)
+                    self.assertEqual(live, {'current_sha': None, 'ready': False})
+            self.assertEqual(staging.pointer('current'), 'b' * 40)
+            self.assertEqual((directory / 'tunnel-profile').read_text(), 'disabled\n')
+            with patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(staging.observe('status', SHA), 1)
+
     def test_staging_readiness_requires_progress_from_the_running_worker(self):
         staging = self.staging
         directory = self.root / 'run' / SHA
         directory.mkdir(parents=True)
         staging.progress(directory, SHA, 'passed')
+        staging.write(directory / 'tunnel-profile', 'disabled\n')
         staging.write(directory.parent / 'current', SHA + '\n')
         worker = 'a' * 64
         started = '2026-11-29T00:00:00Z'

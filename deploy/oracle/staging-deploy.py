@@ -281,11 +281,12 @@ def production_idle():
             lock.close()
 
 
-def host_lock(name, busy):
+def host_lock(name, busy=None, *, mode=fcntl.LOCK_EX):
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = (ROOT / name).open('ab')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Without a refusal message the caller waits for the lock.
+        fcntl.flock(lock, mode | (fcntl.LOCK_NB if busy else 0))
     except BaseException as error:
         lock.close()
         if isinstance(error, BlockingIOError):
@@ -929,7 +930,43 @@ def character_profile(directory):
         return {}
 
 
-def ready(directory):
+def container_id(directory, service, **kwargs):
+    container = compose(directory, 'ps', '--all', '--quiet', '--no-trunc', service,
+                        output=True, timeout=2, **kwargs).strip()
+    return container if re.fullmatch(r'[a-f0-9]{64}', container) else None
+
+
+def tunnel_enabled(directory):
+    try:
+        setting = (directory / 'tunnel-profile').read_text().strip()
+    except FileNotFoundError:
+        # A pre-upgrade stack never recorded its profile on disk. Read only the
+        # running portal's proxy-mode bit, even if its token has since been removed.
+        portal = container_id(directory, 'portal-public')
+        if not portal:
+            raise Refusal('cannot determine the retained staging tunnel profile')
+        setting = run(['docker', 'inspect', '--type', 'container', '--format',
+                       '{{range .Config.Env}}{{if eq . "OTERYN_TRUSTED_PROXY_MODE=cloudflare-tunnel"}}'
+                       'enabled{{end}}{{end}}', portal], output=True, timeout=2).strip() or 'disabled'
+    if setting not in ('enabled', 'disabled'):
+        raise Refusal('invalid staging tunnel profile')
+    return setting == 'enabled'
+
+
+def tunnel_ready(directory):
+    if not tunnel_enabled(directory):
+        return True
+    connector = container_id(directory, 'cloudflared', env={'COMPOSE_PROFILES': 'edge-tunnel'})
+    if not connector:
+        return False
+    # The startup healthcheck can remain green across several failed probes.
+    # Run the same readiness command against the connector's live metrics.
+    run(['docker', 'exec', connector, 'cloudflared', 'tunnel',
+         '--metrics', '127.0.0.1:20241', 'ready'], timeout=3)
+    return True
+
+
+def ready(directory, tunnel=True):
     connection = http.client.HTTPConnection('127.0.0.1', 18080, timeout=2)
     try:
         for path in ('/readyz', *STATIC_PATHS):
@@ -946,9 +983,8 @@ def ready(directory):
         connection.close()
 
     try:
-        worker = compose(directory, 'ps', '--all', '--quiet', '--no-trunc', 'worker',
-                         output=True, timeout=2).strip()
-        if not re.fullmatch(r'[a-f0-9]{64}', worker):
+        worker = container_id(directory, 'worker')
+        if not worker:
             return False
         inspect = ['docker', 'inspect', '--type', 'container', '--format',
                    '{{if and .State.Running (not .State.Restarting)}}{{.State.StartedAt}}{{end}}',
@@ -965,7 +1001,8 @@ def ready(directory):
             compose(directory, 'exec', '-T', 'staging-gateway', '/app/oteryn-portal',
                     'check-readiness', 'gateway', timeout=3,
                     env={'COMPOSE_PROFILES': 'character-services'})
-        return True
+        # A configured connector that lost its edge fails live readiness.
+        return not tunnel or tunnel_ready(directory)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -973,7 +1010,8 @@ def ready(directory):
 def wait_ready(directory, timeout=90):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if ready(directory):
+        # The tunnel is published only after the origin is ready.
+        if ready(directory, tunnel=False):
             return
         time.sleep(1)
     if 'staging-gateway' in character_profile(directory).get('services', {}):
@@ -1007,6 +1045,16 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
                 env=tunnel or None, timeout=120)
     if tunnel:
         compose(directory, 'pull', 'cloudflared', env=tunnel)
+    # Status observes the live stack under a shared lock, so it never reports
+    # a SHA as current while its stack is being torn down or started.
+    with host_lock('stack.lock'):
+        replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel)
+
+
+def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunnel):
+    current = ROOT / 'run' / 'current'
+    current.unlink(missing_ok=True)
+    write(directory / 'tunnel-profile', 'enabled\n' if tunnel else 'disabled\n')
     # Tear down optional services even when their host configuration was removed.
     compose(directory, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
@@ -1016,7 +1064,6 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
             run(['docker', 'volume', 'rm', volume])
     receipt = directory / MAIL_TLS_RECEIPT
     receipt.unlink(missing_ok=True)
-    write(ROOT / 'run' / 'current', sha + '\n')
     install_tls(directory, smtp_password)
     compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'postgres', 'mail')
     oneoff = ('run', '--rm', '--no-deps', '-T', 'portal')
@@ -1050,6 +1097,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
     if tunnel:
         compose(directory, 'up', '-d', '--wait', '--wait-timeout', '90', 'cloudflared', env=profiles)
     write(receipt, '')
+    write(current, sha + '\n')
 
 
 # Use the CI launcher on a disposable PostgreSQL cluster in the browser's
@@ -1507,6 +1555,17 @@ def reconcile_status(directory, live, attempt=None):
     return receipt, status
 
 
+def live_state():
+    try:
+        lock = host_lock('stack.lock', 'stack replacement in progress', mode=fcntl.LOCK_SH)
+    except Refusal:
+        return None, False
+    with lock:
+        current = pointer('current')
+        return current, bool(current and ready(ROOT / 'run' / current)
+                             and pointer('current') == current)
+
+
 def observe(command, selector=None):
     explicit_attempt = bool(selector and '.' in selector)
     sha, _, attempt = (selector or '').partition('.')
@@ -1533,14 +1592,12 @@ def observe(command, selector=None):
         except FileNotFoundError:
             print(f'No retained staging deployment for {selector or sha}')
             return 3 if attempt else 2
-        current = pointer('current') if command == 'status' else None
         log = optional_text(receipt / 'progress.log') if command == 'logs' else ''
         summary = optional_text(receipt / 'summary.txt')
 
     result = RESULT_CODES.get(status['phase'], 2)
     if command == 'status':
-        current_ready = bool(current and ready(ROOT / 'run' / current)
-                             and pointer('current') == current)
+        current, current_ready = live_state()
         print(json.dumps({'current_sha': current, 'ready': current_ready}))
         if selector and result == 0 and (current != sha or not current_ready):
             result = 1

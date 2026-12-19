@@ -1144,6 +1144,11 @@ either command to read that run's receipt. Receipt exit codes are 0 for passed,
 `status <sha>` and `status <sha>.<attempt>` also require the requested SHA to
 be current and ready before returning 0. They return 1 if a passed run fails
 that live check and still print the recorded phase and summary.
+Live readiness checks the loopback portal, the current worker incarnation and,
+when the stack was deployed with a tunnel, a live Cloudflare connector probe. A
+lost connector fails readiness even if the loopback origin still responds.
+While a replacement runs, `status` reports no current SHA; the new SHA becomes
+current only once its stack and tunnel are ready.
 The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
