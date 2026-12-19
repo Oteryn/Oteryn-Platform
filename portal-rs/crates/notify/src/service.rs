@@ -98,6 +98,8 @@ impl AccountState for DenyAccounts {
 pub enum EmailTemplate {
     NewDevice { device: String },
     PasswordChanged,
+    RecoveryKeyConfirmed,
+    TotpConfirmed,
     News { title: String, body: String },
     Newsletter { title: String, body: String },
     Support { body: String },
@@ -131,6 +133,8 @@ impl EmailTemplate {
         match self {
             Self::NewDevice { .. } => "new-device",
             Self::PasswordChanged => "password-changed",
+            Self::RecoveryKeyConfirmed => "recovery-key-confirmed",
+            Self::TotpConfirmed => "totp-confirmed",
             Self::News { .. } | Self::Newsletter { .. } => "news",
             Self::Support { .. } => "support",
             Self::JournalReminder { .. } => "journal-reminder",
@@ -138,7 +142,10 @@ impl EmailTemplate {
     }
     pub fn category(&self) -> Category {
         match self {
-            Self::NewDevice { .. } | Self::PasswordChanged => Category::Security,
+            Self::NewDevice { .. }
+            | Self::PasswordChanged
+            | Self::RecoveryKeyConfirmed
+            | Self::TotpConfirmed => Category::Security,
             Self::News { .. } | Self::Newsletter { .. } => Category::News,
             Self::Support { .. } => Category::Support,
             Self::JournalReminder { .. } => Category::JournalReminder,
@@ -156,6 +163,11 @@ impl EmailTemplate {
                 format!("{}: {device}", tr("device-login")?),
             ),
             Self::PasswordChanged => (tr("password-changed")?, tr("password-body")?),
+            Self::RecoveryKeyConfirmed => (
+                tr("recovery-key-confirmed")?,
+                tr("recovery-key-confirmed-body")?,
+            ),
+            Self::TotpConfirmed => (tr("totp-confirmed")?, tr("totp-confirmed-body")?),
             Self::News { title, body } | Self::Newsletter { title, body } => {
                 (title.clone(), body.clone())
             }

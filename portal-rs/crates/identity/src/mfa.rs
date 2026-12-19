@@ -446,7 +446,7 @@ impl Mfa {
             tx.rollback().await?;
             return Ok(None);
         };
-        sqlx::query("UPDATE account_mfa_totp SET confirmed=true,last_step=$2,updated_at=now() WHERE account_id=$1").bind(id).bind(step).execute(&mut *tx).await?;
+        sqlx::query("UPDATE account_mfa_totp SET confirmed=true,confirmed_at=now(),last_step=$2,updated_at=now() WHERE account_id=$1").bind(id).bind(step).execute(&mut *tx).await?;
         // The import/login guard remains the authoritative password-only denial.
         sqlx::query("UPDATE accounts SET login_mfa_required=true,updated_at=now() WHERE id=$1")
             .bind(id)
@@ -458,6 +458,12 @@ impl Mfa {
             return Ok(None);
         }
         tx.commit().await?;
+        crate::recovery_key::security_notice(
+            &self.pool,
+            id,
+            oteryn_notify::EmailTemplate::TotpConfirmed,
+        )
+        .await;
         Ok(Some(codes))
     }
     async fn new_codes(tx: &mut Tx<'_>, id: AccountId) -> Result<Vec<String>, sqlx::Error> {
@@ -639,7 +645,7 @@ impl Mfa {
             tx.rollback().await?;
             return Ok(None);
         };
-        let updated = sqlx::query("UPDATE account_mfa_totp SET secret=$3,replacement_secret=NULL,replacement_expires_at=NULL,generation=uuidv7(),last_step=$2,updated_at=now() WHERE account_id=$1 AND replacement_expires_at>clock_timestamp()")
+        let updated = sqlx::query("UPDATE account_mfa_totp SET secret=$3,replacement_secret=NULL,replacement_expires_at=NULL,generation=uuidv7(),confirmed_at=now(),last_step=$2,updated_at=now() WHERE account_id=$1 AND replacement_expires_at>clock_timestamp()")
             .bind(id).bind(step).bind(replacement.secret).execute(&mut *tx).await?;
         if updated.rows_affected() != 1 {
             return Ok(None);
@@ -650,6 +656,12 @@ impl Mfa {
             return Ok(None);
         }
         tx.commit().await?;
+        crate::recovery_key::security_notice(
+            &self.pool,
+            id,
+            oteryn_notify::EmailTemplate::TotpConfirmed,
+        )
+        .await;
         Ok(Some(codes))
     }
 

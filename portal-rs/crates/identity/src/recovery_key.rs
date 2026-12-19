@@ -284,6 +284,12 @@ impl RecoveryKeys {
             return Err(Error::Rejected);
         }
         tx.commit().await?;
+        security_notice(
+            &self.pool,
+            id,
+            oteryn_notify::EmailTemplate::RecoveryKeyConfirmed,
+        )
+        .await;
         Ok(())
     }
     /// Revokes an unconfirmed key with the password alone. Revoking a confirmed
@@ -683,10 +689,10 @@ pub(crate) async fn revoke_password_replacement_credentials(
 }
 
 /// Call under the account lock when an e-mailed reset replaces the password.
-/// Passkeys go, as they may have been added by whoever knew the old password.
-/// The confirmed recovery key stays: it needs a second proof to change, and it
-/// is the owner's way back when someone else controls the mailbox. An
-/// unconfirmed key and pending replacement candidates are discarded.
+/// Passkeys, an unconfirmed key and pending replacement candidates are discarded.
+/// A confirmed recovery key and TOTP stay only when at least one second factor
+/// was confirmed more than 8 days earlier; otherwise the key, TOTP and its
+/// backup codes are revoked too, as no factor has been in place long enough.
 pub(crate) async fn revoke_mailbox_reset_credentials(
     conn: &mut PgConnection,
     id: AccountId,
@@ -696,8 +702,57 @@ pub(crate) async fn revoke_mailbox_reset_credentials(
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    revoke_key_where(conn, id, true).await?;
+    let established: bool = sqlx::query_scalar(SECOND_FACTOR_ESTABLISHED)
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+    if established {
+        revoke_key_where(conn, id, true).await?;
+        return Ok(());
+    }
+    revoke_key(conn, id).await?;
+    for statement in [
+        "DELETE FROM account_recovery_codes WHERE account_id=$1",
+        "DELETE FROM account_mfa_totp WHERE account_id=$1",
+        "UPDATE accounts SET login_mfa_required=false,updated_at=now() WHERE id=$1",
+    ] {
+        sqlx::query(statement).bind(id).execute(&mut *conn).await?;
+    }
     Ok(())
+}
+
+/// True when the account has a live second factor confirmed more than 8 days
+/// ago, the same hold as an e-mail change. Measured by the database clock.
+const SECOND_FACTOR_ESTABLISHED: &str = "SELECT EXISTS(
+        SELECT 1 FROM account_recovery_keys
+        WHERE account_id=$1 AND used_at IS NULL AND revoked_at IS NULL
+          AND confirmed_at < clock_timestamp()-interval '8 days')
+    OR EXISTS(
+        SELECT 1 FROM account_mfa_totp
+        WHERE account_id=$1 AND confirmed
+          AND coalesce(confirmed_at,created_at) < clock_timestamp()-interval '8 days')";
+
+/// Queues a security notice outside any transaction that holds locks. Delivery
+/// is best effort: the confirmation it reports has already committed.
+pub(crate) async fn security_notice(
+    pool: &sqlx::PgPool,
+    id: AccountId,
+    template: oteryn_notify::EmailTemplate,
+) {
+    let queued = async {
+        let notifications = crate::sessions::security_notifications(pool.clone())
+            .map_err(|_| sqlx::Error::Protocol("security notification unavailable".into()))?;
+        let mut tx = pool.begin().await?;
+        notifications
+            .enqueue(&mut tx, id, &template)
+            .await
+            .map_err(|_| sqlx::Error::Protocol("security notification unavailable".into()))?;
+        tx.commit().await
+    }
+    .await;
+    if queued.is_err() {
+        tracing::warn!(kind = "security_notice", "security notice was not queued");
+    }
 }
 
 /// Shared transactional revocation; callers retain MFA and advance the native generation.

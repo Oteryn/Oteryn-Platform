@@ -664,6 +664,8 @@ pub async fn confirm_key_reissue(
         .await?;
     recovery_key::revoke_sessions(&mut tx, id).await?;
     tx.commit().await?;
+    recovery_key::security_notice(pool, id, oteryn_notify::EmailTemplate::RecoveryKeyConfirmed)
+        .await;
     Ok(())
 }
 

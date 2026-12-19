@@ -1040,14 +1040,16 @@ async fn browser_flow(
         .await?,
         1
     );
+    let security: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT template_kind,count(*) FROM email_outbox
+         WHERE account_id=$1 AND category='security' GROUP BY template_kind ORDER BY template_kind",
+    )
+    .bind(id)
+    .fetch_all(&db.pool)
+    .await?;
     assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM email_outbox WHERE account_id=$1 AND category='security'"
-        )
-        .bind(id)
-        .fetch_one(&db.pool)
-        .await?,
-        1
+        security,
+        [("new-device".into(), 1), ("totp-confirmed".into(), 1)]
     );
     let metadata: (String, String) = sqlx::query_as(
         "SELECT device,host(ip) FROM security_events WHERE account_id=$1 AND kind='login_succeeded'")

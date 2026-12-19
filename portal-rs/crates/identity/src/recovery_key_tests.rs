@@ -1554,6 +1554,174 @@ async fn mailbox_reset(db: &Database, id: AccountId, password: &str) -> Result {
     Ok(())
 }
 
+/// Moves a second factor's confirmation into the past.
+async fn confirmed_ago(db: &Database, id: AccountId, table: &str, age: &str) -> Result {
+    let statement = match table {
+        "account_recovery_keys" => {
+            "UPDATE account_recovery_keys SET confirmed_at=now()-$2::interval WHERE account_id=$1"
+        }
+        "account_mfa_totp" => {
+            "UPDATE account_mfa_totp SET confirmed_at=now()-$2::interval WHERE account_id=$1"
+        }
+        _ => return Err("unknown factor table".into()),
+    };
+    let updated = sqlx::query(statement)
+        .bind(id)
+        .bind(age)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(updated.rows_affected(), 1);
+    Ok(())
+}
+
+/// A confirmed authenticator with backup codes, confirmed `age` ago.
+async fn seed_totp(db: &Database, id: AccountId, age: &str) -> Result {
+    sqlx::query(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed,confirmed_at)
+         VALUES($1,decode('01','hex'),true,now()-$2::interval)",
+    )
+    .bind(id)
+    .bind(age)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("INSERT INTO account_recovery_codes(account_id,code_hash) VALUES($1,$2)")
+        .bind(id)
+        .bind([3u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE accounts SET login_mfa_required=true WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
+
+/// (usable confirmed key, confirmed authenticator, backup codes, MFA required at login)
+async fn second_factors(db: &Database, id: AccountId) -> Result<(bool, bool, i64, bool)> {
+    Ok(sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM account_recovery_keys WHERE account_id=$1
+                       AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL),
+                EXISTS(SELECT FROM account_mfa_totp WHERE account_id=$1 AND confirmed),
+                (SELECT count(*) FROM account_recovery_codes WHERE account_id=$1),
+                login_mfa_required
+         FROM accounts WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn email_reset_revokes_recent_key_without_older_factor() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    confirmed_ago(&db, id, "account_recovery_keys", "1 day").await?;
+    mailbox_reset(&db, id, "mailbox reset password").await?;
+    assert_eq!(second_factors(&db, id).await?, (false, false, 0, false));
+    assert!(matches!(
+        db.keys()
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await,
+        Err(Error::Rejected)
+    ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn email_reset_revokes_recent_totp_without_older_factor() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    seed_totp(&db, id, "1 day").await?;
+    mailbox_reset(&db, id, "mailbox reset password").await?;
+    assert_eq!(second_factors(&db, id).await?, (false, false, 0, false));
+    db.close().await
+}
+
+#[tokio::test]
+async fn email_reset_keeps_recent_key_beside_older_totp() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    confirmed_ago(&db, id, "account_recovery_keys", "1 day").await?;
+    seed_totp(&db, id, "9 days").await?;
+    mailbox_reset(&db, id, "mailbox reset password").await?;
+    assert_eq!(second_factors(&db, id).await?, (true, true, 1, true));
+    assert_eq!(
+        db.keys()
+            .recover("owner@example.test", &key, NEW, NEW)
+            .await?,
+        id
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn email_reset_keeps_factors_only_past_eight_days() -> Result {
+    for (age, kept) in [("8 days - 1 minute", false), ("8 days + 1 minute", true)] {
+        let Some(db) = Database::new().await? else {
+            return Ok(());
+        };
+        let id = db.account().await?;
+        db.key(id).await?;
+        confirmed_ago(&db, id, "account_recovery_keys", age).await?;
+        seed_totp(&db, id, age).await?;
+        mailbox_reset(&db, id, "mailbox reset password").await?;
+        let expected = if kept {
+            (true, true, 1, true)
+        } else {
+            (false, false, 0, false)
+        };
+        assert_eq!(second_factors(&db, id).await?, expected, "{age}");
+        db.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirming_key_or_totp_queues_a_security_notice() -> Result {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let id = db.account().await?;
+    let notices = |kind: &'static str| {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT subject,text_body FROM email_outbox
+             WHERE account_id=$1 AND category='security' AND template_kind=$2",
+        )
+        .bind(id)
+        .bind(kind)
+        .fetch_all(&db.pool)
+    };
+    let key = db.key(id).await?;
+    let sent = notices("recovery-key-confirmed").await?;
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].1.contains(&key) && !sent[0].0.contains(&key));
+
+    let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, CURRENT).await?.ok_or("enroll refused")?;
+    mfa.confirm_with_step_up(id, CURRENT, &totp_code(&enrollment.secret, 0)?, &key)
+        .await?
+        .ok_or("confirm refused")?;
+    let sent = notices("totp-confirmed").await?;
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].1.contains(&enrollment.secret));
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT confirmed_at IS NOT NULL FROM account_mfa_totp WHERE account_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(confirmed);
+    db.close().await
+}
+
 async fn passkeys(db: &Database, id: AccountId) -> Result<i64> {
     Ok(
         sqlx::query_scalar("SELECT count(*) FROM account_passkeys WHERE account_id=$1")
@@ -1570,6 +1738,7 @@ async fn email_reset_keeps_confirmed_recovery_key_for_recover() -> Result {
     };
     let id = db.account().await?;
     let key = db.key(id).await?;
+    confirmed_ago(&db, id, "account_recovery_keys", "9 days").await?;
     seed_passkey(&db, id).await?;
     mailbox_reset(&db, id, "mailbox reset password").await?;
     // The reset still removes passkeys but keeps the confirmed key usable.
@@ -1595,6 +1764,7 @@ async fn recovery_key_recovers_account_after_mailbox_reset_and_pending_email_cha
     };
     let id = db.account().await?;
     let key = db.key(id).await?;
+    confirmed_ago(&db, id, "account_recovery_keys", "9 days").await?;
     // Whoever controls the mailbox sets a password and a primary address change
     // waits out its delay.
     mailbox_reset(&db, id, "attacker chosen password").await?;
