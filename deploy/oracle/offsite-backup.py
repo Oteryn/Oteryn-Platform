@@ -665,6 +665,19 @@ class Receipts:
         db.execute('CREATE TABLE IF NOT EXISTS checksum_receipts (identity TEXT PRIMARY KEY,'
                    ' plain TEXT NOT NULL, checksum TEXT NOT NULL)')
 
+        db.execute('CREATE TABLE IF NOT EXISTS verified_copies (identity TEXT PRIMARY KEY,'
+                   ' stamp TEXT NOT NULL, plain TEXT NOT NULL, cipher TEXT NOT NULL, local_state TEXT)')
+
+    def verified_copy(self, item):
+        return self.db.execute(
+            'SELECT local_state FROM verified_copies WHERE identity = ? AND stamp = ? AND plain = ? AND cipher = ?',
+            item).fetchone()
+
+    def remember_verified_copy(self, item, local_state=None):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO verified_copies VALUES (?, ?, ?, ?, ?)',
+                            (*item, local_state))
+
     def get(self, identity):
         row = self.db.execute('SELECT * FROM receipts WHERE identity = ?', (identity,)).fetchone()
         return RemoteObject(*row) if row else None
@@ -746,7 +759,7 @@ def retention(inventory, now, metadata, *, days=35, keep_monthly=True):
                 yield item
 
 
-def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch, *, now):
+def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch, *, now, cache):
     prefix = f'{cluster}/{kind}/'
     candidates = sorted((item for item in inventory.values() if item.identity.startswith(prefix)
                          and item.identity not in expired
@@ -757,7 +770,10 @@ def verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch
         if parse_stamp(item.stamp) < cutoff:
             break
         if receipts.get(item.identity) == item:
-            remote.verify(item, scratch)
+            if not cache or receipts.verified_copy(item) is None:
+                remote.verify(item, scratch)
+                if cache:
+                    receipts.remember_verified_copy(item)
             return
     message = f'no completed {cluster} {kind} backups found'
     if candidates:
@@ -872,7 +888,8 @@ def sync_cluster(cluster, groups, inventory, remote, recipient, scratch, receipt
         result.setdefault('missing_local_types', []).append(f'{cluster}/{kind}')
         coverage_errors = dump_coverage_errors if kind == 'dump' else errors
         with collect_failure(coverage_errors, f'{cluster} {kind} coverage'):
-            verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch, now=now)
+            verify_coverage(cluster, kind, inventory, expired, receipts, remote, scratch,
+                            now=now, cache=not verify_local_existing)
     errors.extend(dump_coverage_errors)
     if errors:
         result.setdefault('inventory_errors', {}).update(cluster_errors({cluster: errors}))
@@ -896,6 +913,23 @@ def sync_cluster(cluster, groups, inventory, remote, recipient, scratch, receipt
         del inventory[item.identity]
 
 
+def local_artifact_state(group):
+    """Identify unchanged files in the immutable spool without hashing their contents."""
+    files = []
+    for name in group.names:
+        try:
+            info = (group.directory / name).lstat()
+        except FileNotFoundError:
+            if name != group.checksum:
+                return None
+            files.append(None)
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            files.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return json.dumps(files)
+
+
 def publish_group(group, inventory, remote, recipient, scratch, receipts, result,
                   verify_local_existing):
     previous = receipts.get(group.identity)
@@ -904,6 +938,10 @@ def publish_group(group, inventory, remote, recipient, scratch, receipts, result
         # their checksum manifest is unchanged and recovery metadata is present.
         if not verify_local_existing and previous and group.identity in inventory:
             item = receipts.verify(group.identity, previous.plain, inventory)
+            cached = receipts.verified_copy(item)
+            if cached and cached[0] is not None and cached[0] == local_artifact_state(group):
+                result.setdefault('damaged_local_artifacts', {})[group.identity] = 'previously verified checksum damage'
+                return
             if manifest_hash(group) == receipts.checksum_hash(item) and (
                     not needs_recovery_metadata(group) or receipts.metadata(item) is not None):
                 return
@@ -912,12 +950,18 @@ def publish_group(group, inventory, remote, recipient, scratch, receipts, result
         result.setdefault('damaged_local_artifacts', {})[group.identity] = str(error)
         if previous is None:
             raise BackupError(f'{error} and no {remote.label} receipt') from None
+        local_state = local_artifact_state(group) if not verify_local_existing else None
         plain = fingerprint_without_checksum(group, receipts.checksum_hash(previous))
         if plain != previous.plain:
             raise BackupError(f'published plaintext changed for {group.identity}') from None
         # A receipt is recorded before upload, so also check the remote bytes.
         item = receipts.verify(group.identity, plain, inventory)
-        remote.verify(item, scratch)
+        if verify_local_existing or receipts.verified_copy(item) is None:
+            remote.verify(item, scratch)
+        if not verify_local_existing:
+            if local_state is not None and local_state != local_artifact_state(group):
+                local_state = None
+            receipts.remember_verified_copy(item, local_state)
         return
     plain = fingerprint_hashes(hashes)
     if previous and previous.plain != plain:

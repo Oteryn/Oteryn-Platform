@@ -282,17 +282,21 @@ class OffsiteBackup(unittest.TestCase):
         self.assertEqual(status['error'], error)
         self.assertEqual(status['missing_wal_checksums'], [identity])
         self.assertEqual(status['uploaded'], {'platform': 2, 'game': 3})
-        self.assertFalse((bucket / 'platform' / 'wal').exists())
-        self.assertTrue(expired.exists())
         with contextlib.closing(sqlite3.connect(db_path)) as db:
             receipts = backup.Receipts(db)
             self.assertIsNone(receipts.get(identity))
+            platform_uploads = {expired}
+            for kind in ('base', 'dump'):
+                receipt = receipts.get(f'platform/{kind}/{self.stamp}')
+                self.assertIsNotNone(receipt)
+                platform_uploads.add(bucket / receipt.key)
             game_uploads = {}
             for game_identity in (f'game/wal/{name}', f'game/base/{self.stamp}',
                                   f'game/dump/{self.stamp}'):
                 receipt = receipts.get(game_identity)
                 self.assertIsNotNone(receipt)
                 game_uploads[bucket / receipt.key] = receipt.cipher
+        self.assertEqual(set((bucket / 'platform').rglob('*.tar.age')), platform_uploads)
         self.assertEqual(set((bucket / 'game').rglob('*.tar.age')), game_uploads.keys())
 
         self.assertEqual(self.run_sync(1)['uploaded'], {'platform': 0, 'game': 0})
@@ -311,9 +315,9 @@ class OffsiteBackup(unittest.TestCase):
         (self.roots['game'] / 'wal' / (name + '.sha256')).unlink()
 
         status = self.run_sync(1)
-        self.assertIn(f'missing checksum for {identity} and no R2 receipt',
-                      status['inventory_errors']['game'])
-        self.assertIn('no completed game wal backups found', status['error'])
+        error = f'missing checksum for {identity} and no R2 receipt; no completed game wal backups found'
+        self.assertEqual(status['inventory_errors'], {'game': error})
+        self.assertEqual(status['error'], error)
         self.assertEqual(status['uploaded'], {'platform': 3, 'game': 2})
         bucket = self.bin / 'bucket'
         self.assertFalse((bucket / 'game' / 'wal').exists())
@@ -678,6 +682,48 @@ class OffsiteBackup(unittest.TestCase):
     def test_rclone_failure_does_not_expose_credentials(self):
         (self.bin / 'fail').touch()
         self.assertEqual(self.run_sync(1)['error'], 'R2 inventory failed')
+
+    def configure_platform_sync(self):
+        config = platform_config(self.root, backup.CONFIG)
+        self.enterContext(patch.object(backup, 'PLATFORM_CONFIG', config))
+        self.enterContext(patch.object(backup, 'platform_spool', return_value=self.roots['platform']))
+
+    def test_platform_reuses_verified_damaged_manifest_without_hashing_or_downloading(self):
+        self.configure_platform_sync()
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 0)
+        dump = self.roots['platform'] / 'dump' / self.stamp
+        (dump / 'SHA256SUMS').unlink()
+        with patch.object(backup, 'payload_hashes', wraps=backup.payload_hashes) as hashes, \
+             patch.object(backup.PlatformRemote, 'verify', autospec=True,
+                          side_effect=backup.PlatformRemote.verify) as verify:
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 0)
+            hashes.assert_called_once()
+            verify.assert_called_once()
+            hashes.reset_mock()
+            verify.reset_mock()
+
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 0)
+            hashes.assert_not_called()
+            verify.assert_not_called()
+
+            (dump / 'oteryn_platform.dump').write_bytes(b'changed payload')
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 1)
+            hashes.assert_called_once()
+            verify.assert_not_called()
+            self.assertIn('published plaintext changed',
+                          (self.state / 'offsite-backup.json').read_text())
+
+    def test_platform_reuses_verified_coverage_without_downloading(self):
+        self.configure_platform_sync()
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 0)
+        shutil.rmtree(self.roots['platform'] / 'dump')
+        with patch.object(backup.PlatformRemote, 'verify', autospec=True,
+                          side_effect=backup.PlatformRemote.verify) as verify:
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 0)
+            verify.assert_called_once()
+            verify.reset_mock()
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform), 0)
+            verify.assert_not_called()
 
     def test_platform_sync_uses_configured_destination_and_14_day_retention(self):
         config = platform_config(self.root, backup.CONFIG)

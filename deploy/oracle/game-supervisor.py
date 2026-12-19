@@ -297,13 +297,18 @@ def copy_certificate(*, launch=False):
                    if old != data]
         refresh = certificate_refresh_state()
         digest = pair_digest(pair)
-        if (refresh is None or refresh['generation'].partition(':')[2] != digest
-                or (updates and not refresh['pending']) or (ROOT / CERTIFICATE_PENDING).exists()):
-            # Persist the restart intent before touching either file. The first run
-            # also establishes what legacy installations are actually serving.
+        restart_marker = ROOT / CERTIFICATE_PENDING
+        if refresh and ':' not in refresh['generation'] and not updates and not restart_marker.exists():
+            # Keep a pending legacy generation until its retained launch acknowledges it.
+            if not refresh['pending']:
+                refresh['generation'] += ':' + digest
+                atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
+        elif (refresh is None or refresh['generation'].partition(':')[2] != digest
+              or (updates and not refresh['pending']) or restart_marker.exists()):
+            # Persist the restart intent before touching either file.
             refresh = dict(generation=uuid.uuid4().hex + ':' + digest, pending=True)
             atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
-            (ROOT / CERTIFICATE_PENDING).unlink(missing_ok=True)
+            restart_marker.unlink(missing_ok=True)
         for target, data in updates:
             atomic(target, data, 1001)
     except OSError as error:
@@ -313,10 +318,15 @@ def copy_certificate(*, launch=False):
 
 def acknowledge_certificate(generation):
     """Acknowledge a ready launch under the certificate lock."""
-    if (generation is not None and ':' in generation
-            and certificate_refresh_state() == dict(generation=generation, pending=True)):
-        receipt = dict(generation=generation, pending=False)
-        atomic(ROOT / 'certificate-refresh.json', json.dumps(receipt).encode())
+    if generation is None or certificate_refresh_state() != dict(generation=generation, pending=True):
+        return
+    if ':' not in generation:
+        pair = installed_pair()
+        if not all(pair):
+            return
+        generation += ':' + pair_digest(pair)
+    receipt = dict(generation=generation, pending=False)
+    atomic(ROOT / 'certificate-refresh.json', json.dumps(receipt).encode())
 
 
 def step_wait_receipts():

@@ -226,6 +226,38 @@ class CustodyTests(unittest.TestCase):
         self.enterContext(patch.object(Path, 'glob', return_value=[cert]))
         self.enterContext(patch.object(SUP, 'invoke', side_effect=command))
 
+    def test_legacy_acknowledged_certificate_upgrades_without_restart(self):
+        cert, _ = self.gameplay_certificates()
+        pair = self.pair(cert)
+        self.install_pair(pair)
+        SUP.atomic(self.root / 'certificate-refresh.json',
+                   json.dumps(dict(generation='legacy', pending=False)).encode())
+        restarts = []
+        self.refresh_entry_point(cert, lambda args, **_: restarts.append(args))
+
+        SUP.main()
+
+        self.assertEqual(restarts, [])
+        self.assertEqual(SUP.certificate_refresh_state(),
+                         dict(generation='legacy:' + SUP.pair_digest(pair), pending=False))
+
+    def test_legacy_pending_certificate_can_be_acknowledged(self):
+        cert, _ = self.gameplay_certificates()
+        pair = self.pair(cert)
+        self.install_pair(pair)
+        pending = dict(generation='legacy', pending=True)
+        SUP.atomic(self.root / 'certificate-refresh.json', json.dumps(pending).encode())
+        self.refresh_entry_point(cert, lambda *_args, **_kwargs: self.fail('unexpected restart'))
+
+        with SUP.certificate_lock():
+            self.assertEqual(SUP.copy_certificate(launch=True), 'legacy')
+            SUP.acknowledge_certificate('other-generation')
+            self.assertEqual(SUP.certificate_refresh_state(), pending)
+            SUP.acknowledge_certificate('legacy')
+
+        self.assertEqual(SUP.certificate_refresh_state(),
+                         dict(generation='legacy:' + SUP.pair_digest(pair), pending=False))
+
     def test_certificate_refresh_retries_an_interrupted_restart(self):
         cert, secrets = self.gameplay_certificates()
         restarts = []
