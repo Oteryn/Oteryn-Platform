@@ -151,6 +151,47 @@ async fn during_restore<T>(
     Ok(call.await)
 }
 
+// Hold a restore disposition's fence and then its actor lock, the restore
+// protocol order, for the whole sweep transaction. A sweep that takes the
+// restore fence first yields there when its 50 ms lock budget expires, before
+// any write. One that reached the account first would skip the share-locked
+// row and return without waiting on the fence. With the fence free, the sweep
+// must skip a share-locked account rather than wait on it.
+async fn sweep_yields_to_restore(
+    pool: &PgPool,
+    sweep: &Terminations,
+    account: Uuid,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut holder = pool.begin().await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+        .bind(account)
+        .fetch_one(&mut *holder)
+        .await?;
+    let skipped = sweep.finalize(account).await;
+    holder.rollback().await?;
+    if !matches!(skipped, Ok(false)) {
+        return Err(format!("sweep must skip a locked account, got {skipped:?}").into());
+    }
+    let mut restore = pool.begin().await?;
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *restore)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+        .bind(account)
+        .fetch_one(&mut *restore)
+        .await?;
+    let swept = sweep.finalize(account).await;
+    restore.rollback().await?;
+    match swept {
+        Err(Error::Database(error))
+            if error.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03") =>
+        {
+            Ok(())
+        }
+        other => Err(format!("sweep must wait on the restore fence first, got {other:?}").into()),
+    }
+}
+
 fn boundary(settings: Settings, recovery: Arc<Recovery>) -> Arc<GameBoundary> {
     Arc::new(
         GameBoundary::new(
@@ -2225,9 +2266,16 @@ async fn postgres_due_worker_orders_restore_before_account() -> TestResult {
     let t = request(&s, account).await;
     db.due(t.id).await?;
 
-    let pass = during_restore(&db.pool, account, false, s.run_worker(100)).await??;
+    sweep_yields_to_restore(&db.pool, &s, account).await?;
+    let close_intents = "SELECT count(*) FROM plat3_closure_commands WHERE termination_id=$1 AND command='CloseAccount'";
+    let issued: i64 = sqlx::query_scalar(close_intents)
+        .bind(t.id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(issued, 0, "a sweep that yielded to restore wrote nothing");
+    // With restore settled the sweep issues the close intent, then waits for Game.
     assert_eq!(
-        pass,
+        s.run_worker(100).await?,
         WorkerResult {
             finalized: 0,
             blocked: 1
@@ -2248,9 +2296,20 @@ async fn postgres_due_worker_orders_restore_before_account() -> TestResult {
             .boundary(Arc::new(Local), true)?
             .ok_or("closure boundary")?,
     );
-    let pass = during_restore(&db.pool, account, false, restarted.run_worker(100)).await??;
+    sweep_yields_to_restore(&db.pool, &restarted, account).await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT t.finalized_at IS NULL AND a.status='active'
+         FROM account_terminations t JOIN accounts a ON a.id=t.account_id WHERE t.id=$1",
+    )
+    .bind(t.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(
+        pending,
+        "a sweep that yielded to restore left the closure pending"
+    );
     assert_eq!(
-        pass,
+        restarted.run_worker(100).await?,
         WorkerResult {
             finalized: 1,
             blocked: 0

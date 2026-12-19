@@ -5,6 +5,8 @@ pub(super) struct Database {
     pub(super) pool: PgPool,
     admin: PgPool,
     schema: String,
+    // Declared last so it is released after the schema is dropped.
+    _guard: Option<oteryn_db::test_support::GlobalLockGuard>,
 }
 impl Database {
     pub(super) async fn new() -> TestResult<Option<Self>> {
@@ -26,6 +28,11 @@ impl Database {
             eprintln!("SKIPPED termination PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
         };
+        // Finalization takes the database-wide RBAC fence (advisory 71010) and
+        // the admin-control advisory locks under the sweep's 50 ms lock budget.
+        // Schemas do not isolate advisory locks, so a sweep contested by
+        // another test yields as blocked before it issues its close intent.
+        let guard = oteryn_db::test_support::global_lock_guard().await?;
         let admin = oteryn_db::lazy_pool(&url)?;
         let schema = format!("termination_test_{}", Uuid::now_v7().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
@@ -36,6 +43,7 @@ impl Database {
             pool,
             admin,
             schema,
+            _guard: guard,
         }))
     }
     async fn connect(url: &str, schema: &str) -> sqlx::Result<PgPool> {
@@ -212,7 +220,6 @@ async fn postgres_bad_password_never_reaches_sudo_authorization() -> TestResult 
 
 #[tokio::test]
 async fn postgres_request_cancel_reschedule_and_finalize() -> TestResult {
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -941,7 +948,6 @@ async fn postgres_closure_status_follows_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> TestResult {
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required for the retention test")?;
@@ -1907,7 +1913,6 @@ async fn postgres_retention_repairs_staff_invites_after_older_disposal() -> Test
 
 #[tokio::test]
 async fn postgres_finalization_cutoff_follows_the_issuance_fence() -> TestResult {
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let recipient = db.account().await?;
     let issuer = db.account().await?;
