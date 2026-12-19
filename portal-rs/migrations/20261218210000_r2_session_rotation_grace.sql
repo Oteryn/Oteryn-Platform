@@ -1,7 +1,8 @@
 -- Let a browser whose rotated cookie never arrived recover once, shortly after
 -- the rotation, without granting the old token anything it did not already
--- hold. Only rotations that keep the same signed-in account and do not grant
--- new privileges are recoverable. Earlier rows stay non-recoverable.
+-- hold. A rotation is recoverable only when its transaction marks it as
+-- granting nothing (oteryn.rotation_recoverable) and it keeps the same
+-- signed-in account, data and privileges. Earlier rows stay non-recoverable.
 ALTER TABLE web_session_cookie_history
     ADD COLUMN rotated_at timestamptz,
     ADD COLUMN successor_hash bytea CHECK (octet_length(successor_hash) = 32),
@@ -14,7 +15,8 @@ BEGIN
         (id_hash, successor_id, expires_at, rotated_at, successor_hash, recoverable)
     VALUES (
         OLD.id_hash, NEW.session_id, OLD.absolute_expires_at, clock_timestamp(), NEW.id_hash,
-        OLD.account_id IS NOT NULL
+        current_setting('oteryn.rotation_recoverable', true) IS NOT DISTINCT FROM 'on'
+            AND OLD.account_id IS NOT NULL
             AND NEW.account_id IS NOT DISTINCT FROM OLD.account_id
             AND NEW.authorization_generation IS NOT DISTINCT FROM OLD.authorization_generation
             AND (NEW.sudo_until IS NULL OR NEW.sudo_until IS NOT DISTINCT FROM OLD.sudo_until)
@@ -23,6 +25,9 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+CREATE INDEX web_session_cookie_history_recoverable_successor
+    ON web_session_cookie_history(successor_id) WHERE recoverable;
 
 -- Recovery returns the successor exactly as the rotation left it. Any later
 -- change to its data, sudo deadline, account or authorization generation ends

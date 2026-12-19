@@ -515,6 +515,24 @@ async fn success_requires_mfa_and_consumes_once() -> TestResult {
 }
 
 #[tokio::test]
+async fn accepted_invite_rotation_does_not_let_the_previous_cookie_recover() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let (_, token) = f.create().await?;
+    let proof = f.recipient.session_proof.ok_or("missing proof")?;
+    f.invites.accept(f.recipient, &token).await?;
+    let history: Vec<(bool, bool)> = sqlx::query_as(
+        "SELECT rotated_at IS NOT NULL, recoverable FROM web_session_cookie_history
+         WHERE id_hash=$1",
+    )
+    .bind(proof.session_hash.as_slice())
+    .fetch_all(&f.invites.pool)
+    .await?;
+    assert_eq!(history, [(true, false)]);
+    f.close().await
+}
+
+#[tokio::test]
 async fn escalation_is_refused_at_issue_and_after_loss_of_role() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let f = Fixture::open().await?;

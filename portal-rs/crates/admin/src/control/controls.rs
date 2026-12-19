@@ -445,7 +445,11 @@ impl<A: Authority, T: TotpVerifier> Controls<A, T> {
         )
         .await?;
         tx.commit().await?;
-        oteryn_web::session::rotate(session, oteryn_web::session::PrivilegeChange::Reissue).await?;
+        oteryn_web::session::rotate(
+            session,
+            oteryn_web::session::PrivilegeChange::ReissueBeforeGrant,
+        )
+        .await?;
         session
             .set(
                 STEP_UP,

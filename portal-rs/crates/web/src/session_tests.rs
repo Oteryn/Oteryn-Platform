@@ -1681,6 +1681,63 @@ async fn unsafe_request_with_previous_cookie_leaves_recovery_for_a_read() -> Tes
     db.close().await
 }
 
+#[tokio::test]
+async fn late_unsafe_request_with_previous_cookie_revokes_successor() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let (previous, successor) = lost_reissue(&db.pool, account).await?;
+    sqlx::query(
+        "UPDATE web_session_cookie_history SET rotated_at=rotated_at-interval '2 minutes'
+         WHERE id_hash=$1",
+    )
+    .bind(hash(&previous))
+    .execute(&db.pool)
+    .await?;
+
+    app.clone()
+        .oneshot(
+            HttpRequest::post("/form")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={previous}"))
+                .header(header::ORIGIN, "https://portal.test")
+                .body(Body::from("payload"))?,
+        )
+        .await?;
+    assert_eq!(session_account(&db.pool, &successor).await?, None);
+    db.close().await
+}
+
+#[tokio::test]
+async fn only_a_plain_reissue_lets_the_previous_cookie_recover() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let app = app(db.pool.clone());
+    let account = Uuid::now_v7();
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+    session.csrf_token().await?;
+    rotate(&session, PrivilegeChange::Login(account)).await?;
+
+    let previous = session_token(&session).await?;
+    rotate(&session, PrivilegeChange::ReissueBeforeGrant).await?;
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&late).is_none());
+
+    let previous = session_token(&session).await?;
+    let mut tx = db.pool.begin().await?;
+    reissue_in_transaction(&mut tx, account, &hash(&previous), None).await?;
+    tx.commit().await?;
+    let late = form_with(&app, &previous).await?;
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert!(issued_token(&late).is_none());
+    let recoverable: bool =
+        sqlx::query_scalar("SELECT recoverable FROM web_session_cookie_history WHERE id_hash=$1")
+            .bind(hash(&previous))
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(!recoverable);
+    db.close().await
+}
+
 /// Applies `change` to the successor after its rotation, then presents the
 /// previous cookie inside the grace window.
 async fn previous_cookie_after_successor_update(change: &'static str) -> TestResult {

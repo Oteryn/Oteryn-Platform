@@ -779,8 +779,12 @@ pub enum PrivilegeChange {
     /// Clears the browser cookie unless the resolved row now has a replacement token.
     LogoutUnlessRotated,
     Sudo(OffsetDateTime),
-    /// Replaces the identifier and CSRF token without changing the account.
+    /// Replaces the identifier and CSRF token without changing the account or
+    /// granting anything. Only this rotation lets a lost cookie recover.
     Reissue,
+    /// Like [`Self::Reissue`], for a rotation that a privilege grant follows.
+    /// The previous cookie never recovers it.
+    ReissueBeforeGrant,
     /// Clears prior anonymous data and rotates the token, or starts fresh if the row was deleted.
     ResetAnonymous,
 }
@@ -1210,6 +1214,9 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         .is_some_and(|current| current.id == previous_id && current.account_id == previous_account)
     {
         return Err(sqlx::Error::RowNotFound);
+    }
+    if matches!(change, PrivilegeChange::Reissue) {
+        allow_rotation_recovery(&mut tx).await?;
     }
     let id = random_token()?;
     let csrf = random_token()?;
@@ -1667,6 +1674,15 @@ async fn refresh_session<'e>(
     .await
 }
 
+/// Marks rotations in this transaction as granting nothing, so a lost cookie
+/// may recover them. Every other rotation is never recoverable.
+async fn allow_rotation_recovery(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('oteryn.rotation_recoverable','on',true)")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// A browser whose rotated cookie never arrived still presents the previous
 /// token. Shortly after a rotation that neither changed the account nor granted
 /// new privileges, recover once by reissuing the unused successor under a fresh
@@ -1677,6 +1693,7 @@ async fn recover_lost_rotation(
     layer: &SessionLayer,
     presented_hash: &[u8],
     idle_seconds: i32,
+    allow_recovery: bool,
 ) -> Result<Option<(SessionRow, String)>, sqlx::Error> {
     let candidate: Option<(Uuid, bool, bool, Option<Uuid>)> = sqlx::query_as(
         "SELECT h.successor_id,
@@ -1695,7 +1712,7 @@ async fn recover_lost_rotation(
     let Some((successor, in_window, recoverable, account)) = candidate else {
         return Ok(None);
     };
-    if in_window && !recoverable {
+    if in_window && !(recoverable && allow_recovery) {
         // A concurrent request or a privilege change keeps the conflict response.
         return Ok(None);
     }
@@ -1708,6 +1725,12 @@ async fn recover_lost_rotation(
             .execute(&mut *tx)
             .await?;
     }
+    // Lock the successor before its history row, in the order session
+    // updates and their triggers take them.
+    sqlx::query("SELECT 1 FROM web_sessions WHERE session_id=$1 FOR UPDATE")
+        .bind(successor)
+        .execute(&mut *tx)
+        .await?;
     // Re-evaluate under the row lock: one presentation may recover or revoke.
     let locked: Option<(bool, bool, Vec<u8>)> = sqlx::query_as(
         "SELECT rotated_at>clock_timestamp()-make_interval(secs=>$2),
@@ -1737,7 +1760,7 @@ async fn recover_lost_rotation(
         tx.commit().await?;
         return Ok(None);
     }
-    if !recoverable {
+    if !recoverable || !allow_recovery {
         return Ok(None);
     }
     let id = random_token()?;
@@ -1851,13 +1874,13 @@ async fn run(
         };
         let mut row = row;
         // Recover only on safe methods: a refused unsafe request would consume
-        // recovery without delivering the replacement cookie.
+        // recovery without delivering the replacement cookie. A late reuse by
+        // any method still revokes the successor.
         let safe = matches!(*request.method(), Method::GET | Method::HEAD);
         if row.is_none()
             && refresh
-            && safe
             && let Some((recovered, id)) =
-                recover_lost_rotation(layer, &id_hash, layer.config.idle_seconds).await?
+                recover_lost_rotation(layer, &id_hash, layer.config.idle_seconds, safe).await?
         {
             let mut inner = session.inner.lock().await;
             inner.cookie = Some(cookie(&id));
