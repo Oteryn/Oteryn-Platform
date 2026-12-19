@@ -83,6 +83,32 @@ test('ledger reporter refuses missing Playwright results or request evidence', t
   assert.equal(existsSync(join(directory, 'LEDGER.md')), false);
 });
 
+test('ledger reporter replays a saved Playwright output directory', t => {
+  const { directory, env, run, saveResults, saveHits } = fixture(t);
+  saveResults(join(directory, 'test-results/results.json'));
+  saveHits();
+  const saved = join(directory, 'saved-run');
+  mkdirSync(saved);
+  cpSync(join(directory, 'test-results/results.json'), join(saved, 'results.json'));
+  cpSync(join(directory, 'test-results/ledger'), join(saved, 'ledger'), { recursive: true });
+  rmSync(join(directory, 'test-results'), { recursive: true });
+  // The explicit directory wins over the coverage launcher's reporter output.
+  env.PLAYWRIGHT_JSON_OUTPUT_FILE = join(directory, 'missing.json');
+
+  for (const args of [['--results-dir'], ['--results-dir', '--gate']]) {
+    const refused = run(...args);
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.ok(refused.stderr.includes('Supply the Playwright output directory after --results-dir.'), refused.stderr);
+  }
+  assert.equal(existsSync(join(directory, 'ledger.json')), false);
+
+  const report = run('--results-dir', saved);
+  assert.equal(report.status, 0, report.stderr);
+  const { rows } = JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8'));
+  const search = rows.find(row => row.id.startsWith('R-') && row.route === '/search' && row.method === 'GET');
+  assert.deepEqual(search.evidence.map(hit => hit.status), [200, 403]);
+});
+
 test('ledger reporter credits every ADM3 GET route in the committed inventory', t => {
   const { directory, run, saveResults, saveHits } = fixture(t);
   const paths = [
