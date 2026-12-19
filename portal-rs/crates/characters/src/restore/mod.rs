@@ -7,6 +7,7 @@ mod storage;
 pub(crate) use storage::enforcement_outstanding;
 mod wire;
 pub use http::router;
+pub(crate) use http::router_with_services;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;

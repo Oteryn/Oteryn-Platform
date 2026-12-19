@@ -271,13 +271,13 @@ pub async fn router_with_restore(
     let services_available = restore_settings.exchange_available
         && ready
         && services.settings.command_authority == restore_settings.source_authority;
-    crate::restore::router(
+    crate::restore::router_with_services(
         crate::restore::Restore::new(services.pool.clone(), restore_settings)
-            .with_services_exchange(services_available)
             .with_store_reconciliation(store_reconciliation)
             .with_enforcement_exchange(enforcement_exchange),
         command_settings,
         identities,
+        Some(services_available),
     )
     .merge(exchange)
 }

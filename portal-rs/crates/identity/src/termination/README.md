@@ -107,3 +107,20 @@ Game kick/lease/domain race conformance still belongs to the real Game producer.
 
 Rollback: disable the closure feature and retain authoritative replay state. Never
 rewrite immutable commands or erase the only evidence of an already executed close.
+
+### Legacy staff invite retention
+
+For invites that predate issuance attribution, the upgrade recovers the
+recipient when their primary address has been continuously verified since
+issuance and no other open account holds it as a verified backup. At the
+30-day disposal sweep, the worker redacts the recovered address and removes
+its delivery job after any lease ends. The invitation ID and request key
+remain in place. The 35-day post-expiry sweep also covers these invites.
+
+If an account finalized before the upgrade, a database operator with
+independent evidence of ownership at issuance can call
+`platform_attribute_legacy_staff_invites(closure_id, verified_invite_ids)`
+as the function owner before disposal. Pass one to 100 IDs. The function
+returns the number of unaccepted invites that predate finalization and match a
+disposal address digest. After disposal, use the existing
+`platform_erase_legacy_staff_invites` function with independently verified IDs.
