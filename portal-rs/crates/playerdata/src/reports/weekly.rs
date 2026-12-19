@@ -48,6 +48,8 @@ pub async fn worker_ready(pool: &sqlx::PgPool) -> Result<bool> {
     .await?)
 }
 const MAX_DELIVERY_ATTEMPTS: i32 = 5;
+// Leave time for the final consent check and acknowledgement within the worker deadline.
+const SOURCE_BUDGET: Duration = Duration::from_secs(5);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -253,15 +255,19 @@ impl WeeklyEmail {
         if !eligible {
             return Ok(Delivery::Complete);
         }
-        let source_unavailable = match self
-            .reports
-            .weekly(reference.account_id, reference.week_start, now)
-            .await
+        let source_unavailable = match tokio::time::timeout(
+            SOURCE_BUDGET,
+            self.reports
+                .weekly(reference.account_id, reference.week_start, now),
+        )
+        .await
         {
-            Ok(_) => false,
-            Err(Error::Unavailable) => true,
-            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
-            Err(error) => return Err(error),
+            Ok(Ok(_)) => false,
+            Ok(Err(Error::Unavailable)) | Err(_) => true,
+            Ok(Err(Error::Denied | Error::Invalid | Error::Disabled)) => {
+                return Ok(Delivery::Complete);
+            }
+            Ok(Err(error)) => return Err(error),
         };
 
         // Hold the account and consent locks from recipient resolution through SMTP.
