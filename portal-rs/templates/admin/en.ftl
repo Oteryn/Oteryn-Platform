@@ -723,3 +723,5 @@ economy-state-low_n = low-n (below five)
 economy-state-incomplete = incomplete
 economy-state-suppressed = suppressed
 economy-coverage-gap = { $key } source coverage not yet delivered by Game
+
+season-pass-publisher = Season pass publication

@@ -2467,6 +2467,12 @@ mod flag_boundary {
             disabled_status: None,
         },
         RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_PANEL", "OTERYN_ADMIN_CONSOLE"],
+            paths: &["/admin/console/sanctions/confirm"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
             flags: &["OTERYN_ADMIN_CONSOLE"],
             paths: &["/console", "/admin/console"],
             registration_removed: true,

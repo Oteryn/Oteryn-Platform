@@ -892,6 +892,18 @@ async fn audit3_sudo_trusted_proxy_shares_client_security_budget()
 #[tokio::test]
 async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellation()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_closure_sudo_with_credentials_mode(false).await
+}
+
+#[tokio::test]
+async fn closure_sudo_keeps_the_intake_gate_with_general_credentials_enabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_closure_sudo_with_credentials_mode(true).await
+}
+
+async fn check_closure_sudo_with_credentials_mode(
+    credentials_enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use crate::account_lifecycle_http;
     use oteryn_identity::termination::{self, Terminations};
 
@@ -900,7 +912,7 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
         .ok_or("PostgreSQL required")?;
     let pool = &db.pool;
     let mut service = configured_service(pool.clone()).ok_or("credentials service unavailable")?;
-    service.enabled = false;
+    service.enabled = credentials_enabled;
     let closure_path = "/en/account/privacy/delete";
     let sudo_path = "/en/account/sudo?return_to=closure";
     let csrf = "b".repeat(64);
@@ -1020,6 +1032,9 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
                 StatusCode::FOUND,
             ),
         ] {
+            if credentials_enabled && path != sudo_path {
+                continue;
+            }
             let response = app
                 .clone()
                 .oneshot(request(method, path, &cookie, proof, body)?)
@@ -1192,7 +1207,7 @@ fn staff_invites_confirmation_returns_to_the_invites_page() -> Result<(), Box<dy
     let target = |path: &str| -> Result<String, Box<dyn std::error::Error>> {
         let (target, _, reference) =
             sudo_target(&path.parse()?).map_err(|status| status.to_string())?;
-        Ok(sudo_destination(target, Language::Pl, reference))
+        Ok(sudo_destination(target, Language::Pl, reference, None))
     };
     assert_eq!(
         SudoReturn::StaffInvites.sudo_path("pl"),

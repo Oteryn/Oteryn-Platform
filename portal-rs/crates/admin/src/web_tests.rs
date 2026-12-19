@@ -470,6 +470,7 @@ fn localized_responsive_labelled_template() {
             reason_assignment: "Role assignment".into(),
             step_up_label: "Confirm password".into(),
             navigation: Vec::new(),
+            season_pass_publisher: (lang == "en").then(|| text(lang, "season-pass-publisher")),
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
@@ -481,6 +482,10 @@ fn localized_responsive_labelled_template() {
             translations: messages(lang).unwrap(),
         };
         let html = page.render().unwrap();
+        assert_eq!(
+            html.contains(&format!("href=\"/{lang}/pass/operator\"")),
+            lang == "en"
+        );
         assert!(html.contains("width=device-width"));
         assert!(html.contains("op-input"));
         assert!(html.contains("href=\"/admin/operational-mail\""));

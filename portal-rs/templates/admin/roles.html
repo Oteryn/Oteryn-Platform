@@ -23,6 +23,7 @@
 {% if let Some(label) = enforcement_link %}<a href="/admin/moderation/enforcement">{{ label }}</a>{% endif %}
 {% if let Some(label) = audit_link %}<a href="/admin/console/audit?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = projections_link %}<a href="/admin/public-projections">{{ label }}</a>{% endif %}
+{% if let Some(label) = season_pass_publisher %}<a href="/{{ lang }}/pass/operator">{{ label }}</a>{% endif %}
 {% if let Some(label) = operations_link %}<a href="/admin/world-operations">{{ label }}</a>{% endif %}
 {% if let Some((label, title)) = world_catalog_link %}<a href="/admin/world" title="{{ title }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = downloads_link %}<a href="/admin/downloads">{{ label }}</a>{% endif %}

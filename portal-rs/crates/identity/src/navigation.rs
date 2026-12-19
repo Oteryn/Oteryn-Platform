@@ -22,6 +22,24 @@ pub fn game_closure_enabled() -> bool {
     enabled("PORTAL_ACCOUNT_CLOSURE_ENABLED")
 }
 
+pub const SANCTION_CONFIRMATION_PATH: &str = "/admin/console/sanctions/confirm";
+
+pub fn sanction_review_path(
+    path: &str,
+    lang: &str,
+    id: Option<uuid::Uuid>,
+    before: Option<uuid::Uuid>,
+) -> String {
+    let mut path = format!("{path}?lang={lang}");
+    if let Some(id) = id {
+        path.push_str(&format!("&id={id}"));
+    }
+    if let Some(before) = before {
+        path.push_str(&format!("&before={before}"));
+    }
+    path
+}
+
 pub fn closure_enabled() -> bool {
     game_closure_enabled()
         && crate::termination::Config::from_env().is_ok_and(|config| config.enabled)
