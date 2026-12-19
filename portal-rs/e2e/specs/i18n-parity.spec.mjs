@@ -81,6 +81,11 @@ const approvedSignInProse = (text, pathname) => (signInCatalogProse.get(pathname
   .some((prose) => text === prose || (pathname === '/en/start' && text.startsWith(`${prose} `)
     && !/(?<![\w/-])sign-in(?![\w/-])/u.test(text.slice(prose.length))));
 
+// The rate-limit column names the staff step-up limiter in English prose.
+const stepUpCatalogProse = new Map([
+  ['/admin/operations/rate-limits', catalogText('crates/ui/i18n/en.ftl', 'ops-saturated')],
+]);
+
 function rawKeysIn(text, pathname) {
   const legalSlug = pathname === '/admin/console/audit'
     ? /^[a-f0-9-]{36} ·(?: [^·]+)? · [^·]+ · (terms-of-service|privacy-policy|cookie-policy)(?: · |$)/u.exec(text)?.[1]
@@ -92,6 +97,7 @@ function rawKeysIn(text, pathname) {
   const tokens = text.match(/(?<![\w/-])[a-z][\w]*(?:-[\w]+)+(?![\w/-])/gu) ?? [];
   return tokens.filter((token) =>
     catalogKeys.has(token) && token !== legalSlug && token !== editorSlug
+      && !(token === 'step-up' && text === stepUpCatalogProse.get(pathname))
       && !(token === 'sign-in' && (text === signInProse.get(pathname)
         || (pathname === '/admin/system' && systemFlagProse.has(text)) || (nativeSignInPage && text === nativeSignInHelp)
         || approvedSignInProse(text, pathname))));
@@ -500,7 +506,7 @@ const signInCopy = {
 
 async function assertSignInControls(page, locale) {
   const copy = signInCopy[locale];
-  const form = page.locator('main form[action$="/login"]');
+  const form = page.locator('main form:is([action$="/login"], [action*="/login?next="])');
   await expect(form.locator('label[for=email]')).toHaveText(copy.email);
   await expect(form.locator('label[for=password]')).toHaveText(copy.password);
   await expect(form.getByRole('button')).toHaveText(copy.submit);
@@ -620,7 +626,11 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
-  if (route === '/oauth/challenge' || route === '/metrics' || route === '/journal-reminders/worker.js' || route === '/account/journal/reminders') status = 404;
+  // The portal does not mount these routes (the death history: authz/local-limitations.json),
+  // and the anonymous sign-in gate answers only routes the router matches.
+  const unmounted = ['/oauth/challenge', '/metrics', '/journal-reminders/worker.js', '/account/journal/reminders'].includes(route)
+    || /^\/account\/journal\/[^/]+\/deaths$/u.test(route);
+  if (unmounted) status = 404;
   if (route === `/forum/profiles/${missingSampleId}`) status = 404;
   if (route === `/admin/world-status/${lang}/${missingSampleId}`) status = 404;
   const missingEditorialRecord = new RegExp(`^/admin/(?:discovery/(?:pages|news|events|announcements)/${missingSampleId}|(?:announcements|news)/${missingSampleId}/revisions|(?:announcements|events|news)/${missingSampleId}/preview/${lang}/0|pages/rules/preview/${lang}/0)$`, 'u');
@@ -641,7 +651,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   let pathname = target;
   if (target === '/') pathname = `/${locale}/`;
   if (target === '/forgot-password') pathname = `/${locale}${target}`;
-  if (target === '/events') pathname = '/pl/events';
+  if (target === '/events') pathname = `/${locale}/events`;
   const consoleRoute = /^\/console(?:\/|$)/u.test(route);
   if (actor === 'staff') {
     if (route === '/console') return { status: 200, pathname: '/console/dashboard', document: true };
@@ -658,7 +668,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (route === `/download/${missingSampleId}` || route === '/download/missing-e2e') status = 404;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
-    if ((signInRequired.test(route) && route !== '/pass/operator') || route === '/password/change') {
+    if (!unmounted && ((signInRequired.test(route) && route !== '/pass/operator') || route === '/password/change')) {
       return { status: 200, pathname: route === '/password/change' ? '/login' : `/${lang}/login`, document: true };
     }
     if (route === '/atlas/private-markers' || route.startsWith('/atlas/bestiary/')) status = 401;

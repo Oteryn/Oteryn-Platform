@@ -1702,7 +1702,7 @@
       "route": "/admin/moderation/enforcement/{id}/step-up",
       "crate": "admin",
       "methods": [
-        "GET"
+        "POST"
       ],
       "flags": [
         "OTERYN_ADMIN_PANEL"

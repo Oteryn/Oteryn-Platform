@@ -173,7 +173,7 @@ fn stripe_dispatch(h: &Harness) -> Dispatch {
     std::fs::write(&webhook, "whsec_payment_review_fixture").unwrap();
     let dispatch = Dispatch::configured(h.pool.clone(), |name| {
         Some(match name {
-            "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED" => "true",
+            "OTERYN_PAYMENTS_ENABLED" | "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED" => "true",
             "OTERYN_ENV" => "testing",
             "OTERYN_STRIPE_MERCHANT_ACCOUNT" => "acct_review",
             "OTERYN_PUBLIC_ORIGIN" => "https://staff.test",
@@ -193,18 +193,24 @@ async fn postgres_payment_review_rejects_stale_wallet_eligibility() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PostgreSQL required");
     let dispatch = stripe_dispatch(&h);
-    let (intent, _) = paid_purchase(&h, "stripe", "stripe:testing").await;
+    let (intent, reviewed) = paid_purchase(&h, "stripe", "stripe:testing").await;
     let (_, disputed) = paid_purchase(&h, "stripe", "stripe:testing").await;
-    sqlx::query("WITH checkout AS (
-        INSERT INTO stripe_checkouts(order_id,payment_intent) VALUES($1,'pi_disputed') RETURNING order_id
-    ), request AS (
-        INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body)
-        SELECT order_id,'stripe:testing','acct_review',uuidv7(),499,'PLN','{}' FROM checkout RETURNING order_id
-    ) INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,
-                                          method,market,authentication,minor_units,currency)
-      SELECT order_id,'stripe:testing','acct_review','ch_disputed','pi_disputed',now(),'card','PL','fixture',499,'PLN'
-      FROM request")
-        .bind(disputed).execute(&h.pool).await.unwrap();
+    // A Stripe refund needs the verified capture of its own order.
+    for (order, payment_intent, capture) in [
+        (reviewed, "pi_reviewed", "ch_reviewed"),
+        (disputed, "pi_disputed", "ch_disputed"),
+    ] {
+        sqlx::query("WITH checkout AS (
+            INSERT INTO stripe_checkouts(order_id,payment_intent) VALUES($1,$2) RETURNING order_id
+        ), request AS (
+            INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body)
+            SELECT order_id,'stripe:testing','acct_review',uuidv7(),499,'PLN','{}' FROM checkout RETURNING order_id
+        ) INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,
+                                              method,market,authentication,minor_units,currency)
+          SELECT order_id,'stripe:testing','acct_review',$3,$2,now(),'card','PL','fixture',499,'PLN'
+          FROM request")
+            .bind(order).bind(payment_intent).bind(capture).execute(&h.pool).await.unwrap();
+    }
     let mut forms = Vec::new();
     for (path, lang, eligible, blocked) in [
         (
@@ -312,7 +318,9 @@ fn sandbox_dispatch(h: &Harness) -> Dispatch {
     Dispatch::configured(h.pool.clone(), |name| {
         Some(
             match name {
-                "OTERYN_REFUNDS_ENABLED" | "PORTAL_COIN_PURCHASES_ENABLED" => "true",
+                "OTERYN_PAYMENTS_ENABLED"
+                | "OTERYN_REFUNDS_ENABLED"
+                | "PORTAL_COIN_PURCHASES_ENABLED" => "true",
                 "OTERYN_ENV" => "testing",
                 "OTERYN_PUBLIC_ORIGIN" => "https://staff.test",
                 _ => return None,

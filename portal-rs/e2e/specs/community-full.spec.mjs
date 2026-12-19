@@ -90,13 +90,14 @@ test('portal search editorial filters, pagination, cold sources and invalid inpu
     await expect(main.getByRole('heading', {level: 1})).toHaveText(t.title);
     await open(page, path);
     await expect(main.getByRole('heading', {level: 1})).toHaveText(t.title);
+    // The local stack selects no World publication, so the form does not offer World.
     await expect(kind.locator('option')).toHaveText(
-      ['all', 'news', 'pages', 'events', 'wiki', 'world', 'characters'].map(key => t[key])
+      ['all', 'news', 'pages', 'events', 'wiki', 'characters'].map(key => t[key])
     );
     await expect(main.getByText(t.empty, {exact: true})).toBeVisible();
 
-    for (const filter of ['', 'events', 'news', 'pages', 'wiki', 'world', 'characters']) {
-      const cold = ['world', 'characters'].includes(filter);
+    for (const filter of ['', 'events', 'news', 'pages', 'wiki', 'characters']) {
+      const cold = filter === 'characters';
       await q.fill(phrase);
       await kind.selectOption(filter);
       await follow(page, main.getByRole('button', {name: t.search, exact: true}), path,
@@ -125,6 +126,11 @@ test('portal search editorial filters, pagination, cold sources and invalid inpu
         await expect(articles).toHaveCount(0);
       }
     }
+    // A direct World request without a selected publication stays unavailable.
+    await open(page, `${path}?${new URLSearchParams({q: phrase, kind: 'world'})}`, 503);
+    await expect(main.getByRole('status')).toHaveText(t.unavailable);
+    await expect(articles).toHaveCount(0);
+    await expect(kind.locator('option[value="world"]')).toHaveCount(0);
     // web/src/search.rs Filters::validate(): one character is valid only for Character search.
     await q.fill('x');
     await kind.selectOption('');

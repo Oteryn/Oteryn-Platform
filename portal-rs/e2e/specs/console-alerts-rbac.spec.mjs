@@ -35,7 +35,7 @@ test('an ordinary player login ignores an abandoned dashboard form and links pas
   const { credentials } = await seedAccount(lang);
   await visit(page, '/admin', 200);
   await expect(page).toHaveURL('/login?next=%2Fadmin');
-  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
+  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login?next=%2Fadmin`);
 
   await visit(page, `/${lang}/login`, 200);
   await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);

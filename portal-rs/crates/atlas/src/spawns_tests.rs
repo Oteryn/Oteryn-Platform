@@ -802,14 +802,20 @@ async fn browser_check(
         .await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
+    // An enabled Places page redirects guests to the sign-in page mounted below.
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
     let places = places::router(places::PlacesStore::new(
         pool.clone(),
-        places::Flags::default(),
+        places::Flags {
+            aggregate: true,
+            ingest: false,
+        },
         std::sync::Arc::new(places::UnresolvedSource),
     ))
     .route_layer(middleware::from_fn_with_state(
         oteryn_web::chrome::Shell {
-            registry: Default::default(),
+            registry,
             sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
         },
         oteryn_web::chrome::middleware,

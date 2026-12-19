@@ -52,8 +52,8 @@ test('Wiki staff can open the Game evidence status', async ({ page }, info) => {
   await page.setExtraHTTPHeaders({ 'accept-language': lang });
   await page.goto('/admin/wiki');
   const [response] = await Promise.all([
-    page.waitForResponse(reply => reply.request().isNavigationRequest() && reply.url().endsWith('/admin/wiki/game-evidence')),
-    page.locator('main a[href="/admin/wiki/game-evidence"]').click(),
+    page.waitForResponse(reply => reply.request().isNavigationRequest() && reply.url().endsWith(`/admin/wiki/game-evidence?lang=${lang}`)),
+    page.locator(`main a[href="/admin/wiki/game-evidence?lang=${lang}"]`).click(),
   ]);
   expect(response.status()).toBe(200);
   expect(response.headers()['cache-control']).toContain('no-store');
