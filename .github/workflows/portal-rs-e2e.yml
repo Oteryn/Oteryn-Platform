@@ -1,9 +1,10 @@
 name: Portal RS E2E
 
-# Browser qualification on hosted runners. Ready PRs opt in with heavy-tests.
+# Browser qualification on hosted runners. Ready PRs that change portal-rs run it;
+# any other ready PR opts in with heavy-tests.
 # PRs and main pushes run the full corpus in desktop English and smoke tests in
 # mobile English and desktop Polish. Scheduled and manual runs use the full corpus
-# for every selected project. PRs without heavy-tests use the existing English mobile smoke set.
+# for every selected project. Other PRs use the existing English mobile smoke set.
 # Review/retirement: review when portal-rs-ci.yml gains an equivalent full-corpus browser job
 # or the e2e corpus moves; retire with portal-rs/e2e.
 
@@ -44,21 +45,44 @@ jobs:
   scope:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      pull-requests: read
     outputs:
       run: ${{ steps.scope.outputs.run }}
       smoke: ${{ steps.scope.outputs.smoke }}
+      portal: ${{ steps.files.outputs.portal }}
     steps:
+      # A ready PR that changes the portal runs the database and browser suites
+      # without waiting for the heavy-tests label; the label still opts in any other PR.
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHECK_FILES: >-
+            ${{ github.event_name == 'pull_request' &&
+                (github.event.action != 'labeled' || github.event.label.name == 'heavy-tests') }}
+        run: |
+          set -euo pipefail
+          portal=false
+          if [[ "$CHECK_FILES" == true ]]; then
+            files="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
+            if grep -Eq '^(portal-rs/|\.github/workflows/portal-rs-(ci|e2e)\.yml$)' <<<"$files"; then
+              portal=true
+            fi
+          fi
+          printf 'portal=%s\n' "$portal" >> "$GITHUB_OUTPUT"
       - id: scope
         env:
           RUN_HEAVY: >-
             ${{ github.event_name != 'pull_request' ||
                 (!github.event.pull_request.draft &&
-                 contains(github.event.pull_request.labels.*.name, 'heavy-tests') &&
+                 (contains(github.event.pull_request.labels.*.name, 'heavy-tests') ||
+                  steps.files.outputs.portal == 'true') &&
                  (github.event.action != 'labeled' || github.event.label.name == 'heavy-tests')) }}
           RUN_SMOKE: >-
             ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' &&
-                !contains(github.event.pull_request.labels.*.name, 'heavy-tests') }}
+                !contains(github.event.pull_request.labels.*.name, 'heavy-tests') &&
+                (github.event.pull_request.draft || steps.files.outputs.portal != 'true') }}
         run: |
           printf 'run=%s\n' "$RUN_HEAVY" >> "$GITHUB_OUTPUT"
           printf 'smoke=%s\n' "$RUN_SMOKE" >> "$GITHUB_OUTPUT"
@@ -310,6 +334,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_HEAVY: ${{ needs.scope.outputs.run }}
           RUN_SMOKE: ${{ needs.scope.outputs.smoke }}
+          PORTAL_CHANGED: ${{ needs.scope.outputs.portal }}
           RUST_RESULT: ${{ needs.rust_heavy.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
@@ -321,11 +346,11 @@ jobs:
             exit 0
           fi
           if [[ -n "$PR_NUMBER" && "$RUN_HEAVY" == false ]]; then
-            live_heavy="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -r '
+            live_heavy="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -r --arg portal "$PORTAL_CHANGED" '
               if (.draft | type) != "boolean" or (.labels | type) != "array" then
                 error("Invalid pull request response")
               else
-                (.draft == false and any(.labels[]; .name == "heavy-tests"))
+                (.draft == false and ($portal == "true" or any(.labels[]; .name == "heavy-tests")))
               end
             ')"
             if [[ "$live_heavy" == true ]]; then
@@ -333,6 +358,12 @@ jobs:
               exit 1
             fi
             test "$live_heavy" = false
+            if [[ "$PORTAL_CHANGED" == true ]]; then
+              # A draft that changes portal-rs never qualifies on smoke: once it is
+              # ready, the heavy run on the same head must publish the result.
+              echo 'Draft portal PR; the ready-for-review heavy run publishes platform-heavy-gate.'
+              exit 1
+            fi
             if [[ "$RUN_SMOKE" == true ]]; then
               echo "Smoke results: build=$BUILD_RESULT e2e=$E2E_RESULT"
               test "$BUILD_RESULT" = success

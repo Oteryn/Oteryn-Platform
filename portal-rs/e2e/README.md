@@ -6,8 +6,8 @@ Node 22+, Python 3 (pinned negative fixture generation), OpenSSL, the repository
 
 | Tier | Trigger | Browser coverage |
 | --- | --- | --- |
-| PR smoke | PR to `main` without `heavy-tests`, on open, reopen, synchronize, or ready for review | `en-390`, one shard, existing `@layout` cases |
-| Heavy PR and main push | Ready PR with `heavy-tests` or any push to `main` | `en-1440` full corpus across six shards, plus one `en-390` layout shard and one `pl-1440` i18n shard |
+| PR smoke | PR to `main` without `heavy-tests` that changes no `portal-rs/` file (or is a draft), on open, reopen, synchronize, or ready for review | `en-390`, one shard, existing `@layout` cases |
+| Heavy PR and main push | Ready PR that changes `portal-rs/` or carries `heavy-tests`, or any push to `main` | `en-1440` full corpus across six shards, plus one `en-390` layout shard and one `pl-1440` i18n shard |
 | Nightly full | Existing `Portal RS E2E` schedule at 02:23 UTC on `main` | Full corpus in `en-1440`, `en-390`, `pl-1440`, and `pl-390`, six shards each |
 
 Manual dispatch also accepts project and shard overrides. A failing

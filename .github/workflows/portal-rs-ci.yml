@@ -1,7 +1,8 @@
 name: Portal RS CI
 
 on:
-  # Quality checks in this workflow run via the heavy workflow for labeled PRs and main pushes.
+  # Quality checks in this workflow run via the heavy workflow for ready PRs that change
+  # portal-rs, PRs labeled heavy-tests, and main pushes.
   workflow_call:
 
 permissions:
