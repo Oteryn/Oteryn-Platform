@@ -58,28 +58,20 @@ impl PortalMigrator {
 
     async fn locked(
         &self,
-        mut connection: PoolConnection<Postgres>,
+        connection: PoolConnection<Postgres>,
         plan: Plan,
     ) -> Result<(), MigrateError> {
-        // Closing on failure or cancellation releases the session-level migration locks.
-        let mut guard = MigrationConnection {
-            connection: &mut connection,
-            unlocked: false,
-        };
-        let connection: &mut PgConnection = guard.connection;
-        wait_for_migration_lock(connection, TRY_PORTAL_MIGRATION_LOCK).await?;
-        wait_for_migration_lock(connection, TRY_SQLX_MIGRATION_LOCK).await?;
+        let mut session = MigrationSession::lock(connection).await?;
         let migrator = self.without_locking();
         match plan {
-            Plan::Up(target) => migrator.run_direct(target, connection, false).await?,
-            Plan::Undo(target) => migrator.undo(&mut *connection, target).await?,
+            Plan::Up(target) => {
+                migrator
+                    .run_direct(target, session.connection(), false)
+                    .await?
+            }
+            Plan::Undo(target) => migrator.undo(session.connection(), target).await?,
         }
-        connection.unlock().await?;
-        sqlx::query(RELEASE_PORTAL_MIGRATION_LOCK)
-            .execute(connection)
-            .await?;
-        guard.unlocked = true;
-        Ok(())
+        session.release().await
     }
 }
 
@@ -188,16 +180,64 @@ where
     .await
 }
 
-struct MigrationConnection<'a> {
-    connection: &'a mut PoolConnection<Postgres>,
+/// A session holding the portal and SQLx migration locks. Dropping it before
+/// [`MigrationSession::release`] closes the session, which releases both locks,
+/// so a failure or cancellation never leaves them held on a pooled connection.
+#[derive(Debug)]
+pub struct MigrationSession {
+    connection: PoolConnection<Postgres>,
     unlocked: bool,
 }
 
-impl Drop for MigrationConnection<'_> {
+impl Drop for MigrationSession {
     fn drop(&mut self) {
         if !self.unlocked {
             self.connection.close_on_drop();
         }
+    }
+}
+
+impl MigrationSession {
+    /// Waits for both migration locks without holding a statement snapshot.
+    pub async fn acquire(pool: &PgPool) -> Result<Self, MigrateError> {
+        Self::lock(pool.acquire().await?).await
+    }
+
+    async fn lock(connection: PoolConnection<Postgres>) -> Result<Self, MigrateError> {
+        let mut session = Self {
+            connection,
+            unlocked: false,
+        };
+        // The portal lock uses a separate key space and serializes portal
+        // migrators across the periods where online DDL needs the SQLx lock free.
+        wait_for_migration_lock(session.connection(), TRY_PORTAL_MIGRATION_LOCK).await?;
+        wait_for_migration_lock(session.connection(), TRY_SQLX_MIGRATION_LOCK).await?;
+        Ok(session)
+    }
+
+    /// The locked session, for reads that must agree with the migration state.
+    pub fn connection(&mut self) -> &mut PgConnection {
+        &mut self.connection
+    }
+
+    /// Applies every pending migration in one transaction with the original
+    /// DDL. Only for a first installation that holds no live data: a failure
+    /// leaves the schema and its ledger as they were for the next attempt.
+    pub async fn bootstrap(&mut self) -> Result<(), MigrateError> {
+        let mut tx = self.connection().begin().await?;
+        apply_pending(&mut tx, true).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn release(mut self) -> Result<(), MigrateError> {
+        let connection = self.connection();
+        connection.unlock().await?;
+        sqlx::query(RELEASE_PORTAL_MIGRATION_LOCK)
+            .execute(connection)
+            .await?;
+        self.unlocked = true;
+        Ok(())
     }
 }
 
@@ -248,17 +288,14 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
 }
 
 async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
-    let mut connection = pool.acquire().await?;
-    // Closing on failure or cancellation releases the session-level migration locks.
-    let mut guard = MigrationConnection {
-        connection: &mut connection,
-        unlocked: false,
-    };
-    let connection: &mut PgConnection = guard.connection;
-    // The portal lock uses a separate key space and serializes portal
-    // migrators across the periods where online DDL needs the SQLx lock free.
-    wait_for_migration_lock(connection, TRY_PORTAL_MIGRATION_LOCK).await?;
-    wait_for_migration_lock(connection, TRY_SQLX_MIGRATION_LOCK).await?;
+    let mut session = MigrationSession::acquire(pool).await?;
+    apply_pending(session.connection(), false).await?;
+    session.release().await
+}
+
+/// Applies pending migrations under both migration locks. A bootstrap runs
+/// inside one transaction, so it uses the original index DDL throughout.
+async fn apply_pending(connection: &mut PgConnection, bootstrap: bool) -> Result<(), MigrateError> {
     let migrator = MIGRATOR.without_locking();
     connection
         .ensure_migrations_table(&migrator.table_name)
@@ -287,7 +324,7 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
         if applied.iter().any(|migration| migration.version == version) {
             continue;
         }
-        if applied.is_empty() {
+        if applied.is_empty() || bootstrap {
             // During initial installation the tables are new. Using the
             // original DDL avoids waiting on unrelated snapshots in this database.
             migrator
@@ -367,13 +404,7 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     {
         display_name_cutover::apply(connection, &migrator).await?;
     }
-    migrator.run_direct(None, connection, false).await?;
-    connection.unlock().await?;
-    sqlx::query(RELEASE_PORTAL_MIGRATION_LOCK)
-        .execute(connection)
-        .await?;
-    guard.unlocked = true;
-    Ok(())
+    migrator.run_direct(None, connection, false).await
 }
 
 async fn prepare_store_catalog(
