@@ -1622,13 +1622,21 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         .await
         .ok()
         .map(|()| text(lang, "forum"));
-    let section_links = match navigation {
+    let mut section_links = match navigation {
         Some(Extension(nav)) => match section_links(&s.auth, context, nav, support, lang).await {
             Ok(links) => links,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         None => Vec::new(),
     };
+    if oteryn_characters::services::operator_status_available(&s.pool, context.account).await {
+        let path = if lang == "pl" {
+            "/pl/admin/character-services"
+        } else {
+            "/en/admin/character-services"
+        };
+        section_links.push((path, text(lang, "character-service-operations")));
+    }
     let mut registry = panels::Registry::default();
     for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
         registry.register(

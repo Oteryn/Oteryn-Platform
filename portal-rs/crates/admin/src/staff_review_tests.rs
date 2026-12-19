@@ -558,3 +558,55 @@ async fn character_service_counts_require_staff_host_panel_and_mfa() -> TestResu
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_character_services_navigation_stays_on_staff_panel() -> TestResult {
+    if child(
+        "web::staff_review_tests::postgres_character_services_navigation_stays_on_staff_panel",
+    )? {
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?;
+    let staff = db
+        .account(
+            "character-staff@example.invalid",
+            Some("game_master_senior"),
+        )
+        .await?;
+    let ordinary = db.account("character-owner@example.invalid", None).await?;
+    let app = db.compose(configured_router(db.pool.clone())?);
+    let disabled = character_services_router(db.pool.clone(), panel_config(false));
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/admin/character-services");
+        let admin = format!("/admin?lang={lang}");
+        let response = staff.request(&app, STAFF, &admin, None).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 500_000).await?.to_vec())?;
+        assert!(html.contains(&format!("href=\"{path}\"")));
+        let response = staff.request(&app, STAFF, &path, None).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 500_000).await?.to_vec())?;
+        assert!(html.contains(&format!("href=\"{admin}\"")));
+        assert_eq!(
+            staff.request(&app, PUBLIC, &path, None).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ordinary.request(&app, STAFF, &path, None).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            staff.request(&disabled, STAFF, &path, None).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        staff
+            .request(&app, STAFF, "/invalid/admin/character-services", None)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    db.close().await
+}

@@ -215,6 +215,16 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     )
     .await
     .unwrap();
+    let replay = staff::create(
+        pool,
+        &auth,
+        actor,
+        &key,
+        input("recipient@example.invalid", support, 7),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replay, id);
     let token = key.token(id);
     assert!(staff::valid_token(&token));
     assert_ne!(key.token(Uuid::now_v7()), token);

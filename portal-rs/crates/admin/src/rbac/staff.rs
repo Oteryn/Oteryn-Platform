@@ -231,6 +231,30 @@ pub(crate) async fn create(
         crate::create_receipt::Receipt::Fresh(id) => id,
         crate::create_receipt::Receipt::Replay(id) => return Ok(id),
     };
+    if input.request_key.is_none() {
+        let previous: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, locale=$4 AND expires_at-created_at=$5::int * interval '24 hours'
+             FROM staff_invitations
+             WHERE inviter=$1 AND email=$2 AND role_id=$3 AND expires_at>clock_timestamp()
+               AND accepted_at IS NULL AND revoked_at IS NULL
+             ORDER BY created_at DESC,id DESC LIMIT 1",
+        )
+        .bind(actor.account)
+        .bind(&email)
+        .bind(input.role)
+        .bind(input.locale)
+        .bind(input.days)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, exact)) = previous {
+            if !exact {
+                return Err(InviteError::Duplicate);
+            }
+            crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite)
+                .await?;
+            return Ok(id);
+        }
+    }
     let (policy, limit, window_seconds) = STAFF_INVITATION_ISSUANCE;
     let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
         count(*) FILTER (WHERE created_at>clock_timestamp()-$4::bigint*interval '1 second'),

@@ -48,6 +48,7 @@ house = Dom
 bank = Saldo banku
 logins = Czasy ostatnich logowań
 empty = Brak pasujących wpisów.
+game-audit-page-empty = Brak pasujących wpisów gry na tej stronie.
 
 game-read-invalid-target = Wybrany cel lub filtry są niezgodne z tym odczytem danych gry.
 game-read-character-online = Postać musi być offline. Wyloguj się z postaci i spróbuj ponownie.
@@ -205,4 +206,4 @@ query-superseded = Zapytanie dostarczono w poprzedniej sesji agenta
 query-cancelled = Zapytanie anulowane
 retry-query = Ponów zapytanie
 
-audit-game-page-scope = Filtry gry przeszukują tylko pierwszą stronę zwróconą przez grę (do 100 wpisów). Odnośniki do starszych wpisów dotyczą dziennika Platformy.
+audit-game-page-scope = Każda strona dziennika gry zawiera do 100 wpisów. Przejdź do następnej strony, aby sprawdzić starsze wpisy według tych samych filtrów.

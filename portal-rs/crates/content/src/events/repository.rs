@@ -21,18 +21,19 @@ async fn translation_snapshot(
     Ok(rows
         .into_iter()
         .map(|(locale, slug, title, summary, body)| {
-            let fingerprint = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
-            (
-                locale,
-                json!({
-                    "slug": slug,
-                    "title_sha256": fingerprint(&title),
-                    "summary_sha256": fingerprint(&summary),
-                    "body_sha256": fingerprint(&body),
-                }),
-            )
+            (locale, translation_evidence(&slug, &title, &summary, &body))
         })
         .collect())
+}
+
+fn translation_evidence(slug: &str, title: &str, summary: &str, body: &str) -> Value {
+    let fingerprint = |text: &str| hex::encode(Sha256::digest(text.as_bytes()));
+    json!({
+        "slug": slug,
+        "title_sha256": fingerprint(title),
+        "summary_sha256": fingerprint(summary),
+        "body_sha256": fingerprint(body),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +364,55 @@ impl Events {
             .await?;
         draft.validate()?;
         let reason = audit_reason(&draft.reason)?;
+        let creation_window = json!([
+            draft.starts_at.unix_timestamp_nanos().to_string(),
+            draft.ends_at.unix_timestamp_nanos().to_string(),
+        ]);
+        if existing.is_none() && request_key.is_none() {
+            let previous: Option<(Uuid, Value, bool)> = sqlx::query_as(
+                "SELECT e.id, a.after, e.starts_at=$3 AND e.ends_at=$4
+                 FROM event_translations t JOIN events e ON e.id=t.event_id
+                 JOIN audit_log a ON a.target=e.id::text AND a.action='events.event_created'
+                 WHERE t.locale='en' AND t.slug=$1 AND a.actor=$2",
+            )
+            .bind(&draft.en.slug)
+            .bind(context.account)
+            .bind(draft.starts_at)
+            .bind(draft.ends_at)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((id, mut after, current_window_matches)) = previous {
+                let evidence =
+                    |t: &Translation| translation_evidence(&t.slug, &t.title, &t.summary, &t.body);
+                let mut translations = Map::new();
+                translations.insert("en".into(), evidence(&draft.en));
+                if let Some(pl) = &draft.pl {
+                    translations.insert("pl".into(), evidence(pl));
+                }
+                let original_window = after
+                    .as_object_mut()
+                    .and_then(|row| row.remove("creation_window"));
+                let expected = json!({
+                    "status": "draft", "version": 1, "featured": draft.featured,
+                    "starts_at": draft.starts_at.unix_timestamp(), "ends_at": draft.ends_at.unix_timestamp(),
+                    "reason": reason, "translations": translations, "published_by": null,
+                });
+                if after != expected
+                    || !original_window
+                        .map_or(current_window_matches, |window| window == creation_window)
+                {
+                    return Err(Error::Invalid);
+                }
+                crate::revalidate(
+                    auth,
+                    &mut tx,
+                    context,
+                    &[Permission::Access, Permission::ManageEvents],
+                )
+                .await?;
+                return Ok(id);
+            }
+        }
         let id = if let Some((id, _)) = existing {
             id
         } else {
@@ -432,6 +482,14 @@ impl Events {
             }
         }
         let translations = translation_snapshot(&mut tx, id).await?;
+        let mut after = json!({
+            "status": "draft", "version": existing.map_or(1, |(_, version)| version + 1),
+            "starts_at": draft.starts_at.unix_timestamp(), "ends_at": draft.ends_at.unix_timestamp(),
+            "featured": draft.featured, "reason": reason, "translations": translations, "published_by": published_by,
+        });
+        if existing.is_none() {
+            after["creation_window"] = creation_window;
+        }
         audit::append(
             &mut tx,
             Entry {
@@ -446,11 +504,7 @@ impl Events {
                 },
                 target: &id.to_string(),
                 before,
-                after: json!({
-                    "status": "draft", "version": existing.map_or(1, |(_, version)| version + 1),
-                    "starts_at": draft.starts_at.unix_timestamp(), "ends_at": draft.ends_at.unix_timestamp(),
-                    "featured": draft.featured, "reason": reason, "translations": translations, "published_by": published_by,
-                }),
+                after,
             },
         )
         .await?;
