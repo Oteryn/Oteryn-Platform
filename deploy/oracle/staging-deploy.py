@@ -320,13 +320,19 @@ def active_deployment():
         return pointer('latest')
 
 
-def active_qualification():
-    with (ROOT / 'qualification.lock').open('ab') as lock:
-        try:
+def lock_busy(name):
+    try:
+        with (ROOT / name).open('rb') as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return pointer('qualifying')
-    return None
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def active_qualification():
+    return pointer('qualifying') if lock_busy('qualification.lock') else None
 
 
 def remote_heads():
@@ -1504,11 +1510,19 @@ def reconcile_status(directory, live, attempt=None):
 def observe(command, selector=None):
     explicit_attempt = bool(selector and '.' in selector)
     sha, _, attempt = (selector or '').partition('.')
+    # The workflow's bare status is a preflight for either launch mode.
+    preflight = command == 'status' and selector is None
     with receipt_lock():
+        # Probe the deployment slot first so the qualification probe covers handoff.
+        deploying = preflight and lock_busy('deployment.lock')
+        qualifying = preflight and lock_busy('qualification.lock')
+        busy = deploying or qualifying
+        if qualifying and not deploying:
+            sha = pointer('qualifying')
         latest = pointer('latest')
         sha = sha or latest
         if sha is None:
-            print('No staging deployment')
+            print('Staging work is still pending' if busy else 'No staging deployment')
             return 2
         directory = ROOT / 'run' / sha
         if selector and not explicit_attempt and os.environ.get(SSH_ENV) == '1':
@@ -1534,7 +1548,7 @@ def observe(command, selector=None):
         print(json.dumps(status))
     print(log, end='')
     print(summary, end='')
-    return result
+    return 2 if busy else result
 
 
 def launch(sha, spec, crates):

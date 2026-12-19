@@ -1135,13 +1135,15 @@ full-suite or single-spec qualification and runs the requested crates after
 Playwright.
 
 A successful launch returns as soon as the deploy is queued. `status` shows the
-serving SHA and live readiness, plus the latest deploy phase and summary.
-`logs` prints that deploy's phase history and summary. Bare `status` and
-`logs [sha]` return 0 for a passed run, 1 for a failed run and 2 when the run
-is pending or unavailable. `status <sha>` and `status <sha>.<attempt>` also
-require the requested SHA to be current and ready before returning 0. They
-return 1 if a passed run fails that live check and still print the recorded
-phase and summary.
+serving SHA and live readiness alongside the deploy phase and summary. Bare
+`status` returns 2 while either staging lock is held and reports the active
+qualification when it runs on its own, even after a newer deploy-only run.
+`logs` prints the latest deploy's phase history and summary. Pass a SHA to
+either command to read that run's receipt. Receipt exit codes are 0 for passed,
+1 for failed or interrupted, and 2 for pending or unavailable.
+`status <sha>` and `status <sha>.<attempt>` also require the requested SHA to
+be current and ready before returning 0. They return 1 if a passed run fails
+that live check and still print the recorded phase and summary.
 The detailed state is under `/opt/oteryn-staging/run/<sha>/`.
 Keep the generated environment files and captured mail private.
 
@@ -1320,7 +1322,7 @@ still pending. Install it next to the CLI:
 install -m 0755 deploy/oracle/staging-ssh.py /opt/oteryn-staging/
 ```
 
-The workflow polls unqualified `status` while waiting for an earlier deployment.
+The workflow polls bare `status` while either staging slot is occupied.
 With the current helper and adapter installed, SSH `deploy` waits up to four
 hours for the exact attempt and returns its result and logs. The workflow's
 subsequent SHA-only SSH status and logs refer to the latest SSH submission
