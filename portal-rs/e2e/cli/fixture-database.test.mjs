@@ -12,6 +12,7 @@ import pg from 'pg';
 import { allocateDisposableDatabase } from '../support/harness-database.mjs';
 import { seedAccount } from '../money/fixtures.mjs';
 import { localPostgresUrl } from '../postgres-url.mjs';
+import { fixtureDatabaseURL } from '../helpers.mjs';
 import { seededAccount } from '../staff-rbac-helpers.mjs';
 import { publishFixtures } from '../support/publish-release-fixtures.mjs';
 import { withReleasePortal } from '../support/signed-release-portal.mjs';
@@ -41,6 +42,13 @@ function setEnv(t, values) {
     process.env[key] = value;
   }
 }
+
+test('fixture commands pin localhost and preserve the supplied port', () => {
+  assert.equal(fixtureDatabaseURL('postgresql://fixture@localhost/portal_e2e_pinned'),
+    'postgresql://fixture@127.0.0.1/portal_e2e_pinned');
+  assert.equal(fixtureDatabaseURL('postgresql://fixture@localhost:6543/portal_e2e_pinned'),
+    'postgresql://fixture@127.0.0.1:6543/portal_e2e_pinned');
+});
 
 test('disposable allocation refuses invalid names and preserves existing databases', async t => {
   const admin = adminURL();

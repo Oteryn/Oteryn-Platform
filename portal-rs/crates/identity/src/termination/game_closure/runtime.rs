@@ -5,6 +5,7 @@ use super::*;
 pub struct Config {
     pub enabled: bool,
     pub authority: String,
+    pub restore_notice_authority: String,
     pub portfolio_authority: String,
     pub key_id: String,
     pub public_key: Option<VerifyingKey>,
@@ -27,6 +28,7 @@ impl Config {
             return Ok(Self {
                 enabled,
                 authority: String::new(),
+                restore_notice_authority: String::new(),
                 portfolio_authority: String::new(),
                 key_id: String::new(),
                 public_key: None,
@@ -38,6 +40,8 @@ impl Config {
         }
         let authority = get("PORTAL_ACCOUNT_CLOSURE_SOURCE_AUTHORITY")
             .unwrap_or_else(|| "oteryn:character-authority:primary".into());
+        let restore_notice_authority =
+            get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY").unwrap_or_else(|| authority.clone());
         let key_id = get("PORTAL_ACCOUNT_CLOSURE_KEY_ID").unwrap_or_default();
         let public_key = get("PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX")
             .map(|s| {
@@ -72,6 +76,7 @@ impl Config {
         Ok(Self {
             enabled,
             authority,
+            restore_notice_authority,
             portfolio_authority: get("OTERYN_LCFA_SOURCE_AUTHORITY").unwrap_or_default(),
             key_id,
             public_key,
@@ -109,6 +114,7 @@ impl Config {
         Ok(Some(Arc::new(
             boundary
                 .with_limits(self.limits)?
+                .with_restore_notice_authority(self.restore_notice_authority.clone())?
                 .with_portfolio_authority(self.portfolio_authority.clone())
                 .with_final_disposition(self.final_disposition),
         )))

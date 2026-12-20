@@ -26,10 +26,14 @@ function validateDisposableDatabaseUrl(value) {
    throw new Error('Fixture PostgreSQL URLs may only specify one SSL mode and no destination overrides');
  }
  pinLoopback(url);
+ return url;
+}
+function withDefaultPort(url) {
+ url.port ||= '5432';
  return url.href;
 }
 export function disposableDatabaseUrl(env = process.env) {
- return validateDisposableDatabaseUrl(env.PORTAL_E2E_DATABASE_URL || env.OTERYN_DATABASE_URL);
+ return withDefaultPort(validateDisposableDatabaseUrl(env.PORTAL_E2E_DATABASE_URL || env.OTERYN_DATABASE_URL));
 }
 export function disposableDatabaseEnv(env = process.env) {
  return { ...withoutPostgresDefaults(env), OTERYN_DATABASE_URL: disposableDatabaseUrl(env) };
@@ -37,8 +41,8 @@ export function disposableDatabaseEnv(env = process.env) {
 // Cross-runtime fixture commands require the same explicit destination.
 export function fixtureDatabaseURL(value = process.env.PORTAL_E2E_DATABASE_URL || process.env.OTERYN_DATABASE_URL) {
   const url = validateDisposableDatabaseUrl(value);
-  if (new URL(url).search) throw new Error('Fixture commands require PostgreSQL URLs without query parameters');
-  return url;
+  if (url.search) throw new Error('Fixture commands require PostgreSQL URLs without query parameters');
+  return url.href;
 }
 export function fixtureDatabaseEnv(value, overrides = {}) {
   const env = withoutPostgresDefaults({ ...process.env, ...overrides });
@@ -47,7 +51,7 @@ export function fixtureDatabaseEnv(value, overrides = {}) {
 export const pool = (connectionString) => new pg.Pool({
  connectionString: connectionString === undefined
    ? disposableDatabaseUrl()
-   : validateDisposableDatabaseUrl(connectionString),
+   : withDefaultPort(validateDisposableDatabaseUrl(connectionString)),
 });
 export async function csrfRejected(page, action, fields={}) {
   const clean=Object.fromEntries(Object.entries(fields).filter(([key,value])=>!['_csrf','csrf'].includes(key) && value!==undefined));

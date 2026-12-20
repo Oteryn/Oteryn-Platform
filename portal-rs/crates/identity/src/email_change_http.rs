@@ -215,11 +215,15 @@ async fn page(
 }
 async fn show(
     State(service): State<Service>,
-    Extension(l): Extension<Language>,
+    (Extension(l), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let Some(account) = s.account_id().await else {
-        return Ok(redirect(&format!("/{}/login", l.code())));
+        return if login.0 {
+            Ok(redirect(&format!("/{}/login", l.code())))
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        };
     };
     let settings = service
         .settings(account)

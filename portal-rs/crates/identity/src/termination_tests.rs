@@ -3102,10 +3102,13 @@ async fn postgres_due_worker_runs_due_work_when_reconciliation_fails() -> TestRe
     let account = db.account().await?;
     let pending = request(&worker, account).await?;
     db.due(pending.id).await?;
-    assert!(matches!(
-        worker.run_worker(1).await,
-        Err(Error::UnknownState)
-    ));
+    assert_eq!(
+        worker.run_worker(1).await?,
+        WorkerResult {
+            finalized: 1,
+            blocked: 0
+        }
+    );
     let finalized: bool =
         sqlx::query_scalar("SELECT finalized_at IS NOT NULL FROM account_terminations WHERE id=$1")
             .bind(pending.id)

@@ -10,6 +10,7 @@ export function localPostgresUrl(raw) {
       throw new Error();
     }
     pinLoopback(url);
+    url.port ||= '5432';
     url.search = '';
     url.hash = '';
     return url;
@@ -21,7 +22,6 @@ export function localPostgresUrl(raw) {
 export function pinLoopback(url) {
   // Use the same endpoint in Node and SQLx on dual-stack hosts.
   if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
-  url.port ||= '5432';
 }
 
 export function withoutPostgresDefaults(env) {

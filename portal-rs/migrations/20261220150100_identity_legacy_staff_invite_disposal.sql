@@ -26,7 +26,7 @@ WHERE i.accepted_by IS NULL AND i.recipient_at_issuance IS NULL
   );
 
 CREATE INDEX staff_invites_legacy_expiry_idx ON staff_invites (expires_at, id)
-    WHERE accepted_by IS NULL AND legacy_recipient_verified;
+    WHERE accepted_by IS NULL AND email <> '[redacted]' AND legacy_recipient_verified;
 
 -- For closures already finalized at upgrade, the remaining address digests
 -- establish ownership at closure but say nothing about issuance. A database

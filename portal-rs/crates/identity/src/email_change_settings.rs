@@ -109,6 +109,9 @@ impl Service {
             input.proof
         };
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        if input.recovery && delivery_dispositions_enabled() {
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        }
         let current_hash: Option<String> = sqlx::query_scalar(
             "SELECT password_hash FROM accounts WHERE id=$1 AND status='active'
                AND email_verified_at IS NOT NULL FOR UPDATE",

@@ -698,15 +698,27 @@ async fn postgres_close_proof_requery_finalize_and_atomic_audit() -> TestResult 
     );
     db.close().await
 }
-async fn seed_surviving_close_restore(db: &Database, authority: &str, now: i64) -> TestResult {
+async fn seed_surviving_close_restore(
+    db: &Database,
+    authority: &str,
+    generation: u64,
+    now: i64,
+) -> TestResult {
     let event = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO character_restore_notices
              (restore_event_id,notice_json,new_recovery_generation,received_at,acknowledged_at)
-         VALUES ($1,$2,'00000000000000000005',to_timestamp($3::bigint-6),to_timestamp($3::bigint-6))",
+         VALUES ($1,$2,$3,to_timestamp($4::bigint-6),to_timestamp($4::bigint-6))",
     )
     .bind(event)
-    .bind(serde_json::json!({"source_authority": authority, "restored_generation": "4"}).to_string())
+    .bind(
+        serde_json::json!({
+            "source_authority": authority,
+            "restored_generation": (generation - 1).to_string(),
+        })
+        .to_string(),
+    )
+    .bind(format!("{generation:020}"))
     .bind(now)
     .execute(&db.pool)
     .await?;
@@ -747,7 +759,7 @@ async fn postgres_retained_close_finalizes_only_after_fresh_restore_projections(
     assert_eq!(s.run_worker(100).await?.blocked, 1);
 
     let fresh = now + 1;
-    seed_surviving_close_restore(&db, &b.authority, fresh).await?;
+    seed_surviving_close_restore(&db, &b.authority, 5, fresh).await?;
     sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
         .bind(fresh).execute(&db.pool).await?;
     sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
@@ -786,6 +798,18 @@ async fn postgres_retained_close_finalizes_only_after_fresh_restore_projections(
 
 #[tokio::test]
 async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio() -> TestResult {
+    first_historical_close_with_restore_authority(None).await
+}
+
+#[tokio::test]
+async fn postgres_historical_close_finalizes_with_distinct_restore_notice_authority() -> TestResult
+{
+    first_historical_close_with_restore_authority(Some("oteryn:restore-notices:primary")).await
+}
+
+async fn first_historical_close_with_restore_authority(
+    restore_authority: Option<&str>,
+) -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let portfolio_authority = "oteryn:portfolio-authority";
     let boundary_at = |generation: &str| -> Result<Arc<GameBoundary>> {
@@ -796,6 +820,7 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
                 Some(wire::hex(seed().verifying_key().as_bytes()))
             }
             "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(portfolio_authority.into()),
+            "PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY" => restore_authority.map(str::to_owned),
             _ => None,
         })?
         .boundary(Arc::new(Local), true)?
@@ -811,9 +836,16 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
     let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
     publish_empty_portfolio(&db, &b, &intent, now).await;
 
-    seed_surviving_close_restore(&db, &b.authority, now).await?;
+    seed_surviving_close_restore(&db, restore_authority.unwrap_or(&b.authority), 5, now).await?;
     let b = boundary_at("5")?;
     let s = service(&db, b.clone());
+    // Receipt refusals release their transaction on drop. Wait for the
+    // account row before a sweep that skips locked accounts.
+    let wait_for_receipt_rollback = || {
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(account)
+            .execute(&db.pool)
+    };
     assert!(matches!(
         b.ingest_receipt(&db.pool, &receipt, &[0; 64]).await,
         Err(Error::Unauthorized)
@@ -833,6 +865,7 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
         b.ingest_receipt(&db.pool, &receipt, &signature).await,
         Err(Error::UnknownState)
     ));
+    wait_for_receipt_rollback().await?;
     assert_eq!(s.run_worker(100).await?.blocked, 1);
 
     let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
@@ -870,6 +903,7 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
         ),
         "wrong feed authority"
     );
+    wait_for_receipt_rollback().await?;
     assert_eq!(s.run_worker(100).await?.blocked, 1, "wrong feed authority");
     sqlx::query("UPDATE account_character_feed SET source_authority=$1 WHERE id=1")
         .bind(&b.portfolio_authority)
@@ -887,6 +921,7 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
         ),
         "wrong snapshot authority"
     );
+    wait_for_receipt_rollback().await?;
     assert_eq!(
         s.run_worker(100).await?.blocked,
         1,
@@ -1078,7 +1113,7 @@ async fn r2_operator_releases_historical_close_only_with_fresh_matching_proof() 
             .await,
         Err(Error::UnknownState)
     ));
-    seed_surviving_close_restore(&db, &b.authority, now).await?;
+    seed_surviving_close_restore(&db, &b.authority, 5, now).await?;
     assert!(
         b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
             .await?
@@ -3069,7 +3104,7 @@ async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_evi
         Err(Error::UnknownState | Error::Conflict)
     ));
 
-    seed_surviving_close_restore(&db, &b.authority, now).await?;
+    seed_surviving_close_restore(&db, &b.authority, 5, now).await?;
     sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
         .bind(now).execute(&db.pool).await?;
     sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
@@ -3495,7 +3530,7 @@ async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_pro
             .await,
         Err(Error::UnknownState)
     ));
-    seed_surviving_close_restore(&db, &b.authority, now).await?;
+    seed_surviving_close_restore(&db, &b.authority, 5, now).await?;
     sqlx::query(
         "UPDATE account_character_snapshots SET source_observed_at=$2::bigint-1 WHERE account_id=$1",
     )
@@ -3595,7 +3630,7 @@ async fn restore_late_receipt(decision: Option<&str>, order: ReceiptOrder) -> Te
             .boundary(Arc::new(Local), true)?
             .ok_or(Error::Disabled)
     };
-    let original = boundary_at(3)?;
+    let original = boundary_at(if decision == Some("FINALIZE") { 2 } else { 3 })?;
     let s = service(&db, original.clone());
     let account = db.account().await?;
     if decision == Some("CANCEL") {
@@ -3606,15 +3641,14 @@ async fn restore_late_receipt(decision: Option<&str>, order: ReceiptOrder) -> Te
     }
     let (t, close) = issue(&db, &s, account).await;
     let intent = if let Some(decision) = decision {
-        let resolution_generation = if decision == "FINALIZE" { 5 } else { 4 };
-        let resolution_boundary = boundary_at(resolution_generation)?;
+        let resolution_boundary = boundary_at(4)?;
         let s = service(&db, resolution_boundary);
-        // The generation 3 close survives the restore of generation 4. A
-        // later restore can lose the resolve decision alone.
+        // The generation 2 close survives the restore from 3 to 4. A
+        // later restore can lose the generation 4 resolve decision alone.
         if decision == "FINALIZE" {
             let (_, mut projection) = publish(&db, &original, &close, true).await;
             let now = i64::try_from(now(&mut db.pool.begin().await?).await?)?;
-            seed_surviving_close_restore(&db, &original.authority, now).await?;
+            seed_surviving_close_restore(&db, &original.authority, 4, now).await?;
             projection.projection_epoch = "4".into();
             projection.source_observed_at = now.to_string();
             let bytes = serde_json::to_vec(&projection)?;
@@ -3651,7 +3685,9 @@ async fn restore_late_receipt(decision: Option<&str>, order: ReceiptOrder) -> Te
         .bind(t.id)
         .fetch_one(&db.pool)
         .await?;
-        Intent::parse(&raw)?
+        let resolution = Intent::parse(&raw)?;
+        assert_eq!(resolution.expected_recovery_generation, "4");
+        resolution
     } else {
         close
     };

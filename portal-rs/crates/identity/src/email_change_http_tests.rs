@@ -50,6 +50,34 @@ async fn disabled_routes_are_absent() -> TestResult {
     Ok(())
 }
 #[tokio::test]
+async fn signed_out_email_settings_require_enabled_browser_login() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    let service = Service {
+        pool: pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(DenySecurity),
+    };
+    let app = router(service, SessionLayer::new(pool), true);
+    let path = "/en/account/security/email";
+    let refused = app
+        .clone()
+        .layer(Extension(BrowserLogin(false)))
+        .oneshot(req("GET", path, "", "")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert!(!refused.headers().contains_key(header::LOCATION));
+
+    let redirected = app
+        .layer(Extension(BrowserLogin(true)))
+        .oneshot(req("GET", path, "", "")?)
+        .await?;
+    assert_eq!(redirected.status(), StatusCode::FOUND);
+    assert_eq!(redirected.headers()[header::LOCATION], "/en/login");
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_browser_token_form_csrf_refusal_and_bad_input() -> TestResult {
     let Some(db) = database::Database::open().await? else {
         return Ok(());

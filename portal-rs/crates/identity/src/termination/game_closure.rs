@@ -107,6 +107,7 @@ pub struct GameBoundary {
     recovery: Arc<dyn RecoveryFence>,
     publisher: Option<VerifyingKey>,
     authority: String,
+    restore_notice_authority: String,
     portfolio_authority: String,
 }
 impl GameBoundary {
@@ -127,9 +128,17 @@ impl GameBoundary {
             local,
             recovery,
             publisher: publisher.into(),
+            restore_notice_authority: authority.clone(),
             portfolio_authority: authority.clone(),
             authority,
         })
+    }
+    fn with_restore_notice_authority(mut self, authority: String) -> Result<Self> {
+        if !valid_authority(&authority) {
+            return Err(Error::InvalidInput);
+        }
+        self.restore_notice_authority = authority;
+        Ok(self)
     }
     pub fn with_portfolio_authority(mut self, authority: String) -> Self {
         self.portfolio_authority = authority;
@@ -941,7 +950,7 @@ impl GameBoundary {
                AND notice_json::jsonb->>'source_authority'=$2",
         )
         .bind(format!("{current:020}"))
-        .bind(&self.authority)
+        .bind(&self.restore_notice_authority)
         .fetch_one(&mut **tx)
         .await?)
     }

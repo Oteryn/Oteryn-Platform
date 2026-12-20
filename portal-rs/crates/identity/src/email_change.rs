@@ -214,10 +214,23 @@ pub async fn cancel_pending(
     conn: &mut PgConnection,
     account: AccountId,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE account_email_changes SET cancelled_at=now(),updated_at=now() WHERE account_id=$1 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL")
-        .bind(account)
-        .execute(conn)
-        .await?;
+    cancel_pending_except(conn, account, None).await
+}
+
+async fn cancel_pending_except(
+    conn: &mut PgConnection,
+    account: AccountId,
+    retry: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE account_email_changes SET cancelled_at=now(),updated_at=now()
+         WHERE account_id=$1 AND ($2::uuid IS NULL OR id<>$2)
+           AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL",
+    )
+    .bind(account)
+    .bind(retry)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 /// Closure and email mutations check their shared fence under the account row lock.
@@ -539,9 +552,7 @@ impl Service {
                 }
                 advance_generation(&mut tx, account).await?;
             }
-            if retry.is_none() {
-                cancel_pending(&mut tx, account).await?;
-            }
+            cancel_pending_except(&mut tx, account, retry).await?;
         } else {
             sqlx::query("UPDATE account_email_changes SET cancelled_at=now(),updated_at=now() WHERE account_id=$1 AND kind=$2 AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL").bind(account).bind(kind).execute(&mut *tx).await?;
         }

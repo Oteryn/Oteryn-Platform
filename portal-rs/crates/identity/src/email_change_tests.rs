@@ -3334,6 +3334,47 @@ async fn postgres_recovery_renews_failed_delivery_with_original_revert_and_retry
 }
 
 #[tokio::test]
+async fn postgres_recovery_retry_cancels_other_pending_changes() -> TestResult {
+    let (db, service, account, key) = start_recovery_attempt().await?;
+    let retry_id: Uuid = sqlx::query_scalar("SELECT id FROM account_email_changes")
+        .fetch_one(&db.pool)
+        .await?;
+    let ordinary = Service {
+        security: Arc::new(Authority),
+        ..service.clone()
+    };
+    assert_eq!(
+        ordinary.request(account, input(false, true)).await?,
+        Outcome::Requested
+    );
+    let other_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM account_email_changes WHERE account_id=$1 AND kind='backup' AND cancelled_at IS NULL",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("UPDATE account_email_changes SET expires_at=clock_timestamp() WHERE id=$1")
+        .bind(retry_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+            .await?,
+        Outcome::Requested
+    );
+    let changes: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT id,cancelled_at IS NOT NULL FROM account_email_changes WHERE account_id=$1
+         ORDER BY kind DESC",
+    )
+    .bind(account)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(changes, [(retry_id, false), (other_id, true)]);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_primary_revert_restores_backup_across_delayed_swap_and_replacements() -> TestResult
 {
     let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
