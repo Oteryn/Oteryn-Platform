@@ -1363,3 +1363,54 @@ async fn postgres_passkey_login_renews_expiring_anonymous_binding() {
         db.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn postgres_passkey_renewal_keeps_data_only_within_the_absolute_deadline() {
+    // (idle, absolute, whether data and the absolute deadline are kept)
+    for (idle, absolute, kept) in [
+        ("20 seconds", "1 day", true),
+        ("20 seconds", "20 seconds", false),
+        ("1 hour", "20 seconds", false),
+    ] {
+        let db = database::Database::open()
+            .await
+            .unwrap()
+            .expect("PostgreSQL required");
+        let app = app(&db, None).await;
+        let before: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
+            "UPDATE web_sessions SET data='{\"marker\":true}',
+                idle_expires_at=clock_timestamp()+$1::interval,
+                absolute_expires_at=clock_timestamp()+$2::interval
+             RETURNING absolute_expires_at",
+        )
+        .bind(idle)
+        .bind(absolute)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let start = app
+            .clone()
+            .oneshot(request("authenticate/start", "{}", CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK, "{idle}/{absolute}");
+        let (data, after, long_enough): (serde_json::Value, sqlx::types::time::OffsetDateTime, bool) =
+            sqlx::query_as(
+                "SELECT data, absolute_expires_at,
+                        least(idle_expires_at,absolute_expires_at)>clock_timestamp()+interval '4 minutes'
+                 FROM web_sessions WHERE account_id IS NULL",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(long_enough, "{idle}/{absolute}");
+        if kept {
+            assert_eq!(data, serde_json::json!({"marker": true}));
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(data, serde_json::json!({}));
+            assert!(after > before);
+        }
+        db.close().await.unwrap();
+    }
+}

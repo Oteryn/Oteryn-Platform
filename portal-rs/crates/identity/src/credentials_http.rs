@@ -447,10 +447,20 @@ impl SudoQuery {
     }
 }
 
+/// Staff confirmation routes carry no closure actions: a closure target is
+/// absent there.
+fn closure_actions(
+    closure: Option<Extension<ClosureActions>>,
+) -> Result<ClosureActions, StatusCode> {
+    closure
+        .map(|Extension(closure)| closure)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
 async fn show_sudo(
     Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
-    Extension(closure): Extension<ClosureActions>,
+    closure: Option<Extension<ClosureActions>>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
@@ -460,7 +470,9 @@ async fn show_sudo(
         return signed_out(lang, login.0, false);
     };
     if matches!(return_to, SudoReturn::Closure) {
-        closure.authorize_sudo(&service.pool, account).await?;
+        closure_actions(closure)?
+            .authorize_sudo(&service.pool, account)
+            .await?;
     }
     let requires_totp = mfa::confirmed(&service.pool, account)
         .await
@@ -637,7 +649,7 @@ async fn change(
 async fn sudo(
     Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
-    Extension(closure): Extension<ClosureActions>,
+    closure: Option<Extension<ClosureActions>>,
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
@@ -650,9 +662,11 @@ async fn sudo(
         return Ok(rejection.into_response());
     }
     let (return_to, query, reference) = target?;
-    let for_closure = matches!(return_to, SudoReturn::Closure);
+    let closure = matches!(return_to, SudoReturn::Closure)
+        .then(|| closure_actions(closure))
+        .transpose()?;
     // An unavailable closure action is absent before input or quota is used.
-    if for_closure {
+    if let Some(closure) = closure {
         let account = session.account_id().await.ok_or(StatusCode::UNAUTHORIZED)?;
         closure.authorize_sudo(&service.pool, account).await?;
     }
@@ -686,7 +700,7 @@ async fn sudo(
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if for_closure {
+    if let Some(closure) = closure {
         // A worker or cancellation may have changed availability meanwhile.
         closure.authorize_sudo(&mut *tx, id).await?;
     } else if !service.enabled {

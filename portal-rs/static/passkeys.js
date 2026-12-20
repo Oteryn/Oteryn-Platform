@@ -15,7 +15,9 @@
             body: JSON.stringify(body)
         });
         if (!response.ok) {
-            reloadOnRetry = response.status === 403 && path.startsWith("/authenticate/");
+            // A refused finish burns only its ceremony; a new start can retry.
+            // A refused start means the page's browser binding is stale.
+            reloadOnRetry = response.status === 403 && path === "/authenticate/start";
             throw new Error("Request refused");
         }
         return response.json();

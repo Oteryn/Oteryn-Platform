@@ -36,6 +36,7 @@ impl Handler for Delivery {
             match self.deliver(job).await? {
                 DeliveryOutcome::Complete => Ok(()),
                 DeliveryOutcome::Deferred => Err("top-up temporarily restricted".into()),
+                DeliveryOutcome::Rejected(error) => Err(error),
             }
         })
     }

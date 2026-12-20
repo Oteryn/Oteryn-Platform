@@ -22,9 +22,25 @@ pub const UNSUBSCRIBE_PROBE_READY: &str = "x-oteryn-unsubscribe-ready";
 #[error("serving unsubscribe endpoint unavailable")]
 pub(crate) struct Unavailable;
 
+/// The portal answered but serves no unsubscribe probe yet: it predates the
+/// probe or its unsubscribe routes are not mounted. The job waits without
+/// using an attempt.
+#[derive(Debug, thiserror::Error)]
+#[error("serving portal has no unsubscribe probe")]
+pub(crate) struct NotServing;
+
 #[derive(Debug, thiserror::Error)]
 #[error("invalid stored unsubscribe link")]
 pub(crate) struct InvalidLink;
+
+/// Classify a probe answer: ready, not yet served, or unavailable.
+fn probe_result(status: StatusCode, ready: Option<&header::HeaderValue>) -> Result<()> {
+    match status {
+        StatusCode::NO_CONTENT if ready.is_some_and(|value| value == "1") => Ok(()),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Err(NotServing.into()),
+        _ => Err(Unavailable.into()),
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct NewsEndpoint {
@@ -65,14 +81,40 @@ impl NewsEndpoint {
             .await
             .map_err(|_| Unavailable)?
             .map_err(|_| Unavailable)?;
-        if response.status() != StatusCode::NO_CONTENT
-            || response
-                .headers()
-                .get(UNSUBSCRIBE_PROBE_READY)
-                .is_none_or(|value| value != "1")
-        {
-            return Err(Unavailable.into());
-        }
-        Ok(())
+        probe_result(
+            response.status(),
+            response.headers().get(UNSUBSCRIBE_PROBE_READY),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_answers_separate_ready_not_served_and_unavailable() {
+        let ready = header::HeaderValue::from_static("1");
+        let other = header::HeaderValue::from_static("0");
+        let outcome = |status, value| match probe_result(status, value) {
+            Ok(()) => "ready",
+            Err(error) if error.is::<NotServing>() => "not-serving",
+            Err(error) if error.is::<Unavailable>() => "unavailable",
+            Err(_) => "other",
+        };
+        assert_eq!(outcome(StatusCode::NO_CONTENT, Some(&ready)), "ready");
+        assert_eq!(outcome(StatusCode::NO_CONTENT, Some(&other)), "unavailable");
+        assert_eq!(outcome(StatusCode::NO_CONTENT, None), "unavailable");
+        assert_eq!(outcome(StatusCode::OK, Some(&ready)), "unavailable");
+        assert_eq!(outcome(StatusCode::NOT_FOUND, None), "not-serving");
+        assert_eq!(outcome(StatusCode::METHOD_NOT_ALLOWED, None), "not-serving");
+        assert_eq!(
+            outcome(StatusCode::UNPROCESSABLE_ENTITY, None),
+            "unavailable"
+        );
+        assert_eq!(
+            outcome(StatusCode::SERVICE_UNAVAILABLE, None),
+            "unavailable"
+        );
     }
 }

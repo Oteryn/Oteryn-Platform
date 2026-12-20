@@ -1,4 +1,4 @@
-use crate::news_endpoint::{InvalidLink, NewsEndpoint, Unavailable};
+use crate::news_endpoint::{InvalidLink, NewsEndpoint, NotServing, Unavailable};
 use askama::Template;
 use hmac::{Hmac, KeyInit, Mac};
 use lettre::{
@@ -260,6 +260,23 @@ impl Unsubscribe {
         let key = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")?.into_bytes();
         let base = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL")?;
         Self::for_portal(key, base)
+    }
+
+    /// The configured signer, or `None` when either variable is unset. A set
+    /// but unusable value is an error, so a process can refuse to start
+    /// instead of silently dropping its unsubscribe routes and newsletters.
+    pub fn configured_if_set() -> Result<Option<Self>> {
+        Self::if_set(
+            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY").ok(),
+            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL").ok(),
+        )
+    }
+
+    fn if_set(key: Option<String>, base: Option<String>) -> Result<Option<Self>> {
+        match (key, base) {
+            (Some(key), Some(base)) => Self::for_portal(key.into_bytes(), base).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// A signer whose base is a portal unsubscribe route the worker can verify.
@@ -823,29 +840,49 @@ pub struct Delivery {
     news_endpoint: Option<NewsEndpoint>,
 }
 
+/// What the worker does with a claimed email job after a delivery attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Sent, or finished without sending.
+    Complete,
+    /// The serving portal does not answer the unsubscribe probe yet; keep
+    /// the job queued without using an attempt.
+    Deferred,
+    /// The stored News link can never be honoured; stop retrying.
+    Rejected,
+}
+
 impl Delivery {
-    /// `unsubscribe_url` is the configured portal unsubscribe route. Without a
-    /// usable one, News emails stay queued under the normal retry limit.
+    /// `unsubscribe_url` is the configured portal unsubscribe route. Without
+    /// one, News emails stay queued under the normal retry limit; a set but
+    /// unusable one is a configuration error.
     pub fn new(
         notifications: Notifications,
         sender: Arc<dyn EmailSender>,
         unsubscribe_url: Option<&str>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             notifications,
             sender,
-            news_endpoint: unsubscribe_url.and_then(|url| NewsEndpoint::new(url).ok()),
-        }
+            news_endpoint: unsubscribe_url.map(NewsEndpoint::new).transpose()?,
+        })
     }
 
-    pub async fn deliver(&self, job: &outbox::Job) -> Result<()> {
-        self.notifications
+    pub async fn deliver(&self, job: &outbox::Job) -> Result<Dispatch> {
+        match self
+            .notifications
             .deliver_checked(
                 job,
                 self.sender.as_ref(),
                 NewsVerifier::Serving(self.news_endpoint.as_ref()),
             )
             .await
+        {
+            Ok(()) => Ok(Dispatch::Complete),
+            Err(error) if error.is::<NotServing>() => Ok(Dispatch::Deferred),
+            Err(error) if error.is::<InvalidLink>() => Ok(Dispatch::Rejected),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1328,6 +1365,73 @@ mod reminder_tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn delivery_refuses_an_unusable_unsubscribe_route_at_construction() -> Result<()> {
+        let pool = PgPool::connect_lazy("postgres://fixture.invalid/unused")?;
+        let delivery = |url: Option<&str>| {
+            Delivery::new(
+                Notifications {
+                    pool: pool.clone(),
+                    accounts: Arc::new(DenyAccounts),
+                    unsubscribe: Unsubscribe::new(
+                        vec![42; 32],
+                        "https://portal.example/en/unsubscribe".into(),
+                    )?,
+                },
+                Arc::new(CaptureSender::default()),
+                url,
+            )
+        };
+        assert!(delivery(None)?.news_endpoint.is_none());
+        assert!(
+            delivery(Some("https://portal.example/en/unsubscribe"))?
+                .news_endpoint
+                .is_some()
+        );
+        for invalid in [
+            "https://portal.example/en/unsubscribe/",
+            "https://portal.example/elsewhere",
+            "http://portal.example/en/unsubscribe",
+        ] {
+            assert!(delivery(Some(invalid)).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsubscribe_configuration_is_absent_valid_or_refused() {
+        let key = || Some("k".repeat(32));
+        let url = |value: &str| Some(value.to_owned());
+        assert!(matches!(Unsubscribe::if_set(None, None), Ok(None)));
+        assert!(matches!(Unsubscribe::if_set(key(), None), Ok(None)));
+        assert!(matches!(
+            Unsubscribe::if_set(None, url("https://portal.example/en/unsubscribe/")),
+            Ok(None)
+        ));
+        for valid in [
+            "https://portal.example/unsubscribe",
+            "https://portal.example/en/unsubscribe",
+            "https://portal.example/pl/unsubscribe",
+        ] {
+            assert!(
+                matches!(Unsubscribe::if_set(key(), url(valid)), Ok(Some(_))),
+                "{valid}"
+            );
+        }
+        for invalid in [
+            "https://portal.example/en/unsubscribe/",
+            "http://portal.example/en/unsubscribe",
+            "https://portal.example/de/unsubscribe",
+            "https://user@portal.example/en/unsubscribe",
+            "not a url",
+        ] {
+            assert!(
+                Unsubscribe::if_set(key(), url(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[tokio::test]

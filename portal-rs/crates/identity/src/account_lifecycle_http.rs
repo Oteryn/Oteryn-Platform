@@ -53,12 +53,12 @@ impl ClosureActions {
     }
 
     /// A new request needs open intake and no closure that is pending or
-    /// still waiting for its Game restoration.
+    /// still waiting for its Game restoration, decided as new intake decides
+    /// it rather than from the displayed Game state.
     fn intake_available(self, status: Option<&ClosureStatus>) -> bool {
         self.intake_enabled
             && status.is_none_or(|state| {
-                state.platform == PlatformState::Cancelled
-                    && state.game_message() != Some("restoration-pending")
+                state.platform == PlatformState::Cancelled && !state.restoration_pending
             })
     }
 
@@ -185,15 +185,26 @@ impl termination::Boundary for TerminationBoundary {
         })
     }
 }
-pub fn configured_router(pool: PgPool, termination: termination::Terminations) -> Router {
-    router(
+/// Fails when the unsubscribe signer is configured but unusable, rather
+/// than serving without the unsubscribe routes.
+pub fn configured_router(
+    pool: PgPool,
+    termination: termination::Terminations,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let signer = oteryn_notify::Unsubscribe::configured_if_set().map_err(|_| {
+        "OTERYN_NOTIFY_UNSUBSCRIBE_URL is not a usable portal unsubscribe route \
+         (https://host/unsubscribe, /en/unsubscribe or /pl/unsubscribe)"
+    })?;
+    Ok(router_with_signer(
         pool,
         termination,
         oteryn_identity::navigation::game_closure_enabled(),
         oteryn_identity::navigation::closure_enabled(),
-    )
+        signer,
+    ))
 }
 
+#[cfg(test)]
 pub(super) fn router(
     pool: PgPool,
     termination: termination::Terminations,
@@ -1739,6 +1750,7 @@ mod deletion_tests {
                 .await?;
         let runtime = crate::account_closure::configured(pool.clone())?;
         let app = configured_router(pool.clone(), runtime.terminations)
+            .map_err(|error| error.to_string())?
             .layer(Extension(Language::En))
             .layer(Extension(ConnectInfo(
                 "127.0.0.1:12345".parse::<SocketAddr>()?,

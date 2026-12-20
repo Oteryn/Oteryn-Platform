@@ -1467,6 +1467,35 @@ async fn pg_recovery_replay_refuses_when_device_idle_lease_expires_during_signin
 }
 
 #[tokio::test]
+async fn pg_fresh_login_advertises_handle_only_until_the_idle_lease() -> TestResult {
+    let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let (_, _, family, now) = keyed_family(&r).await?;
+    let native = bound_ticket(&r, family).await?;
+    // The handle lives until the absolute deadline; the idle lease ends first.
+    sqlx::query("UPDATE device_sessions SET idle_expires_at=$2 WHERE id=$1")
+        .bind(family)
+        .bind(now + 60)
+        .execute(&r.db.pool)
+        .await?;
+    let raw = login3(&native, Uuid::now_v7(), None);
+    let (status, body) = admit(r.app()?, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let handle = success3(&body, &raw)?.recovery.ok_or("handle")?;
+    assert!(
+        (50..=60).contains(&handle.expires_in),
+        "{}",
+        handle.expires_in
+    );
+    let (revoked, _, bound_family, lifetime) = r.db.handle_row(&handle.handle).await?;
+    assert_eq!((revoked, bound_family), (None, Some(family)));
+    assert!(
+        lifetime > 60,
+        "the stored handle keeps its own expiry: {lifetime}"
+    );
+    r.close().await
+}
+
+#[tokio::test]
 async fn pg_fresh_login_omits_handle_when_idle_lease_expires_after_mint() -> TestResult {
     let r = Recovery::open().await?.ok_or("PostgreSQL required")?;
     wait_on_insert(&r.db, false, "native_recovery_handles").await?;

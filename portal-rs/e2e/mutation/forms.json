@@ -7366,7 +7366,7 @@
       "route": "/{lang}/account/notifications",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:231",
+          "source": "crates/identity/src/account_lifecycle_http.rs:242",
           "handler": "save"
         }
       ]
@@ -7436,7 +7436,7 @@
       "route": "/{lang}/account/privacy/delete",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:239",
+          "source": "crates/identity/src/account_lifecycle_http.rs:250",
           "handler": "delete"
         }
       ]
@@ -7446,7 +7446,7 @@
       "route": "/{lang}/account/privacy/delete/cancel",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:233",
+          "source": "crates/identity/src/account_lifecycle_http.rs:244",
           "handler": "cancel"
         }
       ]
@@ -8390,7 +8390,7 @@
       "route": "/{lang}/unsubscribe",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:257",
+          "source": "crates/identity/src/account_lifecycle_http.rs:268",
           "handler": "one_click_unsubscribe"
         }
       ]
@@ -8400,7 +8400,7 @@
       "route": "/{lang}/unsubscribe/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:247",
+          "source": "crates/identity/src/account_lifecycle_http.rs:258",
           "handler": "confirm_unsubscribe"
         }
       ]

@@ -1,4 +1,6 @@
 -- Serialize the backfill with credential writers in their account-first order.
+-- The lock is held only for this short transaction: the backfill touches only
+-- unconfirmed immediate address changes still inside their revert window.
 LOCK TABLE accounts IN EXCLUSIVE MODE;
 
 -- Older binaries recognize only the key-only fingerprint. Keep the restricted

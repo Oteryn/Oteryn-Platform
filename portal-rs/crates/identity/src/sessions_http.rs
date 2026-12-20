@@ -475,13 +475,16 @@ pub fn delivery(
         .map_err(|_| "security notifications unavailable")?;
     let sender = oteryn_notify::SmtpSender::configured_with_portal_sender()
         .map_err(|_| "SMTP configuration invalid")?;
-    Ok(Some(oteryn_notify::Delivery::new(
-        notifications,
-        std::sync::Arc::new(sender),
-        std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL")
-            .ok()
-            .as_deref(),
-    )))
+    Ok(Some(
+        oteryn_notify::Delivery::new(
+            notifications,
+            std::sync::Arc::new(sender),
+            std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL")
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|_| "OTERYN_NOTIFY_UNSUBSCRIBE_URL is not a usable portal unsubscribe route")?,
+    ))
 }
 
 #[cfg(test)]

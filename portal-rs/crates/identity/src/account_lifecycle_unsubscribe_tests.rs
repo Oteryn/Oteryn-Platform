@@ -145,6 +145,7 @@ async fn exercise_with_pool(pool: &PgPool, key_file: &str) -> TestResult {
         recipients.push((id, mail, path.to_owned(), token.to_owned()));
     }
     // Older rows can have a valid signature on an unmounted path or no URL.
+    // Neither can be honoured, so each ends on its first attempt.
     sqlx::query(
         "INSERT INTO email_outbox (account_id, category, recipient, subject, text_body, html_body, unsubscribe_url)
          SELECT account_id, category, recipient, 'Older row', text_body, html_body, url
@@ -157,7 +158,7 @@ async fn exercise_with_pool(pool: &PgPool, key_file: &str) -> TestResult {
     .await?;
     sqlx::query(
         "INSERT INTO outbox (kind, payload, idempotency_key, max_attempts)
-         SELECT 'notify.email', to_jsonb(id::text), id::text, 1 FROM email_outbox WHERE subject='Older row'",
+         SELECT 'notify.email', to_jsonb(id::text), id::text, 5 FROM email_outbox WHERE subject='Older row'",
     )
     .execute(&mut *tx)
     .await?;
@@ -173,7 +174,9 @@ async fn exercise_with_pool(pool: &PgPool, key_file: &str) -> TestResult {
         let mut registry = crate::worker::Registry::default();
         let security = oteryn_identity::sessions::security_notifications(pool.clone())
             .map_err(|error| error.to_string())?;
-        registry.notifications(Delivery::new(security, capture.clone(), Some(&base)))?;
+        let delivery = Delivery::new(security, capture.clone(), Some(&base))
+            .map_err(|error| error.to_string())?;
+        registry.notifications(delivery)?;
         registry
             .batch(pool)
             .await
@@ -191,7 +194,24 @@ async fn exercise_with_pool(pool: &PgPool, key_file: &str) -> TestResult {
     )
     .fetch_all(pool)
     .await?;
-    assert_eq!(panel, [("dead".into(), 2), ("failed".into(), 2)]);
+    // The portal without a mounted unsubscribe route defers the campaign
+    // without using its attempts; the unusable older rows are dead at once.
+    assert_eq!(panel, [("dead".into(), 2), ("pending".into(), 2)]);
+    let attempts: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT o.state, o.attempts FROM outbox o JOIN email_outbox e ON o.idempotency_key=e.id::text
+         WHERE e.category='news' ORDER BY o.state, o.attempts",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        attempts,
+        [
+            ("dead".into(), 1),
+            ("dead".into(), 1),
+            ("pending".into(), 0),
+            ("pending".into(), 0),
+        ]
+    );
     for mode in [1, 2] {
         let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE state='pending'")
             .fetch_one(pool)

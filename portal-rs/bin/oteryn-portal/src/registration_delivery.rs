@@ -317,6 +317,7 @@ impl Handler for Mailer {
             match self.deliver(job).await? {
                 DeliveryOutcome::Complete => Ok(()),
                 DeliveryOutcome::Deferred => Err("invitation signing key does not match".into()),
+                DeliveryOutcome::Rejected(error) => Err(error),
             }
         })
     }

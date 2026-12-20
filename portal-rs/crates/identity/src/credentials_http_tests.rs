@@ -1669,6 +1669,68 @@ async fn restoring_closure_does_not_offer_or_grant_sudo_for_new_intake() -> Test
 }
 
 #[tokio::test]
+async fn committed_restoration_offers_new_intake_before_feed_corroboration() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mut browser = ClosureBrowser::new(&db.pool, "en").await?;
+    // The Game committed the restoration; the closure feed has not yet
+    // corroborated it, so the page still shows the restoration as pending.
+    let intent = br#"{"fixture":"resolve"}"#.as_slice();
+    sqlx::query(
+        "WITH cancelled AS (
+             INSERT INTO account_terminations(account_id,scheduled_for,cancelled_at)
+             VALUES($1,now()+interval '14 days',now()) RETURNING id
+         ), work AS (
+             INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,resolution)
+             SELECT id,$1,1,uuidv7(),'CANCEL' FROM cancelled RETURNING termination_id
+         ), command AS (
+             INSERT INTO plat3_closure_commands(operation_id,termination_id,source_revision,command,intent,intent_sha256)
+             SELECT uuidv7(),termination_id,1,'ResolveAccountClosure',$2,sha256($2) FROM work
+             RETURNING operation_id
+         )
+         INSERT INTO plat3_closure_receipts(operation_id,receipt,signature,receipt_sha256,recovery_generation)
+         SELECT operation_id,$3,decode(repeat('00',64),'hex'),sha256($3),'3' FROM command",
+    )
+    .bind(browser.owner)
+    .bind(intent)
+    .bind(br#"{"outcome":"COMMITTED"}"#.as_slice())
+    .execute(&db.pool)
+    .await?;
+    let app = closure_app(&db.pool, true, true, false)?;
+    let page = browser.send(&app, "GET", CLOSURE, "").await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(page.into_body(), 65536).await?;
+    let html = std::str::from_utf8(&html)?;
+    assert!(html.contains("data-closure-game=\"restoration-pending\""));
+    assert!(html.contains(CLOSURE_SUDO));
+    let form = browser.send(&app, "GET", CLOSURE_SUDO, "").await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let confirmed = browser.send(&app, "POST", CLOSURE_SUDO, PASSWORD).await?;
+    assert_eq!(confirmed.status(), StatusCode::FOUND);
+    browser.adopt_rotation(&confirmed).await?;
+    let bad_request = browser.send(&app, "POST", CLOSURE, PASSWORD).await?;
+    assert_eq!(bad_request.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let accepted = browser
+        .send(
+            &app,
+            "POST",
+            CLOSURE,
+            &format!("{PASSWORD}&confirmation=TERMINATE"),
+        )
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::SEE_OTHER);
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_terminations WHERE account_id=$1 AND cancelled_at IS NULL",
+    )
+    .bind(browser.owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(open, 1);
+    db.close().await
+}
+
+#[tokio::test]
 async fn cancellation_resolves_availability_before_form_refusal() -> TestResult {
     let db = database::Database::open()
         .await?

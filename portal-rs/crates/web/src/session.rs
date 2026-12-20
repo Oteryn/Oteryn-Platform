@@ -1034,8 +1034,10 @@ impl BrowserSession {
         .await
     }
 
-    /// Give a live anonymous session a new identifier, CSRF token and full
-    /// lifetime, keeping its data. Apply the rotation after the commit.
+    /// Give a live anonymous session a new identifier, CSRF token and idle
+    /// lifetime. Its data never outlives the original absolute deadline: when
+    /// that deadline ends sooner, the session restarts empty with a full
+    /// lifetime instead. Apply the rotation after the commit.
     pub async fn renew_anonymous_in(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -1048,7 +1050,10 @@ impl BrowserSession {
         let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
             "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,updated_at=clock_timestamp(),
                 idle_expires_at=clock_timestamp()+make_interval(secs=>$4),
-                absolute_expires_at=clock_timestamp()+make_interval(secs=>$5)
+                data=CASE WHEN absolute_expires_at>=clock_timestamp()+make_interval(secs=>$4)
+                          THEN data ELSE '{}'::jsonb END,
+                absolute_expires_at=CASE WHEN absolute_expires_at>=clock_timestamp()+make_interval(secs=>$4)
+                          THEN absolute_expires_at ELSE clock_timestamp()+make_interval(secs=>$5) END
              WHERE id_hash=$1 AND account_id IS NULL
                 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
              RETURNING session_id,least(idle_expires_at,absolute_expires_at)",

@@ -1,5 +1,5 @@
 //! Read-only account closure status derived from the lifecycle and retained Game evidence.
-use super::game_closure::RETRYABLE_REFUSALS;
+use super::game_closure::{RETRYABLE_REFUSALS, restoration_pending_sql};
 use super::{AccountId, Error, Result, Terminations};
 use sqlx::{PgPool, types::time::OffsetDateTime};
 use uuid::Uuid;
@@ -40,6 +40,9 @@ pub struct ClosureStatus {
     pub platform: PlatformState,
     pub game: GameState,
     pub close_issued: bool,
+    /// A cancelled closure still holds its Game restoration, so a new
+    /// closure cannot start; the same predicate as new intake.
+    pub restoration_pending: bool,
 }
 
 impl ClosureStatus {
@@ -89,6 +92,7 @@ struct Evidence {
     outcome: Option<String>,
     result_code: Option<String>,
     terminal_confirmed: bool,
+    restoration_pending: bool,
 }
 
 impl From<Evidence> for ClosureStatus {
@@ -129,6 +133,7 @@ impl From<Evidence> for ClosureStatus {
             platform,
             game,
             close_issued: e.close_issued,
+            restoration_pending: e.restoration_pending,
         }
     }
 }
@@ -156,7 +161,7 @@ async fn read<'a>(
 ) -> Result<Option<ClosureStatus>> {
     // A committed resolution is displayed as confirmed only when the retained
     // current-epoch live or retained projection corroborates the exact receipt.
-    let evidence: Option<Evidence> = sqlx::query_as(
+    let evidence: Option<Evidence> = sqlx::query_as(concat!(
         "SELECT t.id, t.scheduled_for, t.scheduled_for <= now() AS due,
                 t.cancelled_at IS NOT NULL AS cancelled, t.finalized_at IS NOT NULL AS finalized,
                 w.close_operation_id IS NOT NULL AS close_issued,
@@ -172,7 +177,10 @@ async fn read<'a>(
                     AND record.data->>'operation_id' = attempt.operation_id::text
                     AND record.data->>'lifecycle_generation' = attempt.receipt->'result_data'->>'lifecycle_generation'
                     AND record.data->>'proof_sha256' = attempt.receipt->'result_data'->>'proof_sha256'
-                    AND record.data->>'receipt_digest' = encode(attempt.receipt_sha256,'hex'), false) AS terminal_confirmed
+                    AND record.data->>'receipt_digest' = encode(attempt.receipt_sha256,'hex'), false) AS terminal_confirmed,
+                ",
+        restoration_pending_sql!("t.account_id", "$3"),
+        " AS restoration_pending
          FROM account_terminations t
          LEFT JOIN plat3_closure_work w ON w.termination_id=t.id AND w.account_id=t.account_id
          LEFT JOIN plat3_closure_feed f ON f.id=1
@@ -197,9 +205,10 @@ async fn read<'a>(
          WHERE (t.account_id=$1 AND $2::uuid IS NULL)
             OR (t.id=$2 AND $1::uuid IS NULL)
          ORDER BY t.created_at DESC, t.id DESC LIMIT 1",
-    )
+    ))
     .bind(owner)
     .bind(reference)
+    .bind(&RETRYABLE_REFUSALS[..])
     .fetch_optional(db)
     .await?;
     Ok(evidence.map(Into::into))

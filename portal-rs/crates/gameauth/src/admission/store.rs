@@ -518,9 +518,11 @@ impl PreparedResponse {
             // The recovery caller maps this rejection to HandleRejected.
             return Err(Error::TicketRejected);
         }
-        let recovery_expires = self.recovery_expires.filter(|_| {
+        // Recovery needs a live device lease, so advertise the earlier deadline;
+        // an ended lease leaves no remaining time and omits the handle.
+        let recovery_expires = self.recovery_expires.map(|handle| {
             self.recovery_lease_expires
-                .is_none_or(|lease| now.div_euclid(1000) < lease)
+                .map_or(handle, |lease| handle.min(lease))
         });
         wire::refresh_validity(&self.response, self.expires, now, recovery_expires)
     }
