@@ -123,10 +123,13 @@ pub struct SpawnPoint {
     #[serde(flatten)]
     pub point: Point,
     pub wiki_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki_url: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Viewport {
+    lang: Option<String>,
     version: String,
     publication: Option<Uuid>,
     floor: u8,
@@ -149,7 +152,13 @@ async fn spawn_layer(
     Query(view): Query<Viewport>,
     wiki: Option<Extension<Arc<dyn crate::web::WikiLinks>>>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
-    if view.min_x > view.max_x || view.min_y > view.max_y {
+    if view.min_x > view.max_x
+        || view.min_y > view.max_y
+        || view
+            .lang
+            .as_deref()
+            .is_some_and(|lang| !matches!(lang, "en" | "pl"))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let world = WorldStore::new(pool, WorldOptions { enabled: true });
@@ -199,6 +208,7 @@ async fn spawn_layer(
                         spawn: entity.key.clone(),
                         point,
                         wiki_link: false,
+                        wiki_url: None,
                     });
                     if output.len() > 100_000 {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -215,9 +225,26 @@ async fn spawn_layer(
             .iter()
             .filter_map(|(key, visible)| visible.then_some(key.as_str()))
             .collect();
-        let linked = wiki.visible_keys("creatures", &keys).await;
+        let linked = wiki
+            .visible_keys(
+                view.lang.as_deref().unwrap_or("en"),
+                version,
+                "creatures",
+                &keys,
+            )
+            .await;
         for point in &mut output {
             point.wiki_link = linked.contains(&point.point.creature);
+            if let Some(lang) = &view.lang
+                && point.wiki_link
+            {
+                point.wiki_url = Some(crate::web::wiki_entity_href(
+                    lang,
+                    "creatures",
+                    &point.point.creature,
+                    version,
+                ));
+            }
         }
     }
     if world.active_version_id().await.map_err(unavailable)? != Some(version) {

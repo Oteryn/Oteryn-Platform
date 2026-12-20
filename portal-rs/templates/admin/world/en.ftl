@@ -59,3 +59,5 @@ record_change_limit = Showing the first 50 record changes.
 candidate_retired = This snapshot or its authority epoch has been retired.
 candidate_authorized = Authorized for the next refresh.
 authorize_candidate = Authorize publication
+
+restore_configured = Restore configured catalog

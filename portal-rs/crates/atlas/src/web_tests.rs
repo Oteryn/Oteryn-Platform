@@ -33,6 +33,8 @@ struct PublishedWikiNpc;
 impl WikiLinks for PublishedWikiNpc {
     fn visible_keys<'a>(
         &'a self,
+        _lang: &'a str,
+        _version: Uuid,
         kind: &'a str,
         keys: &'a [&'a str],
     ) -> Pin<Box<dyn Future<Output = HashSet<String>> + Send + 'a>> {
@@ -421,6 +423,7 @@ async fn postgres_viewer_routes() -> TestResult {
         StatusCode::NOT_FOUND
     );
     let pinned = app
+        .clone()
         .oneshot(
             Request::get("/en/atlas?z=99&version=01900000-0000-7000-8000-000000000001")
                 .body(Body::empty())?,
@@ -430,6 +433,16 @@ async fn postgres_viewer_routes() -> TestResult {
     assert_eq!(pinned.headers()[header::CACHE_CONTROL], "no-store");
     let pinned_body = String::from_utf8(to_bytes(pinned.into_body(), 4096).await?.to_vec())?;
     assert!(pinned_body.contains("World data is currently unavailable."));
+
+    let stale = app
+        .oneshot(Request::get(format!("/en/atlas?version={next}")).body(Body::empty())?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()[header::CACHE_CONTROL], "no-store");
+    let stale_body = String::from_utf8(to_bytes(stale.into_body(), 4096).await?.to_vec())?;
+    assert!(
+        stale_body.contains("This Atlas link is for a world publication that is no longer active.")
+    );
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;

@@ -517,7 +517,7 @@ async fn configured_world_alias_child() -> TestResult {
         if mode == "enabled" {
             StatusCode::OK
         } else {
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::NOT_FOUND
         }
     );
     db.close().await?;

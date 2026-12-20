@@ -194,7 +194,9 @@ async function huntingPlacesLayer(browser, page, origin) {
     await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
     const linkedSpawn = page.locator('.spawn-panel details').first();
     await linkedSpawn.locator('summary').click();
-    assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), '/en/wiki/creatures/visible');
+    const publication = new URL(page.url()).searchParams.get('version');
+    assert.ok(publication);
+    assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), `/en/wiki/creatures/visible?version=${publication}`);
     await page.unroute(spawnPath);
     await page.evaluate(() => {
       window.historyThrottleAttempts = 0;

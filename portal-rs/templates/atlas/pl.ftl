@@ -17,3 +17,5 @@ unavailable = Dane świata są obecnie niedostępne.
 search-label = Znajdź NPC na mapie
 search-button = Szukaj
 search-empty = Nie znaleziono pasujących znaczników NPC.
+
+version-stale = Ten link do atlasu dotyczy publikacji świata, która nie jest już aktywna.

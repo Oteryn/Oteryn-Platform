@@ -13,7 +13,7 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
       const cell = {x: 100, y: 200, floor: 7};
       const data = {
         ...cell, zoom: 0, publication: 'fixture', wiki_entities: enabled,
-        wiki_npcs: enabled ? ['keeper'] : [],
+        npc_wiki_links: enabled ? {keeper: `/${lang}/wiki/npcs/keeper?version=fixture`} : {},
         markers: [{...cell, entity_key: 'keeper'}],
         manifests: [{floor: 7, bounds: {min_x: 0, min_y: 0, max_x: 256, max_y: 256}, levels: [{z: 0}]}],
       };
@@ -31,13 +31,14 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
         } else if (path === `/atlas/spawns-text/${lang}`) {
           await route.fulfill({json: {spawns: 'Spawns', respawn: 'Respawn'}});
         } else if (path === '/atlas/spawns') {
-          await route.fulfill({json: [{cell, creature: 'stone golem', spawn: 'fixture', respawn_ms: 90000, wiki_link: enabled}]});
+          await route.fulfill({json: [{cell, creature: 'stone golem', spawn: 'fixture', respawn_ms: 90000, wiki_url: enabled ? `/${lang}/wiki/creatures/stone%20golem?version=fixture` : undefined}]});
         } else {
           await route.fulfill({status: 404});
         }
       });
       await page.goto(`https://atlas.test/${lang}/atlas?x=100&y=200&z=7&zoom=0`);
       await page.addScriptTag({path: resolve(__dirname, '../../../static/atlas/viewer.js')});
+      assert.equal(new URL(page.url()).searchParams.get('version'), 'fixture');
       const npc = page.locator('#entities li');
       const details = page.locator('.spawn-panel details');
       await details.locator('summary').click();
@@ -46,7 +47,7 @@ test('Atlas overlay links follow Wiki entity enablement', async () => {
       assert.match(await creature.textContent(), /^stone golem; Respawn: 90; /);
       assert.match(await creature.getByRole('link', {name: '100, 200, 7'}).getAttribute('href'),
         new RegExp(`^/${lang}/atlas/7/100/200\\?`));
-      for (const [row, href] of [[npc, `/${lang}/wiki/npcs/keeper`], [creature, `/${lang}/wiki/creatures/stone%20golem`]]) {
+      for (const [row, href] of [[npc, `/${lang}/wiki/npcs/keeper?version=fixture`], [creature, `/${lang}/wiki/creatures/stone%20golem?version=fixture`]]) {
         assert.deepEqual(await row.locator('a[href*="/wiki/"]').evaluateAll(links => links.map(link => link.getAttribute('href'))),
           enabled ? [href] : []);
       }
