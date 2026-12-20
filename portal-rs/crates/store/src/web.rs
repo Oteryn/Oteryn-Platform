@@ -858,7 +858,7 @@ async fn coins(
         if let Some(id) = status.checkout {
             match s.backend.checkout(account, id, None).await {
                 Ok(Some(checkout)) => {
-                    p.message = locale.text(&checkout.status);
+                    p.message = locale.text(checkout.status_key(s.flags.top_ups));
                     p.retry_checkout = (s.flags.top_ups && checkout.retry_delivery).then_some(id);
                     if s.coin_maturity && checkout.status == "checkout-credited" {
                         // The legacy sandbox checkout credits eligible coins at posting.
