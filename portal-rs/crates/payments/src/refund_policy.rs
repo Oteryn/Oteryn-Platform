@@ -132,6 +132,13 @@ pub enum Delivery {
 
 const DISPUTE_PAYOUT_EVIDENCE: &str = "coin_purchase.dispute_refund_readback";
 
+/// Whether `prepare_in` asks the provider which merchant owns the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MerchantCheck {
+    Skip,
+    Verify,
+}
+
 enum StripePosting {
     Retry,
     FirstAttempt,
@@ -313,14 +320,17 @@ impl Dispatch {
             .push(")))");
     }
 
-    /// Staff authorization and four-eyes approval belong to Commerce.
+    /// Staff authorization and four-eyes approval belong to Commerce. A
+    /// preview renders a page while holding row locks, so it never calls the
+    /// provider; the booking in `queue_in` verifies the merchant.
     pub async fn preview_in(
         &self,
         tx: &mut PgConnection,
         intent: Uuid,
         coins: Option<i64>,
     ) -> Result<Refund, Refusal> {
-        self.prepare_in(tx, intent, Uuid::nil(), coins, None).await
+        self.prepare_in(tx, intent, Uuid::nil(), coins, None, MerchantCheck::Skip)
+            .await
     }
 
     /// A checkout caller supplies the authenticated payer. Commerce supplies
@@ -338,7 +348,7 @@ impl Dispatch {
             return Err(Refusal::InvalidAmount);
         }
         let refund = self
-            .prepare_in(tx, intent, request_id, coins, payer)
+            .prepare_in(tx, intent, request_id, coins, payer, MerchantCheck::Verify)
             .await?;
         // Serialize request IDs across both booking tables. The purchase lock
         // alone cannot exclude a concurrent booking on a different purchase.
@@ -454,6 +464,7 @@ impl Dispatch {
         request_id: Uuid,
         coins: Option<i64>,
         payer: Option<Uuid>,
+        merchant_check: MerchantCheck,
     ) -> Result<Refund, Refusal> {
         let (state, account, captured_minor, captured_currency): (String, Uuid, i64, String) =
             sqlx::query_as(
@@ -495,7 +506,7 @@ impl Dispatch {
                     && state == "succeeded"
                     && verified_pre_credit(tx, &purchase, merchant).await?))
         {
-            if pre_credit_request.is_none() {
+            if pre_credit_request.is_none() && merchant_check == MerchantCheck::Verify {
                 self.verify_booking_merchant().await?;
             }
             return Ok(Refund {
@@ -526,7 +537,9 @@ impl Dispatch {
                 {
                     return Err(Refusal::UnavailablePurchase);
                 }
-                self.verify_booking_merchant().await?;
+                if merchant_check == MerchantCheck::Verify {
+                    self.verify_booking_merchant().await?;
+                }
                 false
             }
         };

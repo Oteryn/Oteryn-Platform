@@ -8578,6 +8578,93 @@ async fn postgres_refund_booking_and_delivery_wait_for_a_rotated_stripe_key() ->
 }
 
 #[tokio::test]
+async fn postgres_refund_preview_skips_the_merchant_lookup_that_booking_requires() -> TestResult {
+    use crate::refund_policy::{Dispatch, Refusal};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    for pre_credit in [false, true] {
+        let remote = Arc::new(QualifiedRemote::default());
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        if pre_credit {
+            sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+                .bind(h.payer)
+                .execute(&h.pool)
+                .await?;
+        }
+        h.deliver(
+            &charge_capture(
+                &order,
+                "preview_capture",
+                webhook::now()?,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let intent: Uuid =
+            sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+                .bind(order.order_id)
+                .fetch_one(&h.pool)
+                .await?;
+        let dispatch = Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider.clone()),
+        );
+        let mut tx = h.pool.begin().await?;
+        let reachable = dispatch.preview_in(&mut tx, intent, None).await?;
+        tx.rollback().await?;
+        assert_eq!(reachable.coins == 0, pre_credit);
+
+        // An unreachable account lookup and a key of another merchant both
+        // leave the preview intact and refuse the booking.
+        remote
+            .refund_account_unavailable
+            .store(true, Ordering::SeqCst);
+        let mut rotated = provider.clone();
+        rotated.transport = Arc::new(QualifiedRemote {
+            merchant: Some("acct_other"),
+            ..Default::default()
+        });
+        let wrong_key =
+            Dispatch::for_checkout(h.pool.clone(), provider.environment.clone(), Some(rotated));
+        for (checked, refusal) in [
+            (&dispatch, Refusal::Unavailable),
+            (&wrong_key, Refusal::UnavailablePurchase),
+        ] {
+            let mut tx = h.pool.begin().await?;
+            assert_eq!(checked.preview_in(&mut tx, intent, None).await?, reachable);
+            assert_eq!(
+                checked
+                    .queue_in(&mut tx, intent, Uuid::now_v7(), None, Uuid::now_v7(), None)
+                    .await,
+                Err(refusal),
+            );
+            tx.rollback().await?;
+        }
+
+        remote
+            .refund_account_unavailable
+            .store(false, Ordering::SeqCst);
+        let request = Uuid::now_v7();
+        let mut tx = h.pool.begin().await?;
+        let booked = dispatch
+            .queue_in(&mut tx, intent, request, None, Uuid::now_v7(), None)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(
+            (booked.request_id, booked.coins, booked.amount),
+            (request, reachable.coins, reachable.amount)
+        );
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_refund_readback_when_disabled_respects_live_leases() -> TestResult {
     use oteryn_db::outbox::Cleanup;
 
