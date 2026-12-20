@@ -142,6 +142,10 @@ async fn page(
     settings: Settings,
 ) -> Result<Response, StatusCode> {
     let text = |key: &str| text(language.code(), key).map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+    let csrf = session
+        .csrf_token()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let status = session
         .get(FLASH)
         .await
@@ -175,10 +179,7 @@ async fn page(
         lang: language.code().into(),
         title: text(if signed_out { "recover-title" } else { "title" })?,
         status,
-        csrf: session
-            .csrf_token()
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        csrf,
         request: kind == "request",
         signed_out,
         current_email: text("current-email")?,
