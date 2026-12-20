@@ -282,7 +282,13 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     rows!("pd_report_deliveries", "week_start, created_at"),
     rows!(
         "pd_report_notes",
-        "target_kind, target_id, body, created_at, updated_at"
+        "target_kind, target_id, body, created_at, updated_at",
+        "account_id=$1
+         AND NOT EXISTS (
+             SELECT 1 FROM pd_expired_report_session_notes(floor(extract(epoch FROM transaction_timestamp()))::bigint) expired
+             WHERE expired.account_id=$1 AND expired.target_id=pd_report_notes.target_id
+               AND pd_report_notes.target_kind='session'
+         )"
     ),
     rows!(
         "pd_report_preferences",

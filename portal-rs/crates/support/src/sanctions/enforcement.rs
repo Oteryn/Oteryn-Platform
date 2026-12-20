@@ -162,6 +162,13 @@ impl Profiles {
         }
         Ok(profiles)
     }
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self {
+            mute: self.mute && other.mute,
+            jail: self.jail && other.jail,
+        }
+    }
+
     pub fn enabled(&self, profile: Profile) -> bool {
         match profile {
             Profile::Mute => self.mute,
@@ -180,7 +187,7 @@ pub struct Settings {
 }
 impl Settings {
     pub(super) fn allows_profile(self, profile: Profile) -> bool {
-        self.reader_enabled && self.profiles.enabled(profile)
+        self.reader_enabled && self.results_enabled && self.profiles.enabled(profile)
     }
 }
 impl Default for Settings {
@@ -340,7 +347,7 @@ async fn latest_command(
     tx: &mut Transaction<'_, Postgres>,
     stream: Uuid,
 ) -> Result<Option<sqlx::postgres::PgRow>, sqlx::Error> {
-    sqlx::query("SELECT c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
+    sqlx::query("SELECT c.operation_id,c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
             (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint AS refused_high_water
         FROM support_enforcement_commands c
         LEFT JOIN support_enforcement_current_results r
@@ -379,11 +386,21 @@ pub(super) async fn staff_correction_revision(
 /// Platform-local only: `Ok(None)`, nothing written. Ordering per stream is
 /// fenced under the publication lock: `APPLY` opens a stream; `REPLACE` and
 /// `REVOKE` name the stream's current revision as their precondition; `EXPIRE`
-/// reconciles the current timed decision once.
+/// reconciles the current timed decision.
 pub async fn record(
     tx: &mut Transaction<'_, Postgres>,
     profiles: &Profiles,
     command: &Command,
+) -> Result<Option<Recorded>, Error> {
+    record_after(tx, profiles, command, None).await
+}
+
+// A retry names the journal head verified under the publication lock.
+async fn record_after(
+    tx: &mut Transaction<'_, Postgres>,
+    profiles: &Profiles,
+    command: &Command,
+    refused_expiry: Option<Uuid>,
 ) -> Result<Option<Recorded>, Error> {
     let bytes = command.encode()?;
     if !profiles.enabled(command.profile) {
@@ -432,7 +449,9 @@ pub async fn record(
                 }
                 Intent::Expire => {
                     command.decision_revision == current
-                        && matches!(last, Intent::Apply | Intent::Replace)
+                        && (matches!(last, Intent::Apply | Intent::Replace)
+                            || (last == Intent::Expire
+                                && refused_expiry == Some(row.try_get("operation_id")?)))
                 }
             };
             if !fresh {
@@ -1453,6 +1472,12 @@ macro_rules! latest_projection {
                 WHERE h.state IN ('APPLIED','REPLACED') AND d.expires_at_ms IS NOT NULL
                   AND expiry.sanction_stream_id=d.sanction_id
                   AND expiry.decision_revision=d.decision_revision AND expiry.intent='EXPIRE'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM support_enforcement_commands retry
+                      WHERE retry.sanction_stream_id=expiry.sanction_stream_id
+                        AND retry.decision_revision=expiry.decision_revision AND retry.intent='EXPIRE'
+                        AND retry.position>expiry.position
+                  )
                   AND convert_from(refused.result,'UTF8')::jsonb @> jsonb_build_object(
                       'stream_state','ACTIVE','accepted_decision_revision',d.decision_revision
                   )
@@ -2288,6 +2313,18 @@ struct DueExpiry {
     head_state: Option<String>,
 }
 
+#[derive(sqlx::FromRow)]
+struct RefusedExpiry {
+    position: i64,
+    operation_id: Uuid,
+    sanction_stream_id: Uuid,
+    decision_revision: i64,
+    profile: String,
+    account_id: Uuid,
+    character_id: Uuid,
+    policy_revision: i64,
+}
+
 #[derive(Debug)]
 pub struct Expiry {
     pool: PgPool,
@@ -2304,6 +2341,9 @@ impl Expiry {
     }
 
     async fn reconcile(&self) -> Result<(), Error> {
+        if self.profiles == Profiles::default() {
+            return Ok(());
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         if !lock_expiry_publication(&mut tx).await? {
@@ -2335,7 +2375,13 @@ impl Expiry {
                 .map(|&(stream, _, time)| (time, stream));
             page
         };
-        if page.is_empty() {
+        let expired_positions: Vec<_> = self
+            .refused_expiries(&mut tx, None, now, PAGE_SIZE)
+            .await?
+            .into_iter()
+            .map(|expiry| expiry.position)
+            .collect();
+        if page.is_empty() && expired_positions.is_empty() {
             return Ok(());
         }
 
@@ -2439,7 +2485,117 @@ impl Expiry {
                 .await?
                 .ok_or(Error::Stale)?;
         }
+        if !expired_positions.is_empty() {
+            self.recover_wrong_policy(&mut tx, &expired_positions, now)
+                .await?;
+        }
         tx.commit().await?;
+        Ok(())
+    }
+
+    // Older workers could publish an expiry using a different policy from the
+    // timed decision. Both receipts must still be current before retrying it.
+    async fn refused_expiries(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        positions: Option<&[i64]>,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<RefusedExpiry>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT failed.position,failed.operation_id,failed.sanction_stream_id,failed.decision_revision,
+                    failed.profile,failed.account_id,failed.character_id,original.policy_revision
+             FROM support_enforcement_commands failed
+             JOIN support_enforcement_current_results refusal
+               ON refusal.operation_id=failed.operation_id AND refusal.terminal AND refusal.state='REJECTED'
+             JOIN LATERAL (
+                 SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint AS policy_revision,
+                        (convert_from(c.command,'UTF8')::jsonb->>'expires_at_ms')::bigint AS expires_at_ms
+                 FROM support_enforcement_commands c
+                 JOIN support_enforcement_current_results confirmed ON confirmed.operation_id=c.operation_id
+                 WHERE c.sanction_stream_id=failed.sanction_stream_id
+                   AND c.decision_revision=failed.decision_revision AND c.position<failed.position
+                   AND c.intent IN ('APPLY','REPLACE')
+                   AND confirmed.terminal AND confirmed.state IN ('APPLIED','REPLACED')
+                 ORDER BY c.position DESC LIMIT 1
+             ) original ON true
+             WHERE ($1::bigint[] IS NULL OR failed.position=ANY($1))
+               AND failed.intent='EXPIRE' AND original.expires_at_ms<=$2
+               AND ((failed.profile='MUTE' AND $3) OR (failed.profile='JAIL' AND $4))
+               AND convert_from(refusal.result,'UTF8')::jsonb @> jsonb_build_object(
+                   'result_code','CAPABILITY_CONFLICT','stream_state','ACTIVE',
+                   'accepted_decision_revision',failed.decision_revision
+               )
+               AND (convert_from(failed.command,'UTF8')::jsonb->>'policy_revision')::bigint
+                    <>original.policy_revision
+               AND NOT EXISTS (
+                 SELECT 1 FROM support_enforcement_commands newer
+                 WHERE newer.sanction_stream_id=failed.sanction_stream_id
+                   AND (newer.decision_revision,newer.position)>(failed.decision_revision,failed.position)
+               )
+             ORDER BY failed.position LIMIT $5",
+        )
+        .bind(positions)
+        .bind(now)
+        .bind(self.profiles.enabled(Profile::Mute))
+        .bind(self.profiles.enabled(Profile::Jail))
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await?)
+    }
+
+    async fn recover_wrong_policy(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        positions: &[i64],
+        now: i64,
+    ) -> Result<(), Error> {
+        let candidates = self
+            .refused_expiries(tx, Some(positions), now, positions.len() as i64)
+            .await?;
+        for item in candidates {
+            let profile = Profile::parse(&item.profile).ok_or(Error::Encoding)?;
+            let operation_id = Uuid::now_v7();
+            let audit_ref = oteryn_admin::audit::append(
+                tx,
+                oteryn_admin::audit::Entry {
+                    context: oteryn_admin::audit::AuditContext { actor: None, request_id: operation_id },
+                    action: "game.enforcement.expiry_reconciled",
+                    target: &item.sanction_stream_id.to_string(),
+                    before: serde_json::json!({"refused_operation_id": item.operation_id}),
+                    after: serde_json::json!({"operation_id": operation_id, "policy_revision": item.policy_revision}),
+                },
+            ).await.map_err(|_| Error::Encoding)?;
+            let command = Command {
+                operation_id,
+                sanction_stream_id: item.sanction_stream_id,
+                intent: Intent::Expire,
+                profile,
+                decision_revision: item.decision_revision,
+                prior_decision_revision: None,
+                policy_revision: item.policy_revision,
+                account_id: item.account_id,
+                character_id: item.character_id,
+                effective_at_ms: None,
+                expires_at_ms: None,
+                reason_code: None,
+                decided_at_ms: now,
+                audit_ref,
+                correlation_id: operation_id,
+            };
+            record_after(tx, &self.profiles, &command, Some(item.operation_id))
+                .await?
+                .ok_or(Error::Stale)?;
+            sqlx::query(
+                "UPDATE support_character_enforcement_decisions
+                 SET reconcile_at_ms=NULL,expiry_blocked_by=NULL
+                 WHERE sanction_id=$1 AND decision_revision=$2",
+            )
+            .bind(item.sanction_stream_id)
+            .bind(item.decision_revision)
+            .execute(&mut **tx)
+            .await?;
+        }
         Ok(())
     }
 }

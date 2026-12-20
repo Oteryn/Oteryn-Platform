@@ -202,6 +202,166 @@ async fn manage_request(
     Ok(app.clone().oneshot(request).await?)
 }
 
+async fn navigation_request(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    browser_lang: &str,
+) -> TestResult<(StatusCode, String)> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("host", STAFF_HOST)
+                .header("cookie", cookie)
+                .header("accept-language", browser_lang)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = response.status();
+    let html = String::from_utf8(to_bytes(response.into_body(), 256 * 1024).await?.to_vec())?;
+    Ok((status, html))
+}
+
+async fn check_invite_navigation(source: &str) -> TestResult {
+    use crate::console::access;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let (invite, _) = f.create().await?;
+    let (manager, _) = browser_session(pool, f.inviter.account).await?;
+    let (reader, _) = browser_session(pool, f.recipient.account).await?;
+    sqlx::query(
+        "WITH fixtures AS (
+            INSERT INTO roles(key) VALUES ('legacy_invite_reader'), ('role_manager') RETURNING id,key
+        )
+        INSERT INTO role_permissions(role_id,permission)
+        SELECT id,'admin.access' FROM fixtures
+        UNION ALL
+        SELECT id,CASE key WHEN 'legacy_invite_reader' THEN 'admin.staff_invites.list'
+                           ELSE 'admin.roles.manage' END FROM fixtures",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='legacy_invite_reader'")
+        .bind(f.recipient.account)
+        .execute(pool)
+        .await?;
+
+    let app = |enabled| -> TestResult<Router> {
+        let lookup = |name: &str| match name {
+            "OTERYN_ADMIN_PANEL" => Some(if enabled { "true" } else { "false" }.into()),
+            "OTERYN_ADMIN_HOST" => Some(STAFF_HOST.into()),
+            "OTERYN_MFA_KEY" => Some("31".repeat(32)),
+            _ => None,
+        };
+        let panel = crate::web::config_from(&lookup).map_err(|error| error.to_string())?;
+        let identity = PortalIdentity::configured_from(pool.clone(), &lookup);
+        let flags = access::Flags { console: true };
+        Ok(crate::web::router(
+            pool.clone(),
+            panel.clone(),
+            identity.clone(),
+            identity.clone(),
+        )
+        .merge(access::router(
+            pool.clone(),
+            flags,
+            panel,
+            identity.clone(),
+            identity.clone(),
+            access::StoredMetadata::new(pool.clone(), flags, identity, Default::default()),
+        ))
+        .merge(web::router_from(pool.clone(), None, &lookup).map_err(|error| error.to_string())?))
+    };
+    let enabled = app(true)?;
+    let disabled = app(false)?;
+    let legacy = r#"href="/admin/roles/invitations""#;
+
+    for (lang, browser_lang, heading) in [
+        ("pl", "en", "Zaproszenia do zespołu"),
+        ("en", "pl", "Staff invitations"),
+    ] {
+        let path = format!("{source}?lang={lang}");
+        let destination = format!("/admin/staff-invites?lang={lang}");
+        let link = format!(r#"href="{destination}""#);
+        let (status, html) = navigation_request(&enabled, &path, &manager, browser_lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(legacy), "{source} dropped the legacy link");
+        assert!(html.contains(&link), "{source} is missing {link}");
+
+        let (status, html) = navigation_request(&enabled, &path, &reader, browser_lang).await?;
+        if source == "/admin" {
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(legacy));
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(!html.contains("/admin/staff-invites"));
+        let (status, _) = navigation_request(&enabled, &destination, &reader, browser_lang).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        for path in [&path, &destination] {
+            let (status, html) =
+                navigation_request(&disabled, path, &manager, browser_lang).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!html.contains("/admin/staff-invites"));
+        }
+
+        let (status, html) =
+            navigation_request(&enabled, &destination, &manager, browser_lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(html.contains(&format!("<h1>{heading}</h1>")));
+        assert!(html.contains("recipient@example.invalid"));
+        assert!(html.contains(&format!("/admin/staff-invites/{invite}/revoke")));
+        let invalid = format!("{destination}&approval=invalid");
+        let (status, _) = navigation_request(&enabled, &invalid, &manager, browser_lang).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // Viewing invitations needs ManageRoles without legacy permissions or GrantRoles.
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
+        .bind(f.inviter.account)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='role_manager'")
+        .bind(f.inviter.account)
+        .execute(pool)
+        .await?;
+    let (status, html) =
+        navigation_request(&enabled, &format!("{source}?lang=en"), &manager, "pl").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"href="/admin/staff-invites?lang=en""#));
+    assert!(!html.contains(legacy));
+    let (status, html) =
+        navigation_request(&enabled, "/admin/staff-invites?lang=en", &manager, "pl").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("recipient@example.invalid"));
+    assert_eq!(
+        f.actions(invite).await?,
+        vec![("staff.invite.created".into(), f.inviter.account)],
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn roles_links_to_localized_staff_invites() -> TestResult {
+    check_invite_navigation("/admin/roles").await
+}
+
+#[tokio::test]
+async fn access_console_links_to_localized_staff_invites() -> TestResult {
+    check_invite_navigation("/admin/console/access").await
+}
+
+#[tokio::test]
+async fn admin_home_links_to_localized_staff_invites() -> TestResult {
+    check_invite_navigation("/admin").await
+}
+
 fn retry_form(attempts: i32, csrf: &str) -> String {
     format!("_csrf={csrf}&attempts={attempts}&reason=Mail+service+restored")
 }
@@ -1293,6 +1453,66 @@ async fn postgres_disposed_recipient_cannot_be_reinvited_by_replaying_a_request(
 }
 
 #[tokio::test]
+async fn issuance_replays_after_recipient_redaction() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let worker_pool = fixture_pool(&std::env::var("PORTAL_TEST_DATABASE_URL")?, &f.schema).await?;
+    let key = Uuid::now_v7();
+    let email = "unregistered@example.invalid";
+    let issue = |address, roles, locale| {
+        f.invites
+            .create(f.inviter, &f.key, address, roles, locale, request(key))
+    };
+    let id = issue(email, vec![f.role], "pl").await?;
+    sqlx::query(
+        "UPDATE staff_invites SET created_at=now()-interval '40 days',
+         expires_at=now()-interval '38 days' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    oteryn_identity::termination::retention::Retention(worker_pool.clone())
+        .run(10)
+        .await?;
+    let (address, jobs, audits): (String, i64, i64) = sqlx::query_as(
+        "SELECT email,
+                (SELECT count(*) FROM outbox WHERE kind='email.staff-invite'),
+                (SELECT count(*) FROM audit_log WHERE action='staff.invite.created')
+         FROM staff_invites WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((address.as_str(), jobs, audits), ("[redacted]", 0, 1));
+    assert_eq!(
+        issue(" Unregistered@Example.Invalid ", vec![f.role; 2], "pl").await?,
+        id
+    );
+    for (address, roles, locale) in [
+        ("different@example.invalid", vec![f.role], "pl"),
+        (email, vec![Uuid::now_v7()], "pl"),
+        (email, vec![f.role], "en"),
+        ("invalid", vec![f.role], "pl"),
+    ] {
+        assert!(matches!(
+            issue(address, roles, locale).await,
+            Err(Error::InvalidInput)
+        ));
+    }
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM staff_invites),
+                (SELECT count(*) FROM outbox WHERE kind='email.staff-invite'),
+                (SELECT count(*) FROM audit_log WHERE action='staff.invite.created')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(effects, (1, 0, 1));
+    worker_pool.close().await;
+    f.close().await
+}
+
+#[tokio::test]
 async fn postgres_request_keys_survive_upgrade_and_verified_legacy_erasure() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let f = Fixture::open_at(Some(20261207100130)).await?;
@@ -1633,18 +1853,84 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
         .await?;
 
     let make_invite = async |email, locale| {
-        let id = f
-            .invites
-            .create(
-                f.inviter,
-                &f.key,
-                email,
-                vec![platform],
-                locale,
-                request(Uuid::now_v7()),
+        let id = if previous_version.is_some() {
+            // Write the pending invitation in the format used by the previous binary.
+            let id = Uuid::now_v7();
+            let token = new_token()?;
+            let mut tx = pool.begin().await?;
+            let expires: OffsetDateTime = sqlx::query_scalar(
+                "INSERT INTO staff_invites
+                    (id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,
+                     request_key,requires_approval)
+                 VALUES ($1,$2,ARRAY[$3],$4,$5,$6,statement_timestamp(),
+                         statement_timestamp()+interval '48 hours',$7,true)
+                 RETURNING expires_at",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(platform)
+            .bind(f.inviter.account)
+            .bind(token_hash(&token))
+            .bind(locale)
+            .bind(Uuid::now_v7())
+            .fetch_one(&mut *tx)
+            .await?;
+            outbox::enqueue(
+                &mut tx,
+                MAIL_KIND,
+                &json!({"invite":id,"ciphertext":f.key.seal(&token)?}).to_string(),
+                &id.to_string(),
+                expires,
+                DELIVERY_ATTEMPT_BUDGET,
             )
             .await?;
-        f.invites.approve(original, id, REASON).await?;
+            assert_eq!(
+                sqlx::query("UPDATE staff_invites SET approved_by=$2 WHERE id=$1")
+                    .bind(id)
+                    .bind(original.account)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected(),
+                1,
+            );
+            assert_eq!(
+                sqlx::query(
+                    "UPDATE outbox SET run_after=clock_timestamp()
+                     WHERE kind=$1 AND idempotency_key=$2 AND state='pending'",
+                )
+                .bind(MAIL_KIND)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected(),
+                1,
+            );
+            record(
+                &mut tx,
+                original.account,
+                id,
+                "staff.invite.approved",
+                json!({"approved_by":null}),
+                json!({"approved_by":original.account,"roles":[platform],"reason":REASON}),
+            )
+            .await?;
+            tx.commit().await?;
+            id
+        } else {
+            let id = f
+                .invites
+                .create(
+                    f.inviter,
+                    &f.key,
+                    email,
+                    vec![platform],
+                    locale,
+                    request(Uuid::now_v7()),
+                )
+                .await?;
+            f.invites.approve(original, id, REASON).await?;
+            id
+        };
         let payload: String = sqlx::query_scalar(
             "SELECT payload::text FROM outbox WHERE kind=$1 AND idempotency_key=$2",
         )
@@ -1754,6 +2040,10 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
         row.1 = None;
         if previous_version.is_some() {
             row.2["legacy_recipient_verified"] = serde_json::Value::Bool(false);
+            row.2["request_proof"] = serde_json::Value::Null;
+            row.3["mail_attempts_credited"] = json!(0);
+            row.3["mail_delivery_attempt"] = serde_json::Value::Null;
+            row.3["mail_wake_attempt"] = serde_json::Value::Null;
         }
     }
     let actual = read_invites().await?;
@@ -1866,4 +2156,153 @@ async fn check_approval_views(
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_invite_recovers_interrupted_final_claim() -> TestResult {
+    use oteryn_db::outbox;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let (invite, token) = f.create().await?;
+    sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE kind=$1 AND idempotency_key=$2")
+        .bind(MAIL_KIND)
+        .bind(invite.to_string())
+        .execute(pool)
+        .await?;
+    let old = outbox::claim(pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing final claim")?;
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp() WHERE id=$1")
+        .bind(old.id)
+        .execute(pool)
+        .await?;
+    assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+
+    let wrong = DeliveryKey::parse(&"cd".repeat(32)).ok_or("test delivery key")?;
+    assert_eq!(recover_rollback_mail(pool, &wrong).await?, 0);
+    assert_eq!(recover_rollback_mail(pool, &f.key).await?, 1);
+    let current = outbox::claim(pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or("missing recovered claim")?;
+    assert_eq!(current.id, old.id);
+    assert!(current.attempts > old.attempts);
+    assert!(!outbox::finish(pool, &old, None, false).await?);
+    assert!(delivery(pool, &f.key, "{}").await.is_err());
+    assert!(matches!(
+        delivery(pool, &wrong, &current.payload).await?,
+        DeliveryDecision::KeyUnavailable
+    ));
+    assert!(matches!(
+        delivery(pool, &f.key, &current.payload).await?,
+        DeliveryDecision::Send { token: restored, .. } if restored == token
+    ));
+    assert!(!outbox::start_invitation_delivery(pool, &old).await?);
+    assert!(outbox::start_invitation_delivery(pool, &current).await?);
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp() WHERE id=$1")
+        .bind(current.id)
+        .execute(pool)
+        .await?;
+    assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+    assert_eq!(recover_rollback_mail(pool, &f.key).await?, 0);
+    f.close().await
+}
+
+#[tokio::test]
+async fn approval_keeps_recovered_mail_due_in_both_deferral_orders() -> TestResult {
+    use oteryn_db::outbox;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let approver = account(pool, "approver@example.invalid").await?;
+    let platform: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin' RETURNING role_id",
+    )
+    .bind(approver.account)
+    .fetch_one(pool)
+    .await?;
+
+    for approval_first in [true, false] {
+        let id = f
+            .invites
+            .create(
+                f.inviter,
+                &f.key,
+                "recipient@example.invalid",
+                vec![platform],
+                "pl",
+                request(Uuid::now_v7()),
+            )
+            .await?;
+        sqlx::query("UPDATE staff_invites SET expires_at=clock_timestamp()+interval '40 seconds' WHERE id=$1")
+            .bind(id).execute(pool).await?;
+        sqlx::query(
+            "UPDATE outbox SET run_after=clock_timestamp() WHERE idempotency_key=$1 AND kind=$2",
+        )
+        .bind(id.to_string())
+        .bind(MAIL_KIND)
+        .execute(pool)
+        .await?;
+        let old = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing rollback claim")?;
+        assert!(
+            outbox::finish(
+                pool,
+                &old,
+                Some("unknown job kind: email.staff-invite"),
+                true
+            )
+            .await?
+        );
+        assert_eq!(recover_rollback_mail(pool, &f.key).await?, 1);
+        let waiting = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("missing waiting claim")?;
+        assert!(matches!(
+            delivery(pool, &f.key, &waiting.payload).await?,
+            DeliveryDecision::AwaitingApproval
+        ));
+        assert!(matches!(
+            f.invites.approve(f.inviter, id, REASON).await,
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            f.invites.approve(approver, id, "").await,
+            Err(Error::InvalidInput)
+        ));
+        if approval_first {
+            f.invites.approve(approver, id, REASON).await?;
+        }
+        assert!(outbox::defer_invitation(pool, &waiting).await?);
+        if !approval_first {
+            assert!(outbox::claim(pool, 1, 60).await?.is_empty());
+            f.invites.approve(approver, id, REASON).await?;
+        }
+        let ready = outbox::claim(pool, 1, 60)
+            .await?
+            .pop()
+            .ok_or("approval lost the mail wake-up")?;
+        assert!(ready.attempts > waiting.attempts);
+        assert!(!outbox::finish(pool, &waiting, None, false).await?);
+        assert!(matches!(delivery(pool, &f.key, &ready.payload).await?,
+            DeliveryDecision::Send { locale, .. } if locale == "pl"));
+        assert!(outbox::start_invitation_delivery(pool, &ready).await?);
+        assert!(outbox::finish(pool, &ready, None, false).await?);
+        assert_eq!(
+            f.actions(id).await?,
+            [
+                ("staff.invite.created".into(), f.inviter.account),
+                ("staff.invite.approved".into(), approver.account),
+            ]
+        );
+    }
+    f.close().await
 }

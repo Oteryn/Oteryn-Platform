@@ -82,6 +82,7 @@ pub(crate) fn booking_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
 
 pub const JOB_KIND: &str = "payments.coin_refund";
 pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
+const PAYOUT_VERIFIED: &str = "coin_purchase.refund_payout_verified";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
 pub(crate) const REFUSED_CODE: &str = "COIN_ORDER_REFUND_REFUSED";
 pub(crate) const PARTIAL_CODE: &str = "COIN_ORDER_PARTIALLY_REFUNDED";
@@ -122,7 +123,21 @@ pub struct Dispatch {
     post_enabled: bool,
 }
 
+/// A deferred delivery waits for a verified merchant key without spending an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Complete,
+    Deferred,
+}
+
 const DISPUTE_PAYOUT_EVIDENCE: &str = "coin_purchase.dispute_refund_readback";
+
+/// Whether `prepare_in` asks the provider which merchant owns the key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MerchantCheck {
+    Skip,
+    Verify,
+}
 
 enum StripePosting {
     Retry,
@@ -305,14 +320,17 @@ impl Dispatch {
             .push(")))");
     }
 
-    /// Staff authorization and four-eyes approval belong to Commerce.
+    /// Staff authorization and four-eyes approval belong to Commerce. A
+    /// preview renders a page while holding row locks, so it never calls the
+    /// provider; the booking in `queue_in` verifies the merchant.
     pub async fn preview_in(
         &self,
         tx: &mut PgConnection,
         intent: Uuid,
         coins: Option<i64>,
     ) -> Result<Refund, Refusal> {
-        self.prepare_in(tx, intent, Uuid::nil(), coins, None).await
+        self.prepare_in(tx, intent, Uuid::nil(), coins, None, MerchantCheck::Skip)
+            .await
     }
 
     /// A checkout caller supplies the authenticated payer. Commerce supplies
@@ -330,7 +348,7 @@ impl Dispatch {
             return Err(Refusal::InvalidAmount);
         }
         let refund = self
-            .prepare_in(tx, intent, request_id, coins, payer)
+            .prepare_in(tx, intent, request_id, coins, payer, MerchantCheck::Verify)
             .await?;
         // Serialize request IDs across both booking tables. The purchase lock
         // alone cannot exclude a concurrent booking on a different purchase.
@@ -446,6 +464,7 @@ impl Dispatch {
         request_id: Uuid,
         coins: Option<i64>,
         payer: Option<Uuid>,
+        merchant_check: MerchantCheck,
     ) -> Result<Refund, Refusal> {
         let (state, account, captured_minor, captured_currency): (String, Uuid, i64, String) =
             sqlx::query_as(
@@ -487,6 +506,9 @@ impl Dispatch {
                     && state == "succeeded"
                     && verified_pre_credit(tx, &purchase, merchant).await?))
         {
+            if pre_credit_request.is_none() && merchant_check == MerchantCheck::Verify {
+                self.verify_booking_merchant().await?;
+            }
             return Ok(Refund {
                 request_id,
                 intent,
@@ -514,6 +536,9 @@ impl Dispatch {
                     && capture_dispute_blocks_refund(tx, &purchase, merchant, false).await?
                 {
                     return Err(Refusal::UnavailablePurchase);
+                }
+                if merchant_check == MerchantCheck::Verify {
+                    self.verify_booking_merchant().await?;
                 }
                 false
             }
@@ -545,11 +570,57 @@ impl Dispatch {
     }
 
     pub async fn deliver(&self, job: &Job) -> Result<(), Error> {
+        match self.deliver_job(job).await? {
+            Delivery::Complete => Ok(()),
+            Delivery::Deferred => Err(Error::Unavailable),
+        }
+    }
+
+    /// Defer delivery while the configured key cannot be verified for the
+    /// configured merchant, before any attempt is recorded or posted.
+    pub async fn deliver_job(&self, job: &Job) -> Result<Delivery, Error> {
         if job.kind != JOB_KIND {
             return Err(Error::InvalidInput);
         }
         let refund = Refund::from_payload(&job.payload)?;
-        self.deliver_refund(&refund, StripePosting::Retry).await
+        if let Some(stripe) = &self.stripe
+            && stripe.verify_refund_merchant().await.is_err()
+        {
+            return Ok(Delivery::Deferred);
+        }
+        self.deliver_refund(&refund, StripePosting::Retry).await?;
+        Ok(Delivery::Complete)
+    }
+
+    /// Bound orders are offered for refund only while the configured key
+    /// belongs to the configured merchant.
+    pub(crate) async fn offerable_orders(&self, orders: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        if orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bound = self.bound_orders(&self.pool, orders).await?;
+        if bound.is_empty() {
+            return Ok(bound);
+        }
+        if let Some(stripe) = &self.stripe
+            && stripe.verify_refund_merchant().await.is_err()
+        {
+            return Ok(Vec::new());
+        }
+        Ok(bound)
+    }
+
+    async fn verify_booking_merchant(&self) -> Result<(), Refusal> {
+        if let Some(stripe) = &self.stripe {
+            stripe
+                .verify_refund_merchant()
+                .await
+                .map_err(|error| match error {
+                    Error::InvalidInput => Refusal::UnavailablePurchase,
+                    _ => Refusal::Unavailable,
+                })?;
+        }
+        Ok(())
     }
 
     async fn deliver_refund(&self, refund: &Refund, posting: StripePosting) -> Result<(), Error> {
@@ -665,6 +736,12 @@ impl Dispatch {
                     )
                     .await
                 {
+                    Ok(RefundOutcome::Paid(reference)) if stripe.merchant().is_some() => {
+                        if !self.record_verified_payout(refund, &reference).await? {
+                            return Ok(());
+                        }
+                        RefundOutcome::Paid(reference)
+                    }
                     Ok(outcome) => outcome,
                     Err(error) => {
                         return self
@@ -686,6 +763,49 @@ impl Dispatch {
             None => return Err(Error::IllegalTransition),
         };
         self.finish(refund, outcome).await
+    }
+
+    /// Commit the payout ID returned by the authenticated POST before
+    /// settlement, so a later readback can attribute it by ID even if the
+    /// refund's metadata changes. Returns false when the booking is settled.
+    async fn record_verified_payout(
+        &self,
+        refund: &Refund,
+        reference: &str,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        lock_delivery_in(
+            &mut tx,
+            refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
+        if payout_in(&mut tx, refund.order, refund.request_id)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        match verified_payout_in(&mut tx, refund.order, refund.request_id).await? {
+            Some(existing) if existing != reference => return Err(Error::Unavailable),
+            Some(_) => (),
+            None => {
+                audit_order(
+                    &mut tx,
+                    None,
+                    PAYOUT_VERIFIED,
+                    &refund.order.to_string(),
+                    refund.request_id,
+                    Value::Null,
+                    json!({"provider_reference": reference}),
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn recover_stripe(
@@ -1049,6 +1169,7 @@ async fn settle_pre_credit_in(
     refund: &Refund,
     outcome: RefundOutcome,
 ) -> Result<(), Error> {
+    ensure_verified_payout_in(tx, refund, &outcome).await?;
     let (reference, disposition, action) = match outcome {
         RefundOutcome::Paid(reference) => (reference, "paid", "coin_purchase.refund_dispatched"),
         RefundOutcome::Refused(reference) => (reference, "refused", "coin_purchase.refund_refused"),
@@ -1059,8 +1180,19 @@ async fn settle_pre_credit_in(
     if disposition != "refused" && purchase.receipt_id.is_some() {
         return Err(Error::IllegalTransition);
     }
-    // A signed reversal can close the order before the booking's payout is known.
-    if disposition != "refused" && purchase.state != "refunded" {
+    // A signed reversal or a dispute loss can close the order before the
+    // booking's payout is known. The reversal journal keeps the closed state.
+    if disposition != "refused" && purchase.state == "chargeback" {
+        let closed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM payment_intents WHERE id=$1 AND state='chargeback')",
+        )
+        .bind(refund.intent)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !closed {
+            return Err(Error::IllegalTransition);
+        }
+    } else if disposition != "refused" && purchase.state != "refunded" {
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
                  code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
@@ -1165,12 +1297,44 @@ async fn payout_in(
     .await
 }
 
+pub(crate) async fn verified_payout_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+    request: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT after->>'provider_reference' FROM audit_log
+         WHERE request_id=$1 AND target=$2 AND action=$3",
+    )
+    .bind(request)
+    .bind(order.to_string())
+    .bind(PAYOUT_VERIFIED)
+    .fetch_optional(tx)
+    .await
+}
+
+/// A readback fetched before the payout proof committed can be stale.
+/// Recheck under the intent lock before settling a disposition.
+async fn ensure_verified_payout_in(
+    tx: &mut PgConnection,
+    refund: &Refund,
+    outcome: &RefundOutcome,
+) -> Result<(), Error> {
+    match verified_payout_in(tx, refund.order, refund.request_id).await? {
+        Some(expected) if !matches!(outcome, RefundOutcome::Paid(reference) if *reference == expected) => {
+            Err(Error::Unavailable)
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn settle_in(
     tx: &mut Transaction<'_, Postgres>,
     purchase: &Purchase,
     refund: &Refund,
     outcome: RefundOutcome,
 ) -> Result<(), Error> {
+    ensure_verified_payout_in(tx, refund, &outcome).await?;
     let (reference, action, restore) = match outcome {
         RefundOutcome::Paid(reference) => (reference, "coin_purchase.refund_dispatched", false),
         RefundOutcome::Refused(reference) => (reference, "coin_purchase.refund_refused", true),
@@ -1484,7 +1648,14 @@ impl Dispatch {
                  JOIN payment_intents i ON i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
                  WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
                    AND (j.state='dead' OR (NOT $4 AND (j.state='pending'
-                         OR (j.state='running' AND j.leased_until<=clock_timestamp()))))
+                         OR (j.state='running' AND j.leased_until<=clock_timestamp())))
+                       OR (i.provider='test' AND j.state='running' AND j.attempts>=j.max_attempts
+                           AND j.leased_until<=clock_timestamp()
+                           AND EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
+                               AND a.request_id=CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                                   THEN (j.payload->>'request_id')::uuid END
+                               AND a.action IN ('coin_purchase.refund_dispatched',
+                                   'coin_purchase.refund_refused','coin_purchase.refund_superseded'))))
                    AND j.payload->>'order'=j.idempotency_key
                    AND j.payload->>'intent'=o.payment_intent_id::text
                    AND o.environment=$2 AND i.provider=$5

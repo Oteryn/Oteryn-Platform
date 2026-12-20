@@ -248,9 +248,11 @@ async fn postgres_publication_versions_validation_and_refusals() {
         events.save(&auth, c, None, bad).await,
         Err(Error::Invalid)
     ));
+    let mut duplicate = draft("event");
+    duplicate.en.title = "Different event".into();
     assert!(matches!(
-        events.save(&auth, c, None, draft("event")).await,
-        Err(Error::Invalid)
+        events.save(&auth, c, None, duplicate).await,
+        Err(Error::Conflict)
     ));
     let denied = Authorizer::new(
         db.pool.clone(),
@@ -931,6 +933,10 @@ async fn public_html(app: &Router, path: &str) -> String {
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
         .unwrap();
+    response_html(response, path).await
+}
+
+async fn response_html(response: axum::response::Response, path: &str) -> String {
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     String::from_utf8(
         to_bytes(response.into_body(), 2_000_000)
@@ -1605,6 +1611,42 @@ async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
 }
 
 #[tokio::test]
+async fn postgres_keyless_event_create_distinguishes_conflict_from_invalid_input() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let (actor, auth, _) = db.author().await;
+    let actor = context(actor);
+    let events = Events::new(db.pool.clone());
+    let original = draft("keyless-event");
+    let id = events
+        .save(&auth, actor, None, original.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .save(&auth, actor, None, original.clone())
+            .await
+            .unwrap(),
+        id,
+    );
+    let mut changed = original.clone();
+    changed.ends_at += time::Duration::hours(1);
+    assert!(matches!(
+        events.save(&auth, actor, None, changed).await,
+        Err(Error::Conflict)
+    ));
+    let mut invalid = original;
+    invalid.ends_at = invalid.starts_at;
+    assert!(matches!(
+        events.save(&auth, actor, None, invalid).await,
+        Err(Error::Invalid)
+    ));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_event_create_replays_same_form() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open()
@@ -1634,12 +1676,17 @@ async fn postgres_event_create_replays_same_form() {
             .unwrap()
     };
     let mutation = |csrf: &str, key: &str, title: &str| {
+        let key_field = if key.is_empty() {
+            String::new()
+        } else {
+            format!("&request_key={key}")
+        };
         Request::post("/admin/events")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("_csrf={csrf}&request_key={key}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
+            .body(Body::from(format!("_csrf={csrf}{key_field}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
             .unwrap()
     };
     let key = field("request_key");
@@ -1663,6 +1710,21 @@ async fn postgres_event_create_replays_same_form() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::SEE_OTHER);
     assert_eq!(created.headers()["location"], replay.headers()["location"]);
+    let legacy = app
+        .clone()
+        .oneshot(mutation(csrf, "", "Event"))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::SEE_OTHER);
+    assert_eq!(created.headers()["location"], legacy.headers()["location"]);
+    assert_eq!(
+        app.clone()
+            .oneshot(mutation(csrf, "", "Changed"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     for (key, title, status) in [
         (key, "Changed", StatusCode::CONFLICT),
         (
@@ -1784,16 +1846,20 @@ async fn postgres_event_alias_keeps_legacy_identity_across_languages() {
     db.close().await;
 }
 
-fn event_shell(pool: &PgPool) -> Router {
+fn with_portal_shell(app: Router, pool: &PgPool) -> Router {
     let mut registry = oteryn_ui::Registry::default();
     crate::navigation::register(&mut registry);
-    web::public_router(pool.clone()).layer(axum::middleware::from_fn_with_state(
+    app.layer(axum::middleware::from_fn_with_state(
         oteryn_web::chrome::Shell {
             registry,
             sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
         },
         crate::discovery::shell,
     ))
+}
+
+fn event_shell(pool: &PgPool) -> Router {
+    with_portal_shell(web::public_router(pool.clone()), pool)
 }
 
 fn footer_language_link<'a>(html: &'a str, locale: &str) -> &'a str {
@@ -1899,5 +1965,106 @@ async fn postgres_event_calendar_footer_preserves_month_and_page() {
         assert!(!target.contains("Earlier event"));
         assert!(target.contains("id=\"day-2096-04-01\""));
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_event_footer_switch_preserves_preview_revision_and_guard() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let (actor, auth, identity) = db.author().await;
+    let events = Events::new(db.pool.clone());
+    let mut content = draft("english-preview");
+    content.en.title = "English preview".into();
+    content.pl = Some(Translation {
+        title: "Polski podgląd".into(),
+        slug: "polski-podglad".into(),
+        summary: "Opis".into(),
+        body: "Treść".into(),
+    });
+    let id = events
+        .save(&auth, context(actor), None, content.clone())
+        .await
+        .unwrap();
+    let en = format!("/admin/events/{id}/preview/en/1");
+    let pl = format!("/admin/events/{id}/preview/pl/1");
+    let editor = format!("/admin/events/{id}/edit");
+    let app = with_portal_shell(staff(db.pool.clone(), identity.clone()), &db.pool);
+    let english = response_html(request(app.clone(), &en).await, &en).await;
+    let switched = footer_language_link(&english, "pl");
+    assert_eq!(switched, pl);
+    let polish = response_html(request(app.clone(), switched).await, switched).await;
+    assert!(polish.contains("<h1>Polski podgląd</h1>"));
+    assert_eq!(footer_language_link(&polish, "en"), en);
+    assert!(english.contains("<h1>English preview</h1>"));
+
+    let disabled = web::admin_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity.clone(),
+    );
+    let response = request(with_portal_shell(disabled, &db.pool), switched).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let denied = Identity {
+        actor: Uuid::now_v7(),
+        ..identity.clone()
+    };
+    assert_eq!(
+        request(staff(db.pool.clone(), denied), switched)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let no_mfa = Identity {
+        mfa: false,
+        ..identity
+    };
+    assert_eq!(
+        request(staff(db.pool.clone(), no_mfa), switched)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        format!("/admin/events/{id}/preview/xx/1"),
+        format!("/admin/events/{id}/preview/pl/0"),
+    ] {
+        assert_eq!(
+            request(app.clone(), &invalid).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        request(
+            web::public_router(db.pool.clone()),
+            "/pl/events/polski-podglad"
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    content.pl = None;
+    events
+        .save(&auth, context(actor), Some((id, 1)), content)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(app.clone(), switched).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let en = format!("/admin/events/{id}/preview/en/2");
+    let english = response_html(request(app.clone(), &en).await, &en).await;
+    let switched = footer_language_link(&english, "pl");
+    assert_eq!(switched, editor);
+    assert!(
+        response_html(request(app.clone(), switched).await, switched)
+            .await
+            .contains("English preview")
+    );
     db.close().await;
 }

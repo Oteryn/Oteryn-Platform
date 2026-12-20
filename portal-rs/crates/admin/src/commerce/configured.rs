@@ -206,6 +206,22 @@ async fn reconcile_in(db: &mut PgConnection, intent: Uuid) -> Result<Value, Erro
 }
 
 impl PaymentActions for ConfiguredPayments {
+    fn refund_providers(&self) -> RefundProviders {
+        RefundProviders {
+            legacy: self
+                .legacy
+                .as_ref()
+                .is_some_and(|legacy| legacy.refund_providers().legacy),
+            coin: self.coin_refunds.is_some(),
+        }
+    }
+
+    fn supports_payment_intent_review(&self) -> bool {
+        self.legacy
+            .as_ref()
+            .is_some_and(PaymentActions::supports_payment_intent_review)
+    }
+
     async fn inspect(
         &self,
         connection: &mut PgConnection,

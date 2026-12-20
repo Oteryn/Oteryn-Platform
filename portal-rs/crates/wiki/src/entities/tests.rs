@@ -787,13 +787,16 @@ async fn postgres_wiki_language_switches_keep_kind_and_guide_filters() {
     db.close().await;
 }
 
-#[tokio::test]
-async fn postgres_ambiguous_editorial_binding_denies() {
-    let Some(db) = Database::open().await else {
-        return;
-    };
-    db.entity("items", "test", json!({"name":"Test item"}), true, true)
-        .await;
+async fn ambiguous_editorial_binding() -> Option<Database> {
+    let db = Database::open().await?;
+    db.entity(
+        "items",
+        "test",
+        json!({"names":{"en":"Test item","pl":"Przedmiot testowy"},"weight":47}),
+        true,
+        true,
+    )
+    .await;
     let actor = Uuid::now_v7();
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&db.pool).await.unwrap();
     let context = CheckContext {
@@ -817,7 +820,7 @@ async fn postgres_ambiguous_editorial_binding_denies() {
             title: "Ambiguous description".into(),
             slug: format!("description-{n}"),
             summary: "Summary".into(),
-            markdown: "Uncertain prose".into(),
+            markdown: format!("Uncertain prose {n} in {locale}"),
         });
         let id = repo
             .create(context, &translations, Some("items:test"), "")
@@ -844,28 +847,92 @@ async fn postgres_ambiguous_editorial_binding_denies() {
             "Review wiki change"
         ),
     );
-    let loser = match (left, right) {
-        (Ok(()), Err(domain::Error::Conflict)) => ids[1],
-        (Err(domain::Error::Conflict), Ok(())) => ids[0],
+    let winner = match (left, right) {
+        (Ok(()), Err(domain::Error::BindingConflict)) => 0,
+        (Err(domain::Error::BindingConflict), Ok(())) => 1,
         other => panic!("expected one publication and one conflict, got {other:?}"),
     };
+    let loser = ids[1 - winner];
     let (guide, _) = repo.get(context, loser).await.unwrap();
     assert_eq!((guide.status.as_str(), guide.version), ("in_review", 2));
     for lang in ["en", "pl"] {
         let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("Uncertain prose"));
+        assert!(body.contains(&format!("Uncertain prose {winner} in {lang}")));
     }
 
-    // A pre-existing ambiguous publication must still fail closed.
+    // Model a second binding published before the conflict check existed.
     sqlx::query("UPDATE wiki_guides SET status='published',published_at=now() WHERE id=$1")
         .bind(loser)
         .execute(&db.pool)
         .await
         .unwrap();
-    for lang in ["pl", "en"] {
+    Some(db)
+}
+
+#[tokio::test]
+async fn postgres_ambiguous_editorial_binding_denies() {
+    let Some(db) = ambiguous_editorial_binding().await else {
+        return;
+    };
+    for lang in ["en", "pl"] {
+        let pinned = format!("/{lang}/wiki/items/test?version={}", db.version);
+        let (status, body) = db.get(&pinned, true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{pinned}");
+        assert!(!body.contains("Uncertain prose"));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_ambiguous_editorial_binding_preserves_entity_facts() {
+    let Some(db) = ambiguous_editorial_binding().await else {
+        return;
+    };
+    for (lang, title) in [("en", "Test item"), ("pl", "Przedmiot testowy")] {
+        let path = format!("/{lang}/wiki/items/test");
+        let (status, body) = db.get(&path, true).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains(&format!("<h1>{title}</h1>")));
+        assert!(body.contains(&format!("<dt>{}</dt><dd>47</dd>", t(lang, "weight"))));
+        assert!(body.contains(&db.version.to_string()));
+        assert!(body.contains(&t(lang, "no-editorial")));
+        assert!(!body.contains("Uncertain prose"));
+
+        for listing in ["", "/items", "/search?kind=items"] {
+            let (status, body) = db.get(&format!("/{lang}/wiki{listing}"), true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(&format!("href=\"{path}\"")));
+        }
+        let (status, body) = db.get(&path, false).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains(title));
+        for listing in ["", "/search?q=description"] {
+            let (status, body) = db.get(&format!("/{lang}/wiki{listing}"), false).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains(&format!("href=\"{path}\"")));
+            assert!(!body.contains(&format!("href=\"/{lang}/wiki/items\"")));
+            assert!(body.contains("description-0") && body.contains("description-1"));
+        }
+        assert_eq!(
+            db.get(&format!("/{lang}/wiki/items"), false).await.0,
+            StatusCode::NOT_FOUND
+        );
+        for n in 0..2 {
+            let (status, body) = db
+                .get(&format!("/{lang}/wiki/articles/description-{n}"), false)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(&format!("Uncertain prose {n} in {lang}")));
+        }
+        let (status, body) = db.get(&format!("/{lang}/wiki/items/bad%2Fkey"), true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("Uncertain prose"));
+    }
+    db.world().deny(world_kind("items"), "test").await.unwrap();
+    for lang in ["en", "pl"] {
         let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(!body.contains("Uncertain prose"));
     }
     db.close().await;
@@ -1368,8 +1435,26 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
     let Some(db) = Database::open().await else {
         return;
     };
-    db.entity("creatures", "rat", json!({"name":"Rat"}), true, true)
+    db.entity(
+        "creatures",
+        "rat",
+        json!({"definition":{"name":"Rat","loot":{"key":"rat-loot"}}}),
+        true,
+        true,
+    )
+    .await;
+    db.entity("items", "ore", json!({"definition":{}}), true, true)
         .await;
+    db.entity(
+        "loot",
+        "rat-loot",
+        json!({"definition":{"algorithm":"IndependentBernoulliPpm","entries":[
+            {"item":{"key":"ore"},"probability_ppm":125000,"min_count":1,"max_count":1}
+        ]}}),
+        true,
+        true,
+    )
+    .await;
     db.entity("npcs", "guide", json!({"name":"Guide"}), true, true)
         .await;
     sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Spawn.Source','spawn',$2,true),($1,'npc-placements','placement',$3,true)")
@@ -1406,6 +1491,11 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
                 directory: directory.clone(),
                 world: db.world(),
             }))
+            .merge(oteryn_atlas::delivery::router(
+                db.pool.clone(),
+                oteryn_atlas::delivery::Options { enabled: true },
+                WorldOptions { enabled: true },
+            ))
             .layer(axum::Extension(wiki))
     };
     let state = EntityState::new(db.pool.clone(), true);
@@ -1438,7 +1528,9 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
             r#""wiki_npcs":[]"#,
         ),
     ] {
-        for (router, expected) in [(&legacy, linked), (&native, unlinked)] {
+        for (router, expected, links_visible) in
+            [(&legacy, linked, true), (&native, unlinked, false)]
+        {
             let response = router
                 .clone()
                 .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
@@ -1460,13 +1552,39 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
                 html.replace("&#34;", "\"").contains(expected),
                 "missing {expected}: {html}"
             );
+            if marker == "guide" {
+                let href = format!("/en/wiki/npcs/guide?version={}", db.version);
+                assert_eq!(html.contains(&href), links_visible);
+            }
         }
     }
-    for uri in ["/en/wiki/creatures/rat", "/en/wiki/npcs/guide"] {
+    let stale = Uuid::now_v7();
+    for (uri, status) in [
+        (
+            format!("/en/wiki/creatures/rat?version={}", db.version),
+            StatusCode::OK,
+        ),
+        (
+            format!("/en/wiki/npcs/guide?version={}", db.version),
+            StatusCode::OK,
+        ),
+        (
+            format!("/en/wiki/creatures/rat?version={stale}"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/en/wiki/npcs/guide?version=invalid".into(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/en/wiki/npcs/guide?version={0}&version={0}", db.version),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
         let response = legacy
             .clone()
             .oneshot(
-                Request::get(uri)
+                Request::get(uri.as_str())
                     .extension(ConnectInfo(
                         "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
                     ))
@@ -1475,7 +1593,86 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
             )
             .await
             .unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let (path, query) = uri.split_once('?').unwrap();
+            let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains(&format!(r#"<link rel="canonical" href="{path}">"#)));
+            assert!(html.contains(&format!(
+                r#"<link rel="alternate" hreflang="pl" href="/pl{}?{query}">"#,
+                &path[3..]
+            )));
+        }
+    }
+    let uri = format!(
+        "/atlas/spawns?version={version}&publication={stale}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"
+    );
+    let response = legacy
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let invalid_locale = format!(
+        "/atlas/spawns?version={version}&lang=fr&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"
+    );
+    let response = legacy
+        .clone()
+        .oneshot(Request::get(invalid_locale).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    for i in 0..2 {
+        let guide: Uuid = sqlx::query_scalar(
+            "INSERT INTO wiki_guides(id,entity_key,status,published_at) VALUES(uuidv7(),'creatures:rat','published',now()) RETURNING id"
+        ).fetch_one(&db.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+             VALUES(uuidv7(),$1,1,'pl','Guide',$2,'Summary','Text',uuidv7(),'')"
+        ).bind(guide).bind(format!("bound-rat-{i}")).execute(&db.pool).await.unwrap();
+    }
+    for (lang, link) in [("en", true), ("pl", false)] {
+        let uri = format!(
+            "/atlas/spawns?version={version}&lang={lang}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"
+        );
+        let response = legacy
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1_000_000).await.unwrap())
+                .unwrap();
+        assert_eq!(json[0]["wiki_link"], link);
+        let href = link.then(|| format!("/{lang}/wiki/creatures/rat?version={}", db.version));
+        assert_eq!(json[0]["wiki_url"].as_str(), href.as_deref());
+        let response = legacy
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/atlas/delivery?item=ore"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 1_000_000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("rat</"));
+        assert_eq!(
+            html.contains(&format!(
+                r#"href="/{lang}/wiki/creatures/rat?version={}""#,
+                db.version
+            )),
+            link
+        );
     }
     std::fs::remove_dir_all(directory).unwrap();
     db.close().await;

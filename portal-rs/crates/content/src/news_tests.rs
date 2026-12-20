@@ -665,6 +665,11 @@ async fn postgres_news_lifecycle() {
         .next()
         .unwrap();
     let mutation = |token: &str, key: &str, title: &str| {
+        let key_field = if key.is_empty() {
+            String::new()
+        } else {
+            format!("&request_key={key}")
+        };
         Request::builder()
             .method("POST")
             .uri("/admin/news")
@@ -673,7 +678,7 @@ async fn postgres_news_lifecycle() {
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "_csrf={token}&reason=Review+news+change&request_key={key}&slug=browser-news&title={title}&body=Body&published_at="
+                "_csrf={token}&reason=Review+news+change{key_field}&slug=browser-news&title={title}&body=Body&published_at="
             )))
             .unwrap()
     };
@@ -718,6 +723,20 @@ async fn postgres_news_lifecycle() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::FOUND);
     assert_eq!(created.headers()["location"], replay.headers()["location"]);
+    let legacy = guarded()
+        .oneshot(mutation(token, "", "Browser"))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::FOUND);
+    assert_eq!(created.headers()["location"], legacy.headers()["location"]);
+    assert_eq!(
+        guarded()
+            .oneshot(mutation(token, "", "Changed"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     for (key, title, status) in [
         (request_key, "Modified", StatusCode::CONFLICT),
         (
@@ -1003,6 +1022,23 @@ async fn postgres_news_lifecycle() {
             .status(),
         StatusCode::FOUND
     );
+    let end = guarded()
+        .oneshot(
+            Request::get(format!("{update_path}/revisions?before=1"))
+                .header(header::HOST, "staff.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(end.status(), StatusCode::OK);
+    let end = to_bytes(end.into_body(), 100_000).await.unwrap();
+    let end = std::str::from_utf8(&end).unwrap();
+    assert!(end.contains(r#"href="/admin/news""#));
+    assert!(!end.contains("<h3>#"));
+    assert!(!end.contains(r#"method="post""#));
+
     let recreated: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='browser-news'")
         .fetch_one(&pool)
         .await

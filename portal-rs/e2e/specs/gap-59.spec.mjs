@@ -139,7 +139,12 @@ test('Atlas pins copied coordinates to the displayed publication', async ({ page
     try {
       await db.query('UPDATE world_active_version SET version_id=$1 WHERE version_id=$2', [replacement.id, version]);
       for (const saved of shares) {
-        expect((await page.request.get(saved)).status()).toBe(503);
+        const stale = await page.request.get(saved);
+        expect(stale.status()).toBe(409);
+        expect(stale.headers()['cache-control']).toBe('no-store');
+        expect(await stale.text()).toContain(lang === 'pl'
+          ? 'Ten link do atlasu dotyczy publikacji świata, która nie jest już aktywna.'
+          : 'This Atlas link is for a world publication that is no longer active.');
         const current = new URL(saved);
         current.searchParams.delete('version');
         expect((await page.request.get(current.href)).status()).toBe(200);

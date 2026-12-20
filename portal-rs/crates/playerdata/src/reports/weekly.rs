@@ -13,6 +13,34 @@ pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
 
+pub(super) async fn delivery_message(
+    pool: &sqlx::PgPool,
+    account: Uuid,
+    week: i64,
+    locale: Locale,
+) -> Result<Option<String>> {
+    let key: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+            WHEN d.handoff_confirmed_at IS NOT NULL THEN 'email-delivery-sent'
+            WHEN d.handoff_started_at IS NOT NULL THEN 'email-delivery-unconfirmed'
+            WHEN j.state IN ('pending', 'running') THEN 'email-delivery-queued'
+            WHEN j.state IN ('done', 'dead') THEN 'email-delivery-skipped'
+         END
+         FROM pd_report_deliveries d LEFT JOIN outbox j
+           ON j.kind=$3 AND j.idempotency_key=d.account_id::text || ':' || d.week_start::text
+         WHERE d.account_id=$1 AND d.week_start=$2",
+    )
+    .bind(account)
+    .bind(week)
+    .bind(DELIVERY_JOB)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    key.as_deref()
+        .map(|key| render::message(locale, key))
+        .transpose()
+}
+
 // Use the two-integer advisory lock namespace, scoped to the preferences table.
 // Multiple workers can advertise concurrently. Session state cannot be restored
 // from a backup or carried over by a worker that restarts with delivery off.
@@ -48,6 +76,8 @@ pub async fn worker_ready(pool: &sqlx::PgPool) -> Result<bool> {
     .await?)
 }
 const MAX_DELIVERY_ATTEMPTS: i32 = 5;
+// Leave time for the final consent check and acknowledgement within the worker deadline.
+const SOURCE_BUDGET: Duration = Duration::from_secs(5);
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,7 +154,7 @@ impl WeeklyEmail {
              JOIN accounts a ON a.id=r.account_id
              JOIN account_notification_prefs n ON n.account_id=r.account_id
              WHERE r.account_id>$1 AND r.email_enabled AND n.category='news' AND n.email_enabled
-               AND a.status='active' AND a.email_verified_at IS NOT NULL
+               AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out
                AND NOT EXISTS (SELECT 1 FROM pd_report_deliveries d
                                WHERE d.account_id=r.account_id AND d.week_start=$2)
              ORDER BY r.account_id LIMIT $3",
@@ -253,15 +283,19 @@ impl WeeklyEmail {
         if !eligible {
             return Ok(Delivery::Complete);
         }
-        let source_unavailable = match self
-            .reports
-            .weekly(reference.account_id, reference.week_start, now)
-            .await
+        let source_unavailable = match tokio::time::timeout(
+            SOURCE_BUDGET,
+            self.reports
+                .weekly(reference.account_id, reference.week_start, now),
+        )
+        .await
         {
-            Ok(_) => false,
-            Err(Error::Unavailable) => true,
-            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
-            Err(error) => return Err(error),
+            Ok(Ok(_)) => false,
+            Ok(Err(Error::Unavailable)) | Err(_) => true,
+            Ok(Err(Error::Denied | Error::Invalid | Error::Disabled)) => {
+                return Ok(Delivery::Complete);
+            }
+            Ok(Err(error)) => return Err(error),
         };
 
         // Hold the account and consent locks from recipient resolution through SMTP.
@@ -380,7 +414,7 @@ async fn recipient(
          JOIN pd_report_preferences r ON r.account_id=a.id
          JOIN account_notification_prefs n ON n.account_id=a.id
          LEFT JOIN pd_report_deliveries d ON d.account_id=a.id AND d.week_start=$2
-         WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
+         WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT a.journal_opted_out
            AND r.email_enabled AND n.category='news' AND n.email_enabled
            AND ($2::bigint IS NULL OR d.account_id IS NOT NULL)
          FOR SHARE OF a,r,n",

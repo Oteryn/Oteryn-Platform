@@ -99,6 +99,7 @@ struct Page {
     draft_notice: String,
     unpublished_notice: String,
     preview_notice: String,
+    ticket_notice: String,
     tickets_label: String,
     password_label: String,
     faq_label: String,
@@ -116,7 +117,7 @@ impl PublicActions {
         Self {
             login: oteryn_identity::login::enabled(),
             password_reset: oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
-            tickets: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
+            tickets: tickets_enabled(),
             worlds: std::env::var("PORTAL_WORLDS_ENABLED").as_deref() == Ok("true")
                 && std::env::var("PORTAL_WORLDS_FRESHNESS_SECONDS").map_or(true, |value| {
                     value.parse::<u64>().is_ok_and(|seconds| seconds > 0)
@@ -135,7 +136,7 @@ impl PublicActions {
         };
         let path = target.as_ref().map_or_else(|| href_path(href), Url::path);
         let local = local_path(path);
-        if local == "support/tickets" || local.starts_with("support/tickets/") {
+        if is_ticket_path(path) {
             self.tickets
         } else if local == "worlds" || local.starts_with("worlds/") {
             self.worlds
@@ -162,13 +163,25 @@ fn local_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn tickets_enabled() -> bool {
+    std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true")
+}
+
+fn is_ticket_path(path: &str) -> bool {
+    let path = local_path(path);
+    ["support/tickets", "admin/support/tickets"]
+        .into_iter()
+        .any(|base| {
+            path == base
+                || path
+                    .strip_prefix(base)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+}
+
 /// Resolve the destination against the page being viewed so relative, dot-segment
 /// and same-origin absolute links are recognised like root-relative ones.
 fn is_ticket_destination(href: &str, page_url: Option<&Url>) -> bool {
-    let is_ticket_path = |path: &str| {
-        let local = local_path(path);
-        local == "support/tickets" || local.starts_with("support/tickets/")
-    };
     match page_url {
         Some(page) => page
             .join(href)
@@ -188,10 +201,14 @@ pub fn router(pool: PgPool) -> Router {
     router_with_actions(pool, PublicActions::configured())
 }
 
-fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
+fn configured_origin() -> Option<Url> {
     let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .unwrap_or_else(|_| "http://localhost:3000".to_owned());
-    let origin = Url::parse(&origin).ok();
+    Url::parse(&origin).ok()
+}
+
+fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
+    let origin = configured_origin();
     let mut app = Router::new();
     for lang in ["pl", "en"] {
         app = app.route(&format!("/{lang}/pages/{{slug}}"), get(custom));
@@ -342,6 +359,7 @@ struct StartPage {
     chrome: oteryn_ui::Chrome,
     title: String,
     body: String,
+    ticket_notice: String,
 }
 
 fn fallback_label(lang: &str, key: &str, available: bool) -> String {
@@ -381,13 +399,13 @@ async fn show_page(
     };
     let unpublished = matches!(&result, Ok(None));
     let help_links = unpublished && matches!(slug, "support" | "report-a-bug");
-    let (status, title, body, version, draft_notice) = match result {
+    let (status, title, body, ticket_removed, version, draft_notice) = match result {
         Ok(Some(row)) => {
             let body: String = row.get("body");
             let title: String = row.get("title");
             let version: String = row.get("version");
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
-            let rendered = match slug {
+            let (rendered, ticket_removed) = match slug {
                 "support" | "report-a-bug" | "server-information" | "faq-account-access"
                 | "faq-ticket-replies" | "getting-started" => {
                     let fallback = match slug {
@@ -399,7 +417,6 @@ async fn show_page(
                         {
                             "help-tickets-sign-in-unavailable"
                         }
-                        "faq-ticket-replies" if !actions.tickets => "faq-tickets-unavailable",
                         _ => "",
                     };
                     render_public_markdown(
@@ -428,6 +445,7 @@ async fn show_page(
                 StatusCode::OK,
                 title,
                 rendered,
+                ticket_removed,
                 edition_line(&version, &row.get::<String, _>("effective")),
                 draft_notice,
             )
@@ -453,10 +471,16 @@ async fn show_page(
             } else {
                 String::new()
             },
+            false,
             String::new(),
             String::new(),
         ),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let ticket_notice = if !state.actions.tickets && ticket_removed {
+        text(lang, "faq-tickets-unavailable")
+    } else {
+        String::new()
     };
     if slug == "getting-started" && status == StatusCode::OK {
         let chrome = chrome.map(|Extension(chrome)| chrome).unwrap_or_else(|| {
@@ -475,6 +499,7 @@ async fn show_page(
             chrome,
             title,
             body,
+            ticket_notice,
         });
     }
     let mut response = oteryn_web::render(&Page {
@@ -492,6 +517,7 @@ async fn show_page(
             String::new()
         },
         preview_notice: String::new(),
+        ticket_notice,
         tickets_label: fallback_label(lang, "help-tickets", help_links && actions.tickets),
         password_label: fallback_label(
             lang,
@@ -530,32 +556,21 @@ fn edition_line(version: &str, effective: &str) -> String {
 }
 
 fn render_markdown(markdown: &str) -> String {
-    render_markdown_with_tickets(markdown, true, None)
+    let mut html = String::new();
+    pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+    ammonia::clean(&html)
 }
 
 fn render_markdown_with_tickets(
     markdown: &str,
     tickets_enabled: bool,
     page_url: Option<&Url>,
-) -> String {
+) -> (String, bool) {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
-    if tickets_enabled {
-        return ammonia::clean(&html);
-    }
-    let page_url = page_url.cloned();
-    ammonia::Builder::default()
-        .attribute_filter(move |element, attribute, value| {
-            if element == "a"
-                && attribute == "href"
-                && is_ticket_destination(value, page_url.as_ref())
-            {
-                return None;
-            }
-            Some(std::borrow::Cow::Borrowed(value))
-        })
-        .clean(&html)
-        .to_string()
+    sanitize_editorial_links(&html, page_url, move |href, page_url| {
+        tickets_enabled || !is_ticket_destination(href, page_url)
+    })
 }
 
 /// Render the whole edition and strip only hrefs to unavailable actions, so
@@ -565,17 +580,40 @@ fn render_markdown_with_actions(
     actions: PublicActions,
     signup_available: bool,
     page_url: Option<&Url>,
-) -> String {
+) -> (String, bool) {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
+    sanitize_editorial_links(&html, page_url, move |href, page_url| {
+        actions.allows(href, signup_available, page_url)
+    })
+}
+
+fn sanitize_editorial_links(
+    html: &str,
+    page_url: Option<&Url>,
+    allows: impl Fn(&str, Option<&Url>) -> bool + Send + Sync + 'static,
+) -> (String, bool) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let removed = Arc::new(AtomicBool::new(false));
+    let captured = Arc::clone(&removed);
     let page_url = page_url.cloned();
-    ammonia::Builder::default()
-        .attribute_filter(move |_, attribute, value| {
-            (attribute != "href" || actions.allows(value, signup_available, page_url.as_ref()))
-                .then_some(std::borrow::Cow::Borrowed(value))
+    let html = ammonia::Builder::default()
+        .attribute_filter(move |tag, attribute, value| {
+            if attribute == "href" && !allows(value, page_url.as_ref()) {
+                if tag == "a" && is_ticket_destination(value, page_url.as_ref()) {
+                    captured.store(true, Ordering::Relaxed);
+                }
+                return None;
+            }
+            Some(value.into())
         })
-        .clean(&html)
-        .to_string()
+        .clean(html)
+        .to_string();
+    (html, removed.load(Ordering::Relaxed))
 }
 
 /// Omit instructions containing a disabled action at the paragraph or list
@@ -589,13 +627,14 @@ fn render_public_markdown(
     fallback: &str,
     signup_available: bool,
     page_url: Option<&Url>,
-) -> String {
+) -> (String, bool) {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
     let mut events = Vec::new();
     let mut blocks = Vec::new();
     let mut ticket_blocks = Vec::new();
     let mut omitted = false;
+    let mut omitted_ticket = false;
     for event in Parser::new(markdown) {
         match &event {
             Event::Start(Tag::Paragraph | Tag::Item) => {
@@ -610,13 +649,13 @@ fn render_public_markdown(
             }
             Event::End(TagEnd::Paragraph | TagEnd::Item) => {
                 if let Some((start, true)) = blocks.pop() {
-                    if actions.password_reset
-                        && !actions.tickets
+                    let contains_ticket = !actions.tickets
                         && events[start..].iter().any(|event| {
                             matches!(event, Event::Start(Tag::Link { dest_url, .. })
-                                if is_ticket_destination(dest_url, page_url))
-                        })
-                    {
+                            if is_ticket_destination(dest_url, page_url))
+                        });
+                    omitted_ticket |= contains_ticket;
+                    if actions.password_reset && contains_ticket {
                         ticket_blocks.extend(events.drain(start..));
                         ticket_blocks.push(event);
                     } else {
@@ -636,14 +675,10 @@ fn render_public_markdown(
     }
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
-    let filter_url = page_url.cloned();
-    let mut rendered = ammonia::Builder::default()
-        .attribute_filter(move |_, attr, value| {
-            (attr != "href" || actions.allows(value, signup_available, filter_url.as_ref()))
-                .then_some(value.into())
-        })
-        .clean(&html)
-        .to_string();
+    let (mut rendered, stripped_ticket) =
+        sanitize_editorial_links(&html, page_url, move |href, page_url| {
+            actions.allows(href, signup_available, page_url)
+        });
     if !ticket_blocks.is_empty() {
         let mut discarded = String::new();
         pulldown_cmark::html::push_html(&mut discarded, ticket_blocks.into_iter());
@@ -654,7 +689,7 @@ fn render_public_markdown(
             )));
         }
     }
-    rendered
+    (rendered, omitted_ticket || stripped_ticket)
 }
 
 fn has_password_reset_link(html: &str) -> bool {

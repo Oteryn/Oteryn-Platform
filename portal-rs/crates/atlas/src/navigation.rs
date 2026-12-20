@@ -3,7 +3,6 @@ use oteryn_ui::{Group, Registry};
 
 /// Register sections using the existing process enable/mount decisions.
 pub fn register(registry: &mut Registry) {
-    let flags = crate::config::Flags::configured();
     registry.section(
         crate::web::configured_viewer_mounted(),
         "atlas",
@@ -13,7 +12,7 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        flags.delivery,
+        crate::delivery::wiki_map_links_enabled(),
         "delivery",
         "shell-delivery",
         "atlas/delivery",

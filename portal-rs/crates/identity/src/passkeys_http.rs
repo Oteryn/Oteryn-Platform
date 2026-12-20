@@ -1,4 +1,5 @@
 //! Browser composition adapter; identity does not depend on the web crate.
+use crate::coin_purchases::CheckoutAvailability;
 use axum::{
     Extension, Form, Json, Router,
     extract::{ConnectInfo, FromRequest, Path, Request, State},
@@ -293,14 +294,14 @@ async fn confirm(
 }
 // Each endpoint charges the shared limiter before credential verification.
 macro_rules! endpoint {
-    ($name:ident, $body:ident, $payload:ty) => {
+    ($name:ident, $body:ident, $payload:ty $(, $extra:ident: $extractor:ty)?) => {
         async fn $name(
             State(service): State<Passkeys>,
             Path(path): Path<std::collections::HashMap<String, String>>,
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            (headers, uri): (HeaderMap, Uri),
+            (headers, uri, $($extra,)?): (HeaderMap, Uri, $($extractor,)?),
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -313,7 +314,7 @@ macro_rules! endpoint {
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
                 let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path, &uri).await
+                $body(&service, &session, &binding, input, &path, &uri $(, $extra)?).await
             }
             .await;
             refused(&service, &session, result).await
@@ -360,6 +361,8 @@ fn sign_in_path(lang: &str, login_enabled: bool) -> String {
         format!("/{lang}/account/passkeys")
     }
 }
+/// How long a sign-in ceremony may last when its browser binding allows it.
+const CEREMONY_SECONDS: u32 = 300;
 async fn begin_authenticate(
     service: &Passkeys,
     session: &BrowserSession,
@@ -371,7 +374,48 @@ async fn begin_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    serde_json::to_value(service.begin_authentication(binding).await?).map_err(|_| Error::Refused)
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let deadline = session
+        .anonymous_deadline_in(&mut tx)
+        .await?
+        .ok_or(Error::Refused)?;
+    // A ceremony must not outlive the browser binding that finishes it.
+    let enough: bool = sqlx::query_scalar("SELECT $1>=clock_timestamp()+make_interval(secs=>$2)")
+        .bind(deadline)
+        .bind(f64::from(CEREMONY_SECONDS))
+        .fetch_one(&mut *tx)
+        .await?;
+    let rotation = if enough {
+        None
+    } else {
+        // Renewal that would drop a pending sign-in keeps the binding; the
+        // ceremony then ends with it instead of outliving its continuation.
+        match session
+            .renew_anonymous_in(&mut tx, CEREMONY_SECONDS)
+            .await?
+            .ok_or(Error::Refused)?
+        {
+            session::AnonymousRenewal::Renewed(rotation, deadline) => Some((rotation, deadline)),
+            session::AnonymousRenewal::Unchanged => None,
+        }
+    };
+    let (binding, deadline) = rotation
+        .as_ref()
+        .map_or((binding, deadline), |(rotation, deadline)| {
+            (rotation.csrf(), *deadline)
+        });
+    let challenge = service
+        .begin_authentication_in(&mut tx, binding, deadline)
+        .await?;
+    let mut response = serde_json::to_value(challenge).map_err(|_| Error::Refused)?;
+    if rotation.is_some() {
+        response["csrf"] = binding.into();
+    }
+    tx.commit().await?;
+    if let Some((rotation, _)) = rotation {
+        session::apply_rotation(session, rotation).await;
+    }
+    Ok(response)
 }
 async fn end_authenticate(
     service: &Passkeys,
@@ -380,6 +424,7 @@ async fn end_authenticate(
     input: Completion,
     _: &std::collections::HashMap<String, String>,
     uri: &Uri,
+    checkout: CheckoutAvailability,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -435,7 +480,7 @@ async fn end_authenticate(
     tx.commit().await?;
     session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::selected_return(session, target).await? {
+    if let Some(target) = crate::login_http::selected_return(session, target, checkout).await? {
         result["location"] = target.into();
     }
     Ok(result)
@@ -505,7 +550,7 @@ async fn remove(
 endpoint!(register_start, begin_register, Password);
 endpoint!(register_finish, end_register, Completion);
 endpoint!(authenticate_start, begin_authenticate, Empty);
-endpoint!(authenticate_finish, end_authenticate, Completion);
+endpoint!(authenticate_finish, end_authenticate, Completion, checkout: CheckoutAvailability);
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;

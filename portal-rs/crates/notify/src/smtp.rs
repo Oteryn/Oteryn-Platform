@@ -141,7 +141,12 @@ impl AccountMail {
             Err(_) => Err("invalid SMTP configuration encoding"),
         };
         let origin = public_origin(&required("OTERYN_PUBLIC_ORIGIN")?)
-            .filter(|origin| origin.starts_with("https://"))
+            .filter(|origin| {
+                origin.starts_with("https://")
+                    && origin
+                        .parse::<http::Uri>()
+                        .is_ok_and(|uri| uri.port_u16() != Some(0))
+            })
             .ok_or("account mail origin must be an HTTPS origin")?;
         let from: lettre::message::Mailbox = required("OTERYN_MAIL_FROM")?
             .parse()

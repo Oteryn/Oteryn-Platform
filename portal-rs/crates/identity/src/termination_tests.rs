@@ -2777,6 +2777,112 @@ async fn postgres_legacy_staff_invitation_disposal_waits_for_delivery_lease() ->
     db.close().await
 }
 
+/// Migrations 20261220130200 and 20261220150100 each changed the disposal
+/// function; after all migrations both changes hold together.
+#[tokio::test]
+async fn postgres_disposal_keeps_shared_history_and_erases_legacy_invitation_jobs() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let issuer = db.account().await?;
+    let subject = db.account().await?;
+    let acceptor = db.account().await?;
+    let previous = db.account().await?;
+    let pending =
+        legacy_staff_invitation(&db, issuer, "pending@example.test", "en", "support", 32).await?;
+    let foreign =
+        legacy_staff_invitation(&db, issuer, "foreign@example.test", "pl", "support", 32).await?;
+    sqlx::query("UPDATE staff_invitations SET recipient_account_id=$2 WHERE id=ANY($1)")
+        .bind(vec![pending, foreign])
+        .bind(subject)
+        .execute(&db.pool)
+        .await?;
+    // The acceptance audit names another live account, so the subject's
+    // binding is not proof that the subject received the invitation.
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("UPDATE staff_invitations SET accepted_at=created_at WHERE id=$1")
+        .bind(foreign)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         VALUES($1,'rbac.invitation.accepted',$2,'{}','{\"status\":\"accepted\"}',uuidv7())",
+    )
+    .bind(acceptor)
+    .bind(foreign.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // A reissued new referral delivered to the mailbox before and after
+    // another account gave up that address keeps its shared history.
+    let referral = |recipient: &'static str| {
+        sqlx::query_scalar::<_, Uuid>(
+            "WITH invitation AS (
+                INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at,recipient_account_id)
+                VALUES($1,$2,'new',now()-interval '100 days',$3) RETURNING id
+             ), attempts AS (
+                INSERT INTO referral_email_attempts(invitation_id,inviter_id,created_at)
+                SELECT id,$1,now()-interval '90 days' FROM invitation
+                UNION ALL SELECT id,$1,now()-interval '80 days' FROM invitation
+             )
+             SELECT id FROM invitation",
+        )
+        .bind(issuer)
+        .bind(recipient)
+        .bind(subject)
+    };
+    let shared = referral("shared-mailbox@example.test")
+        .fetch_one(&db.pool)
+        .await?;
+    let private = referral("private-mailbox@example.test")
+        .fetch_one(&db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+             revert_hash,immediate,apply_after,expires_at,revert_until,confirmed_at,applied_at)
+         VALUES($1,'primary','shared-mailbox@example.test','moved@example.test',
+                sha256(convert_to('confirm','UTF8')),sha256(convert_to('revert','UTF8')),true,
+                now()-interval '85 days',now()-interval '85 days',now()-interval '85 days',
+                now()-interval '85 days',now()-interval '85 days')",
+    )
+    .bind(previous)
+    .execute(&db.pool)
+    .await?;
+
+    let terminations = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let closure = request(&terminations, subject).await?;
+    db.due(closure.id).await?;
+    assert_eq!(terminations.run_worker(10).await?.finalized, 1);
+    make_disposal_due(&db, closure.id).await?;
+    retention::Retention(db.pool.clone()).run(10).await?;
+
+    let disposed: bool =
+        sqlx::query_scalar("SELECT disposed_at IS NOT NULL FROM account_terminations WHERE id=$1")
+            .bind(closure.id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(disposed);
+    let invitations: Vec<(Uuid, Option<Uuid>)> =
+        sqlx::query_as("SELECT id,recipient_account_id FROM staff_invitations ORDER BY id")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(invitations, [(foreign, None)]);
+    let jobs: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT idempotency_key::uuid FROM outbox WHERE kind='email.staff_invitation'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(jobs, [foreign]);
+    let referrals: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT i.id,(SELECT count(*) FROM referral_email_attempts a WHERE a.invitation_id=i.id)
+         FROM referral_email_invitations i WHERE i.id=ANY($1) ORDER BY i.id",
+    )
+    .bind(vec![shared, private])
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(referrals, [(shared, 2)]);
+    db.close().await
+}
+
 #[tokio::test]
 async fn postgres_upgraded_staff_invite_is_redacted_at_the_disposal_deadline() -> TestResult {
     assert_legacy_staff_invite_disposal("en", false).await

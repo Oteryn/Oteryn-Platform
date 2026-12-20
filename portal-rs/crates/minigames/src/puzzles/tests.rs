@@ -803,14 +803,21 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
             self.account
         }
 
-        async fn authorize_and_audit(
+        async fn authorize(
             &self,
-            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-            publication: &Publication,
+            _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         ) -> Result<(), Error> {
             if !self.permitted {
                 return Err(Error::Forbidden);
             }
+            Ok(())
+        }
+
+        async fn audit(
+            &self,
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            publication: &Publication,
+        ) -> Result<(), Error> {
             sqlx::query("INSERT INTO audit_log (actor,action,target,before,after,request_id) VALUES ($1,'puzzles.daily.published',$2,'{}',$3,$4)")
                 .bind(self.account)
                 .bind(publication.id.to_string())
@@ -911,11 +918,31 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
     let id: Uuid = serde_json::from_value(response["id"].clone())?;
     assert_eq!(response, serde_json::json!({ "id": id }));
     assert_eq!(db.service.today(db.account).await?[0].id, id);
+    let replay = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(replay.status(), StatusCode::CREATED);
     assert_eq!(
-        submit(Some(editor), payload.clone()).await?.status(),
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(replay.into_body(), 4096).await?)?,
+        serde_json::json!({ "id": id })
+    );
+    let mut competing = payload.clone();
+    competing["definition"]["correct_choice"] = 0.into();
+    assert_eq!(
+        submit(Some(editor), competing).await?.status(),
         StatusCode::CONFLICT
     );
-    let mut future = payload;
+    assert_eq!(
+        submit(
+            Some(Editor {
+                permitted: false,
+                ..editor
+            }),
+            payload.clone()
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut future = payload.clone();
     future["day"] = db.today.next_day().unwrap().to_string().into();
     assert_eq!(
         submit(None, future.clone()).await?.status(),
@@ -955,7 +982,26 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
         submit(Some(editor), future.clone()).await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let replay_without_assets = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(replay_without_assets.status(), StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(replay_without_assets.into_body(), 4096).await?
+        )?,
+        serde_json::json!({ "id": id })
+    );
     std::fs::write(active_manifest, manifest_bytes)?;
+    // Represent a publication committed before browser receipts were introduced.
+    sqlx::query("DELETE FROM puzzle_browser_publication_receipts WHERE puzzle_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let older = submit(Some(editor), payload).await?;
+    assert_eq!(older.status(), StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(older.into_body(), 4096).await?)?,
+        serde_json::json!({ "id": id })
+    );
     db.world.deny("synthetic-creature", "wolf").await?;
     assert_eq!(
         submit(Some(editor), future).await?.status(),
@@ -2370,11 +2416,21 @@ async fn postgres_configured_puzzle_reads_honor_world_flags() -> TestResult {
     const MODE: &str = "PORTAL_TEST_PUZZLE_WORLD_MODE";
     const TEST: &str = "puzzles::tests::postgres_configured_puzzle_reads_honor_world_flags";
     let Ok(mode) = std::env::var(MODE) else {
+        use std::ffi::OsStr;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+
         for (name, primary, legacy) in [
             ("primary", Some("true"), None),
-            ("legacy", None, Some("1")),
-            ("legacy-veto", Some("true"), Some("0")),
-            ("primary-veto", Some("false"), Some("1")),
+            ("legacy", None, Some(OsStr::new("1"))),
+            ("legacy-veto", Some("true"), Some(OsStr::new("0"))),
+            ("primary-veto", Some("false"), Some(OsStr::new("1"))),
+            #[cfg(unix)]
+            (
+                "invalid-legacy",
+                Some("true"),
+                Some(OsStr::from_bytes(b"\xff")),
+            ),
         ] {
             let mut command = std::process::Command::new(std::env::current_exe()?);
             command
@@ -2431,6 +2487,148 @@ async fn postgres_configured_puzzle_reads_honor_world_flags() -> TestResult {
             String::from_utf8_lossy(&html).contains("Which creature lives here?"),
             admitted
         );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_puzzle_routes_use_one_source_snapshot() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.publish(Kind::Monster).await?;
+    let replacement = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions (id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(replacement)
+        .bind("b".repeat(40))
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO world_entities (version_id,kind,key,data,publishable)
+         SELECT $1,kind,key,data,publishable FROM world_entities WHERE version_id=$2",
+    )
+    .bind(replacement)
+    .bind(db.version)
+    .execute(&db.pool)
+    .await?;
+
+    // Pause the read of fox after PostgreSQL has acquired the statement snapshot.
+    // A separate writer can then commit without blocking the reader's MVCC scan.
+    sqlx::raw_sql(
+        "ALTER TABLE world_visibility RENAME TO puzzle_test_visibility;
+         CREATE FUNCTION puzzle_test_source_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock('puzzle_test_visibility'::regclass::oid::bigint);
+             RETURN true;
+         END;
+         $$;
+         CREATE VIEW world_visibility AS
+             SELECT * FROM puzzle_test_visibility
+             WHERE CASE WHEN key='fox' THEN puzzle_test_source_gate() ELSE true END;",
+    )
+    .execute(&db.pool)
+    .await?;
+
+    let (cookie, csrf) = db.login().await?;
+    for (swap_approvals, lang) in [(true, "en"), (true, "pl"), (false, "en"), (false, "pl")] {
+        // Landing holds the active pointer while it builds the page.
+        let routes: &[_] = if swap_approvals {
+            &["page", "image", "answer"]
+        } else {
+            &["image", "answer"]
+        };
+        for &route in routes {
+            sqlx::query("UPDATE puzzle_test_visibility SET allowed=(key='fox' OR $1)")
+                .bind(!swap_approvals)
+                .execute(&db.pool)
+                .await?;
+            let mut writer = db.pool.begin().await?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock('puzzle_test_visibility'::regclass::oid::bigint)",
+            )
+            .execute(&mut *writer)
+            .await?;
+
+            let page = format!("/{lang}/puzzles");
+            let request = match route {
+                "page" => Request::get(&page)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+                "image" => Request::get(format!("{page}/{id}/image"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+                _ => Request::post(format!("{page}/{id}/answer"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("choice=1&_csrf={csrf}")))?,
+            };
+            let response = tokio::spawn(db.router().oneshot(request));
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                         AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                         AND classid=0 AND objid='puzzle_test_visibility'::regclass::oid
+                         AND objsubid=1 AND NOT granted)",
+                    )
+                    .fetch_one(&db.pool)
+                    .await?;
+                    if waiting {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, sqlx::Error>(())
+            })
+            .await??;
+            if swap_approvals {
+                sqlx::query("UPDATE puzzle_test_visibility SET allowed=(key='wolf')")
+                    .execute(&mut *writer)
+                    .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE world_active_version SET previous_version_id=version_id,
+                     version_id=CASE WHEN version_id=$1 THEN $2 ELSE $1 END WHERE singleton",
+                )
+                .bind(db.version)
+                .bind(replacement)
+                .execute(&mut *writer)
+                .await?;
+            }
+            writer.commit().await?;
+            let response = response.await??;
+            let expected = match (swap_approvals, route) {
+                (true, "page") => StatusCode::OK,
+                (true, _) => StatusCode::SERVICE_UNAVAILABLE,
+                (false, "answer") => StatusCode::SEE_OTHER,
+                (false, _) => StatusCode::OK,
+            };
+            assert_eq!(
+                response.status(),
+                expected,
+                "{lang} {route}, swap approvals: {swap_approvals}"
+            );
+            if route == "page" {
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                assert!(!html.contains(&format!("{page}/{id}/image")));
+                assert!(!html.contains(&format!("{page}/{id}/answer")));
+            } else if !swap_approvals && route == "image" {
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "image/webp");
+                assert_eq!(to_bytes(response.into_body(), 1_048_576).await?, webp());
+            }
+        }
+        let answers: Vec<(i16, bool)> = sqlx::query_as(
+            "SELECT choice,correct FROM puzzles_answers WHERE puzzle_id=$1 AND account_id=$2",
+        )
+        .bind(id)
+        .bind(db.account)
+        .fetch_all(&db.pool)
+        .await?;
+        if swap_approvals {
+            assert!(answers.is_empty());
+        } else {
+            assert_eq!(answers, [(1, true)]);
+        }
     }
     db.close().await
 }

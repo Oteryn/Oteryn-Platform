@@ -506,7 +506,23 @@ impl Access for ReadAccounts {
         character: Uuid,
         world: Uuid,
     ) -> FutureResult<'a, bool> {
-        Box::pin(self.roster_has_target(conn, account, Some(character), Some(world)))
+        Box::pin(async move {
+            if self.roster_authority.is_none() {
+                return Ok(false);
+            }
+            // A roster publisher takes FOR UPDATE here before replacing a snapshot.
+            // Hold the fence for the caller's transaction, then read the roster in
+            // a new statement so its snapshot includes any wait for that writer.
+            let feed = sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if feed.is_none() {
+                return Ok(false);
+            }
+            self.roster_has_target(conn, account, Some(character), Some(world))
+                .await
+        })
     }
 
     fn has_purchase_target(&self, account: Uuid) -> FutureResult<'_, bool> {

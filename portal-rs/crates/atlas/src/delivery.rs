@@ -513,8 +513,7 @@ pub fn encode(value: &str) -> String {
 }
 /// Shared flag decision for wiki entry points and delivery routes.
 pub fn wiki_map_links_enabled() -> bool {
-    let flags = crate::config::Flags::configured();
-    flags.delivery && flags.world
+    crate::config::Flags::configured().delivery_enabled()
 }
 /// Wiki T14b can mount this stable item/creature link without depending on private internals.
 pub fn wiki_map_link(locale: &str, kind: &str, key: &str) -> Result<String, Error> {

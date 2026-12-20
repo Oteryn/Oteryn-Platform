@@ -95,20 +95,12 @@ pub struct Mailer {
 
 impl Mailer {
     pub fn configured() -> Option<Self> {
-        let key = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_KEY").ok()?;
-        let base = std::env::var("OTERYN_NOTIFY_UNSUBSCRIBE_URL").ok()?;
-        Self::new(key.into_bytes(), base).ok()
+        let signer = Unsubscribe::configured().ok()?;
+        Some(Self { signer })
     }
 
     pub fn new(key: Vec<u8>, base: String) -> Result<Self, Error> {
-        let unsubscribe_url = Url::parse(&base).map_err(|_| Error::Delivery)?;
-        if unsubscribe_url.host().is_none()
-            || !unsubscribe_url.username().is_empty()
-            || unsubscribe_url.password().is_some()
-        {
-            return Err(Error::Delivery);
-        }
-        let signer = Unsubscribe::new(key, base).map_err(|_| Error::Delivery)?;
+        let signer = Unsubscribe::for_portal(key, base).map_err(|_| Error::Delivery)?;
         Ok(Self { signer })
     }
 

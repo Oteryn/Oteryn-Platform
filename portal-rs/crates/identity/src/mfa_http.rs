@@ -1,4 +1,5 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
+use crate::coin_purchases::CheckoutAvailability;
 use crate::login_http::{
     AdmittedTurnstileForm, LoginAttempt, LoginSurface, RecoveryLinks, TurnstileForm,
     record_password_submission, submission_source,
@@ -8,7 +9,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{ConnectInfo, OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -34,7 +35,12 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, types::time::OffsetDateTime};
 use std::net::SocketAddr;
 pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
+const STAFF_CHALLENGE_RETURN_KEY: &str = "identity.staff_challenge_return";
+const STAFF_CHALLENGE_RETURN: SessionKey<String> = SessionKey::new(STAFF_CHALLENGE_RETURN_KEY);
+const SHARED_CHALLENGE_RETURN_KEY: &str = "identity.shared_staff_challenge_return";
+const SHARED_CHALLENGE_RETURN: SessionKey<String> = SessionKey::new(SHARED_CHALLENGE_RETURN_KEY);
 const CHALLENGE_RETURN_KEY: &str = "mfa_return";
+const STAFF_RETURN: SessionKey<String> = SessionKey::new("identity.staff_return");
 const STEP_UP_PENDING: SessionKey<String> = SessionKey::new("mfa_step_up_pending");
 const STEP_UP_COMPLETED: SessionKey<bool> = SessionKey::new("mfa_step_up_completed");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
@@ -202,6 +208,7 @@ fn compose_with_snapshot(
         }
     }
     let panel = oteryn_admin::web::PanelConfig::configured().unwrap_or_default();
+    let panel = (!staff_host::shares_configured_public_host(&panel.host)).then_some(panel);
     let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.pool(),
@@ -235,11 +242,13 @@ fn compose_with_snapshot(
         .layer(axum::middleware::from_fn(rewrite_login))
 }
 async fn mfa_session(
-    State((layer, panel)): State<(SessionLayer, oteryn_admin::web::PanelConfig)>,
+    State((layer, panel)): State<(SessionLayer, Option<oteryn_admin::web::PanelConfig>)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    if panel.matches_host(request.headers()) {
+    if let Some(panel) = panel
+        && panel.matches_host(request.headers())
+    {
         // Keep the shared CSRF policy's other settings.
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
         csrf.trusted_origins = vec![panel.csrf_origin()];
@@ -292,11 +301,44 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
             *request.uri_mut() = uri;
         }
     }
+    let staff = request.extensions().get::<StaffHost>();
+    let staff_page = staff.is_some();
+    let default_staff_destination = staff.and_then(StaffHost::destination) == Some("/admin");
+    let staff_query = staff_login_query(staff, request.extensions().get::<SharedStaffReturn>());
+    let language = Language::for_request(&request);
+    let post = request.method() == Method::POST;
     let mut response = if recovery_off {
         StatusCode::NOT_FOUND.into_response()
     } else {
         next.run(request).await
     };
+    if !staff_query.is_empty() {
+        if post
+            && matches!(
+                response.status(),
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+            )
+        {
+            response = oteryn_web::render_form_refusal(
+                response.status(),
+                &Page {
+                    login_query: staff_query,
+                    ..Page::new(language, "restart", staff_page)
+                },
+            );
+        } else if response.status() == StatusCode::FOUND
+            && let Some(location) = response.headers_mut().get_mut(header::LOCATION)
+            && let Ok(path) = location.to_str()
+            && matches!(
+                path,
+                "/en/login" | "/pl/login" | "/en/mfa/challenge" | "/pl/mfa/challenge"
+            )
+            && !(default_staff_destination && path.ends_with(CHALLENGE_PATH))
+            && let Ok(target) = HeaderValue::from_str(&format!("{path}{staff_query}"))
+        {
+            *location = target;
+        }
+    }
     if security_request {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -382,6 +424,7 @@ impl Page {
     fn title(&self) -> String {
         match self.mode {
             "login" | "challenge" if self.staff => staff_host::title(self.language),
+            "restart" => self.text("mfa-restart-title"),
             "login" => self.text("shell-login"),
             "disable" => self.text("mfa-disable-title"),
             _ => self.text("mfa-title"),
@@ -451,6 +494,17 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
     }
     Ok(response)
 }
+fn staff_login_query(staff: Option<&StaffHost>, shared: Option<&SharedStaffReturn>) -> String {
+    staff.map_or_else(
+        || {
+            shared
+                .and_then(SharedStaffReturn::login_query)
+                .unwrap_or_default()
+        },
+        StaffHost::login_query,
+    )
+}
+
 /// The native selection or the staff destination this sign-in form submits with.
 fn login_query(
     attempt: LoginAttempt,
@@ -466,7 +520,11 @@ fn login_query(
     query
 }
 async fn show_login(
-    (State(context), Extension(language)): (State<Context>, Extension<Language>),
+    (State(context), Extension(language), checkout): (
+        State<Context>,
+        Extension<Language>,
+        CheckoutAvailability,
+    ),
     Extension(session): Extension<BrowserSession>,
     (OriginalUri(uri), headers): (OriginalUri, HeaderMap),
     (links, flags): (
@@ -475,10 +533,7 @@ async fn show_login(
     ),
     (Extension(nonce), verifier, rejection): TurnstileForm,
     (staff, signup): LoginSurface,
-    (shared, shared_host): (
-        Option<Extension<SharedStaffReturn>>,
-        Option<Extension<SharedStaffHost>>,
-    ),
+    shared: Option<Extension<SharedStaffReturn>>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let native = attempt.resolve(&session).await?;
@@ -497,11 +552,15 @@ async fn show_login(
             ));
         }
     }
-    if staff.is_none() && step_up.is_none() && session.account_id().await.is_some() {
+    let shared_target = shared.as_deref().and_then(SharedStaffReturn::destination);
+    if staff.is_none() && step_up.is_none() && current.is_some() {
         return crate::login_http::signed_in_return(
             language,
             &session,
-            native.map(|attempt| attempt.target),
+            native
+                .map(|attempt| attempt.target)
+                .or_else(|| shared_target.map(str::to_owned)),
+            checkout,
         )
         .await;
     }
@@ -516,8 +575,6 @@ async fn show_login(
     if !rejected && staff.is_none() && step_up.is_none() {
         crate::login_http::remember_character_create(language, &session, &uri).await?;
         crate::login_http::remember_weekly_report(&session, &uri).await?;
-        let shared_host = shared_host.is_some() && native.is_none();
-        crate::login_http::remember_staff_return(&session, &uri, shared_host).await?;
     }
     render_page(
         Page {
@@ -527,6 +584,7 @@ async fn show_login(
             step_up: step_up.is_some(),
             passkeys_enabled: staff.is_none()
                 && step_up.is_none()
+                && shared_target.is_none()
                 && crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_links: RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
             turnstile: Widget::new(
@@ -658,12 +716,22 @@ async fn disable(
 async fn pending(
     context: &Context,
     session: &BrowserSession,
-) -> Result<Option<(String, bool)>, StatusCode> {
+    staff: bool,
+) -> Result<Option<(String, uuid::Uuid, bool)>, StatusCode> {
     let token = session
         .get(PENDING)
         .await
         .map_err(unavailable)?
         .unwrap_or_default();
+    if !staff
+        && session
+            .get(STAFF_CHALLENGE_RETURN)
+            .await
+            .map_err(unavailable)?
+            .is_some()
+    {
+        return Ok(None);
+    }
     let step_up = session.get(STEP_UP_PENDING).await.map_err(unavailable)?;
     if step_up
         .as_ref()
@@ -676,29 +744,88 @@ async fn pending(
         .pending_account(&token)
         .await
         .map_err(unavailable)?
-        .map(|_| (token, step_up.is_some())))
+        .map(|account| (token, account, step_up.is_some())))
 }
+async fn retry_challenge_login(
+    language: Language,
+    session: &BrowserSession,
+    shared_host: bool,
+) -> Result<Response, StatusCode> {
+    let query = if shared_host
+        && session
+            .get(PENDING)
+            .await
+            .map_err(unavailable)?
+            .is_some_and(|token| !token.is_empty())
+    {
+        session
+            .get(SHARED_CHALLENGE_RETURN)
+            .await
+            .map_err(unavailable)?
+            .as_deref()
+            .and_then(staff_host::shared_return_path)
+            .and_then(staff_host::return_query)
+    } else {
+        None
+    };
+    Ok(redirect(
+        language,
+        &format!("/login{}", query.unwrap_or_default()),
+    ))
+}
+
+type ChallengeSurface = (
+    Option<Extension<StaffHost>>,
+    Option<Extension<SharedStaffHost>>,
+);
+
 async fn show_challenge(
-    State(context): State<Context>,
+    (State(context), checkout): (State<Context>, CheckoutAvailability),
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    staff: Option<Extension<StaffHost>>,
+    (staff, shared_host): ChallengeSurface,
+    shared: Option<Extension<SharedStaffReturn>>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
-    let Some((_, step_up)) = pending(&context, &session).await? else {
+    let Some((_, _, step_up)) = pending(&context, &session, staff.is_some()).await? else {
         if let Some(account) = session.account_id().await {
-            return signed_in_challenge(language, &session, attempt, account).await;
+            return signed_in_challenge(language, &session, attempt, (account, checkout)).await;
         }
-        return Ok(redirect(language, "/login"));
+        return retry_challenge_login(language, &session, shared_host.is_some()).await;
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
+    let native_query = attempt.query();
+    let mut login_query = String::new();
+    if native_query.is_empty() && (staff.is_some() || shared.is_some()) {
+        login_query = staff_login_query(staff.as_deref(), shared.as_deref());
+        if login_query.is_empty() {
+            let mut target = session
+                .get(if staff.is_some() {
+                    STAFF_CHALLENGE_RETURN
+                } else {
+                    SHARED_CHALLENGE_RETURN
+                })
+                .await
+                .map_err(unavailable)?;
+            if target.is_none() {
+                target = session.get(STAFF_RETURN).await.map_err(unavailable)?;
+            }
+            login_query = target
+                .as_deref()
+                .and_then(staff_host::shared_return_path)
+                .filter(|target| staff.is_none() || *target != "/admin")
+                .and_then(staff_host::return_query)
+                .unwrap_or_default();
+        }
+    }
     render_page(
         Page {
             step_up,
-            native_query: attempt.query(),
+            native_query,
+            login_query,
             ..Page::new(language, "challenge", staff.is_some())
         },
         &session,
@@ -711,10 +838,12 @@ async fn signed_in_challenge(
     language: Language,
     session: &BrowserSession,
     attempt: LoginAttempt,
-    account: uuid::Uuid,
+    (account, checkout): (uuid::Uuid, CheckoutAvailability),
 ) -> Result<Response, StatusCode> {
     match challenge_target(attempt, session, Some(account)).await? {
-        Some(target) => crate::login_http::signed_in_return(language, session, Some(target)).await,
+        Some(target) => {
+            crate::login_http::signed_in_return(language, session, Some(target), checkout).await
+        }
         None => Ok(redirect(language, "/")),
     }
 }
@@ -926,20 +1055,24 @@ async fn establish(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     challenge: &str,
     auth: Authenticated,
-    (staff, selected): (bool, Option<String>),
+    (staff, shared_host, selected, checkout): (bool, bool, Option<String>, CheckoutAvailability),
 ) -> Result<Response, StatusCode> {
     let (rotation, data) =
         session::finish_mfa_in(session, &mut tx, auth.account, challenge, &auth.grant)
             .await
             .map_err(unavailable)?;
     let mut response = if staff {
-        staff_host::login_destination(data["identity.staff_return"].as_str())
+        staff_host::login_destination(
+            data[STAFF_CHALLENGE_RETURN_KEY]
+                .as_str()
+                .or_else(|| data[STAFF_RETURN.name()].as_str()),
+        )
     } else {
         let chosen = selected.is_some();
         let (target, key) = match selected {
             // The tab's own selection wins over slots another tab may have replaced.
             Some(selected) => (Some(selected), None),
-            None => crate::login_http::mfa_return(&data),
+            None => crate::login_http::mfa_return(&data, checkout),
         };
         if let Some(key) = key {
             rotation
@@ -964,12 +1097,20 @@ async fn establish(
             }
         }
         // Only the shared staff host stores a staff return for a public sign-in.
-        let shared = data["identity.staff_return"]
+        let explicit_staff = data[SHARED_CHALLENGE_RETURN_KEY]
             .as_str()
             .and_then(staff_host::shared_return_path)
             .map(str::to_owned);
-        // A tab's own selected attempt is never displaced by a staff return.
-        let destination = if chosen { target } else { shared.or(target) };
+        let legacy_staff = data[STAFF_RETURN.name()]
+            .as_str()
+            .filter(|_| shared_host)
+            .and_then(staff_host::shared_return_path)
+            .map(str::to_owned);
+        let destination = if chosen {
+            target
+        } else {
+            explicit_staff.or(target).or(legacy_staff)
+        };
         crate::login_http::login_destination(language, destination)
     };
     if let Some(device) = auth.trusted {
@@ -1006,7 +1147,7 @@ type LoginRequest = (
     crate::login_http::RecoverySurface,
 );
 async fn login(
-    State(context): State<Context>,
+    (State(context), checkout): (State<Context>, CheckoutAvailability),
     (Extension(language), shared): (Extension<Language>, Option<Extension<SharedStaffReturn>>),
     Extension(session): Extension<BrowserSession>,
     (supplied, peer, headers, uri, (links, flags)): LoginRequest,
@@ -1016,13 +1157,13 @@ async fn login(
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
         return show_login(
-            (State(context), Extension(language)),
+            (State(context), Extension(language), checkout),
             Extension(session),
             (uri, headers),
             (links, flags),
             turnstile,
             (staff, signup),
-            (shared, None),
+            shared,
         )
         .await;
     }
@@ -1051,6 +1192,7 @@ async fn login(
     let native = attempt.resolve(&session).await?;
     let step_up = oauth_step_up_target(native.as_ref())?;
     let native_target = native.map(|attempt| attempt.target);
+    let shared_target = shared.as_deref().and_then(SharedStaffReturn::destination);
     let current = session.account_id().await;
     // A stale staff session is replaced by the new sign-in, never used as its actor.
     let staff_current = match (&staff, current) {
@@ -1065,7 +1207,13 @@ async fn login(
         if step_up.is_some() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        return crate::login_http::signed_in_return(language, &session, native_target).await;
+        return crate::login_http::signed_in_return(
+            language,
+            &session,
+            native_target.or_else(|| shared_target.map(str::to_owned)),
+            checkout,
+        )
+        .await;
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
@@ -1090,8 +1238,8 @@ async fn login(
     };
     // Read guest state before MFA waits for the account lock: a concurrent
     // email verification can retire the guest row during that wait.
-    let guest_return = match (&staff, &native_target) {
-        (None, None) => crate::login_http::pending_return(&session)
+    let guest_return = match (&staff, &native_target, shared_target) {
+        (None, None, None) => crate::login_http::pending_return(&session, checkout)
             .await
             .map_err(unavailable)?,
         _ => (None, None),
@@ -1115,14 +1263,13 @@ async fn login(
         }
         let mut data = serde_json::Map::new();
         if let Some(staff) = &staff {
-            if let Some(target) = staff.destination() {
-                data.insert("identity.staff_return".into(), target.into());
-            }
+            let target = staff.destination().unwrap_or("/admin");
+            data.insert(STAFF_CHALLENGE_RETURN_KEY.into(), target.into());
         } else {
             if native_target.is_none()
-                && let Some(target) = shared.as_deref().and_then(SharedStaffReturn::destination)
+                && let Some(target) = shared_target
             {
-                data.insert("identity.staff_return".into(), target.into());
+                data.insert(SHARED_CHALLENGE_RETURN_KEY.into(), target.into());
             }
             let (target, key) = match native_target {
                 Some(target) => {
@@ -1168,7 +1315,7 @@ async fn login(
                     tx,
                     &challenge.token,
                     auth,
-                    (staff.is_some(), None),
+                    (staff.is_some(), shared.is_some(), None, checkout),
                 )
                 .await;
             }
@@ -1206,7 +1353,13 @@ async fn login(
         if let Some(staff) = &staff {
             return Ok(staff_host::login_destination(staff.destination()));
         }
-        return crate::login_http::complete_return(language, &session, native_target).await;
+        return crate::login_http::complete_return(
+            language,
+            &session,
+            native_target.or_else(|| shared_target.map(str::to_owned)),
+            checkout,
+        )
+        .await;
     }
     refusal(language, &session, &retry).await
 }
@@ -1220,14 +1373,14 @@ struct Input {
     step_up: String,
 }
 async fn challenge(
-    State(context): State<Context>,
-    supplied: Option<Extension<RateLimiter>>,
-    Extension(language): Extension<Language>,
-    Extension(session): Extension<BrowserSession>,
-    (staff, peer): (
-        Option<Extension<StaffHost>>,
+    (State(context), checkout): (State<Context>, CheckoutAvailability),
+    (supplied, peer): (
+        Option<Extension<RateLimiter>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    (staff, shared_host): ChallengeSurface,
     (headers, OriginalUri(uri)): (HeaderMap, OriginalUri),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -1236,7 +1389,7 @@ async fn challenge(
         if session.get(STEP_UP_COMPLETED).await.map_err(unavailable)? == Some(true) {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
-        return signed_in_challenge(language, &session, attempt, account).await;
+        return signed_in_challenge(language, &session, attempt, (account, checkout)).await;
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -1253,18 +1406,12 @@ async fn challenge(
     {
         return Ok(*r);
     }
-    let Some((token, step_up)) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+    let Some((token, id, step_up)) = pending(&context, &session, staff.is_some()).await? else {
+        return retry_challenge_login(language, &session, shared_host.is_some()).await;
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let id = context
-        .mfa
-        .pending_account(&token)
-        .await
-        .map_err(unavailable)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
     if let Err(r) = charge(
         &limiter,
         peer,
@@ -1312,7 +1459,7 @@ async fn challenge(
             tx,
             &token,
             auth,
-            (staff.is_some(), selected),
+            (staff.is_some(), shared_host.is_some(), selected, checkout),
         )
         .await;
     }

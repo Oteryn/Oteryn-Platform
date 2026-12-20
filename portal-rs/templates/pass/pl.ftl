@@ -25,6 +25,7 @@ points-required = Potrzeba więcej punktów sezonu
 reward-earned = Nagroda zdobyta
 game-delivery = Dostawa w grze
 operations = Obsługa przepustki sezonowej
+staff-dashboard = Panel administracyjny
 availability = Dostępność funkcji
 wallet-testing = Portfel testowy jest włączony
 season-schedule = Aktywne i nadchodzące sezony
@@ -39,5 +40,3 @@ conflict = Operacja koliduje z istniejącym żądaniem lub sezonem.
 invalid = Sprawdź dane przepustki sezonowej i spróbuj ponownie.
 denied = Nie masz dostępu do tej operacji przepustki sezonowej.
 claim-reference = Identyfikator odbioru
-
-staff-panel = Panel administracyjny

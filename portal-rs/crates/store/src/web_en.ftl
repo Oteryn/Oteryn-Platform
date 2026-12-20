@@ -33,6 +33,7 @@ test-retry-delivery = Retry coin credit
 test-reject = Reject payment
 test-cancel = Cancel
 checkout-pending = Choose a test payment result.
+checkout-awaiting-payment = Test payment pending.
 checkout-succeeded = Payment accepted; funds will be credited after processing.
 checkout-failed = Payment rejected or cancelled. No coins were credited.
 checkout-refunded = Payment refunded.

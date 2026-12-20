@@ -11,6 +11,8 @@ pub enum Error {
     BindingChoiceRequired,
     #[error("wiki state conflict")]
     Conflict,
+    #[error("entity already has a published guide")]
+    BindingConflict,
     #[error("wiki article not found")]
     NotFound,
     #[error("wiki access denied")]

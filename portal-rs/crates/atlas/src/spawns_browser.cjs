@@ -194,7 +194,9 @@ async function huntingPlacesLayer(browser, page, origin) {
     await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
     const linkedSpawn = page.locator('.spawn-panel details').first();
     await linkedSpawn.locator('summary').click();
-    assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), '/en/wiki/creatures/visible');
+    const publication = new URL(page.url()).searchParams.get('version');
+    assert.ok(publication);
+    assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), `/en/wiki/creatures/visible?version=${publication}`);
     await page.unroute(spawnPath);
     await page.evaluate(() => {
       window.historyThrottleAttempts = 0;
@@ -216,11 +218,52 @@ async function huntingPlacesLayer(browser, page, origin) {
     await page.keyboard.press('Tab');
     const save = page.getByRole('button',{name:'Save marker at map centre'});
     await focused(save);
+    const markerPath = '**/atlas/private-markers';
+    const attempts = [];
+    await page.route(markerPath, async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length === 1) {
+        const committed = await route.fetch();
+        assert.equal(committed.status(), 201);
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
+    await save.focus();
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
+    assert.equal(attempts.length, 2);
+    assert.deepEqual(attempts[0], attempts[1]);
+    await page.unroute(markerPath);
     const waypoint = await page.getByRole('link',{name:'Browser marker',exact:true}).getAttribute('href');
     assert.equal((await page.request.get(new URL(waypoint, origin).href)).status(), 200);
     await focused(save);
+    const movedAttempts = [];
+    await page.route(markerPath, async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      movedAttempts.push(route.request().postDataJSON());
+      if (movedAttempts.length === 1) return route.fulfill({status: 422});
+      return route.continue();
+    });
+    await markerInput.fill('Moved marker');
+    await save.click();
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
+    await page.locator('#atlas').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(url => url.searchParams.get('x') === '228');
+    await save.click();
+    const moved = page.getByRole('link', {name:'Moved marker', exact:true});
+    await moved.waitFor();
+    assert.equal(movedAttempts.length, 2);
+    assert.equal(movedAttempts[0].x, 100);
+    assert.equal(movedAttempts[1].x, 228);
+    assert.equal(movedAttempts[0].text, movedAttempts[1].text);
+    assert.notEqual(movedAttempts[0].operation_id, movedAttempts[1].operation_id);
+    assert.match(await moved.getAttribute('href'), /\/7\/228\/200\?/);
+    await page.unroute(markerPath);
     // Hold the spawns load behind the report refusal: a late load must not erase the refusal.
     let release; const held=new Promise(resolve=>{release=resolve;});
     await page.route('**/atlas/spawns?*',async route=>{await held; await route.continue();});

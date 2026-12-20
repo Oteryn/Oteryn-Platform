@@ -69,6 +69,58 @@ async fn request(app: Router, path: &str, host: &str) -> Response {
     .await
     .unwrap()
 }
+#[tokio::test]
+async fn admin_route_accepts_equivalent_https_authorities_and_refuses_other_hosts() {
+    let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    let enabled = app(pool.clone(), None, true);
+    let disabled = app(pool.clone(), None, false);
+    let ipv6 = router(
+        pool,
+        PanelConfig {
+            admin_panel: true,
+            host: "[::1]".into(),
+        },
+        Identity(None),
+        Identity(None),
+    );
+    for (router, hosts, status) in [
+        (&enabled, &["STAFF.test:443"][..], StatusCode::SEE_OTHER),
+        (&enabled, &["staff.test:8443"], StatusCode::NOT_FOUND),
+        (&enabled, &["public.test:443"], StatusCode::NOT_FOUND),
+        (
+            &enabled,
+            &["fixture-user@staff.test:443"],
+            StatusCode::NOT_FOUND,
+        ),
+        (&enabled, &["staff.test:"], StatusCode::NOT_FOUND),
+        (
+            &enabled,
+            &["staff.test:443", "staff.test"],
+            StatusCode::NOT_FOUND,
+        ),
+        (&enabled, &[], StatusCode::NOT_FOUND),
+        (&disabled, &["staff.test:443"], StatusCode::NOT_FOUND),
+        (&ipv6, &["[0:0:0:0:0:0:0:1]:443"], StatusCode::SEE_OTHER),
+    ] {
+        let mut request = Request::get("/admin");
+        for host in hosts {
+            request = request.header(header::HOST, *host);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{hosts:?}");
+        if status == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()[header::LOCATION], "/login?next=%2Fadmin");
+        } else {
+            assert!(!response.headers().contains_key(header::LOCATION));
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+    }
+}
+
 #[test]
 fn panel_config_accepts_only_host_and_optional_port() {
     let configured = |host: &str, enabled: bool| {
@@ -357,7 +409,7 @@ async fn client_build_qualification_uses_the_staff_session() {
 }
 
 #[test]
-fn staff_return_path_stays_inside_admin_after_url_normalization() {
+fn staff_return_path_stays_inside_staff_families_after_url_normalization() {
     for target in [
         "/admin",
         "/admin/roles?view=active",
@@ -368,12 +420,23 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/console/worlds?lang=pl&agent=edge-1&target=world-1",
         "/console/nodes?lang=en&agent=edge-1&target=node-1",
         "/console/database?lang=pl&agent=edge-1",
+        "/en/admin/roles",
+        "/pl/admin/roles/confirm/",
+        "/console",
+        "/console/worlds-extra",
+        "/en/admin/console/approvals",
+        "/pl/console/worlds?lang=pl",
+        "/en/console/database?lang=en",
     ] {
         assert_eq!(admin_return_path(target), Some(target), "{target}");
     }
     for target in [
         "/en/",
         "/administrator",
+        "/en/administer",
+        "/pl/consoles",
+        "/en/console/../login",
+        "/pl/console/%252e%252e/login",
         "admin",
         "https://staff.example.test/admin",
         "//outside.example.test/admin",
@@ -385,9 +448,7 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         r"/admin/..\en/",
         "/admin#fragment",
         "/admin/ bad",
-        "/en/admin/roles",
         "/fr/admin/roles/confirm",
-        "/pl/admin/roles/confirm/",
         "https://staff.example.test/en/admin/roles/confirm",
         "//outside.example.test/pl/admin/roles/confirm",
         "/en/admin/roles/../roles/confirm",
@@ -395,8 +456,6 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "https://staff.example.test/console/worlds",
         "//outside.example.test/console/worlds",
         r"/\outside.example.test/console/worlds",
-        "/console",
-        "/console/worlds-extra",
         "/console/worlds/../login",
         "/console/%2e%2e/login",
         "/console/worlds%2f..",
@@ -466,11 +525,11 @@ fn localized_responsive_labelled_template() {
             role_label: text(lang, "role"),
             grant: text(lang, "grant"),
             can_grant: true,
+            can_revoke: true,
             reason_label: "Reason".into(),
             reason_assignment: "Role assignment".into(),
             step_up_label: "Confirm password".into(),
             navigation: Vec::new(),
-            season_pass_publisher: (lang == "en").then(|| text(lang, "season-pass-publisher")),
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
@@ -482,10 +541,6 @@ fn localized_responsive_labelled_template() {
             translations: messages(lang).unwrap(),
         };
         let html = page.render().unwrap();
-        assert_eq!(
-            html.contains(&format!("href=\"/{lang}/pass/operator\"")),
-            lang == "en"
-        );
         assert!(html.contains("width=device-width"));
         assert!(html.contains("op-input"));
         assert!(html.contains("href=\"/admin/operational-mail\""));
@@ -1003,6 +1058,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
             console_enabled: true,
             tickets_enabled: true,
             commerce_enabled: true,
+            season_pass_publication: false,
         }));
     let links = [
         ("/console/dashboard", Permission::GameOpsRead),
@@ -1075,6 +1131,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
                 console_enabled: false,
                 tickets_enabled,
                 commerce_enabled: false,
+                season_pass_publication: false,
             }));
         let response = request(
             case_panel,
@@ -1400,6 +1457,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         grant_confirmation: false,
         use_any_permission: false,
         players_enabled: false,
+        invitation_key: None,
         identity: Identity(identity),
         auth: Arc::new(Authorizer::new(pool.clone(), Identity(identity))),
         pool: pool.clone(),
@@ -1682,3 +1740,6 @@ fn db_console_url_accepts_only_absolute_https() {
     }
     assert_eq!(db_console_url(None), None);
 }
+
+#[path = "web_mail_readiness_tests.rs"]
+mod mail_readiness;

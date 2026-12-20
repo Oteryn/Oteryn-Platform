@@ -317,6 +317,27 @@ pub(crate) async fn character_deleted(
             .await?,
     )
 }
+/// A queued transfer cleanup closes only the listed ownership period for history.
+pub(crate) async fn login_character_deleted(
+    conn: &mut PgConnection,
+    account: &str,
+    character: &str,
+    ownership_revision: u64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pd_deleted_scopes WHERE scope_digest=$1
+            AND (closed_revision IS NULL OR closed_revision >= $4::text::numeric))
+         OR EXISTS(SELECT 1 FROM pd_erasure_jobs WHERE account_id=$2
+            AND (character_id IS NULL OR (character_id=$3
+                 AND (closed_revision IS NULL OR closed_revision >= $4::text::numeric))))",
+    )
+    .bind(scope_digest(account, Some(character)))
+    .bind(account)
+    .bind(character)
+    .bind(ownership_revision.to_string())
+    .fetch_one(conn)
+    .await?)
+}
 /// The deleted scope covering a record, if any; the account wins over its character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Deleted {

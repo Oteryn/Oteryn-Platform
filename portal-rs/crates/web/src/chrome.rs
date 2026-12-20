@@ -83,6 +83,10 @@ pub struct TurnstileCsp(String);
 #[derive(Clone, Debug)]
 pub struct AlternateUrl(pub String);
 
+/// Omit a section when the page's validated selection cannot link to it.
+#[derive(Clone, Copy, Debug)]
+pub struct HiddenNavigationSection(pub &'static str);
+
 impl AlternateUrl {
     /// The route and query come from the handler that validated the request.
     pub fn localized(lang: &str, route: &str, query: &str) -> Self {
@@ -395,7 +399,7 @@ pub async fn with_chrome(
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
-        if !html {
+        if !html || ticket_conflict.is_some() {
             if let Some(alternate) = response.extensions().get::<AlternateUrl>() {
                 chrome.alternate_url.clone_from(&alternate.0);
             }
@@ -404,13 +408,12 @@ pub async fn with_chrome(
                 (
                     axum::http::StatusCode::CONFLICT,
                     Some(TicketConflict::StaleVersion { recovery_path }),
-                ) => oteryn_ui::stale_form(&chrome, recovery_path),
+                ) => oteryn_ui::ticket_conflict(&chrome, Some(recovery_path)),
                 (axum::http::StatusCode::CONFLICT, Some(TicketConflict::State)) => {
-                    oteryn_ui::error_with_message(
-                        &chrome,
-                        status,
-                        &chrome.text("error-409-ticket-state-description"),
-                    )
+                    oteryn_ui::ticket_conflict(&chrome, None)
+                }
+                (axum::http::StatusCode::CONFLICT, Some(TicketConflict::Moderation)) => {
+                    oteryn_ui::moderation_conflict(&chrome)
                 }
                 (axum::http::StatusCode::FORBIDDEN, None) if ticket_refusal => {
                     oteryn_ui::error_with_message(
@@ -556,6 +559,14 @@ async fn wrap_document(
                 .get_or_insert_with(|| chrome.clone())
                 .alternate_url
                 .clone_from(&alternate.0);
+        }
+        if let Some(hidden) = parts.extensions.get::<HiddenNavigationSection>() {
+            let chrome = localized.get_or_insert_with(|| chrome.clone());
+            chrome.entries.retain(|link| link.section != hidden.0);
+            for group in &mut chrome.groups {
+                group.links.retain(|link| link.section != hidden.0);
+            }
+            chrome.groups.retain(|group| !group.links.is_empty());
         }
         let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
         Some((inject(page, &top, &bottom)?, lang))
@@ -1652,4 +1663,5 @@ pub enum TicketConflict {
         recovery_path: String,
     },
     State,
+    Moderation,
 }

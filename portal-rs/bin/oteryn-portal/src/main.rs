@@ -469,14 +469,15 @@ async fn run_configured(
             } else {
                 app
             };
-            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let (admin, pass) = admin_and_pass_routes(db.clone())?;
+            let app = app.merge(admin);
             let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(oteryn_store::web_entitlements::mount(db.clone()));
-            let app = app.merge(coin_purchases::configured_router(db.clone()));
+            let (checkout, checkout_availability) = coin_purchases::configured_router(db.clone());
+            let app = app.merge(checkout);
             let wiki_entities =
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
             let wiki_entities_enabled = wiki_entities.enabled();
-            let wiki_catalog = wiki_entities.catalog().cloned();
             let wiki_links: std::sync::Arc<dyn oteryn_atlas::web::WikiLinks> =
                 std::sync::Arc::new(wiki_entities.clone());
             let app = app.merge(
@@ -583,7 +584,7 @@ async fn run_configured(
             let app = app.merge(account_lifecycle_http::configured_router(
                 db.clone(),
                 closure.terminations.clone(),
-            ));
+            )?);
             let app = app.merge(account_lifecycle_http::configured_operator_router(
                 db.clone(),
             )?);
@@ -618,7 +619,7 @@ async fn run_configured(
             let app = app.merge(support_routes(db.clone(), &origin, profiles)?);
             let app = app.merge(
                 oteryn_atlas::spawns::configured_router(db.clone(), wiki_entities_enabled)
-                    .layer(axum::Extension(wiki_links)),
+                    .layer(axum::Extension(wiki_links.clone())),
             );
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
@@ -658,7 +659,8 @@ async fn run_configured(
                     password: password_recovery,
                     email: email_change_enabled,
                     ..Default::default()
-                }));
+                }))
+                .layer(axum::Extension(checkout_availability));
             let app = app.merge(search_routes::configured(
                 db.clone(),
                 wiki_entities_enabled,
@@ -678,9 +680,7 @@ async fn run_configured(
                 db.clone(),
             ));
             let app = app.merge(oteryn_wiki::places::configured_with_catalog(db.clone()));
-            let (pass_routes, season_pass_publisher) =
-                oteryn_minigames::pass::web::configured_router(db.clone());
-            let app = app.merge(pass_routes);
+            let app = app.merge(pass);
             let app = app.merge(oteryn_minigames::league::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
@@ -700,11 +700,10 @@ async fn run_configured(
                 None => tokio::net::TcpListener::bind(config.bind).await?,
             };
             tracing::info!(bind = %listener.local_addr()?, environment = ?config.environment, "serving");
-            let app = app.merge(oteryn_atlas::delivery::configured_router(
-                db.clone(),
-                wiki_entities_enabled,
-                wiki_catalog,
-            ));
+            let app = app.merge(
+                oteryn_atlas::delivery::configured_router(db.clone())
+                    .layer(axum::Extension(wiki_links)),
+            );
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
             let login = oteryn_identity::login::enabled();
@@ -804,11 +803,6 @@ async fn run_configured(
                 },
                 staff_host::shell,
             ));
-            let app = if season_pass_publisher {
-                app.layer(axum::Extension(oteryn_admin::web::SeasonPassPublisher))
-            } else {
-                app
-            };
             let export_pool = db.clone();
             let app = app.layer(axum::Extension(vec![
                 oteryn_web::chrome::OwnerLink {
@@ -893,6 +887,7 @@ async fn run_configured(
             };
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
+            let email_readiness_pool = db.clone();
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener =
                 internal_tls::start(app, game_ingress, internal_tls_config).await?;
@@ -920,9 +915,23 @@ async fn run_configured(
                 admission_listener,
             );
             let shutdown = shutdown_signal()?;
+            use oteryn_identity::email_change::readiness as email_readiness;
+            let email_presence =
+                email_readiness::configured_web_origin(|key| std::env::var(key).ok())
+                    .filter(|_| email_change_enabled)
+                    .map(|origin| {
+                        email_readiness::Presence::start(
+                            email_readiness_pool,
+                            email_readiness::Role::Web,
+                            origin,
+                        )
+                    });
             supervise_private_listeners(private_listeners, async move {
                 axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown)
+                    .with_graceful_shutdown(async move {
+                        shutdown.await;
+                        drop(email_presence);
+                    })
                     .await
             })
             .await?;
@@ -1517,6 +1526,16 @@ mod browser_configuration_tests {
 
 #[cfg(test)]
 mod large_pages_tests;
+
+fn admin_and_pass_routes(
+    pool: sqlx::PgPool,
+) -> Result<(axum::Router, axum::Router), Box<dyn std::error::Error>> {
+    let (pass, publication_mounted) = oteryn_minigames::pass::web::configured_router(pool.clone());
+    Ok((
+        oteryn_admin::web::configured_router(pool, publication_mounted)?,
+        pass,
+    ))
+}
 
 fn support_routes(
     pool: sqlx::PgPool,

@@ -101,6 +101,12 @@ impl Worker {
         if !self.service.ready() {
             return Err("email changes disabled or misconfigured".into());
         }
+        if !readiness::agreed(&self.service.pool, &self.service.origin)
+            .await
+            .map_err(|_| "email change readiness unavailable".to_owned())?
+        {
+            return Ok(());
+        }
         // The outbox has 30 seconds for execution and acknowledgement.
         let now = Instant::now();
         let deadline = now + Duration::from_secs(25);
@@ -180,6 +186,12 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
+        if !readiness::agreed(&mut *tx, &self.service.origin)
+            .await
+            .map_err(|_| "email change readiness unavailable".to_owned())?
+        {
+            return Ok(false);
+        }
         // A rollback can see staff proposals written by a newer schema. Match
         // their fields through the row so this also works before those columns exist.
         let row: Option<(Uuid, String, String, String, bool, bool)> = sqlx::query_as(

@@ -13,7 +13,42 @@ pub struct LedgerEffects<W, B, H, P> {
     pub premium: premium::repository::Ledger,
     pub payments: P,
 }
+/// Which refund routes have a configured provider, for staff forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefundProviders {
+    pub legacy: bool,
+    pub coin: bool,
+}
+
+impl Default for RefundProviders {
+    fn default() -> Self {
+        Self {
+            legacy: true,
+            coin: true,
+        }
+    }
+}
+
+impl RefundProviders {
+    /// Whether some configured provider can accept this refund command.
+    pub fn can_submit(self, command: &Command) -> bool {
+        match command {
+            Command::Refund => self.legacy || self.coin,
+            Command::RefundCoins { .. } => self.coin,
+            _ => true,
+        }
+    }
+}
+
 pub trait PaymentActions: Send + Sync {
+    fn refund_providers(&self) -> RefundProviders {
+        RefundProviders::default()
+    }
+
+    fn supports_payment_intent_review(&self) -> bool {
+        false
+    }
+
     fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -33,6 +68,14 @@ impl<
     P: PaymentActions,
 > Effects for LedgerEffects<W, B, H, P>
 {
+    fn refund_providers(&self) -> RefundProviders {
+        self.payments.refund_providers()
+    }
+
+    fn supports_payment_intent_review(&self) -> bool {
+        self.payments.supports_payment_intent_review()
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -478,7 +521,7 @@ impl TestPaymentAdapter {
         match intent.state {
             IntentState::Succeeded => self
                 .payments
-                .ensure_refundable_credit_in(&mut tx, &intent)
+                .ensure_approved_refundable_credit_in(&mut tx, &intent)
                 .await
                 .map_err(payment_error)?,
             IntentState::Refunded => {
@@ -587,6 +630,17 @@ async fn release_refund(pool: &PgPool, operation: Uuid, attempt: Uuid) -> Result
     Ok(())
 }
 impl PaymentActions for TestPaymentAdapter {
+    fn refund_providers(&self) -> RefundProviders {
+        RefundProviders {
+            legacy: self.enabled,
+            coin: false,
+        }
+    }
+
+    fn supports_payment_intent_review(&self) -> bool {
+        self.enabled
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,

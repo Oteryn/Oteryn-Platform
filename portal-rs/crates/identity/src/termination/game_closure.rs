@@ -12,6 +12,36 @@ use reconcile::ProjectionUse;
 use sha2::{Digest, Sha256, Sha512};
 pub use wire::{AccountClosureDecisionV1, Intent, Projection, Receipt, Watermark};
 
+/// SQL: a cancelled closure of the account in `$account` still waits for its
+/// Game restoration: no receipt yet, or only a rejection listed in the text[]
+/// parameter `$refusals` that reconciliation re-issues. New intake and its
+/// page and sudo availability share this one predicate.
+macro_rules! restoration_pending_sql {
+    ($account:literal, $refusals:literal) => {
+        concat!(
+            "EXISTS(
+                SELECT 1 FROM plat3_closure_work pw
+                WHERE pw.account_id=",
+            $account,
+            " AND pw.resolution='CANCEL'
+                  AND pw.close_operation_id IS NOT NULL
+                  AND NOT pw.invalid
+                  AND NOT EXISTS(
+                    SELECT 1 FROM plat3_closure_commands c
+                    JOIN plat3_closure_current_receipts r USING(operation_id)
+                    WHERE c.termination_id=pw.termination_id
+                      AND c.command='ResolveAccountClosure'
+                      AND (convert_from(r.receipt,'UTF8')::jsonb->>'outcome'<>'REJECTED'
+                        OR convert_from(r.receipt,'UTF8')::jsonb->>'result_code' <> ALL(",
+            $refusals,
+            "))
+                  )
+            )"
+        )
+    };
+}
+pub(super) use restoration_pending_sql;
+
 pub(super) const RETRYABLE_REFUSALS: [&str; 2] = [
     "CHAR_CMD_INTENT_EXPIRED",
     "CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION",
@@ -641,26 +671,12 @@ impl GameBoundary {
         // in flight: no receipt yet, or only a rejection that reconciliation
         // re-issues. A committed or terminally rejected restoration, or an
         // invalid row, no longer holds the generation.
-        let restoration_pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM plat3_closure_work w
-                WHERE w.account_id=$1 AND w.resolution='CANCEL'
-                  AND w.close_operation_id IS NOT NULL
-                  AND NOT w.invalid
-                  AND NOT EXISTS(
-                    SELECT 1 FROM plat3_closure_commands c
-                    JOIN plat3_closure_current_receipts r USING(operation_id)
-                    WHERE c.termination_id=w.termination_id
-                      AND c.command='ResolveAccountClosure'
-                      AND (convert_from(r.receipt,'UTF8')::jsonb->>'outcome'<>'REJECTED'
-                        OR convert_from(r.receipt,'UTF8')::jsonb->>'result_code' <> ALL($2))
-                  )
-            )",
-        )
-        .bind(termination.account_id)
-        .bind(&RETRYABLE_REFUSALS[..])
-        .fetch_one(&mut **tx)
-        .await?;
+        let restoration_pending: bool =
+            sqlx::query_scalar(concat!("SELECT ", restoration_pending_sql!("$1", "$2")))
+                .bind(termination.account_id)
+                .bind(&RETRYABLE_REFUSALS[..])
+                .fetch_one(&mut **tx)
+                .await?;
         if restoration_pending {
             return Err(Error::UnknownState);
         }

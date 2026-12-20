@@ -155,14 +155,7 @@ impl PanelConfig {
     }
 
     pub fn matches_host(&self, headers: &axum::http::HeaderMap) -> bool {
-        let mut hosts = headers.get_all(header::HOST).iter();
-        self.admin_panel
-            && !self.host.is_empty()
-            && hosts
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| self.matches_authority(value))
-            && hosts.next().is_none()
+        self.admin_panel && oteryn_web::staff_host::matches(headers, &self.host)
     }
 
     fn landing_url(&self) -> Option<String> {
@@ -171,11 +164,8 @@ impl PanelConfig {
     }
 
     pub fn matches_authority(&self, authority: &str) -> bool {
-        https_authority(&self.host)
-            .zip(https_authority(authority))
-            .is_some_and(|((expected, expected_port), (host, port))| {
-                expected_port == port && expected.eq_ignore_ascii_case(host)
-            })
+        oteryn_web::staff_host::canonical_authority(authority)
+            .is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
     }
 
     pub fn csrf_origin(&self) -> String {
@@ -208,6 +198,7 @@ pub(crate) struct Panel<I, A> {
     use_any_permission: bool,
     players_enabled: bool,
     grant_confirmation: bool,
+    invitation_key: Option<crate::rbac::staff::InvitationKey>,
     identity: I,
     pub(crate) auth: Arc<Authorizer<A>>,
     pub(crate) pool: PgPool,
@@ -240,12 +231,16 @@ pub(crate) struct PortalNavigation {
     console_enabled: bool,
     pub(crate) tickets_enabled: bool,
     commerce_enabled: bool,
+    season_pass_publication: bool,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PrivilegedGrantsEnabled;
 
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+pub fn configured_router(
+    pool: PgPool,
+    season_pass_publication: bool,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let reports_enabled = std::env::var("OTERYN_REPORTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_REPORTS_PENDING_LIMIT").map_or(true, |v| {
             v.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
@@ -275,6 +270,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         console_enabled: std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
         tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
         commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
+        season_pass_publication,
     })))
 }
 
@@ -344,10 +340,6 @@ const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
 
 /// Successful editorial uploads allowed per editor in a rolling minute.
 pub const EDITORIAL_MEDIA_UPLOAD_QUOTA: (&str, i64) = ("editorial-media-upload", 10);
-
-/// The portal mounted the season pass publication route.
-#[derive(Clone, Copy, Debug)]
-pub struct SeasonPassPublisher;
 
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
@@ -578,6 +570,7 @@ fn guarded_with_permission_mode<I: StaffSession, A: AccountStateReader + 'static
         use_any_permission,
         players_enabled: false,
         grant_confirmation: false,
+        invitation_key: None,
         identity,
         auth: Arc::new(auth),
         pool,
@@ -644,12 +637,17 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![config.csrf_origin()];
     let admin_csrf = session.csrf.clone();
+    let invitation_key = config
+        .admin_panel
+        .then(invitations::configured_key)
+        .flatten();
     let state = Arc::new(Panel {
         config,
         required: Vec::new(),
         use_any_permission: false,
         players_enabled,
         grant_confirmation,
+        invitation_key,
         identity,
         auth: Arc::new(Authorizer::new(pool.clone(), accounts).with_game_flags(
             crate::rbac::GamePermissionFlags {
@@ -809,8 +807,20 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept origin-relative paths under `/admin`, localized staff role confirmation routes
-/// and the console pages that send staff to sign-in.
+/// Whether a path belongs to a staff route family, including localized routes.
+pub fn staff_route_path(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/en")
+        .or_else(|| path.strip_prefix("/pl"))
+        .filter(|tail| tail.starts_with('/'))
+        .unwrap_or(path);
+    path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/console"
+        || path.starts_with("/console/")
+}
+
+/// Accept origin-relative destinations inside the staff route families.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -821,20 +831,7 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     }
     let uri: axum::http::Uri = target.parse().ok()?;
     let path = uri.path();
-    if uri.scheme().is_some()
-        || uri.authority().is_some()
-        || !(path.starts_with("/admin/")
-            || matches!(
-                path,
-                "/admin"
-                    | "/en/admin/roles/confirm"
-                    | "/pl/admin/roles/confirm"
-                    | "/console/dashboard"
-                    | "/console/worlds"
-                    | "/console/nodes"
-                    | "/console/database"
-            ))
-    {
+    if uri.scheme().is_some() || uri.authority().is_some() || !staff_route_path(path) {
         return None;
     }
     let path = path.to_ascii_lowercase();
@@ -1242,11 +1239,11 @@ struct Page {
     role_label: String,
     grant: String,
     can_grant: bool,
+    can_revoke: bool,
     reason_label: String,
     reason_assignment: String,
     step_up_label: String,
     navigation: Vec<panels::Link>,
-    season_pass_publisher: Option<String>,
     revoke: String,
     csrf: String,
     roles: Vec<(Uuid, String)>,
@@ -1364,10 +1361,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
-    (navigation, season_pass): (
-        Option<Extension<PortalNavigation>>,
-        Option<Extension<SeasonPassPublisher>>,
-    ),
+    navigation: Option<Extension<PortalNavigation>>,
     (account_reads, grant_flag): (
         Option<Extension<AccountReadStatus>>,
         Option<Extension<PrivilegedGrantsEnabled>>,
@@ -1415,12 +1409,14 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Ok(revisions) => revisions,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let privileged_grants = if manage && uri.path() == "/admin/roles" {
+    let can_revoke = manage && s.auth.check(context, Permission::GrantRoles).await.is_ok();
+    let can_grant = s.grant_confirmation && can_revoke;
+    let privileged_grants = if can_revoke && uri.path() == "/admin/roles" {
         match privileged_grants::pending(
             &s.pool,
             query.grant_after,
             ROLE_PAGE_SIZE,
-            grant_flag.is_some(),
+            can_grant && grant_flag.is_some(),
         )
         .await
         {
@@ -1447,9 +1443,13 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     };
     let invitations_label = match (
         invitations::allowed(&s, context, Permission::ListStaffInvites).await,
-        invitations::allowed(&s, context, Permission::CreateStaffInvite).await,
+        if s.invitation_key.is_some() {
+            invitations::allowed(&s, context, Permission::CreateStaffInvite).await
+        } else {
+            Ok(false)
+        },
     ) {
-        (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-title")),
+        (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-legacy-link")),
         (Ok(false), Ok(false)) => None,
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
@@ -1632,13 +1632,21 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         .await
         .ok()
         .map(|()| text(lang, "forum"));
-    let section_links = match navigation {
+    let mut section_links = match navigation {
         Some(Extension(nav)) => match section_links(&s.auth, context, nav, support, lang).await {
             Ok(links) => links,
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         None => Vec::new(),
     };
+    if oteryn_characters::services::operator_status_available(&s.pool, context.account).await {
+        let path = if lang == "pl" {
+            "/pl/admin/character-services"
+        } else {
+            "/en/admin/character-services"
+        };
+        section_links.push((path, text(lang, "character-service-operations")));
+    }
     let mut registry = panels::Registry::default();
     for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
         registry.register(
@@ -1697,14 +1705,6 @@ async fn page<I: StaffSession, A: AccountStateReader>(
             }
         }
     }
-    let can_grant = s.grant_confirmation
-        && manage
-        && s.auth.check(context, Permission::GrantRoles).await.is_ok();
-    let can_publish_seasons = season_pass.is_some()
-        && s.auth
-            .check(context, Permission::PublishEvents)
-            .await
-            .is_ok();
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1712,7 +1712,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     oteryn_web::render(&Page {
         section_links,
         privileged_grants,
-        grants_enabled: grant_flag.is_some(),
+        grants_enabled: can_grant && grant_flag.is_some(),
         request_key: Uuid::now_v7(),
         grant_viewer: context.account,
         next_grant,
@@ -1731,10 +1731,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         players_label: tr("players"),
         players: s.players_enabled && support,
         can_grant,
+        can_revoke,
         reason_assignment: tr("role-reason-assignment"),
         reason_label: tr("role-reason"),
         step_up_label: tr("role-step-up"),
-        season_pass_publisher: can_publish_seasons.then(|| tr("season-pass-publisher")),
         navigation: registry
             .links(PanelKind::Admin, lang, |_| true)
             .into_iter()
@@ -1817,6 +1817,22 @@ async fn section_links<A: AccountStateReader>(
                 Err(error) => return Err(error),
             }
         }
+    }
+    if nav.season_pass_publication
+        && match auth.check(context, Permission::PublishEvents).await {
+            Ok(()) => true,
+            Err(Error::Denied) => false,
+            Err(error) => return Err(error),
+        }
+    {
+        links.push((
+            if lang == "pl" {
+                "/pl/admin/pass/operator"
+            } else {
+                "/en/admin/pass/operator"
+            },
+            text(lang, "season-pass-operations"),
+        ));
     }
     if nav.tickets_enabled && support {
         links.push((
@@ -2118,21 +2134,20 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     if account.is_nil() || role.is_nil() {
         return Err(Error::InvalidInput);
     }
+    let permissions = [
+        Permission::Access,
+        Permission::ManageRoles,
+        Permission::GrantRoles,
+    ];
     let survivor = s.auth.survivor(account, role).await?;
     let mut tx = s.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let mut accounts = vec![context.account, account];
     accounts.extend(survivor);
-    crate::rbac::authorize_mutation(
-        &mut tx,
-        &accounts,
-        s.auth.as_ref(),
-        context,
-        &[Permission::Access, Permission::ManageRoles],
-    )
-    .await?;
-    for permission in [Permission::Access, Permission::ManageRoles] {
+    crate::rbac::authorize_mutation(&mut tx, &accounts, s.auth.as_ref(), context, &permissions)
+        .await?;
+    for permission in permissions {
         s.auth.check_in(&mut tx, context, permission).await?;
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM roles WHERE id=$1)")
@@ -2194,7 +2209,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
         // keeps roles fixed, so only time-bound session state can change.
         s.auth.session_in(&mut tx, context).await?;
     } else {
-        for permission in [Permission::Access, Permission::ManageRoles] {
+        for permission in permissions {
             s.auth.check_in(&mut tx, context, permission).await?;
         }
     }

@@ -25,6 +25,7 @@ points-required = More season points needed
 reward-earned = Reward earned
 game-delivery = Game delivery
 operations = Season pass operations
+staff-dashboard = Admin panel
 availability = Feature availability
 wallet-testing = Sandbox Wallet enabled
 season-schedule = Active and upcoming seasons
@@ -39,5 +40,3 @@ conflict = This operation conflicts with an existing request or season.
 invalid = Check the season pass input and try again.
 denied = You do not have access to this season pass operation.
 claim-reference = Claim reference
-
-staff-panel = Admin panel

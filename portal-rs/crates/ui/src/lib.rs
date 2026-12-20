@@ -603,14 +603,32 @@ pub fn error_with_message(chrome: &Chrome, status: StatusCode, message: &str) ->
     render_error(chrome, status, None, message, None)
 }
 
-/// Render a stale form refusal with a link to the current form's GET page.
-pub fn stale_form(chrome: &Chrome, recovery_path: &str) -> Response {
+/// Render a ticket conflict with a recovery link for a stale form.
+pub fn ticket_conflict(chrome: &Chrome, recovery_path: Option<&str>) -> Response {
+    let (description, link) = match recovery_path {
+        Some(path) => (
+            "error-409-stale-description",
+            Some((path, chrome.text("error-409-open-form"))),
+        ),
+        None => ("error-409-ticket-state-description", None),
+    };
     render_error(
         chrome,
         StatusCode::CONFLICT,
+        Some(&chrome.text("error-409-ticket-title")),
+        &chrome.text(description),
+        link.as_ref().map(|(path, label)| (*path, label.as_str())),
+    )
+}
+
+/// Render a moderation conflict with the shared support heading and neutral conflict detail.
+pub fn moderation_conflict(chrome: &Chrome) -> Response {
+    render_error(
+        chrome,
+        StatusCode::CONFLICT,
+        Some(&chrome.text("error-409-ticket-title")),
+        &chrome.text("error-409-description"),
         None,
-        &chrome.text("error-409-stale-description"),
-        Some((recovery_path, &chrome.text("error-409-open-form"))),
     )
 }
 

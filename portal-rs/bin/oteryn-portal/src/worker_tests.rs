@@ -120,10 +120,10 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
         .await?;
         tx.commit().await?;
 
-        for (panel, expected) in [
-            ("false", ("pending", 0)),
-            ("true", ("pending", 0)),
-            ("true", ("done", 1)),
+        for (panel, expected, expected_error) in [
+            ("false", ("pending", 0, 0), None),
+            ("true", ("pending", 1, 1), Some("staff invitation signing key does not match")),
+            ("true", ("done", 2, 1), None),
         ] {
             let result = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -147,12 +147,15 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
-            let (state, attempts): (String, i32) =
-                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+            let (state, attempts, credited, error, released): (String, i32, i32, Option<String>, bool) =
+                outbox::query_as("SELECT state,attempts,mail_attempts_credited,last_error,leased_until IS NULL FROM outbox WHERE id=$1")
                     .bind(job)
                     .fetch_one(&db.pool)
                     .await?;
-            assert_eq!((state.as_str(), attempts), expected);
+            assert_eq!((state.as_str(), attempts, credited), expected);
+            assert_eq!(error.as_deref(), expected_error);
+            assert!(released);
+            assert_eq!(attempts - credited, expected.1 - expected.2);
             if panel == "true" && state == "pending" {
                 query("UPDATE staff_invitations SET revoked_at=clock_timestamp() WHERE id=$1")
                     .bind(invitation)
@@ -2391,6 +2394,17 @@ async fn configured_referral_job_commits_stalled_delivery_backoffs_before_deadli
       FROM change CROSS JOIN generate_series(1,8) n")
       .bind(inviter).execute(&db.pool).await?;
     let registry = configured(db.pool.clone()).await?;
+    use oteryn_identity::email_change::readiness::{self, Presence, Role};
+    let origin = registry.email_change_origin.as_ref().ok_or("email change worker origin")?;
+    let _web = Presence::start(db.pool.clone(), Role::Web, origin.clone());
+    let _worker = Presence::start(db.pool.clone(), Role::Worker, origin.clone());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !readiness::agreed(&db.pool, origin).await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
     let referrals = db.enqueue("referrals.process", "stalled-smtp", 1).await?;
     let changes = db.enqueue("identity.email-change", "stalled-smtp", 1).await?;
     assert_eq!(registry.batch(&db.pool).await?, 2);
@@ -2668,6 +2682,7 @@ struct WeeklyTestSource {
     unavailable: Vec<Uuid>,
     interrupted: Uuid,
     outage: AtomicBool,
+    stalled: bool,
 }
 
 impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
@@ -2678,6 +2693,9 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
     ) -> oteryn_playerdata::reports::SourceFuture<'_, oteryn_playerdata::reports::Snapshot> {
         use oteryn_playerdata::reports::{Error, Session, Snapshot};
         Box::pin(async move {
+            if account == self.interrupted && self.stalled {
+                return std::future::pending().await;
+            }
             if self.unavailable.contains(&account)
                 || (account == self.interrupted && self.outage.load(Ordering::Relaxed))
             {
@@ -2711,6 +2729,103 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
     ) -> oteryn_playerdata::reports::SourceFuture<'a, OffsetDateTime> {
         Box::pin(async { Err(oteryn_playerdata::reports::Error::Denied) })
     }
+}
+
+#[tokio::test]
+async fn postgres_configured_weekly_email_worker_uses_portal_sender_fallback() -> TestResult {
+    const SCHEMA: &str = "PORTAL_TEST_WEEKLY_SENDER_SCHEMA";
+    const REPORTS: &str = "OTERYN_JOURNAL_REPORTS_ENABLED";
+    const EMAIL_CHANGE: &str = "identity.email-change";
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+        let pool = outbox::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema)]))
+            .await?;
+        let registry = configured(pool.clone()).await?;
+        let weekly_enabled = std::env::var(REPORTS).as_deref() == Ok("true")
+            && std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp");
+        assert_eq!(
+            registry.schedules.contains_key(weekly::SCHEDULE_JOB),
+            weekly_enabled
+        );
+        assert_eq!(
+            registry.handlers.contains_key(weekly::DELIVERY_JOB),
+            weekly_enabled
+        );
+        assert!(registry.handlers.contains_key(EMAIL_CHANGE));
+        assert!(registry.handlers.contains_key("email.verify"));
+        assert!(registry.handlers.contains_key(oteryn_notify::EMAIL_JOB));
+        registry.batch(&pool).await?;
+        return Ok(());
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let schedule = db
+        .enqueue(weekly::SCHEDULE_JOB, "queued-before-start", 2)
+        .await?;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let monday = now - (now - 4 * 86_400).rem_euclid(7 * 86_400);
+    let mut tx = db.pool.begin().await?;
+    // An older reference for a deleted account is acknowledged without sending.
+    let stale_delivery = outbox::enqueue(
+        &mut tx,
+        weekly::DELIVERY_JOB,
+        &serde_json::json!({"account_id": Uuid::nil(), "week_start": monday - 7 * 86_400})
+            .to_string(),
+        "deleted-account",
+        OffsetDateTime::now_utc(),
+        2,
+    )
+    .await?;
+    tx.commit().await?;
+    let change = db.enqueue(EMAIL_CHANGE, "queued-before-start", 2).await?;
+    for (reports, delivery, weekly_state) in [
+        ("false", "smtp", "pending"),
+        ("true", "off", "pending"),
+        ("true", "smtp", "done"),
+        ("true", "smtp", "done"),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "worker::tests::postgres_configured_weekly_email_worker_uses_portal_sender_fallback",
+                "--nocapture",
+            ])
+            .env(SCHEMA, &db.schema)
+            .env(REPORTS, reports)
+            .env(weekly::DELIVERY_MODE_ENV, delivery)
+            .env("OTERYN_ACCOUNT_EMAIL_CHANGE", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("OTERYN_SMTP_HOST", "smtp.example.test")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env("OTERYN_MAIL_FROM", "portal@example.test")
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "u".repeat(32))
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://portal.example.test/unsubscribe")
+            .env_remove("OTERYN_SMTP_FROM")
+            .env_remove("OTERYN_SMTP_TLS_MODE")
+            .env_remove("OTERYN_SMTP_PORT")
+            .status()?;
+        assert!(
+            status.success(),
+            "reports={reports}, delivery={delivery}: {status}"
+        );
+        for (job, state) in [
+            (schedule, weekly_state),
+            (stale_delivery, weekly_state),
+            (change, "done"),
+        ] {
+            let actual: (String, i32) =
+                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(job)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(actual, (state.into(), i32::from(state == "done")));
+        }
+    }
+    db.close().await
 }
 
 #[tokio::test]
@@ -2759,6 +2874,7 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
         unavailable: vec![accounts["unavailable"]],
         interrupted: accounts["send"],
         outage: AtomicBool::new(false),
+            stalled: false,
     });
     let reports = Reports {
         pool: db.pool.clone(),
@@ -2959,6 +3075,7 @@ async fn weekly_worker_fixture(
                 unavailable: vec![],
                 interrupted: Uuid::nil(),
                 outage: AtomicBool::new(false),
+            stalled: false,
             }),
             flags: reports::Flags {
                 enabled: true,
@@ -3016,12 +3133,50 @@ async fn postgres_weekly_worker_retries_source_outage_before_handoff() -> TestRe
                 unavailable: vec![account],
                 interrupted: Uuid::nil(),
                 outage: AtomicBool::new(false),
+            stalled: false,
             }),
             ..reports
         },
         sender.clone(),
     )?;
     assert_eq!(outage.batch(&db.pool).await?, 1);
+    assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    advance_weekly_retry(&db).await?;
+    assert_eq!(recovered.batch(&db.pool).await?, 1);
+    assert_eq!(sender.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_defers_stalled_source_before_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (account, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut recovered = weekly_worker(reports.clone(), sender.clone())?;
+    queue_weekly_delivery(&db, &mut recovered).await?;
+    let mut stalled = weekly_worker(
+        reports::Reports {
+            source: Arc::new(WeeklyTestSource {
+                unavailable: vec![],
+                interrupted: account,
+                outage: AtomicBool::new(false),
+            stalled: true,
+            }),
+            ..reports
+        },
+        sender.clone(),
+    )?;
+    stalled.execution_budget = Duration::from_secs(10);
+    assert_eq!(stalled.batch(&db.pool).await?, 1);
+    let (state, attempts): (String, i32) =
+        outbox::query_as("SELECT state, attempts FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!((state.as_str(), attempts), ("pending", 0));
     assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
     advance_weekly_retry(&db).await?;
     assert_eq!(recovered.batch(&db.pool).await?, 1);
@@ -3069,10 +3224,28 @@ async fn postgres_weekly_worker_quarantines_legacy_attempts_on_upgrade() -> Test
 
     let (_, reports) = weekly_worker_fixture(&db).await?;
     let sender = Arc::new(oteryn_notify::CaptureSender::default());
-    let mut registry = weekly_worker(reports, sender.clone())?;
-    queue_weekly_delivery(&db, &mut registry).await?;
+    let registry = weekly_worker(reports, sender.clone())?;
+    db.enqueue(weekly::SCHEDULE_JOB, "weekly-test", 2).await?;
+    let [schedule]: [Job; 1] = oteryn_db::test_support::claim_pre_mail_accounting(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "missing legacy weekly schedule claim")?;
+    assert_eq!(schedule.kind, weekly::SCHEDULE_JOB);
+    registry.handlers[weekly::SCHEDULE_JOB].run(&schedule).await?;
+    assert_eq!(
+        query(
+            "UPDATE outbox SET state='done', leased_until=NULL, last_error=NULL, updated_at=now()
+             WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>now()",
+        )
+        .bind(schedule.id)
+        .bind(schedule.attempts)
+        .execute(&db.pool)
+        .await?
+        .rows_affected(),
+        1,
+    );
     // A legacy worker could have called SMTP before losing its lease.
-    let [job]: [Job; 1] = outbox::claim(&db.pool, 1, 60)
+    let [job]: [Job; 1] = oteryn_db::test_support::claim_pre_mail_accounting(&db.pool, 1, 60)
         .await?
         .try_into()
         .map_err(|_| "missing legacy weekly claim")?;
@@ -4652,6 +4825,7 @@ async fn weekly_email_without_unsubscribe_routes_disables_only_weekly_jobs() -> 
             unavailable: Vec::new(),
             interrupted: Uuid::nil(),
             outage: std::sync::atomic::AtomicBool::new(false),
+            stalled: false,
         }),
         flags: Flags {
             enabled: true,

@@ -1,13 +1,14 @@
 //! Public page navigation owned by this module.
 use oteryn_ui::{Group, Registry};
+use std::ffi::OsString;
 
 /// Register sections using the existing process enable/mount decisions.
 pub fn register(registry: &mut Registry) {
-    register_from(registry, &|key| std::env::var(key).ok());
+    register_from(registry, &|key| std::env::var_os(key));
 }
 
-fn register_from(registry: &mut Registry, lookup: &dyn Fn(&str) -> Option<String>) {
-    let on = |key| lookup(key).as_deref() == Some("true");
+fn register_from(registry: &mut Registry, lookup: &dyn Fn(&str) -> Option<OsString>) {
+    let on = |key| lookup(key).is_some_and(|value| value == "true");
     registry.section(
         on("OTERYN_LEAGUE_ENABLED"),
         "league",
@@ -74,9 +75,9 @@ mod tests {
             ("false", Some("true"), Some("1"), false),
         ] {
             let lookup = |key: &str| match key {
-                "OTERYN_DAILY_PUZZLES_ENABLED" => Some(puzzles.to_owned()),
-                "OTERYN_WORLD_ENABLED" => world.map(str::to_owned),
-                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                "OTERYN_DAILY_PUZZLES_ENABLED" => Some(puzzles.into()),
+                "OTERYN_WORLD_ENABLED" => world.map(Into::into),
+                "PORTAL_WORLD_ENABLED" => legacy.map(Into::into),
                 _ => None,
             };
             // Anonymous puzzle links require the login route to be mounted.

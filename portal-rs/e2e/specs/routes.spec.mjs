@@ -5,6 +5,8 @@ import {assertShell} from '../shell.mjs';
 import {requestSource} from '../gameapi-helpers.mjs';
 import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff, seededSudo} from '../staff-rbac-helpers.mjs';
+import {weeklyEmailDelivery, weeklyEmailTest} from '../standalone.mjs';
+const weeklyEmailRoute = '/{lang}/account/journal/reports/email';
 export const sample = (route, lang) => route
  .replace(/^\/\{code\}(?=\/)/, `/${lang}`)
  .replaceAll('{lang}', lang)
@@ -20,14 +22,16 @@ export const sample = (route, lang) => route
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
 const seen = new Set();
-for (const row of rows) {
+for (const row of rows.filter(row => !row.spec)) {
  const title = routeCase(row);
  if (seen.has(title)) throw new Error('Duplicate route expectation: ' + title);
  seen.add(title);
- test(title, async ({page, browser}, info) => verify(row, page, browser, info));
+ const annotation = row.route === weeklyEmailRoute ? [{type: weeklyEmailTest}] : [];
+ test(title, {annotation}, async ({page, browser}, info) => verify(row, page, browser, info));
 }
 
 async function verify(row, page, browser, info) {
+ const weeklyDelivery = row.route === weeklyEmailRoute ? weeklyEmailDelivery() : undefined;
  const lang=info.project.metadata.locale;
  if (row.route === '/oauth/authorize' || row.route === '/oauth/token') {
    // OAuth and sign-in share a source budget. Reserve a source per OAuth route and project.
@@ -125,7 +129,7 @@ async function verify(row, page, browser, info) {
    expect(anonymousClient.status()).toBe(401);
    expect((await anonymousClient.json()).error).toBe('invalid_client');
  }
- if(row.route==='/{lang}/account/journal/reports/email') {
+ if(row.route===weeklyEmailRoute) {
    expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
    const token=await page.locator('input[name=_csrf]').first().inputValue();
    const db=pool();
@@ -133,10 +137,7 @@ async function verify(row, page, browser, info) {
      const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
      const revision=async()=>String((await db.query('SELECT pd_report_email_revision FROM accounts WHERE email=$1',[account.email])).rows[0].pd_report_email_revision);
      const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
-     // Standalone runs pass the portal's mode explicitly; unset is not read as off.
-     const mode=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY;
-     if(mode!=='off'&&mode!=='smtp')throw new Error('Set OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY to "off" or "smtp" to match the isolated portal.');
-     const delivery=mode==='smtp';
+     const delivery=weeklyDelivery==='smtp';
      expect((await update({enabled:'false',revision:await revision()})).status()).toBe(422);
      expect(await enabled(),'invalid input cannot change the stored preference').toBe(undefined);
      const subscribe={enabled:'true',revision:await revision()};

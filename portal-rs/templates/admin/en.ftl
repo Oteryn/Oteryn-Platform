@@ -77,6 +77,7 @@ mail-forum = Forum notification
 mail-journal-reminder = Journal reminder
 mail-error-recorded = The worker recorded a delivery error.
 invite-title = Staff invitations
+invite-legacy-link = Staff invitations (legacy)
 invite-new = New invitation
 invite-email = Email address
 invite-days = Valid for (days)
@@ -723,5 +724,5 @@ economy-state-low_n = low-n (below five)
 economy-state-incomplete = incomplete
 economy-state-suppressed = suppressed
 economy-coverage-gap = { $key } source coverage not yet delivered by Game
-
-season-pass-publisher = Season pass publication
+character-service-operations = Character service operations
+season-pass-operations = Season pass operations

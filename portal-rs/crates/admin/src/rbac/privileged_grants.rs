@@ -12,7 +12,11 @@ pub(crate) enum Review {
     DeclineRevoke,
 }
 
-const MANAGE: &[Permission] = &[Permission::Access, Permission::ManageRoles];
+const GRANT_PERMISSIONS: &[Permission] = &[
+    Permission::Access,
+    Permission::ManageRoles,
+    Permission::GrantRoles,
+];
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct PendingGrant {
@@ -130,7 +134,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         if !eligible || !self.account_active_in(&mut tx, target).await {
             return Err(Error::Denied);
         }
-        for permission in MANAGE {
+        for permission in GRANT_PERMISSIONS {
             self.check_subject_in(&mut tx, requester, *permission)
                 .await?;
         }
@@ -223,7 +227,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         Ok(())
     }
 
-    async fn check_grant_manager(
+    async fn check_grant_actor(
         &self,
         connection: &mut PgConnection,
         context: CheckContext,
@@ -231,7 +235,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         if !context.require_staff_mfa || !context.mfa_verified {
             return Err(Error::Denied);
         }
-        for permission in MANAGE {
+        for permission in GRANT_PERMISSIONS {
             self.check_in(connection, context, *permission).await?;
         }
         Ok(())
@@ -255,7 +259,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         let mut tx = self.pool.begin().await?;
         super::mutation_budget(&mut tx).await?;
         super::lock_accounts_and_mutation(&mut tx, &[context.account, target]).await?;
-        self.check_grant_manager(&mut tx, context).await?;
+        self.check_grant_actor(&mut tx, context).await?;
         if !revocation && !self.account_active_in(&mut tx, target).await
             || !super::requires_grant_approval(&mut tx, &[role]).await?
         {
@@ -324,7 +328,10 @@ impl<A: AccountStateReader> Authorizer<A> {
             Some(reason),
         )
         .await?;
-        self.check_grant_manager(&mut tx, context).await?;
+        self.check_grant_actor(&mut tx, context).await?;
+        if !revocation {
+            Self::check_grant_step_up(&mut tx, context).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -361,8 +368,8 @@ impl<A: AccountStateReader> Authorizer<A> {
         super::mutation_budget(&mut tx).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         super::lock_accounts_and_mutation(&mut tx, &accounts).await?;
-        self.check_grant_manager(&mut tx, context).await?;
-        for permission in MANAGE {
+        self.check_grant_actor(&mut tx, context).await?;
+        for permission in GRANT_PERMISSIONS {
             self.check_subject_in(&mut tx, requester, *permission)
                 .await?;
         }
@@ -402,7 +409,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                 Some(reason),
             )
             .await?;
-            self.check_grant_manager(&mut tx, context).await?;
+            self.check_grant_actor(&mut tx, context).await?;
             tx.commit().await?;
             return Ok(());
         }
@@ -474,8 +481,11 @@ impl<A: AccountStateReader> Authorizer<A> {
             Some(reason),
         )
         .await?;
-        self.check_grant_manager(&mut tx, context).await?;
         change.revoke_browser_credentials(&mut tx, context).await?;
+        self.check_grant_actor(&mut tx, context).await?;
+        if !revocation {
+            Self::check_grant_step_up(&mut tx, context).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

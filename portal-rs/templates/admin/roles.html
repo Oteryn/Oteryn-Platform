@@ -7,7 +7,8 @@
 {% for (href, label) in section_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
 {% if moderate_reports %}<a href="/admin/moderation/reports">{{ reports_label }}</a>{% endif %}
 {% if let Some(label) = mail_link %}<a href="/admin/mail-outbox">{{ label }}</a>{% endif %}
-{% if let Some(label) = invitations_label %}<a href="/admin/roles/invitations">{{ label }}</a>{% if manage %}<a href="/admin/staff-invites?lang={{ lang }}">{{ label }}</a>{% endif %}{% endif %}
+{% if manage %}<a href="/admin/staff-invites?lang={{ lang }}">{{ self.text("staff-invite-title") }}</a>{% endif %}
+{% if let Some(label) = invitations_label %}<a href="/admin/roles/invitations">{{ label }}</a>{% endif %}
 {% if let Some(label) = registration_policy_label %}<a href="/admin/registration-policy?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = errors_label %}<a href="/admin/errors">{{ label }}</a>{% endif %}
 {% if let Some(label) = system_label %}<a href="/admin/system">{{ label }}</a>{% endif %}
@@ -23,7 +24,6 @@
 {% if let Some(label) = enforcement_link %}<a href="/admin/moderation/enforcement">{{ label }}</a>{% endif %}
 {% if let Some(label) = audit_link %}<a href="/admin/console/audit?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = projections_link %}<a href="/admin/public-projections">{{ label }}</a>{% endif %}
-{% if let Some(label) = season_pass_publisher %}<a href="/{{ lang }}/pass/operator">{{ label }}</a>{% endif %}
 {% if let Some(label) = operations_link %}<a href="/admin/world-operations">{{ label }}</a>{% endif %}
 {% if let Some((label, title)) = world_catalog_link %}<a href="/admin/world" title="{{ title }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = downloads_link %}<a href="/admin/downloads">{{ label }}</a>{% endif %}
@@ -54,6 +54,7 @@
 </section>
 {% endif %}
 {% if manage %}<section class="op-stack"><h2>{{ roles_label }}</h2><ul>{% for (_, key) in roles %}<li>{{ key }}</li>{% endfor %}</ul>
+{% if can_revoke %}
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="request_key" value="{{ request_key }}">
@@ -65,6 +66,7 @@
 {% if grants_enabled %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}
 <button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button>
 </div></form>
+{% endif %}
 <details><summary>{% if lang == "pl" %}Dostępne uprawnienia{% else %}Available permissions{% endif %}</summary><ul>{% for permission in self.permission_catalog() %}<li><code>{{ permission.as_str() }}</code></li>{% endfor %}</ul></details>
 <p>{% if lang == "pl" %}Nadanie lub odebranie roli uprzywilejowanej innej osobie wymaga zgody drugiego administratora.{% else %}A second administrator must approve granting or revoking another person’s privileged role.{% endif %}</p>
 {% if let Some(grants) = privileged_grants %}

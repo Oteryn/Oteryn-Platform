@@ -29,11 +29,13 @@ test('Atlas batches image redraws and retries failed tiles and thumbnails on re-
     markers: [{x: 128, y: 128, floor: 7, entity_key: 'keeper'}],
     npc_thumbnails: {keeper: '/keeper.webp'},
   });
+  atlas.hasAttribute = name => name === 'data-public-atlas';
   atlas.clientWidth = atlas.clientHeight = 256;
   atlas.querySelector = () => ({getContext: () => ({
     fillRect() { redraws++; }, beginPath() {}, arc() {}, fill() {},
     drawImage(image) { drawn.push(image.src); },
   })});
+  const location = new URL('https://atlas.test/en/atlas');
   runInNewContext(script, {
     Image: class {
       set src(url) { this.url = url; requests.push(this); }
@@ -48,10 +50,11 @@ test('Atlas batches image redraws and retries failed tiles and thumbnails on re-
     requestAnimationFrame(callback) { return frames.push(callback); },
     document: {
       documentElement: {lang: 'en'}, getElementById: id => ids[id],
-      createElement: element, createTextNode: label => label,
+      createElement: element, createTextNode: label => label, querySelector: () => null,
     },
     fetch: async () => ({ok: false}),
-    URL, location: new URL('https://atlas.test/en/atlas'), setTimeout: () => 1,
+    URL, location, setTimeout: () => 1,
+    history: {replaceState(_state, _title, url) { location.href = url; }},
   });
   assert.equal(requests.length, 2);
   const [tile, npc] = requests;

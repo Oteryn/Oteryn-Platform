@@ -20,7 +20,9 @@ pub type DeliveryFuture<'a> =
 
 pub enum DeliveryOutcome {
     Complete,
-    Deferred,
+    Deferred(Option<&'static str>),
+    /// The job can never succeed; it is finished as dead without retries.
+    Rejected(String),
 }
 
 /// Domain handlers validate payloads and deduplicate effects using the stable job ID.
@@ -232,6 +234,7 @@ impl Cleanup for EnforcementExpiry {
 #[derive(Debug)]
 pub struct Registry {
     disabled: Vec<String>,
+    email_change_origin: Option<String>,
     coin_refunds: Option<Arc<oteryn_payments::refund_policy::Dispatch>>,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     schedules: BTreeMap<String, i32>,
@@ -246,9 +249,11 @@ impl Default for Registry {
             // Keep this producer's mail on rollback builds without an invite
             // consumer. Registering the consumer re-enables claims for the kind.
             disabled: vec![
-                "email.staff-invite".into(),
+                oteryn_admin::staff_invites::MAIL_KIND.into(),
+                oteryn_admin::rbac::staff::MAIL_JOB.into(),
                 "cleanup.staff-invite-rollback".into(),
             ],
+            email_change_origin: None,
             coin_refunds: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
@@ -457,17 +462,29 @@ async fn execute_observed(
     let acknowledged = match result {
         Ok(DeliveryOutcome::Complete) => outbox::finish(pool, &job, None, false).await?,
         Err(error) => outbox::finish(pool, &job, Some(&error), false).await?,
-        Ok(DeliveryOutcome::Deferred) => {
+        Ok(DeliveryOutcome::Rejected(error)) => {
+            outbox::finish(pool, &job, Some(&error), true).await?
+        }
+        Ok(DeliveryOutcome::Deferred(reason))
+            if matches!(
+                job.kind.as_str(),
+                oteryn_admin::staff_invites::MAIL_KIND | oteryn_admin::rbac::staff::MAIL_JOB
+            ) =>
+        {
+            outbox::defer_invitation_with_reason(pool, &job, reason).await?
+        }
+        Ok(DeliveryOutcome::Deferred(reason)) => {
             // The handler has finished and no further acknowledgement can use
             // this claim. Release the live lease and return its attempt together.
             sqlx::query(
                 "UPDATE outbox SET state='pending', attempts=attempts-1,
                     run_after=clock_timestamp()+interval '1 minute', leased_until=NULL,
-                    last_error=NULL, updated_at=clock_timestamp()
+                    last_error=$3, updated_at=clock_timestamp()
                  WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>clock_timestamp()",
             )
             .bind(job.id)
             .bind(job.attempts)
+            .bind(reason)
             .execute(pool)
             .await?
             .rows_affected()
@@ -488,6 +505,10 @@ async fn run_until(
     progress_interval: Duration,
     on_drain: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::email_change::readiness;
+    let _email_presence = registry.email_change_origin.as_ref().map(|origin| {
+        readiness::Presence::start(pool.clone(), readiness::Role::Worker, origin.clone())
+    });
     let recovery = async {
         if let Some(cleanup) = &registry.staff_invite_recovery {
             // An older worker can discard an outbox job it doesn't recognize.
@@ -666,7 +687,7 @@ fn register_playerdata_jobs(
     }
     let reports =
         reports::Reports::with_session_source(pool.clone(), flags, |key| std::env::var(key).ok());
-    let sender = oteryn_notify::SmtpSender::configured()
+    let sender = oteryn_notify::SmtpSender::configured_with_portal_sender()
         .map_err(|_| "weekly report email SMTP configuration invalid")?;
     let unsubscribe = oteryn_notify::Unsubscribe::configured()
         .map_err(|_| "weekly report email unsubscribe configuration invalid")?;
@@ -680,7 +701,8 @@ impl Handler for weekly::WeeklyEmail {
         Box::pin(async move {
             match Handler::deliver(self, job).await? {
                 DeliveryOutcome::Complete => Ok(()),
-                DeliveryOutcome::Deferred => Err("weekly report source unavailable".into()),
+                DeliveryOutcome::Deferred(_) => Err("weekly report source unavailable".into()),
+                DeliveryOutcome::Rejected(error) => Err(error),
             }
         })
     }
@@ -689,7 +711,7 @@ impl Handler for weekly::WeeklyEmail {
         Box::pin(async move {
             match weekly::WeeklyEmail::deliver_queued(self, job).await {
                 Ok(weekly::Delivery::Complete) => Ok(DeliveryOutcome::Complete),
-                Ok(weekly::Delivery::SourceUnavailable) => Ok(DeliveryOutcome::Deferred),
+                Ok(weekly::Delivery::SourceUnavailable) => Ok(DeliveryOutcome::Deferred(None)),
                 Err(error) => Err(error.to_string()),
             }
         })
@@ -962,6 +984,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         )?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
+        if worker.service.ready() {
+            registry.email_change_origin = Some(worker.service.origin.clone());
+        }
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
     }
     let admin_control = oteryn_admin::control::Config::from_env();
@@ -1002,9 +1027,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.password-reset",
         "email.verify",
         "email.account_exists",
-        oteryn_admin::rbac::staff::MAIL_JOB,
-        // Preserve newer producers' rows if this worker is the rollback version.
-        "email.staff-invite",
         "operations.refresh-statistics",
         oteryn_notify::EMAIL_JOB,
         "operations.refresh-statistics",
@@ -1041,13 +1063,35 @@ pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
 impl Handler for oteryn_notify::Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move {
-            self.notifications
-                .deliver(job, self.sender.as_ref())
-                .await
-                .map_err(|_| "email delivery failed".to_owned())
+            match Handler::deliver(self, job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred(_) => Err(NEWS_PORTAL_NOT_SERVING.into()),
+                DeliveryOutcome::Rejected(error) => Err(error),
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match oteryn_notify::Delivery::deliver(self, job).await {
+                Ok(oteryn_notify::Dispatch::Complete) => Ok(DeliveryOutcome::Complete),
+                Ok(oteryn_notify::Dispatch::Deferred) => {
+                    // Deferral clears the job's error, so report the wait here.
+                    tracing::warn!(id = %job.id, "{NEWS_PORTAL_NOT_SERVING}; News email kept queued");
+                    Ok(DeliveryOutcome::Deferred(None))
+                }
+                Ok(oteryn_notify::Dispatch::Unserved) => Err(NEWS_PORTAL_NOT_SERVING.to_owned()),
+                Ok(oteryn_notify::Dispatch::Rejected) => Ok(DeliveryOutcome::Rejected(
+                    "News email has no usable unsubscribe link".into(),
+                )),
+                Err(_) => Err("email delivery failed".to_owned()),
+            }
         })
     }
 }
+
+pub(crate) const NEWS_PORTAL_NOT_SERVING: &str =
+    "serving portal does not answer the unsubscribe probe";
 impl Registry {
     /// Identity supplies account state before email delivery can be enabled.
     #[allow(dead_code)]
@@ -1059,6 +1103,20 @@ impl Registry {
 impl Handler for oteryn_payments::refund_policy::Dispatch {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move { self.deliver(job).await.map_err(|error| error.to_string()) })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match self.deliver_job(job).await {
+                Ok(oteryn_payments::refund_policy::Delivery::Complete) => {
+                    Ok(DeliveryOutcome::Complete)
+                }
+                Ok(oteryn_payments::refund_policy::Delivery::Deferred) => {
+                    Ok(DeliveryOutcome::Deferred(None))
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })
     }
 }
 
@@ -1658,6 +1716,7 @@ mod tests {
             Arc::new(crate::account_lifecycle_http::TerminationBoundary),
         )?;
         let app = crate::account_lifecycle_http::configured_router(db.pool.clone(), terminations)
+            .map_err(|error| error.to_string())?
             .layer(Extension(oteryn_web::Language::En));
         let get_page = || async {
             let response = app
