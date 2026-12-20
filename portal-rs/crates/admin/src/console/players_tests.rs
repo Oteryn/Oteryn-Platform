@@ -306,6 +306,8 @@ async fn postgres_masked_view_writes_exactly_one_read_audit()
     .await
     .map_err(|e| format!("{e:?}"))?;
     let html = page.render()?;
+    assert!(html.contains(r#"<nav class="op-panel" aria-label="#));
+    assert!(!html.contains("<header"));
     assert!(html.contains("Test Knight"));
     assert!(html.contains("Email: masked"));
     assert!(html.contains("IP: masked"));

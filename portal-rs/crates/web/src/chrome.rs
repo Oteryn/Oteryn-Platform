@@ -659,6 +659,13 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
     if !lower.contains("/static/css/home.css") {
         styles.push_str("<link rel=\"stylesheet\" href=\"/static/css/home.css\">");
     }
+    for stylesheet in ["/static/thais/shell.css", "/static/thais/interior.css"] {
+        if !head.contains(stylesheet) {
+            styles.push_str("<link rel=\"stylesheet\" href=\"");
+            styles.push_str(stylesheet);
+            styles.push_str("\">");
+        }
+    }
     let head = match head.to_ascii_lowercase().find("</head>") {
         Some(at) => format!("{}{styles}{}", &head[..at], &head[at..]),
         None => format!("{styles}{head}"),
@@ -853,9 +860,16 @@ mod tests {
         let out = inject(page, "<header>H</header>", "<footer>F</footer>")
             .ok_or("standalone page must be wrapped")?;
         assert!(out.contains("<html lang=\"pl\" data-theme=\"dark\">"));
-        assert!(out.contains(
-            "components.css\"><link rel=\"stylesheet\" href=\"/static/css/home.css\"></head>"
-        ));
+        let head = out.split_once("</head>").ok_or("composed head")?.0;
+        assert!(
+            head.contains(
+                "components.css\"><link rel=\"stylesheet\" href=\"/static/css/home.css\">"
+            )
+        );
+        for path in ["/static/thais/shell.css", "/static/thais/interior.css"] {
+            assert!(head.contains(path));
+            assert_eq!(out.matches(path).count(), 1);
+        }
         assert!(out.contains("<body class=\"op-theme op-shell page\"><header>H</header><div class=\"op-shell__page\"><main id=\"main\" tabindex=\"-1\">tresc</main></div><footer>F</footer></body></html>"));
         assert!(out.contains("<title>x · Oteryn</title>"));
         assert!(inject(&out, "<header>H</header>", "<footer>F</footer>").is_none());

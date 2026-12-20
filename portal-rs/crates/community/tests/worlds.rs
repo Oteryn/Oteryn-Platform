@@ -324,6 +324,11 @@ async fn worlds_seeded_page_and_minimal_versioned_api() -> TestResult {
         }
         assert!(!html.contains("Private roster name"));
         assert!(!html.contains("<World>"));
+        assert!(!html.contains("<header"));
+        assert!(html.contains("<nav aria-label="));
+        let footer = html.find("<footer").ok_or("missing worlds footer")?;
+        let main_end = html.find("</main>").ok_or("missing worlds main")?;
+        assert!(footer < main_end);
     }
     db.finish().await
 }
