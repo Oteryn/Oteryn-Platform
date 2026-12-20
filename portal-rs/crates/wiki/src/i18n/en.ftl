@@ -41,3 +41,5 @@ confirm-historical-binding = Confirm this binding choice.
 
 game-evidence = Game evidence status
 invalid-entity-key = Entity binding must contain a wiki route kind and a valid key, for example items:100.
+
+binding-conflict = This entity already has a published guide. Unpublish or archive that guide, or change this article's binding and submit it for review again.

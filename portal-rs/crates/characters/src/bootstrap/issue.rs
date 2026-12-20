@@ -137,7 +137,11 @@ fn validate(input: &IssueInput) -> Result<(AccountId, Uuid), IssueError> {
 /// authority was rolled back: issuance fails closed.
 pub async fn issue(pool: &PgPool, input: IssueInput, actor: Actor) -> Result<Issued, IssueError> {
     let (identity, operation) = validate(&input)?;
-    let mut tx = pool.begin().await?;
+    // After waiting on the authority row, read the committed high water and
+    // decision even when the database defaults to snapshot isolation.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     // Prepare both account locks before the RBAC fence. Sorting also prevents
     // opposite actor/subject pairs from acquiring accounts in opposite orders.

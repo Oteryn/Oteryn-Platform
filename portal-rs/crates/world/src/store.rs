@@ -428,6 +428,41 @@ impl WorldStore {
         .await?)
     }
 
+    /// Check every requested identity against one active pointer and allow-list snapshot.
+    pub async fn all_entities_visible(&self, sources: &[(&str, &str)]) -> Result<bool, WorldError> {
+        self.all_entities_visible_using(&self.pool, sources).await
+    }
+
+    /// Use the caller's connection for the same single-snapshot check.
+    pub async fn all_entities_visible_using<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+        sources: &[(&str, &str)],
+    ) -> Result<bool, WorldError> {
+        self.check_enabled()?;
+        let mut kinds = Vec::with_capacity(sources.len());
+        let mut keys = Vec::with_capacity(sources.len());
+        for &(kind, key) in sources {
+            let kind = crate::canonical_kind(kind);
+            validate_label(kind, "kind")?;
+            validate_label(key, "key")?;
+            kinds.push(kind);
+            keys.push(key);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) = cardinality($1::text[])
+             FROM unnest($1::text[], $2::text[]) AS source(kind, key)
+             JOIN world_active_version a ON a.singleton
+             JOIN world_entities e ON e.version_id = a.version_id
+                AND e.kind = source.kind AND e.key = source.key AND e.publishable
+             JOIN world_visibility v ON v.kind = e.kind AND v.key = e.key AND v.allowed",
+        )
+        .bind(kinds)
+        .bind(keys)
+        .fetch_one(executor)
+        .await?)
+    }
+
     /// Validate on the caller's mutation transaction. Share locks retain the
     /// active publication pointer and allow-list decision through commit.
     pub async fn get_entity_locked(

@@ -33,6 +33,7 @@
 </tr>{% endfor %}</tbody></table></div>
 {% endif %}
 {% if review.truncated %}<p>{{ self.label("record_change_limit") }}</p>{% endif %}
+{% if let Some(version) = restore_version %}<a href="/admin/world?version={{ version }}">{{ self.label("restore_configured") }}</a>{% endif %}
 {% if review.candidate.retired %}<p>{{ self.label("candidate_retired") }}</p>
 {% else if review.authorized %}<p>{{ self.label("candidate_authorized") }}</p>
 {% else if !csrf.is_empty() %}

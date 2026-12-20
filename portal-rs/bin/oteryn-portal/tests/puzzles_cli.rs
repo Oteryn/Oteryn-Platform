@@ -4,19 +4,19 @@ mod test_clock;
 use oteryn_db::test_support::{create_fixture_schema, drop_fixture_schema, global_lock_guard};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::{path::Path, process::Command};
+use std::{ffi::OsStr, path::Path, process::Command};
 use time::{Duration, macros::datetime};
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn publish(file: &Path, actor: Uuid) -> Command {
+fn publish(file: &Path, actor: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
     command
         .args(["admin-cli", "puzzles", "publish"])
         .arg(file)
         .arg("--actor")
-        .arg(actor.to_string())
+        .arg(actor)
         .env_clear()
         .env("OTERYN_ENV", "testing")
         .env("OTERYN_DAILY_PUZZLES_ENABLED", "true");
@@ -25,16 +25,25 @@ fn publish(file: &Path, actor: Uuid) -> Command {
 
 #[test]
 fn puzzles_publish_respects_explicit_legacy_world_disable() -> TestResult {
-    let output = publish(Path::new("unused.json"), Uuid::now_v7())
-        .env("OTERYN_WORLD_ENABLED", "true")
-        .env("PORTAL_WORLD_ENABLED", "0")
-        .output()?;
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stderr)?,
-        json!({"error": "Disabled"})
-    );
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    for legacy in [
+        OsStr::new("0"),
+        #[cfg(unix)]
+        OsStr::from_bytes(b"\xff"),
+    ] {
+        let output = publish(Path::new("unused.json"), Uuid::now_v7().to_string())
+            .env("OTERYN_WORLD_ENABLED", "true")
+            .env("PORTAL_WORLD_ENABLED", legacy)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr)?,
+            json!({"error": "Disabled"})
+        );
+    }
     Ok(())
 }
 
@@ -102,17 +111,57 @@ async fn postgres_puzzles_publish_accepts_legacy_world_flag_for_operator() -> Te
             }}]
         });
         let dir = tempfile::tempdir()?;
+        #[cfg(not(unix))]
         let file = dir.path().join("publication.json");
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::ffi::OsStrExt;
+
+            let native_dir = dir.path().join(OsStr::from_bytes(b"day-\xff"));
+            std::fs::create_dir(&native_dir)?;
+            native_dir.join(OsStr::from_bytes(b"publication-\xfe.json"))
+        };
         std::fs::write(&file, serde_json::to_vec(&document)?)?;
 
-        let run = |actor| {
+        let run = |actor: &OsStr| {
             publish(&file, actor)
                 .env("OTERYN_DATABASE_URL", &scoped_url)
                 .env("PORTAL_WORLD_ENABLED", "1")
                 .output()
         };
-        let denied = run(unprivileged)?;
-        let published = run(operator)?;
+        let operator_arg = operator.to_string();
+        let operator_arg = OsStr::new(&operator_arg);
+        let denied = run(OsStr::new(&unprivileged.to_string()))?;
+        let published = run(operator_arg)?;
+        assert!(
+            published.status.success(),
+            "{}",
+            String::from_utf8_lossy(&published.stderr)
+        );
+        let replay = run(operator_arg)?;
+        assert_eq!(replay.status.code(), Some(0));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay.stdout)?,
+            json!({"publicationId": id, "replayed": true})
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let invalid_actor = run(OsStr::from_bytes(b"actor-\xff"))?;
+            assert_eq!(invalid_actor.status.code(), Some(2));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&invalid_actor.stderr)?,
+                json!({"error": "Denied"})
+            );
+        }
+        std::fs::write(&file, b"bad document")?;
+        let invalid_document = run(operator_arg)?;
+        assert_eq!(invalid_document.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&invalid_document.stderr)?,
+            json!({"error": "InvalidDocument"})
+        );
         let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM puzzles_daily WHERE publication_id=$1 AND kind='quiz')")
             .bind(id)
             .fetch_one(&pool)
@@ -122,6 +171,7 @@ async fn postgres_puzzles_publish_accepts_legacy_world_flag_for_operator() -> Te
             .bind(operator)
             .fetch_one(&pool)
             .await?;
+        assert_eq!(publication_counts(&pool).await?, (1, 1, 1));
         Ok::<_, Box<dyn std::error::Error>>((denied, published, saved, audited))
     }
     .await;
@@ -129,11 +179,6 @@ async fn postgres_puzzles_publish_accepts_legacy_world_flag_for_operator() -> Te
     drop_fixture_schema(&root, &schema).await?;
 
     let (denied, published, saved, audited) = result?;
-    assert!(
-        published.status.success(),
-        "{}",
-        String::from_utf8_lossy(&published.stderr)
-    );
     assert_eq!(
         serde_json::from_slice::<Value>(&published.stdout)?,
         json!({"publicationId": id, "replayed": false})
@@ -249,7 +294,7 @@ async fn check_publication(pool: &PgPool, url: &str) -> TestResult {
     )?;
 
     let run = || {
-        publish(&file, actor)
+        publish(&file, actor.to_string())
             .env("OTERYN_DATABASE_URL", url)
             .env("OTERYN_WORLD_ENABLED", "true")
             .output()

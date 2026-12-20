@@ -858,15 +858,17 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
                 commit: source_commit.clone(),
             }),
         )
-        .layer(Extension(viewer.clone()))
-        .layer(axum::middleware::from_fn_with_state(
-            oteryn_web::chrome::Shell {
-                registry: oteryn_ui::Registry::default(),
-                sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
-            },
-            oteryn_web::chrome::middleware,
-        ));
-        let response = app.clone().oneshot(
+        .layer(Extension(viewer.clone()));
+        let with_shell = |registry| {
+            app.clone().layer(axum::middleware::from_fn_with_state(
+                oteryn_web::chrome::Shell {
+                    registry,
+                    sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+                },
+                oteryn_web::chrome::middleware,
+            ))
+        };
+        let response = with_shell(oteryn_ui::Registry::default()).oneshot(
             Request::get(format!("/en/atlas/bestiary/{character}?class=&difficulty=&stars=&x=125&y=200&z=7&zoom=0"))
                 .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
                 .body(Body::empty())?,
@@ -884,6 +886,44 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
         let has_nonce = response_csp.contains("nonce-");
         let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
         if overlay {
+            for lang in ["en", "pl"] {
+                let path = format!("/{lang}/atlas/bestiary/{character}");
+                for mounted in [false, true] {
+                    let mut registry = oteryn_ui::Registry::default();
+                    registry.section(
+                        mounted,
+                        "wiki-places",
+                        "shell-wiki-places",
+                        "wiki/places",
+                        oteryn_ui::Group::World,
+                        false,
+                    );
+                    let response = with_shell(registry)
+                        .oneshot(
+                            Request::get(&path)
+                                .header(
+                                    header::COOKIE,
+                                    format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                                )
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = to_bytes(response.into_body(), 100_000).await?;
+                    let html = std::str::from_utf8(&body)?;
+                    let main = html
+                        .split_once("<main")
+                        .ok_or("missing main")?
+                        .1
+                        .split_once("</main>")
+                        .ok_or("missing main end")?
+                        .0;
+                    assert_eq!(
+                        main.contains(&format!("href=\"/{lang}/wiki/places\"")),
+                        mounted
+                    );
+                }
+            }
             assert!(has_nonce);
             let link = format!("/pl/atlas/bestiary/{character}?x=125&y=200&z=7&zoom=0");
             assert!(
@@ -896,7 +936,7 @@ async fn postgres_owner_map_marks_progress_only_for_matching_publication()
                     ))
             );
             for (locale, other) in [("pl", "en"), ("en", "pl")] {
-                let response = app.clone().oneshot(
+                let response = with_shell(oteryn_ui::Registry::default()).oneshot(
                     Request::get(format!("/{locale}/atlas/bestiary/{character}?class=mammal&x=125&y=200&z=7&zoom=0"))
                         .header(header::COOKIE, format!("{}={token}", oteryn_web::session::COOKIE_NAME))
                         .body(Body::empty())?,

@@ -75,6 +75,15 @@ pub fn enabled() -> bool {
 #[derive(Clone, Copy)]
 struct WikiPlacesLink(bool);
 
+impl WikiPlacesLink {
+    fn enabled(configured: Option<Extension<Self>>, chrome: Option<&oteryn_ui::Chrome>) -> bool {
+        configured.map_or_else(
+            || chrome.is_some_and(|chrome| chrome.link("wiki-places").is_some()),
+            |Extension(link)| link.0,
+        )
+    }
+}
+
 pub fn configured_router(pool: sqlx::PgPool, wiki_places_enabled: bool) -> Router {
     let flags = crate::config::Flags::configured();
     let viewer = crate::web::Viewer {
@@ -185,10 +194,7 @@ async fn landing(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let chrome = chrome.as_ref().map(|Extension(chrome)| chrome);
-    let wiki_places = wiki_places.map_or_else(
-        || chrome.is_some_and(|chrome| chrome.link("wiki-places").is_some()),
-        |Extension(link)| link.0,
-    );
+    let wiki_places = WikiPlacesLink::enabled(wiki_places, chrome);
     let Some(account) = session.account_id().await else {
         let view = if chrome.is_some_and(|chrome| chrome.login_mounted) {
             LandingContent::SignIn
@@ -276,9 +282,12 @@ async fn page(
     Extension(session): Extension<BrowserSession>,
     viewer: Option<Extension<crate::web::Viewer>>,
     nonce: Option<Extension<CspNonce>>,
-    wiki_places: Option<Extension<WikiPlacesLink>>,
+    (wiki_places, chrome): (
+        Option<Extension<WikiPlacesLink>>,
+        Option<Extension<oteryn_ui::Chrome>>,
+    ),
 ) -> Response {
-    let wiki_places = wiki_places.is_some_and(|Extension(link)| link.0);
+    let wiki_places = WikiPlacesLink::enabled(wiki_places, chrome.as_deref());
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };

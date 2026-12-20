@@ -1022,6 +1022,23 @@ async fn postgres_news_lifecycle() {
             .status(),
         StatusCode::FOUND
     );
+    let end = guarded()
+        .oneshot(
+            Request::get(format!("{update_path}/revisions?before=1"))
+                .header(header::HOST, "staff.test")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(end.status(), StatusCode::OK);
+    let end = to_bytes(end.into_body(), 100_000).await.unwrap();
+    let end = std::str::from_utf8(&end).unwrap();
+    assert!(end.contains(r#"href="/admin/news""#));
+    assert!(!end.contains("<h3>#"));
+    assert!(!end.contains(r#"method="post""#));
+
     let recreated: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='browser-news'")
         .fetch_one(&pool)
         .await

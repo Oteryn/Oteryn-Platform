@@ -112,6 +112,7 @@ fn form(version: Uuid) -> ChangeForm {
     ChangeForm {
         action: "visibility".into(),
         version,
+        expected_rollback_token: None,
         expected_active: None,
         expected_revision: None,
         publication_id: None,

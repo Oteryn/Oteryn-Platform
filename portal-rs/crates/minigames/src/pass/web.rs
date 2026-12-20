@@ -67,14 +67,14 @@ pub(super) fn text(lang: &str, id: &str) -> String {
 }
 impl Page {
     fn new(lang: String, csrf: String, overview: Option<Overview>) -> Self {
-        Self::new_from(lang, csrf, overview, &|key| std::env::var(key).ok())
+        Self::new_from(lang, csrf, overview, &|key| std::env::var_os(key))
     }
 
     fn new_from(
         lang: String,
         csrf: String,
         overview: Option<Overview>,
-        lookup: &dyn Fn(&str) -> Option<String>,
+        lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Self {
         Self {
             title: text(&lang, "title"),

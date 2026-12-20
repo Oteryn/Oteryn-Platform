@@ -1722,7 +1722,8 @@
       "fields": [
         "_csrf",
         "action",
-        "version"
+        "version",
+        "expected_rollback_token"
       ],
       "submits": [
         {
@@ -1794,7 +1795,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/review.html:39",
+      "source": "templates/admin/world/review.html:40",
       "ordinal": 1,
       "action": "/admin/world/catalog/authorize",
       "actionVariants": [],
@@ -5020,7 +5021,7 @@
       ]
     },
     {
-      "source": "crates/minigames/src/puzzles/http.rs:212",
+      "source": "crates/minigames/src/puzzles/http.rs:219",
       "ordinal": 1,
       "action": "/{{ lang }}/puzzles/{{ card.id }}/answer",
       "actionVariants": [],
@@ -6304,7 +6305,7 @@
       "route": "/admin/pages/{slug}/{locale}",
       "sources": [
         {
-          "source": "crates/content/src/pages/staff.rs:49",
+          "source": "crates/content/src/pages/staff.rs:55",
           "handler": "save"
         }
       ]
@@ -6314,7 +6315,7 @@
       "route": "/admin/pages/{slug}/{locale}/revisions/{source}/restore",
       "sources": [
         {
-          "source": "crates/content/src/pages/staff.rs:51",
+          "source": "crates/content/src/pages/staff.rs:57",
           "handler": "restore"
         }
       ]
@@ -8262,7 +8263,7 @@
       "route": "/{lang}/puzzles/{id}/answer",
       "sources": [
         {
-          "source": "crates/minigames/src/puzzles/http.rs:45",
+          "source": "crates/minigames/src/puzzles/http.rs:46",
           "handler": "answer"
         }
       ]

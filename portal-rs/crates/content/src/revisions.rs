@@ -401,17 +401,36 @@ pub(crate) async fn history(
     let (kind, key, locale) = target.scope();
     // Keep cursor URLs keyed by ID, but page using the same order as the list.
     // Recovered baselines may have a higher ID than later editions.
+    let before_saved_at: Option<time::OffsetDateTime> = match query.before {
+        Some(id) => {
+            let saved_at = sqlx::query_scalar(
+                "SELECT saved_at FROM editorial_revisions
+                 WHERE kind=$1 AND object_key=$2 AND locale=$3 AND id=$4",
+            )
+            .bind(kind)
+            .bind(&key)
+            .bind(locale)
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            // Deleted news history accepts the legacy empty-page bound.
+            let archived_end = id == 1 && current.is_none() && matches!(target, Target::News(_));
+            if saved_at.is_none() && !archived_end {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            saved_at
+        }
+        None => None,
+    };
     let mut rows: Vec<Revision> = sqlx::query_as(
         "SELECT id,actor,restored_from,baseline,snapshot->>'title' AS title,
                 to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS timestamp,
                 to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS \"UTC\"') AS saved_at
          FROM editorial_revisions r WHERE kind=$1 AND object_key=$2 AND locale=$3
-           AND ($4::bigint IS NULL OR (r.saved_at, r.id) < (
-               SELECT saved_at, id FROM editorial_revisions
-               WHERE kind=$1 AND object_key=$2 AND locale=$3 AND id=$4
-           ))
+           AND ($5::bigint IS NULL OR (r.saved_at, r.id) < ($4::timestamptz, $5))
          ORDER BY r.saved_at DESC, r.id DESC LIMIT 11",
-    ).bind(kind).bind(&key).bind(locale).bind(query.before)
+    ).bind(kind).bind(&key).bind(locale).bind(before_saved_at).bind(query.before)
      .fetch_all(&mut *connection).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if current.is_none()
         && rows.is_empty()

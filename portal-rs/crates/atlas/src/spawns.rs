@@ -22,7 +22,7 @@ pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
     router_with_directory(
         pool,
         flag("OTERYN_ATLAS_SPAWNS_ENABLED"),
-        flags.viewer && flags.world,
+        flags.viewer_enabled(),
         configured_directory(),
         wiki_entities,
     )
@@ -123,10 +123,13 @@ pub struct SpawnPoint {
     #[serde(flatten)]
     pub point: Point,
     pub wiki_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki_url: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Viewport {
+    lang: Option<String>,
     version: String,
     publication: Option<Uuid>,
     floor: u8,
@@ -149,7 +152,13 @@ async fn spawn_layer(
     Query(view): Query<Viewport>,
     wiki: Option<Extension<Arc<dyn crate::web::WikiLinks>>>,
 ) -> Result<Json<Vec<SpawnPoint>>, StatusCode> {
-    if view.min_x > view.max_x || view.min_y > view.max_y {
+    if view.min_x > view.max_x
+        || view.min_y > view.max_y
+        || view
+            .lang
+            .as_deref()
+            .is_some_and(|lang| !matches!(lang, "en" | "pl"))
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let world = WorldStore::new(pool, WorldOptions { enabled: true });
@@ -199,6 +208,7 @@ async fn spawn_layer(
                         spawn: entity.key.clone(),
                         point,
                         wiki_link: false,
+                        wiki_url: None,
                     });
                     if output.len() > 100_000 {
                         return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -215,9 +225,26 @@ async fn spawn_layer(
             .iter()
             .filter_map(|(key, visible)| visible.then_some(key.as_str()))
             .collect();
-        let linked = wiki.visible_keys("creatures", &keys).await;
+        let linked = wiki
+            .visible_keys(
+                view.lang.as_deref().unwrap_or("en"),
+                version,
+                "creatures",
+                &keys,
+            )
+            .await;
         for point in &mut output {
             point.wiki_link = linked.contains(&point.point.creature);
+            if let Some(lang) = &view.lang
+                && point.wiki_link
+            {
+                point.wiki_url = Some(crate::web::wiki_entity_href(
+                    lang,
+                    "creatures",
+                    &point.point.creature,
+                    version,
+                ));
+            }
         }
     }
     if world.active_version_id().await.map_err(unavailable)? != Some(version) {
@@ -352,6 +379,9 @@ async fn add_marker(
     }
     let mut tx = lock_annotation_account(&state.pool, account, input.operation_id).await?;
     if let Some(operation) = input.operation_id {
+        if !session.live_in(&mut tx).await.map_err(unavailable)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let marker: Option<Marker> = sqlx::query_as(
             "SELECT id,x,y,floor,label,world_version_id AS version
              FROM atlas_private_markers WHERE account_id=$1 AND operation_id=$2",
@@ -371,6 +401,34 @@ async fn add_marker(
             ) {
                 return Err(StatusCode::CONFLICT);
             }
+            return Ok((StatusCode::CREATED, Json(marker)).into_response());
+        }
+        let receipt: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT marker_id, request_digest = atlas_marker_request_digest($3,$4,$5,$6,$7)
+             FROM atlas_removed_marker_receipts WHERE account_id=$1 AND operation_id=$2",
+        )
+        .bind(account)
+        .bind(operation)
+        .bind(input.version)
+        .bind(i32::from(input.x))
+        .bind(i32::from(input.y))
+        .bind(i16::from(input.floor))
+        .bind(&input.text)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if let Some((id, matches)) = receipt {
+            if !matches {
+                return Err(StatusCode::CONFLICT);
+            }
+            let marker = Marker {
+                id,
+                x: input.x.into(),
+                y: input.y.into(),
+                floor: input.floor.into(),
+                label: input.text,
+                version: Some(input.version),
+            };
             return Ok((StatusCode::CREATED, Json(marker)).into_response());
         }
     }
@@ -411,13 +469,24 @@ async fn remove_marker(
 ) -> Result<StatusCode, StatusCode> {
     let account = owner(&pool, &session).await?;
     let mut tx = lock_annotation_account(&pool, account, None).await?;
-    let result = sqlx::query("DELETE FROM atlas_private_markers WHERE id=$1 AND account_id=$2")
-        .bind(id)
-        .bind(account)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-    if result.rows_affected() != 1 {
+    let removed: bool = sqlx::query_scalar(
+        "WITH removed AS (
+             DELETE FROM atlas_private_markers WHERE id=$1 AND account_id=$2
+             RETURNING id, account_id, operation_id, world_version_id, x, y, floor, label
+         ), receipt AS (
+             INSERT INTO atlas_removed_marker_receipts(account_id,operation_id,marker_id,request_digest)
+             SELECT account_id, operation_id, id,
+                    atlas_marker_request_digest(world_version_id,x,y,floor,label)
+             FROM removed WHERE operation_id IS NOT NULL AND world_version_id IS NOT NULL
+         )
+         SELECT EXISTS (SELECT FROM removed)",
+    )
+    .bind(id)
+    .bind(account)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unavailable)?;
+    if !removed {
         return Err(StatusCode::NOT_FOUND);
     }
     if !session.live_in(&mut tx).await.map_err(unavailable)? {
@@ -438,6 +507,9 @@ async fn report(
     }
     let mut tx = lock_annotation_account(&state.pool, account, input.operation_id).await?;
     if let Some(operation) = input.operation_id {
+        if !session.live_in(&mut tx).await.map_err(unavailable)? {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let existing: Option<(Option<Uuid>, i32, i32, i16, String)> = sqlx::query_as(
             "SELECT world_version_id,x,y,floor,description
              FROM atlas_map_reports WHERE account_id=$1 AND operation_id=$2",
