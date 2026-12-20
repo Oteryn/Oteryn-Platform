@@ -82,7 +82,8 @@ async fn shared_boundary(
             .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
             .and_then(|input| shared_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(SharedStaffReturn(target));
-    } else if unlocalized(request.uri().path()) == "/mfa/challenge" {
+    }
+    if unlocalized(request.uri().path()) == "/mfa/challenge" {
         request.extensions_mut().insert(SharedStaffHost);
     }
     next.run(request).await
