@@ -241,12 +241,6 @@ impl StaffHost {
     }
 }
 
-pub(crate) fn return_query(target: &str) -> Option<String> {
-    serde_urlencoded::to_string([("next", target)])
-        .ok()
-        .map(|query| format!("?{query}"))
-}
-
 pub(crate) fn login_destination(target: Option<&str>) -> Response {
     Redirect::to(
         target
