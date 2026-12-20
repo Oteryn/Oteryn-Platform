@@ -275,6 +275,8 @@ struct Pending {
     adjustment_amount: Option<i64>,
     refund_amount: Option<String>,
     can_approve: bool,
+    can_cancel: bool,
+    approval_notice: Option<&'static str>,
     transfer_target: bool,
     verify_reason: &'static str,
     withdraw_reason: &'static str,
@@ -294,6 +296,7 @@ struct Page {
     days: String,
     amount: String,
     refund_amount: String,
+    refund_provider_unavailable: bool,
     submit: String,
     pending_label: String,
     approvals: String,
@@ -406,6 +409,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
+    let refund_providers = s.effects.refund_providers();
+    let mut refund_queue = false;
+    let mut refund_provider_unavailable = false;
     let mut actions = vec![];
     for (key, command) in [
         ("grant", Command::Grant { days: 1 }),
@@ -426,14 +432,23 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
             continue;
         }
         match s.authorize(context, &command).await {
-            Ok(()) => actions.push(Action {
-                key,
-                title: locale.text(key),
-                days: key == "grant",
-                amount: key == "adjust",
+            // Without a configured provider the request could never be
+            // approved, so only the queue of earlier requests stays visible.
+            Ok(()) if !refund_providers.can_submit(&command) => {
+                refund_queue |= key == "refund";
+                refund_provider_unavailable = true;
+            }
+            Ok(()) => {
+                refund_queue |= key == "refund";
+                actions.push(Action {
+                    key,
+                    title: locale.text(key),
+                    days: key == "grant",
+                    amount: key == "adjust",
 
-                request: Uuid::now_v7(),
-            }),
+                    request: Uuid::now_v7(),
+                });
+            }
             Err(Error::Denied) => (),
             Err(error) => return failure(locale, error),
         }
@@ -477,7 +492,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
          ORDER BY op.created_at,op.id LIMIT 101",
     )
     .bind(actions.iter().any(|a| a.key == "adjust"))
-    .bind(actions.iter().any(|a| a.key == "refund"))
+    .bind(refund_queue)
     .bind(filter.after)
     .bind(actions.iter().any(|a| a.key == "grant"))
     .fetch_all(&s.pool)
@@ -517,12 +532,17 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .map(u8::try_from)
                     .transpose()
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                let can_cancel = r.try_get::<Uuid, _>("actor_id")? != context.account;
+                let approval_notice = (!refund_providers.can_submit(&parsed))
+                    .then_some("refund-provider-unavailable");
                 Ok(Pending {
                     id: r.try_get("id")?,
                     target: r.try_get("target_id")?,
                     actor: r.try_get("actor_id")?,
                     command: label,
-                    can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
+                    can_approve: can_cancel && approval_notice.is_none(),
+                    can_cancel,
+                    approval_notice,
                     transfer_target: kind == "reverse_transfer",
                     verify_reason,
                     withdraw_reason,
@@ -570,6 +590,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         days: locale.text("days"),
         amount: locale.text("amount"),
         refund_amount: locale.text("refund-amount"),
+        refund_provider_unavailable,
         submit: locale.text("submit"),
         pending_label: locale.text("pending"),
         approvals: locale.text("approvals"),

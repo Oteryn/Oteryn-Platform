@@ -537,6 +537,23 @@ pub(super) async fn escrow_transfers_retired(
     .await?)
 }
 
+pub(super) async fn cancelling_legacy_escrow_expiry(
+    db: &mut PgConnection,
+    listing: Uuid,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM bazaar_authority_assets a JOIN bazaar_listings l ON l.id=a.listing_id
+             WHERE l.id=$1 AND l.kind='character' AND a.refusal_code='CHAR_CMD_INTENT_EXPIRED'
+               AND (l.state='cancelled' OR (l.state='draft' AND (a.cancel_requested OR EXISTS(
+                   SELECT 1 FROM bazaar_game_outbox o JOIN bazaar_authority_dispatch d USING(operation_id)
+                   WHERE o.listing_id=l.id AND o.command='UnlockBazaarCharacter')))))",
+    )
+    .bind(listing)
+    .fetch_one(db)
+    .await?)
+}
+
 pub(crate) async fn verify_unlock(
     a: &Authority,
     db: &mut PgConnection,
@@ -560,7 +577,12 @@ pub(crate) async fn verify_unlock(
             .is_some();
         let no_transfer = never_transferred(db, listing).await?;
         let retired_escrow = !no_transfer && escrow_transfers_retired(a, db, listing).await?;
-        if !refused_escrow && !no_transfer && !retired_escrow {
+        // A restored retirement is immutable. The expiry must be audited again
+        // in the current generation before it can authorize seller unlock.
+        let expired_escrow = !no_transfer
+            && cancelling_legacy_escrow_expiry(db, listing).await?
+            && a.expired_escrow_bind(db, listing).await?.is_some();
+        if !refused_escrow && !no_transfer && !retired_escrow && !expired_escrow {
             return Err(Error::Unavailable);
         }
         // Receipt admission follows the durable dispatch after closure.
@@ -585,6 +607,7 @@ pub(crate) async fn verify_unlock(
                 .await?;
             refused_escrow
                 || refused_lock_recovery
+                || expired_escrow
                 || super::invalidation::approved(db, listing).await?
         };
         if !authorized {
@@ -599,7 +622,7 @@ pub(crate) async fn verify_unlock(
         let facts = receipt.value.get("result_data").ok_or(Error::Invalid)?;
         same(facts, "lock_id", &i.value, "lock_id")?;
         // A committed Bind advanced the lock even if its CC1 transfer failed.
-        let committed_bind: Option<Uuid> = if retired_escrow {
+        let committed_bind: Option<Uuid> = if retired_escrow || expired_escrow {
             sqlx::query_scalar(
                 "SELECT o.operation_id FROM bazaar_game_outbox o
                  JOIN bazaar_authority_receipts r USING(operation_id)
@@ -675,6 +698,62 @@ pub(crate) fn rejected_receipt(
                 >= number(intent, "issued_at_source")?.saturating_sub(5)
             && number(receipt, "decided_at")? <= now.saturating_add(1),
     )
+}
+
+/// An older worker cached Bind expiry as a refusal. Retire only the audited,
+/// unpublished settlement attempt for this sale before clearing that cache.
+pub(super) async fn retire_legacy_settlement_bind(
+    a: &Authority,
+    db: &mut PgConnection,
+    listing: Uuid,
+) -> Result<bool, Error> {
+    let Some(sale) = a.delivery_sale_id(db, listing).await? else {
+        return Ok(false);
+    };
+    if a.return_started(db, listing).await? {
+        return Ok(false);
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *db)
+        .await?;
+    let candidate: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT t.operation_id, b.operation_id
+         FROM (SELECT operation_id FROM bazaar_current_transfers
+               WHERE listing_id=$1 AND purpose='BAZAAR_SETTLEMENT'
+               ORDER BY source_revision DESC LIMIT 1) t
+         JOIN LATERAL (
+             SELECT operation_id FROM bazaar_game_outbox
+             WHERE listing_id=$1 AND command='BindBazaarCharacterTransfer'
+               AND intent::jsonb->>'transfer_operation_id'=t.operation_id::text
+             ORDER BY source_revision DESC LIMIT 1
+         ) b ON true
+         WHERE NOT EXISTS (SELECT 1 FROM character_commands c WHERE c.id=t.operation_id)",
+    )
+    .bind(listing)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((transfer, bind)) = candidate else {
+        return Ok(false);
+    };
+    let Some((intent, receipt)) = a.retained(db, bind).await? else {
+        return Ok(false);
+    };
+    if intent.command() != Command::Bind
+        || receipt.committed
+        || text(&receipt.value, "result_code")? != "CHAR_CMD_INTENT_EXPIRED"
+        || text(&intent.value, "purpose")? != "BAZAAR_SETTLEMENT"
+        || id(text(&intent.value, "listing_id")?)? != listing
+        || id(text(&intent.value, "sale_id")?)? != sale
+    {
+        return Ok(false);
+    }
+    let transfer_intent = staged(a, db, transfer).await?;
+    let raw = canonical::encode(&transfer_intent).map_err(|_| Error::Invalid)?;
+    if text(&intent.value, "transfer_binding_digest")? != digest(&raw) {
+        return Ok(false);
+    }
+    crate::lifecycle::retire_transfer(db, transfer, bind, a.fence.recovery_generation).await?;
+    Ok(true)
 }
 
 pub(crate) async fn reconcile_transfer(

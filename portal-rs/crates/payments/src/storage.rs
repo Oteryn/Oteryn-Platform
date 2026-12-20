@@ -28,6 +28,9 @@ pub struct Payments<P, A> {
     browser_refunds: bool,
     browser_reversals: bool,
     native_refunds: bool,
+    /// Native test refunds without the maturity switch. It qualifies only the
+    /// dispatch of a refund that staff approved before maturity was disabled.
+    native_refund_rail: bool,
 }
 
 /// Discover the immutable intent owner before taking the intent row. Staff
@@ -66,6 +69,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             browser_refunds: browser_reversals && oteryn_wallet::coin_maturity_enabled(),
             browser_reversals,
             native_refunds: native_test_refunds_enabled(),
+            native_refund_rail: native_test_refund_rail_enabled(),
         }
     }
 
@@ -308,6 +312,25 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         db: &mut sqlx::PgConnection,
         intent: &Intent,
     ) -> Result<(), Error> {
+        self.ensure_refundable_credit(db, intent, false).await
+    }
+
+    /// Validate an already approved refund dispatch against its original
+    /// credit. Maturity gates new approvals, not the dispatch of approved ones.
+    pub async fn ensure_approved_refundable_credit_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+    ) -> Result<(), Error> {
+        self.ensure_refundable_credit(db, intent, true).await
+    }
+
+    async fn ensure_refundable_credit(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+        dispatch: bool,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let credited: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='top_up')",
@@ -327,7 +350,12 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             {
                 return Ok(());
             }
-            if self.native_refunds && crate::coin_store::sandbox_receipt_in(db, intent).await? {
+            let approved = dispatch
+                && self.native_refund_rail
+                && approved_test_refund_in(db, intent.id).await?;
+            if (self.native_refunds || approved)
+                && crate::coin_store::sandbox_receipt_in(db, intent).await?
+            {
                 return Ok(());
             }
         }
@@ -524,20 +552,23 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
-/// Resolve the reserved checkout with the original intent lock retained.
+/// Resolve a reservation or an older linked checkout under the intent lock.
 async fn reserved_browser_top_up(
     db: &mut sqlx::PgConnection,
     delivery: &TopUpJob,
 ) -> Result<Option<(Uuid, bool)>, Error> {
     Ok(sqlx::query_as(
         "SELECT t.operation_id, t.payment_intent_id IS NOT NULL FROM store_web_topups t
-         WHERE t.intended_payment_intent_id=$1 AND t.account_id=$2
+         WHERE (t.intended_payment_intent_id=$1 OR
+                (t.intended_payment_intent_id IS NULL AND t.payment_intent_id=$1))
+           AND t.account_id=$2
            AND t.minor_units=$3 AND t.currency=$4
            AND t.coins BETWEEN 1 AND $5
            AND (t.payment_intent_id IS NULL OR t.payment_intent_id=$1)
            AND NOT EXISTS (
                SELECT 1 FROM store_web_topups other
-               WHERE other.payment_intent_id=$1 AND other.operation_id<>t.operation_id
+               WHERE (other.payment_intent_id=$1 OR other.intended_payment_intent_id=$1)
+                 AND other.operation_id<>t.operation_id
            )
          FOR UPDATE OF t",
     )
@@ -579,14 +610,15 @@ async fn redrive_browser_top_up(
     }
     let key = delivery.intent_id.to_string();
     let payload = serde_json::to_string(delivery).map_err(|_| Error::InvalidInput)?;
-    // Extend the original budget once. Keeping attempts monotonic fences a
-    // worker whose lease expired before the replay.
+    // The verified checkout, invoice and job payload establish the binding; a
+    // worker's last error can reflect a temporary storage failure or a final
+    // lease expiry. Extend the original budget once. Keeping attempts
+    // monotonic fences a worker whose lease expired before the replay.
     let job: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE outbox SET state='pending', max_attempts=max_attempts+$7,
+        "UPDATE outbox SET state='pending', max_attempts=max_attempts+$6,
                            run_after=now(), leased_until=NULL,last_error=NULL, updated_at=now()
          WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text AND state='dead'
-           AND attempts=max_attempts AND max_attempts=$7 AND payload=$5::text::jsonb
-           AND (NOT $6 OR $8::uuid IS NOT NULL OR last_error='top-up checkout missing')
+           AND attempts=max_attempts AND max_attempts=$6 AND payload=$5::text::jsonb
            AND NOT EXISTS (SELECT 1 FROM wallet_operations WHERE id=$1)
            AND EXISTS (
                SELECT 1 FROM invoices
@@ -599,9 +631,7 @@ async fn redrive_browser_top_up(
     .bind(delivery.amount)
     .bind(&delivery.currency)
     .bind(payload)
-    .bind(linked)
     .bind(TOP_UP_ATTEMPTS)
-    .bind(actor)
     .fetch_optional(&mut *db)
     .await?;
     if let Some(job) = job {
@@ -634,14 +664,37 @@ fn browser_test_payments_enabled() -> bool {
 }
 
 pub(crate) fn native_test_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && matches!(
-            std::env::var("OTERYN_ENV").as_deref(),
-            Ok("testing" | "preprod")
-        )
-        && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
+    oteryn_wallet::coin_maturity_enabled() && native_test_refund_rail_enabled()
+}
+
+fn native_test_refund_rail_enabled() -> bool {
+    matches!(
+        std::env::var("OTERYN_ENV").as_deref(),
+        Ok("testing" | "preprod")
+    ) && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
         && std::env::var("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
+}
+
+// The approval is immutable and bound to the delivered test intent.
+async fn approved_test_refund_in(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM commerce_refunds r
+            JOIN commerce_operations o ON o.id=r.operation_id
+            JOIN payment_intents i ON i.id=r.intent_id
+            WHERE i.id=$1 AND i.provider='test' AND r.provider=i.provider
+              AND r.account_id=i.account_id AND r.amount=i.amount AND r.currency=i.currency
+              AND o.target_id=i.id AND o.command->>'kind'='refund'
+              AND o.approved_by IS NOT NULL AND o.result IS NOT NULL
+              AND o.result->>'refund_outcome' IS DISTINCT FROM 'refused')",
+    )
+    .bind(intent)
+    .fetch_one(db)
+    .await
 }
 
 /// Called with a payment intent lock. A definitive refusal releases the
@@ -1226,7 +1279,7 @@ mod tests {
             currency: "EUR".into(),
         };
 
-        for legacy in [true, false] {
+        for (legacy, final_lease_expires) in [(true, false), (false, false), (false, true)] {
             // The old process accepted success before the checkout linked the intent.
             payments.browser_top_up_recovery = !legacy;
             let intent = payments.create_intent(payer, amount.clone()).await?;
@@ -1354,6 +1407,65 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
                 assert_eq!(audits, 1);
+            } else {
+                // This checkout was linked before delivery failed. The last
+                // error need not report that the checkout was missing.
+                if final_lease_expires {
+                    // An older checkout carries only its linked intent.
+                    sqlx::query(
+                        "UPDATE store_web_topups SET intended_payment_intent_id=NULL WHERE operation_id=$1",
+                    )
+                    .bind(intent.id)
+                    .execute(&pool)
+                    .await?;
+                }
+                sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE id=$1")
+                    .bind(original_job)
+                    .execute(&pool)
+                    .await?;
+                let final_attempt = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("last original attempt was not claimed")?;
+                assert_eq!(final_attempt.id, original_job);
+                if final_lease_expires {
+                    sqlx::query("UPDATE outbox SET leased_until=now() WHERE id=$1")
+                        .bind(original_job)
+                        .execute(&pool)
+                        .await?;
+                    assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
+                    let dead: (String, String) =
+                        sqlx::query_as("SELECT state,last_error FROM outbox WHERE id=$1")
+                            .bind(original_job)
+                            .fetch_one(&pool)
+                            .await?;
+                    assert_eq!(
+                        dead,
+                        ("dead".into(), "lease expired on final attempt".into())
+                    );
+                } else {
+                    assert!(
+                        outbox::finish(
+                            &pool,
+                            &final_attempt,
+                            Some("top-up storage unavailable"),
+                            false
+                        )
+                        .await?
+                    );
+                }
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                let retried = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("signed replay left the linked job dead")?;
+                assert_eq!(retried.id, original_job);
+                assert_eq!(retried.attempts, final_attempt.attempts + 1);
+                assert!(!outbox::finish(&pool, &final_attempt, None, false).await?);
+                assert!(outbox::finish(&pool, &retried, None, false).await?);
             }
 
             let linked: Option<Uuid> = sqlx::query_scalar(

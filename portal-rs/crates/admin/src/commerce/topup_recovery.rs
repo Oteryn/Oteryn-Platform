@@ -159,41 +159,50 @@ async fn requeue_in<A: rbac::AccountStateReader, E: Effects>(
     service.authorize(context, &Command::Reconcile).await?;
     let mut tx = service.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
-    let observed = candidate(&mut tx, context.account, intent).await?;
-    if observed.checkout != input.checkout
-        || observed.job != input.job
-        || observed.attempts != input.attempts
-    {
-        return Err(Error::Conflict);
-    }
+    let account: Uuid =
+        sqlx::query_scalar("SELECT account_id FROM payment_intents WHERE id=$1 AND account_id<>$2")
+            .bind(intent)
+            .bind(context.account)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Conflict)?;
+    let (checkout, job) = (input.checkout, input.job);
 
     // The worker and refund approvals share the account -> intent -> checkout
     // order. Claiming the outbox commits before the worker acquires these locks.
     rbac::lock_accounts_resources_and_mutation_with::<Error, _>(
         &mut tx,
-        &[context.account, observed.account],
+        &[context.account, account],
         move |db| {
             Box::pin(async move {
                 sqlx::query(
                     "SELECT id FROM payment_intents WHERE id=$1 AND account_id=$2 FOR UPDATE",
                 )
                 .bind(intent)
-                .bind(observed.account)
+                .bind(account)
                 .fetch_optional(&mut *db)
                 .await?
                 .ok_or(Error::Conflict)?;
                 sqlx::query(
-                    "SELECT operation_id FROM store_web_topups WHERE operation_id=$1 FOR UPDATE",
+                    "SELECT operation_id FROM store_web_topups WHERE operation_id=$1 AND account_id=$2
+                       AND (payment_intent_id=$3 OR intended_payment_intent_id=$3) FOR UPDATE",
                 )
-                .bind(observed.checkout)
-                .fetch_optional(&mut *db)
-                .await?
-                .ok_or(Error::Conflict)?;
-                sqlx::query("SELECT id FROM outbox WHERE id=$1 FOR UPDATE")
-                    .bind(observed.job)
-                    .fetch_optional(db)
-                    .await?
-                    .ok_or(Error::Conflict)?;
+                .bind(checkout)
+                .bind(account)
+                .bind(intent)
+                .execute(&mut *db)
+                .await?;
+                sqlx::query(
+                    "SELECT id FROM outbox WHERE id=$1 AND kind='wallet.top_up' AND
+                       (idempotency_key=$2::uuid::text OR idempotency_key IN (
+                           SELECT 'refund-refused:' || operation_id::text
+                           FROM commerce_refunds WHERE intent_id=$2
+                       )) FOR UPDATE",
+                )
+                .bind(job)
+                .bind(intent)
+                .execute(db)
+                .await?;
                 Ok(())
             })
         },
@@ -203,8 +212,29 @@ async fn requeue_in<A: rbac::AccountStateReader, E: Effects>(
         .authorize_in(&mut tx, context, &Command::Reconcile)
         .await?;
 
+    // The requeue and its audit row commit together. The submitted attempt
+    // generation, job, checkout and note identify one accepted retry, so an
+    // exact resubmission acknowledges it without granting another budget.
+    let note_hash = hex::encode(Sha256::digest(note));
+    let replayed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM audit_log WHERE target=$2 AND action='wallet.top_up.requeued'
+         AND actor=$1 AND before->'attempts'=to_jsonb($3::int)
+         AND after @> jsonb_build_object('job',$4::uuid,'checkout',$5::uuid,'note_sha256',$6::text))",
+    )
+    .bind(context.account)
+    .bind(intent.to_string())
+    .bind(input.attempts)
+    .bind(job)
+    .bind(checkout)
+    .bind(&note_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    if replayed {
+        return Ok(());
+    }
+
     let current = candidate(&mut tx, context.account, intent).await?;
-    if current.account != observed.account
+    if current.account != account
         || current.checkout != input.checkout
         || current.job != input.job
         || current.attempts != input.attempts
@@ -232,7 +262,7 @@ async fn requeue_in<A: rbac::AccountStateReader, E: Effects>(
             before: json!({"state":"dead","attempts":current.attempts,"max_attempts":current.max_attempts}),
             after: json!({
                 "state":"pending","job":current.job,"checkout":current.checkout,
-                "max_attempts":max_attempts,"note_sha256":hex::encode(Sha256::digest(note)),
+                "max_attempts":max_attempts,"note_sha256":note_hash,
             }),
         },
     )

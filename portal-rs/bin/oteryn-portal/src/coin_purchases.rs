@@ -27,7 +27,23 @@ use uuid::Uuid;
 
 use crate::wallet_topup::Policy;
 
-pub fn configured_router(pool: PgPool) -> Router {
+/// Whether this portal instance serves hosted checkout. A sign-in finishing on
+/// an instance without it does not return to a saved checkout page.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CheckoutAvailability(pub bool);
+
+impl<S: Sync> axum::extract::FromRequestParts<S> for CheckoutAvailability {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(parts.extensions.get::<Self>().copied().unwrap_or_default())
+    }
+}
+
+pub fn configured_router(pool: PgPool) -> (Router, CheckoutAvailability) {
     let host = Host {
         pool: pool.clone(),
         oauth: oauth::Config::from_env(),
@@ -40,7 +56,7 @@ fn configured_router_with(
     pool: PgPool,
     lookup: impl Fn(&str) -> Option<String>,
     host: Arc<dyn CoinHost>,
-) -> Router {
+) -> (Router, CheckoutAvailability) {
     let settings = CoinSettings::from_lookup(&lookup);
     let sandbox_enabled = settings.enabled;
     let sandbox = if sandbox_enabled {
@@ -73,9 +89,13 @@ fn configured_router_with(
     } else {
         stripe.as_ref().map(|(coins, _)| coins.clone())
     };
+    let availability = CheckoutAvailability(purchases.is_some());
     let webhook =
         provider_webhook::configured_router_with_stripe(pool.clone(), sandbox, stripe, lookup);
-    checkout_routes(pool, purchases).merge(webhook)
+    (
+        checkout_routes(pool, purchases).merge(webhook),
+        availability,
+    )
 }
 
 fn checkout_routes(pool: PgPool, service: Option<Arc<CoinPurchases>>) -> Router {

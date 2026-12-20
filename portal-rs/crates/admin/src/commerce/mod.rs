@@ -164,6 +164,11 @@ impl From<rbac::Error> for Error {
 /// Implementations validate target authority in this transaction. No external
 /// effects may occur here; use the transactional outbox for provider requests.
 pub trait Effects: Send + Sync {
+    /// Refund routes with a configured provider; staff forms hide the others.
+    fn refund_providers(&self) -> RefundProviders {
+        RefundProviders::default()
+    }
+
     /// Whether the installed adapter can execute the per-intent review command.
     fn supports_payment_intent_review(&self) -> bool {
         false

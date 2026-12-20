@@ -196,8 +196,8 @@ async fn record_sale_allocations(
 }
 
 /// A verified provider reinstatement returns the original debit's allocations
-/// through the Wallet debt and maturity rules. Repaid debt without a debit
-/// allocation returns through the ordinary credit path.
+/// through the Wallet debt and maturity rules, including a linked lot that
+/// repaid seller debt when a reservation was released.
 pub async fn restore_chargeback_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -225,6 +225,11 @@ pub async fn restore_chargeback_in(
             return Err(Refusal::TransferStateUnknown.into());
         }
     }
+    let linked_repayment = if debit.is_none() {
+        linked_repayment_in(db, account, source, coins).await?
+    } else {
+        None
+    };
     let operation = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
@@ -240,9 +245,77 @@ pub async fn restore_chargeback_in(
     if let Some(debit) = debit {
         crate::maturity::restore(db, account, operation, debit, coins, 0, as_of).await?;
     } else {
-        ledger::credit(db, operation, account, coins).await?;
+        let paid = ledger::credit_deltas(db, operation, account, coins, 0).await?;
+        if let Some((purchase, linked)) = linked_repayment {
+            sqlx::query(
+                "UPDATE wallet_purchase_lots SET remaining=remaining+$2 WHERE purchase_id=$1",
+            )
+            .bind(purchase)
+            .bind((linked - paid).max(0))
+            .execute(&mut *db)
+            .await?;
+        }
     }
     snapshot(db, operation, account, Some(as_of)).await
+}
+
+/// Reconstruct the linked portion from immutable release allocations and debt
+/// settlements. The release pays linked debts in creation order before it
+/// uses any surplus for ordinary repayment. Restore the tail of repayments.
+async fn linked_repayment_in(
+    db: &mut PgConnection,
+    account: Uuid,
+    source: Uuid,
+    coins: i64,
+) -> Result<Option<(Uuid, i64)>, Error> {
+    Ok(sqlx::query_as(
+        "WITH target AS (
+             SELECT a.sale_allocation_id,l.purchase_id
+             FROM bazaar_capture_reversal_allocations a
+             JOIN wallet_bazaar_sale_allocations s ON s.id=a.sale_allocation_id
+             JOIN wallet_purchase_lots l ON l.purchase_id=s.seller_lot_id
+             WHERE a.id=$1 AND a.seller=$2 AND l.account_id=$2
+         ), related AS (
+             SELECT a.id,a.created_at FROM target t
+             JOIN bazaar_chargeback_allocations a USING(sale_allocation_id)
+             UNION ALL
+             SELECT a.id,a.created_at FROM target t
+             JOIN bazaar_capture_reversal_allocations a USING(sale_allocation_id)
+         ), prior_returns AS (
+             SELECT COALESCE(sum(o.amount),0)::bigint AS coins
+             FROM wallet_operations o
+             WHERE o.reference_id=$1 AND o.account_id=$2 AND o.reason='stripe-dispute-reinstatement'
+               AND NOT EXISTS (SELECT FROM wallet_lot_allocations a
+                               WHERE a.operation_id=o.id AND a.source_operation_id IS NOT NULL)
+         ), repayments AS (
+             SELECT s.coins,
+                    COALESCE(sum(s.coins) OVER (
+                        ORDER BY s.created_at DESC,s.id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                    ),0)::bigint AS later,
+                    least(s.coins,greatest(0,
+                        (SELECT COALESCE(sum(a.coins),0)::bigint FROM wallet_lot_allocations a
+                         WHERE a.operation_id=s.credit_operation_id AND a.purchase_id=t.purchase_id
+                           AND a.source_operation_id IS NOT NULL)
+                        - (SELECT COALESCE(sum(earlier.coins),0)::bigint
+                           FROM coin_debt_settlements earlier JOIN related r ON r.id=earlier.reversal_id
+                           WHERE earlier.credit_operation_id=s.credit_operation_id
+                             AND (r.created_at,r.id) < (own.created_at,own.id))
+                    )) AS linked
+             FROM target t CROSS JOIN coin_debt_settlements s
+             JOIN related own ON own.id=s.reversal_id
+             WHERE s.reversal_id=$1 AND s.account_id=$2
+         )
+         SELECT purchase_id,COALESCE(sum(
+             greatest(0,least(linked,$3+p.coins-later-(r.coins-linked))) -
+             greatest(0,least(linked,p.coins-later-(r.coins-linked)))
+         ),0)::bigint
+         FROM target CROSS JOIN repayments r CROSS JOIN prior_returns p GROUP BY purchase_id",
+    )
+    .bind(source)
+    .bind(account)
+    .bind(coins)
+    .fetch_optional(db)
+    .await?)
 }
 
 /// Charge a seller only from the identified tranche. The caller records

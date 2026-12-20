@@ -1076,6 +1076,20 @@ impl Handler for oteryn_payments::refund_policy::Dispatch {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move { self.deliver(job).await.map_err(|error| error.to_string()) })
     }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match self.deliver_job(job).await {
+                Ok(oteryn_payments::refund_policy::Delivery::Complete) => {
+                    Ok(DeliveryOutcome::Complete)
+                }
+                Ok(oteryn_payments::refund_policy::Delivery::Deferred) => {
+                    Ok(DeliveryOutcome::Deferred(None))
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        })
+    }
 }
 
 impl Handler for oteryn_admin::commerce::RefundDelivery {

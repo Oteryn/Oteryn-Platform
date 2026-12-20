@@ -403,7 +403,7 @@ async fn entries(
         if candidates.is_empty() {
             Vec::new()
         } else {
-            refunds.bound_orders(pool, &candidates).await?
+            refunds.offerable_orders(&candidates).await?
         }
     } else {
         Vec::new()
