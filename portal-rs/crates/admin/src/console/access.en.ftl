@@ -204,7 +204,7 @@ query-superseded = Query delivery was superseded
 query-cancelled = Query cancelled
 retry-query = Retry query
 
-audit-game-page-scope = Each Game page contains up to 100 entries. Continue to the next Game page to check older entries against the filters.
+audit-game-page-scope = Game returns up to 100 entries per page. Continue to the next Game page to check older entries against the same filters.
 platform-audit-source = Platform audit log
 game-target-kind = Game target type
 game-target-any = Any target type

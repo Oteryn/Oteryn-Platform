@@ -206,7 +206,7 @@ query-superseded = Zapytanie dostarczono w poprzedniej sesji agenta
 query-cancelled = Zapytanie anulowane
 retry-query = Ponów zapytanie
 
-audit-game-page-scope = Każda strona dziennika gry zawiera do 100 wpisów. Przejdź do następnej strony, aby sprawdzić starsze wpisy według tych samych filtrów.
+audit-game-page-scope = Gra zwraca do 100 wpisów na stronę. Przejdź do następnej strony, aby sprawdzić starsze wpisy według tych samych filtrów.
 platform-audit-source = Dziennik audytu platformy
 game-target-kind = Typ celu w grze
 game-target-any = Dowolny typ celu

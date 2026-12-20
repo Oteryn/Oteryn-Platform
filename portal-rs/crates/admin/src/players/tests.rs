@@ -2754,8 +2754,24 @@ async fn postgres_staff_email_requires_worker_delivery() {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active',$3,now())")
             .bind(id).bind(email).bind(locale).execute(&db.pool).await.unwrap();
     }
-    let _presence = if matches!(case.as_str(), "ready" | "matched-worker") {
+    let _presence = if matches!(
+        case.as_str(),
+        "ready" | "matched-worker" | "split-host" | "invalid-worker-origin"
+    ) {
         Some(email_change_presence(&db.pool, ORIGIN).await)
+    } else {
+        None
+    };
+    let _web_only = if case == "worker-absent" {
+        Some(
+            oteryn_identity::email_change::readiness::advertise(
+                &db.pool,
+                oteryn_identity::email_change::readiness::Role::Web,
+                ORIGIN,
+            )
+            .await
+            .unwrap(),
+        )
     } else {
         None
     };
@@ -2864,6 +2880,19 @@ async fn postgres_staff_email_requires_worker_delivery() {
             worker.service.origin = "https://localhost:18443".into();
             worker.tick().await.unwrap();
             assert!(sender.emails.lock().unwrap().is_empty());
+            let pending: bool = sqlx::query_scalar(
+                "SELECT delivered_at IS NULL AND delivery_attempts = 0 AND body <> ''
+                 FROM account_email_change_mail",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert!(pending);
+
+            let changed_origin = email_change_presence(&db.pool, &worker.service.origin).await;
+            worker.tick().await.unwrap();
+            assert!(sender.emails.lock().unwrap().is_empty());
+            drop(changed_origin);
             let deferred: bool = sqlx::query_scalar(
                 "SELECT delivered_at IS NULL AND delivery_attempts = 1
                         AND next_attempt_at > now() AND body <> ''
