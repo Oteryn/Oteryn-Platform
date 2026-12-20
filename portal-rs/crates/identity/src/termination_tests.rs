@@ -1551,9 +1551,12 @@ async fn finalization_releases_former_primary_address_for_registration() -> Test
             now()-interval '16 days',now()-interval '8 days',now()+interval '14 days',now()-interval '16 days'
         FROM accounts WHERE id=$1")
         .bind(account).bind(old_email).execute(&db.pool).await?;
-    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let boundary = Arc::new(BoundaryFixture::default());
+    let service = service(&db, boundary.clone())?;
     let termination = request(&service, account).await?;
     db.due(termination.id).await?;
+    boundary.fail_revoke.store(true, Ordering::SeqCst);
+    assert_eq!(service.run_worker(1).await?.blocked, 1);
     let mut claim = db.pool.begin().await?;
     assert!(
         crate::accounts::Accounts::create(&mut claim, old_email, "unused", "en")
@@ -1561,14 +1564,23 @@ async fn finalization_releases_former_primary_address_for_registration() -> Test
             .is_none()
     );
     claim.commit().await?;
+    boundary.fail_revoke.store(false, Ordering::SeqCst);
     assert_eq!(service.run_worker(1).await?.finalized, 1);
     let mut claim = db.pool.begin().await?;
-    assert!(
-        crate::accounts::Accounts::create(&mut claim, old_email, "unused", "en")
-            .await?
-            .is_some()
-    );
+    let new_owner = crate::accounts::Accounts::create(&mut claim, old_email, "unused", "en")
+        .await?
+        .ok_or("closed account still reserves its former primary address")?;
     claim.commit().await?;
+    assert_ne!(new_owner.id, account);
+    assert_eq!(
+        crate::accounts::Accounts {
+            pool: db.pool.clone()
+        }
+        .find_by_email(old_email)
+        .await?
+        .map(|record| record.id),
+        Some(new_owner.id)
+    );
     db.close().await
 }
 
@@ -1586,15 +1598,19 @@ async fn contested_closure_allows_later_account_to_finalize() -> TestResult {
     super::lock(&mut lock, first)
         .await?
         .ok_or("missing account")?;
-    let result =
-        tokio::time::timeout(std::time::Duration::from_secs(12), service.run_worker(1)).await??;
-    assert_eq!(result.finalized, 1);
+    let restarted = self::service(&db, Arc::new(BoundaryFixture::default()))?;
+    let (left, right) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        tokio::join!(service.run_worker(1), restarted.run_worker(1))
+    })
+    .await?;
+    assert_eq!(left?.finalized + right?.finalized, 1);
     let closed: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE status='closed'")
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(closed, second);
     lock.rollback().await?;
-    assert_eq!(service.run_worker(1).await?.finalized, 1);
+    assert_eq!(restarted.run_worker(1).await?.finalized, 1);
+    assert_eq!(restarted.run_worker(1).await?.finalized, 0);
     db.close().await
 }
 
@@ -2142,6 +2158,10 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
             .await?;
         let historical = staff_invite_fixture(&db, &address, issuer, None, 33, locale).await?;
 
+        // The replacement address has no verified owner at issuance.
+        let replacement = "replacement@example.invalid";
+        let unowned = staff_invite_fixture(&db, replacement, issuer, None, 32, locale).await?;
+
         let authority = Arc::new(BoundaryFixture::default());
         let email_change = Service {
             pool: db.pool.clone(),
@@ -2150,8 +2170,8 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
             origin: "https://portal.example.invalid".into(),
         };
         let change = Request {
-            email: "replacement@example.invalid".into(),
-            email_confirmation: "replacement@example.invalid".into(),
+            email: replacement.into(),
+            email_confirmation: replacement.into(),
             current_password: "termination test password".into(),
             proof: original_holder.to_string(),
             recovery: true,
@@ -2218,7 +2238,7 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
             ids.sort_unstable();
             Ok::<_, Box<dyn std::error::Error>>(ids)
         };
-        assert_eq!(exported_invites().await?, [historical, recent]);
+        assert_eq!(exported_invites().await?, [historical, unowned, recent]);
 
         let terminations = service(&db, authority)?;
         let (first, second) = if later_holder_first {
@@ -2244,14 +2264,13 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
 
             assert_staff_invites(&db, &[historical], still_open == Some(original_holder)).await?;
             assert_staff_invites(&db, &[recent], still_open == Some(later_holder)).await?;
-            let expected_export = still_open.map(|holder| {
-                if holder == original_holder {
-                    historical
-                } else {
-                    recent
-                }
-            });
-            assert_eq!(exported_invites().await?, expected_export.as_slice());
+            assert_staff_invites(&db, &[unowned], true).await?;
+            let expected_export = match still_open {
+                Some(holder) if holder == original_holder => vec![historical, unowned],
+                Some(_) => vec![unowned, recent],
+                None => vec![unowned],
+            };
+            assert_eq!(exported_invites().await?, expected_export);
             if still_open == Some(original_holder) {
                 let removed: bool =
                     sqlx::query_scalar("SELECT platform_erase_legacy_staff_invites($1,$2)")
@@ -2853,7 +2872,27 @@ async fn postgres_disposal_keeps_shared_history_and_erases_legacy_invitation_job
     db.due(closure.id).await?;
     assert_eq!(terminations.run_worker(10).await?.finalized, 1);
     make_disposal_due(&db, closure.id).await?;
-    retention::Retention(db.pool.clone()).run(10).await?;
+    let retention = retention::Retention(db.pool.clone());
+    let mut delivery = db.pool.begin().await?;
+    sqlx::query("SELECT id FROM referral_email_attempts WHERE invitation_id=$1 FOR UPDATE")
+        .bind(private)
+        .fetch_all(&mut *delivery)
+        .await?;
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), retention.run(10)).await?,
+        Err(Error::Database(sqlx::Error::Database(error))) if error.code().as_deref() == Some("55P03")
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT disposed_at IS NULL AND disposal_attempted_at IS NOT NULL
+             FROM account_terminations WHERE id=$1",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    delivery.commit().await?;
+    retention.run(10).await?;
 
     let disposed: bool =
         sqlx::query_scalar("SELECT disposed_at IS NOT NULL FROM account_terminations WHERE id=$1")
