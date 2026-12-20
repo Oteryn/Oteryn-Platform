@@ -1035,25 +1035,48 @@ impl BrowserSession {
     }
 
     /// Give a live anonymous session a new identifier, CSRF token and idle
-    /// lifetime. Its data never outlives the original absolute deadline: when
-    /// that deadline ends sooner, the session restarts empty with a full
-    /// lifetime instead. Apply the rotation after the commit.
+    /// lifetime for a ceremony of `window_seconds`. Its data never outlives the
+    /// original absolute deadline. When that deadline still covers the window,
+    /// the data and deadline stay and the idle lifetime ends no later than it.
+    /// When it does not, a session without sign-in continuation restarts empty
+    /// with a full lifetime, and one with continuation is left unchanged so its
+    /// ceremony ends with it. `None` when the row is signed in, expired or
+    /// replaced. Apply a rotation after the commit.
     pub async fn renew_anonymous_in(
         &self,
         connection: &mut sqlx::PgConnection,
-    ) -> Result<Option<(CommittedRotation, OffsetDateTime)>, sqlx::Error> {
+        window_seconds: u32,
+    ) -> Result<Option<AnonymousRenewal>, sqlx::Error> {
         let Some(previous) = self.identity_hash().await else {
             return Ok(None);
         };
+        let state: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT absolute_expires_at>=clock_timestamp()+make_interval(secs=>$2),
+                    data ?| array['native_login_attempts','native_signups','oauth_return','native_oauth_return']
+             FROM web_sessions
+             WHERE id_hash=$1 AND account_id IS NULL
+                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             FOR UPDATE",
+        )
+        .bind(&previous)
+        .bind(f64::from(window_seconds))
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some((covered, continuation)) = state else {
+            return Ok(None);
+        };
+        if !covered && continuation {
+            return Ok(Some(AnonymousRenewal::Unchanged));
+        }
         let id = random_token()?;
         let csrf = random_token()?;
         let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
             "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,updated_at=clock_timestamp(),
-                idle_expires_at=clock_timestamp()+make_interval(secs=>$4),
-                data=CASE WHEN absolute_expires_at>=clock_timestamp()+make_interval(secs=>$4)
-                          THEN data ELSE '{}'::jsonb END,
-                absolute_expires_at=CASE WHEN absolute_expires_at>=clock_timestamp()+make_interval(secs=>$4)
-                          THEN absolute_expires_at ELSE clock_timestamp()+make_interval(secs=>$5) END
+                idle_expires_at=CASE WHEN $6 THEN least(clock_timestamp()+make_interval(secs=>$4),absolute_expires_at)
+                          ELSE clock_timestamp()+make_interval(secs=>$4) END,
+                data=CASE WHEN $6 THEN data ELSE '{}'::jsonb END,
+                absolute_expires_at=CASE WHEN $6 THEN absolute_expires_at
+                          ELSE clock_timestamp()+make_interval(secs=>$5) END
              WHERE id_hash=$1 AND account_id IS NULL
                 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
              RETURNING session_id,least(idle_expires_at,absolute_expires_at)",
@@ -1065,10 +1088,11 @@ impl BrowserSession {
             self.config.idle_seconds.min(self.config.absolute_seconds),
         ))
         .bind(f64::from(self.config.absolute_seconds))
+        .bind(covered)
         .fetch_optional(connection)
         .await?;
         Ok(row.map(|(session_id, deadline)| {
-            (
+            AnonymousRenewal::Renewed(
                 CommittedRotation {
                     session_id,
                     id,
@@ -1079,6 +1103,15 @@ impl BrowserSession {
             )
         }))
     }
+}
+
+/// The result of renewing a live anonymous session for a ceremony.
+#[derive(Debug)]
+pub enum AnonymousRenewal {
+    /// A new identity, to apply after the commit, and when it stops being usable.
+    Renewed(CommittedRotation, OffsetDateTime),
+    /// Renewal would drop sign-in continuation; the session is unchanged.
+    Unchanged,
 }
 /// Clear request-local identity after the caller has durably revoked its session.
 pub async fn clear_revoked_session(session: &BrowserSession) {

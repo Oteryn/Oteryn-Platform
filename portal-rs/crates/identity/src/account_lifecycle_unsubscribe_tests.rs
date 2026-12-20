@@ -212,6 +212,36 @@ async fn exercise_with_pool(pool: &PgPool, key_file: &str) -> TestResult {
             ("pending".into(), 0),
         ]
     );
+    // Past the deferral window an unanswered probe uses the job's attempt.
+    sqlx::query(
+        "UPDATE outbox SET created_at=created_at-make_interval(hours=>$1+1)
+         WHERE id=(SELECT min(o.id::text)::uuid FROM outbox o JOIN email_outbox e ON o.idempotency_key=e.id::text
+                   WHERE e.category='news' AND o.state='pending')",
+    )
+    .bind(oteryn_notify::NEWS_DEFERRAL_HOURS)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE outbox SET run_after=now() WHERE state='pending'")
+        .execute(pool)
+        .await?;
+    assert_eq!(batch().await?, 2);
+    let waiting: Vec<(String, i32, Option<String>)> = sqlx::query_as(
+        "SELECT o.state, o.attempts, o.last_error FROM outbox o JOIN email_outbox e ON o.idempotency_key=e.id::text
+         WHERE e.category='news' AND o.state<>'dead' ORDER BY o.attempts",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        waiting,
+        [
+            ("pending".into(), 0, None),
+            (
+                "pending".into(),
+                1,
+                Some(crate::worker::NEWS_PORTAL_NOT_SERVING.into())
+            ),
+        ]
+    );
     for mode in [1, 2] {
         let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE state='pending'")
             .fetch_one(pool)

@@ -840,14 +840,22 @@ pub struct Delivery {
     news_endpoint: Option<NewsEndpoint>,
 }
 
+/// How long after enqueueing a News email may wait for the serving portal's
+/// unsubscribe probe without using its attempts.
+pub const NEWS_DEFERRAL_HOURS: i32 = 24;
+
 /// What the worker does with a claimed email job after a delivery attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dispatch {
     /// Sent, or finished without sending.
     Complete,
-    /// The serving portal does not answer the unsubscribe probe yet; keep
-    /// the job queued without using an attempt.
+    /// The serving portal does not answer the unsubscribe probe yet; within
+    /// [`NEWS_DEFERRAL_HOURS`] of enqueueing, keep the job queued without
+    /// using an attempt.
     Deferred,
+    /// The serving portal still does not answer the probe after
+    /// [`NEWS_DEFERRAL_HOURS`]; the attempt counts under the normal retry limit.
+    Unserved,
     /// The stored News link can never be honoured; stop retrying.
     Rejected,
 }
@@ -879,7 +887,22 @@ impl Delivery {
             .await
         {
             Ok(()) => Ok(Dispatch::Complete),
-            Err(error) if error.is::<NotServing>() => Ok(Dispatch::Deferred),
+            Err(error) if error.is::<NotServing>() => {
+                // Deferral is for a rollout window, not a portal that never
+                // mounts the route: past it the job uses its attempts.
+                let fresh: bool = outbox::query_scalar(
+                    "SELECT created_at>clock_timestamp()-make_interval(hours=>$2) FROM outbox WHERE id=$1",
+                )
+                .bind(job.id)
+                .bind(NEWS_DEFERRAL_HOURS)
+                .fetch_one(&self.notifications.pool)
+                .await?;
+                Ok(if fresh {
+                    Dispatch::Deferred
+                } else {
+                    Dispatch::Unserved
+                })
+            }
             Err(error) if error.is::<InvalidLink>() => Ok(Dispatch::Rejected),
             Err(error) => Err(error),
         }
@@ -1549,6 +1572,68 @@ mod reminder_tests {
             );
             assert!(email.text.contains(link));
             assert!(email.html.contains(link));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn serving_delivery_rejects_expired_and_foreign_news_links_without_a_probe() -> Result<()>
+    {
+        with_database(async |pool| {
+            let account = Uuid::now_v7();
+            let service = Notifications {
+                pool: pool.clone(),
+                accounts: Arc::new(ReminderAccounts(None)),
+                unsubscribe: Unsubscribe::new(
+                    vec![42; 32],
+                    "https://portal.example.invalid/unsubscribe".into(),
+                )?,
+            };
+            let template = EmailTemplate::Newsletter {
+                title: "Newsletter".into(),
+                body: "Campaign copy".into(),
+            };
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            let links = [
+                service
+                    .unsubscribe
+                    .news_link(account, Locale::En, now - 31 * 86_400)?,
+                service
+                    .unsubscribe
+                    .news_link(account, Locale::En, now)?
+                    .replace("portal.example.invalid", "elsewhere.example.invalid"),
+            ];
+            let mut tx = service.pool.begin().await?;
+            service
+                .preferences(&mut tx, account, Category::News, true, false)
+                .await?;
+            for link in &links {
+                let id = service
+                    .enqueue(&mut tx, account, &template)
+                    .await?
+                    .ok_or("missing queued mail")?;
+                outbox::query("UPDATE email_outbox SET unsubscribe_url=$2 WHERE id=$1")
+                    .bind(id)
+                    .bind(link)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            let capture = Arc::new(CaptureSender::default());
+            // The endpoint host does not resolve, so a probe would fail as
+            // unavailable instead of rejecting the link.
+            let delivery = Delivery::new(
+                service,
+                capture.clone(),
+                Some("https://portal.example.invalid/en/unsubscribe"),
+            )?;
+            let jobs = outbox::claim(&pool, 2, 60).await?;
+            assert_eq!(jobs.len(), links.len());
+            for job in &jobs {
+                assert_eq!(delivery.deliver(job).await?, Dispatch::Rejected);
+            }
+            assert!(capture.emails.lock().map_err(|_| invalid())?.is_empty());
             Ok(())
         })
         .await

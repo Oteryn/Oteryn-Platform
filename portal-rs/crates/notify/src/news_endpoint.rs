@@ -23,8 +23,8 @@ pub const UNSUBSCRIBE_PROBE_READY: &str = "x-oteryn-unsubscribe-ready";
 pub(crate) struct Unavailable;
 
 /// The portal answered but serves no unsubscribe probe yet: it predates the
-/// probe or its unsubscribe routes are not mounted. The job waits without
-/// using an attempt.
+/// probe or its unsubscribe routes are not mounted. For a bounded window the
+/// job waits without using an attempt.
 #[derive(Debug, thiserror::Error)]
 #[error("serving portal has no unsubscribe probe")]
 pub(crate) struct NotServing;

@@ -360,6 +360,8 @@ fn sign_in_path(lang: &str, login_enabled: bool) -> String {
         format!("/{lang}/account/passkeys")
     }
 }
+/// How long a sign-in ceremony may last when its browser binding allows it.
+const CEREMONY_SECONDS: u32 = 300;
 async fn begin_authenticate(
     service: &Passkeys,
     session: &BrowserSession,
@@ -377,19 +379,24 @@ async fn begin_authenticate(
         .await?
         .ok_or(Error::Refused)?;
     // A ceremony must not outlive the browser binding that finishes it.
-    let enough: bool = sqlx::query_scalar("SELECT $1>=clock_timestamp()+interval '5 minutes'")
+    let enough: bool = sqlx::query_scalar("SELECT $1>=clock_timestamp()+make_interval(secs=>$2)")
         .bind(deadline)
+        .bind(f64::from(CEREMONY_SECONDS))
         .fetch_one(&mut *tx)
         .await?;
     let rotation = if enough {
         None
     } else {
-        Some(
-            session
-                .renew_anonymous_in(&mut tx)
-                .await?
-                .ok_or(Error::Refused)?,
-        )
+        // Renewal that would drop a pending sign-in keeps the binding; the
+        // ceremony then ends with it instead of outliving its continuation.
+        match session
+            .renew_anonymous_in(&mut tx, CEREMONY_SECONDS)
+            .await?
+            .ok_or(Error::Refused)?
+        {
+            session::AnonymousRenewal::Renewed(rotation, deadline) => Some((rotation, deadline)),
+            session::AnonymousRenewal::Unchanged => None,
+        }
     };
     let (binding, deadline) = rotation
         .as_ref()

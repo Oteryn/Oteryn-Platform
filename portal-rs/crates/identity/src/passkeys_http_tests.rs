@@ -366,6 +366,16 @@ async fn finish_browser_login(
     db: &database::Database,
     native_checkout: Option<&str>,
 ) -> (Uuid, serde_json::Value, String) {
+    finish_browser_login_within(db, native_checkout, None).await
+}
+
+/// `lifetime` ends the anonymous session's idle and absolute deadlines that
+/// soon, shorter than a full ceremony.
+async fn finish_browser_login_within(
+    db: &database::Database,
+    native_checkout: Option<&str>,
+    lifetime: Option<&str>,
+) -> (Uuid, serde_json::Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -410,6 +420,20 @@ async fn finish_browser_login(
         .execute(&db.pool)
         .await
         .unwrap();
+    let mut absolute = None;
+    if let Some(lifetime) = lifetime {
+        absolute = Some(
+            sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
+                "UPDATE web_sessions SET idle_expires_at=clock_timestamp()+$1::interval,
+                    absolute_expires_at=clock_timestamp()+$1::interval
+                 RETURNING absolute_expires_at",
+            )
+            .bind(lifetime)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        );
+    }
     let start = app
         .clone()
         .oneshot(request("authenticate/start", "{}", CSRF, true))
@@ -418,6 +442,22 @@ async fn finish_browser_login(
     assert_eq!(start.status(), StatusCode::OK);
     let start: serde_json::Value =
         serde_json::from_slice(&to_bytes(start.into_body(), 65536).await.unwrap()).unwrap();
+    if let Some(absolute) = absolute {
+        // The pending sign-in keeps its binding: same CSRF token, same
+        // deadline, and a ceremony that ends with the session.
+        assert!(start.get("csrf").is_none());
+        let (kept, within): (sqlx::types::time::OffsetDateTime, bool) = sqlx::query_as(
+            "SELECT s.absolute_expires_at, c.expires_at<=least(s.idle_expires_at,s.absolute_expires_at)
+             FROM passkey_ceremonies c JOIN web_sessions s ON c.session_hash=sha256(s.csrf_token::bytea)
+             WHERE c.purpose='authenticate' AND s.csrf_token=$1",
+        )
+        .bind(CSRF)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, absolute);
+        assert!(within);
+    }
     let client = json!({"type":"webauthn.get","origin":"https://example.test",
         "challenge":start["options"]["publicKey"]["challenge"]})
     .to_string();
@@ -531,6 +571,34 @@ async fn native_passkey_login_preserves_checkout_return() {
             .unwrap();
     assert_eq!(stored, checkout);
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn passkey_login_near_the_absolute_deadline_keeps_its_continuation() {
+    // Ordinary sign-in with a stored return, then a native sign-in.
+    for native in [false, true] {
+        let db = database::Database::open()
+            .await
+            .unwrap()
+            .expect("PostgreSQL required");
+        let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
+        let (account, result, _) = finish_browser_login_within(
+            &db,
+            native.then_some(checkout.as_str()),
+            Some("2 minutes"),
+        )
+        .await;
+        assert_eq!(result["location"], RETURN_TARGET, "native: {native}");
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, native.then_some(checkout), "native: {native}");
+        db.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

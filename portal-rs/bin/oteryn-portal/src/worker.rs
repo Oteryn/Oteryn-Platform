@@ -1064,6 +1064,7 @@ impl Handler for oteryn_notify::Delivery {
                     tracing::warn!(id = %job.id, "{NEWS_PORTAL_NOT_SERVING}; News email kept queued");
                     Ok(DeliveryOutcome::Deferred)
                 }
+                Ok(oteryn_notify::Dispatch::Unserved) => Err(NEWS_PORTAL_NOT_SERVING.to_owned()),
                 Ok(oteryn_notify::Dispatch::Rejected) => Ok(DeliveryOutcome::Rejected(
                     "News email has no usable unsubscribe link".into(),
                 )),
@@ -1073,7 +1074,8 @@ impl Handler for oteryn_notify::Delivery {
     }
 }
 
-const NEWS_PORTAL_NOT_SERVING: &str = "serving portal does not answer the unsubscribe probe";
+pub(crate) const NEWS_PORTAL_NOT_SERVING: &str =
+    "serving portal does not answer the unsubscribe probe";
 impl Registry {
     /// Identity supplies account state before email delivery can be enabled.
     #[allow(dead_code)]

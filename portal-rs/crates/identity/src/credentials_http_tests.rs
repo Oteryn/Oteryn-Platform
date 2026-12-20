@@ -1681,6 +1681,8 @@ async fn committed_restoration_offers_new_intake_before_feed_corroboration() -> 
         "WITH cancelled AS (
              INSERT INTO account_terminations(account_id,scheduled_for,cancelled_at)
              VALUES($1,now()+interval '14 days',now()) RETURNING id
+         ), generation AS (
+             INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,1)
          ), work AS (
              INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,resolution)
              SELECT id,$1,1,uuidv7(),'CANCEL' FROM cancelled RETURNING termination_id
@@ -1727,6 +1729,14 @@ async fn committed_restoration_offers_new_intake_before_feed_corroboration() -> 
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(open, 1);
+    // The new request takes the next closure generation.
+    let generations: Vec<i64> = sqlx::query_scalar(
+        "SELECT generation FROM plat3_closure_work WHERE account_id=$1 ORDER BY generation",
+    )
+    .bind(browser.owner)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(generations, [1, 2]);
     db.close().await
 }
 
