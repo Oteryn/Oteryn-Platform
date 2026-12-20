@@ -1694,3 +1694,139 @@ async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> T
     database.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn delayed_password_change_preserves_new_login_after_revocation() -> TestResult {
+    use std::sync::Arc;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "new-login@example.test";
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'active','pl',now()) RETURNING id",
+    )
+    .bind(email)
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let digest = oteryn_identity::breach::sha1_hex("new test password");
+    sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact)
+                 VALUES($1,'{}',now()+interval '1 hour',true,pg_current_xact_id())")
+        .bind(&digest[..5]).execute(pool).await?;
+    let login = || router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let credentials = crate::credentials_http::router(
+        oteryn_identity::credentials::Credentials {
+            pool: pool.clone(),
+            enabled: true,
+            revoker: Arc::new(oteryn_identity::credentials::TransactionalRevoker),
+            notifications: Arc::new(
+                oteryn_identity::sessions::security_notifications(pool.clone())
+                    .map_err(|error| error.to_string())?,
+            ),
+        },
+        false,
+        true,
+    );
+    let signin = |browser: String, csrf: String, password: &str| {
+        request(
+            "POST",
+            "/pl/login",
+            &browser,
+            &format!("_csrf={csrf}&email={email}&password={password}"),
+        )
+    };
+    let form = login()
+        .oneshot(request("GET", "/pl/login", "", "")?)
+        .await?;
+    let guest = cookie(&form)?;
+    let first = login()
+        .oneshot(signin(
+            guest,
+            csrf(&body(form).await?)?.into(),
+            "test+password",
+        )?)
+        .await?;
+    assert_eq!(first.status(), StatusCode::FOUND);
+    let first = cookie(&first)?;
+    let current_csrf = |cookie: &str| {
+        let raw = cookie
+            .split_once('=')
+            .map_or("", |(_, raw)| raw)
+            .as_bytes()
+            .to_vec();
+        sqlx::query_scalar::<_, String>(
+            "SELECT csrf_token FROM web_sessions WHERE id_hash=sha256($1::bytea)",
+        )
+        .bind(raw)
+        .fetch_one(pool)
+    };
+    let sudo = credentials
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/pl/account/sudo",
+            &first,
+            &format!(
+                "_csrf={}&current_password=test+password",
+                current_csrf(&first).await?
+            ),
+        )?)
+        .await?;
+    assert_eq!(sudo.status(), StatusCode::FOUND);
+    let old = cookie(&sudo)?;
+    let changed = request(
+        "POST",
+        "/pl/password/change",
+        &old,
+        &format!(
+            "_csrf={}&current_password=test+password&password=new+test+password&password_confirmation=new+test+password",
+            current_csrf(&old).await?
+        ),
+    )?;
+    let late = credentials.oneshot(changed).await?;
+    assert_eq!(late.headers()[header::LOCATION], "/login");
+    assert!(matches!(
+        current_csrf(&old).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+
+    // The browser has not received the password-change redirect yet. Its
+    // next tab still sends the revoked cookie and signs in with the new password.
+    let form = login()
+        .oneshot(request("GET", "/pl/login", &old, "")?)
+        .await?;
+    // One cookie name: the guest cookie replaces the revoked one in the browser.
+    let guest = cookie(&form)?;
+    let next = login()
+        .oneshot(signin(
+            guest,
+            csrf(&body(form).await?)?.into(),
+            "new+test+password",
+        )?)
+        .await?;
+    assert_eq!(next.status(), StatusCode::FOUND);
+    let mut browser = cookie(&next)?;
+    for value in late.headers().get_all(header::SET_COOKIE) {
+        let pair = value.to_str()?.split(';').next().ok_or("delayed cookie")?;
+        if pair
+            .split_once('=')
+            .is_some_and(|(name, _)| name == session::COOKIE_NAME)
+        {
+            browser = pair.to_owned();
+        }
+    }
+    assert!(!late.headers().contains_key(header::SET_COOKIE));
+    let still_signed_in = login()
+        .oneshot(request("GET", "/pl/login", &browser, "")?)
+        .await?;
+    assert_eq!(still_signed_in.status(), StatusCode::FOUND);
+    assert_eq!(still_signed_in.headers()[header::LOCATION], "/pl/");
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(sessions, 1);
+    db.close().await
+}
