@@ -10799,7 +10799,7 @@ async fn postgres_provider_cutover_scopes_allowances_and_keeps_old_orders_readab
             .iter()
             .all(|order| order.checkout_url.is_none())
     );
-    let browser_history = h.coins.browser_orders(h.payer).await?;
+    let (browser_history, _) = h.coins.order_history(h.payer, true, None).await?;
     assert!(
         browser_history
             .iter()
