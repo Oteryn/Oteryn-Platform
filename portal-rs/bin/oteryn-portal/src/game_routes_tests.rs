@@ -1383,47 +1383,7 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
         return Ok(());
     };
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await?;
-    let schema = format!("enforcement_restore_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await?;
-    let path = schema.clone();
-    let pool = PgPoolOptions::new()
-        .after_connect(move |conn, _| {
-            let path = path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(path)
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await?;
-    oteryn_db::migrate(&pool).await?;
-
-    let command: serde_json::Value = serde_json::from_str(ENFORCEMENT_APPLY)?;
-    let id = |field: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
-        Ok(command[field]
-            .as_str()
-            .ok_or("expected fixture identifier")?
-            .parse()?)
-    };
-    let operation = id("operation_id")?;
-    sqlx::query("INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,character_id,command,command_digest) VALUES(1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)")
-        .bind(operation)
-        .bind(id("sanction_stream_id")?)
-        .bind(id("account_id")?)
-        .bind(id("character_id")?)
-        .bind(ENFORCEMENT_APPLY.as_bytes())
-        .bind(enforcement::digest(ENFORCEMENT_APPLY.as_bytes()))
-        .execute(&pool)
-        .await?;
+    let (admin, pool, schema, _) = enforcement_restore_fixture(&url, None).await?;
     let initial = ENFORCEMENT_RESULT
         .replace("\"state\":\"APPLIED\"", "\"state\":\"ACCEPTED_PENDING\"")
         .replace(
@@ -1648,6 +1608,56 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     Ok(())
 }
 
+async fn enforcement_restore_fixture(
+    url: &str,
+    through: Option<i64>,
+) -> Result<(PgPool, PgPool, String, uuid::Uuid), Box<dyn std::error::Error>> {
+    use uuid::Uuid;
+    let admin = PgPoolOptions::new().max_connections(1).connect(url).await?;
+    let schema = format!("enforcement_restore_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(url)
+        .await?;
+    if let Some(version) = through {
+        oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+    } else {
+        oteryn_db::migrate(&pool).await?;
+    }
+
+    let command: serde_json::Value = serde_json::from_str(ENFORCEMENT_APPLY)?;
+    let id = |field: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
+        Ok(command[field]
+            .as_str()
+            .ok_or("expected fixture identifier")?
+            .parse()?)
+    };
+    let operation = id("operation_id")?;
+    sqlx::query("INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,character_id,command,command_digest) VALUES(1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)")
+        .bind(operation)
+        .bind(id("sanction_stream_id")?)
+        .bind(id("account_id")?)
+        .bind(id("character_id")?)
+        .bind(ENFORCEMENT_APPLY.as_bytes())
+        .bind(enforcement::digest(ENFORCEMENT_APPLY.as_bytes()))
+        .execute(&pool)
+        .await?;
+    Ok((admin, pool, schema, operation))
+}
+
 // This participant exercises notice composition against the base A3 route,
 // which already permits a pending result to be followed by a terminal result.
 #[derive(Debug)]
@@ -1746,5 +1756,58 @@ async fn documented_restore_environment_configures_guard_and_rate() -> TestResul
             .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn enforcement_upgrade_records_historical_late_receipt_alarm() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (admin, pool, schema, operation) =
+        enforcement_restore_fixture(&url, Some(20261207200221)).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_results
+                 ALTER COLUMN received_at SET DEFAULT clock_timestamp() + interval '6 minutes'",
+    )
+    .execute(&pool)
+    .await?;
+    let values = enforcement_on(false);
+    let app = Routes::configured(pool.clone(), &values, environment(&values))
+        .await
+        .mount(Router::new());
+    let receipt = call(
+        &app,
+        ENFORCEMENT_RESULTS,
+        ENFORCEMENT_RESULTS_PATH,
+        ENFORCEMENT_RESULT,
+    )
+    .await?;
+    assert_eq!(receipt, (StatusCode::OK, ENFORCEMENT_ACK.into()));
+
+    let alarms = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT after->>'result_epoch' FROM audit_log
+             WHERE action='support.enforcement_result_overdue' AND request_id=$1",
+        )
+        .bind(operation)
+        .fetch_all(&pool)
+        .await
+    };
+    assert!(alarms().await?.is_empty());
+    oteryn_db::migrate(&pool).await?;
+    assert_eq!(alarms().await?, ["0"]);
+    assert_eq!(
+        call(
+            &app,
+            ENFORCEMENT_RESULTS,
+            ENFORCEMENT_RESULTS_PATH,
+            ENFORCEMENT_RESULT,
+        )
+        .await?,
+        receipt
+    );
+    assert_eq!(alarms().await?, ["0"]);
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     Ok(())
 }

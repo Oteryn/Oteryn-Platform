@@ -541,6 +541,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 "https://portal.test",
                 &|key| match key {
                     "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+                    "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE"]"#.into()),
                     "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => revision.map(str::to_owned),
                     _ => lookup(key),
                 },
@@ -2367,6 +2368,20 @@ impl CharacterFixture<'_> {
         };
         let enabled = router(true, true)?;
         if scenario == "dispatch" {
+            let unqualified = staff::compose_support_router(
+                self.pool.clone(),
+                "https://portal.test",
+                &|key| match key {
+                    "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED"
+                    | "PORTAL_GAME_ENFORCEMENT_ENABLED" => Some("true".into()),
+                    "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE","JAIL"]"#.into()),
+                    _ => lookup(key),
+                },
+                Some(crate::sanctions::enforcement::Profiles::parse(Some(
+                    r#"["JAIL"]"#,
+                ))?),
+            )
+            .map_err(|error| error.to_string())?;
             for (typed, form) in [
                 (false, Self::ACCEPT),
                 (true, Self::ACCEPT),
@@ -2378,7 +2393,11 @@ impl CharacterFixture<'_> {
                 let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
                     .fetch_one(self.pool)
                     .await?;
-                for disabled in [router(false, true)?, router(true, false)?] {
+                for disabled in [
+                    router(false, true)?,
+                    router(true, false)?,
+                    unqualified.clone(),
+                ] {
                     assert_eq!(
                         self.post(disabled, id, form).await?,
                         StatusCode::SERVICE_UNAVAILABLE

@@ -162,6 +162,13 @@ impl Profiles {
         }
         Ok(profiles)
     }
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self {
+            mute: self.mute && other.mute,
+            jail: self.jail && other.jail,
+        }
+    }
+
     pub fn enabled(&self, profile: Profile) -> bool {
         match profile {
             Profile::Mute => self.mute,
@@ -180,7 +187,7 @@ pub struct Settings {
 }
 impl Settings {
     pub(super) fn allows_profile(self, profile: Profile) -> bool {
-        self.reader_enabled && self.profiles.enabled(profile)
+        self.reader_enabled && self.results_enabled && self.profiles.enabled(profile)
     }
 }
 impl Default for Settings {
