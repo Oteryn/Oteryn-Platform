@@ -81,6 +81,7 @@ struct CaptureTotals {
     proven_disputed: i64,
     unproven_disputed: i64,
     reversed_coins: i64,
+    refunded_coins: i64,
     dispute_minor_units: i64,
     loss_count: i64,
     unproved_losses: i64,
@@ -422,7 +423,19 @@ impl CoinPurchases {
                     && (1..order.minor_units).contains(&totals.unproven_disputed)
                     && (totals.dispute_minor_units < order.minor_units
                         || totals.unproven_disputed > totals.proven_disputed);
-                if needs_dispute_proof
+                let closed_dispute_booking = if needs_dispute_proof
+                    && let Some(reference) =
+                        payout.and_then(|(_, outcome)| outcome.closed_dispute())
+                {
+                    capture_totals(tx, order.id, Some(reference), None, order.minor_units)
+                        .await?
+                        .closed
+                        .as_deref()
+                        == Some("lost")
+                } else {
+                    false
+                };
+                if (needs_dispute_proof && !closed_dispute_booking)
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
                         tx,
@@ -434,6 +447,11 @@ impl CoinPurchases {
                     )
                     .await?
                 {
+                    return Ok(None);
+                }
+                // The booking disposition lets the recorded win proceed. Keep
+                // the separate partial refund queued while principal overlaps.
+                if closed_dispute_booking {
                     return Ok(None);
                 }
                 crate::refund_policy::paid_refund_in(tx, order.id).await?
@@ -824,6 +842,7 @@ async fn capture_totals(
             GROUP BY dispute_id
          )
          SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0) AS refunded,
+                COALESCE(sum(coins) FILTER (WHERE phase='refund'),0)::bigint AS refunded_coins,
                 COALESCE(sum(coins-compensated),0)::bigint
                   - COALESCE((SELECT sum(c.gross)::bigint FROM coin_reversal_compensations c
                               JOIN bazaar_capture_reversal_allocations a ON a.id=c.reversal_id
@@ -925,13 +944,21 @@ async fn reinstate_dispute(
         )
         .map_err(|_| Error::InvalidInput)?
     };
-    // The floor applies to cumulative principal. A later loss can therefore
-    // carry part of the debit released by winning an earlier dispute.
-    let restore = totals
+    // The floor applies to cumulative principal. Restore only dispute debits
+    // and return any remaining credit from the original withholding.
+    let restore_debits = totals
         .reversed_coins
         .saturating_sub(surviving.saturating_sub(withheld).max(0))
         .max(0);
-    let restore_withheld = (withheld - surviving).max(0);
+    let dispute_debits = totals.reversed_coins - totals.refunded_coins;
+    if dispute_debits < 0 {
+        return Err(Error::InvalidInput);
+    }
+    let restore = restore_debits.min(dispute_debits);
+    let restore_withheld = (withheld - surviving).max(0) + restore_debits - restore;
+    if restore_withheld > withheld {
+        return Err(Error::InvalidInput);
+    }
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
         "INSERT INTO stripe_dispute_credit_compensations(id,order_id,dispute_id,event_id,coins)

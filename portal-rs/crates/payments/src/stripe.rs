@@ -543,6 +543,15 @@ pub(crate) enum RefundOutcome {
     Superseded(String),
 }
 
+impl RefundOutcome {
+    pub(crate) fn closed_dispute(&self) -> Option<&str> {
+        match self {
+            Self::Refused(reference) if webhook::stripe_id(reference, "dp_") => Some(reference),
+            _ => None,
+        }
+    }
+}
+
 impl StripeProvider {
     pub(crate) async fn refund_outcome(
         &self,
@@ -779,7 +788,13 @@ impl StripeProvider {
                     {
                         Some(RefundOutcome::Refused(reference))
                     }
-                    (None, false, None) if succeeded == 0 && all_terminal => {
+                    (None, false, _)
+                        if all_terminal
+                            && (succeeded == 0
+                                || no_payout_evidence
+                                    .and_then(RefundOutcome::closed_dispute)
+                                    .is_some()) =>
+                    {
                         no_payout_evidence.cloned()
                     }
                     (None, false, _) => None,

@@ -445,8 +445,9 @@ impl Service {
                            AND i.amount=r.minor_units AND i.currency=r.currency
                          WHERE r.environment=e.environment AND r.merchant=e.merchant
                            AND r.status='bound'
-                           AND ((e.effect->'action' ? 'Capture'
-                                 AND s.payment_intent=e.effect->>'payment_intent')
+                           AND ((s.payment_intent=e.effect->>'payment_intent'
+                                 AND (e.effect->'action' ? 'Capture'
+                                      OR e.effect->'action'->'Dispute'->>'status'<>'lost'))
                              OR (r.order_id::text=e.effect->'action'->'Checkout'->>'order'
                                  AND s.session_id=e.effect->'action'->'Checkout'->>'session'
                                  AND (e.effect->'action'->'Checkout'->>'state'<>'succeeded'
@@ -1193,7 +1194,7 @@ impl Service {
             .capture_reversal_with_payout_in(&mut attempt, coin_event, phase, payout)
             .await
         {
-            Ok(None) if payout.is_some() => {
+            Ok(None) if payout.is_some_and(|(_, outcome)| outcome.closed_dispute().is_none()) => {
                 // Leave both records unresolved when the loss itself has to wait.
                 attempt.rollback().await?;
                 Ok((None, false))
@@ -1597,6 +1598,7 @@ impl StripeProvider {
             effect: Some(effect),
         };
         match service.ingest(merchant, &event, &digest).await? {
+            Delivery::Queued { .. } if refund.coins > 0 => Ok(()),
             Delivery::Accepted { .. }
             | Delivery::Replay {
                 outcome: Outcome::Applied | Outcome::Ignored,

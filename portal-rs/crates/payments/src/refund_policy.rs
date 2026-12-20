@@ -1484,7 +1484,14 @@ impl Dispatch {
                  JOIN payment_intents i ON i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
                  WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
                    AND (j.state='dead' OR (NOT $4 AND (j.state='pending'
-                         OR (j.state='running' AND j.leased_until<=clock_timestamp()))))
+                         OR (j.state='running' AND j.leased_until<=clock_timestamp())))
+                       OR (i.provider='test' AND j.state='running' AND j.attempts>=j.max_attempts
+                           AND j.leased_until<=clock_timestamp()
+                           AND EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
+                               AND a.request_id=CASE WHEN pg_input_is_valid(j.payload->>'request_id','uuid')
+                                   THEN (j.payload->>'request_id')::uuid END
+                               AND a.action IN ('coin_purchase.refund_dispatched',
+                                   'coin_purchase.refund_refused','coin_purchase.refund_superseded'))))
                    AND j.payload->>'order'=j.idempotency_key
                    AND j.payload->>'intent'=o.payment_intent_id::text
                    AND o.environment=$2 AND i.provider=$5
