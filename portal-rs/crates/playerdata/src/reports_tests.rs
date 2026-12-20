@@ -989,11 +989,13 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         ("csv&dataset=drops", Some("item:ruby")),
         ("json", Some("\"experience_gained\":\"100\"")),
     ] {
-        let (status, body) =
-            journal_request(&qualified, &format!("{report}&format={format}"), "a", None).await?;
-        assert_eq!(status, StatusCode::OK, "qualified owner: {format}");
-        if let Some(expected) = expected {
-            assert!(body.contains(expected));
+        for locale in ["en", "pl"] {
+            let path = format!("/{locale}/account/journal/reports?week={week}&format={format}");
+            let (status, body) = journal_request(&qualified, &path, "a", None).await?;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            if let Some(expected) = expected {
+                assert!(body.contains(expected), "{path}");
+            }
         }
     }
     let polish_report = report.replacen("/en/", "/pl/", 1);
@@ -1092,11 +1094,13 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     for note in [&session_note, &character_note] {
         let (_, editor) = journal_request(&app, note, "a", None).await?;
         let revision = form_revision(&editor)?;
-        let invalid = format!("_csrf=wrong&revision={revision}&body=refused");
-        assert_eq!(
-            journal_request(&app, note, "a", Some(&invalid)).await?.0,
-            StatusCode::FORBIDDEN
-        );
+        for token in ["wrong", "invalid"] {
+            let invalid = format!("_csrf={token}&revision={revision}&body=refused");
+            assert_eq!(
+                journal_request(&app, note, "a", Some(&invalid)).await?.0,
+                StatusCode::FORBIDDEN
+            );
+        }
         let form = form(revision);
         assert_eq!(
             journal_request(&app, note, "a", Some(&form)).await?.0,
@@ -2322,26 +2326,15 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
             Err(Error::Invalid)
         ));
     }
-    let unsubscribe = Unsubscribe::new(
-        vec![7; 32],
-        "https://portal.example.invalid/unsubscribe".into(),
-    )
-    .map_err(|e| e.to_string())?;
-    let make_worker = |reports| {
-        weekly::WeeklyEmail::new(
-            reports,
-            sender.clone(),
-            unsubscribe.clone(),
-            "https://portal.example.invalid".into(),
-        )
-    };
     let mut disabled = service.clone();
     disabled.flags.weekly_email = false;
-    let disabled = make_worker(disabled)?;
+    let disabled = weekly_worker(disabled, sender.clone())?;
     disabled.clean().await?;
     assert!(outbox::claim(&db.pool, 1, 60).await?.is_empty());
 
-    make_worker(service.clone())?.clean().await?;
+    weekly_worker(service.clone(), sender.clone())?
+        .clean()
+        .await?;
     let (job_id, max_attempts): (Uuid, i32) =
         sqlx::query_as("SELECT id,max_attempts FROM outbox WHERE kind=$1")
             .bind(weekly::DELIVERY_JOB)
@@ -2381,10 +2374,13 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
             .is_empty()
     );
 
-    let worker = make_worker(Reports {
-        pool: restarted.clone(),
-        ..service
-    })?;
+    let worker = weekly_worker(
+        Reports {
+            pool: restarted.clone(),
+            ..service.clone()
+        },
+        sender.clone(),
+    )?;
     source.unavailable.store(true, Ordering::SeqCst);
     // The worker test covers acknowledging and reclaiming deferred deliveries.
     for _ in 0..max_attempts {
@@ -2416,8 +2412,39 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .bind(id(1))
         .execute(&db.pool)
         .await?;
+    let mut disabled = service.clone();
+    disabled.flags.weekly_email = false;
+    assert_eq!(
+        weekly_worker(disabled, sender.clone())?
+            .deliver(job)
+            .await?,
+        weekly::Delivery::Complete
+    );
+    assert!(
+        sender
+            .0
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    assert!(!outbox::finish(&db.pool, job, None, false).await?);
+    let reclaimed = outbox::claim(&db.pool, 1, 60).await?;
+    let [retry] = reclaimed.as_slice() else {
+        return Err("expected the expired weekly email claim to be reclaimed".into());
+    };
+    assert_eq!(retry.id, job.id);
+    assert_eq!(retry.attempts, job.attempts + 1);
+    drop(worker);
+    let worker = weekly_worker(service, sender.clone())?;
+    let job = retry;
     assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
     assert!(outbox::finish(&db.pool, job, None, false).await?);
+    assert!(outbox::claim(&db.pool, 1, 60).await?.is_empty());
     let emails = sender
         .0
         .lock()
@@ -2425,10 +2452,16 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .clone();
     assert_eq!(emails.len(), 1);
     assert_eq!(emails[0].0, job_id);
-    assert!(emails[0].1.contains("/pl/account/journal/reports"));
+    let delivery: serde_json::Value = serde_json::from_str(&job.payload)?;
+    let week = delivery["week_start"].as_i64().ok_or("missing week")?;
+    assert!(
+        emails[0]
+            .1
+            .contains(&format!("/pl/account/journal/reports?week={week}"))
+    );
     let unsubscribe = emails[0].2.as_deref().ok_or("missing unsubscribe link")?;
     assert!(
-        unsubscribe.starts_with("https://portal.example.invalid/pl/unsubscribe?token="),
+        unsubscribe.starts_with("https://portal.example.test/pl/unsubscribe?token="),
         "{unsubscribe}"
     );
     let mut job = job.clone();
