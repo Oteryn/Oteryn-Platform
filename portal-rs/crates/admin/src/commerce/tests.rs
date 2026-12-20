@@ -6267,6 +6267,132 @@ async fn postgres_payment_review_preserves_legacy_digest_until_evidence_changes(
     h.close().await;
 }
 
+// Hash the fixture as earlier releases did: the scalar debt slot of the
+// single-reversal build or the aggregate slot of the multi-reversal build.
+async fn historical_review_version(pool: &PgPool, payment: Uuid, aggregate: bool) -> String {
+    sqlx::query_scalar(
+        "SELECT encode(sha256(convert_to(jsonb_build_array(
+            p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
+            extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
+            r.id,r.kind,r.outcome,
+            CASE WHEN $2 THEN jsonb_build_array(COALESCE(d.owed,0),
+                jsonb_build_array(jsonb_build_array(r.id,COALESCE(d.owed,0))))
+                ELSE to_jsonb(d.owed) END,
+            h.hold_id,h.order_id,NULL,
+            false,false,false,false,NULL,NULL,NULL,NULL,NULL,
+            NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+            NULL,NULL,NULL,NULL
+         )::text,'UTF8')),'hex')
+         FROM payment_intents p
+         JOIN coin_purchase_orders o ON o.payment_intent_id=p.id
+         JOIN coin_purchase_reversals r ON r.order_id=o.id
+         JOIN coin_purchase_holds h ON h.account_id=p.account_id
+         LEFT JOIN coin_outstanding_debts d ON d.reversal_id=r.id
+         WHERE p.id=$1",
+    )
+    .bind(payment)
+    .bind(aggregate)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn postgres_payment_review_accepts_both_single_reversal_digests() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    for aggregate in [false, true] {
+        let h = Harness::new().await.expect("PostgreSQL required");
+        let (payment, _) = seed_native_payment_review(&h, 25).await;
+        let panel = reconciliation_review_app(&h);
+        let legacy = payment_review_app(&h);
+        let version = historical_review_version(&h.pool, payment, aggregate).await;
+        // A restored review row written by an earlier build has only its digest.
+        let recorded_request = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result)
+             VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',encode(sha256('evidence_reviewed'::bytea),'hex'),false,
+                    jsonb_build_object('resolution_code','reviewed_no_payment_state_change',
+                                       'state','succeeded','intent',$3::uuid,'review_version',$4::text))",
+        )
+        .bind(recorded_request)
+        .bind(h.actor)
+        .bind(payment)
+        .bind(&version)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+        let queue = payment_review_html(payment_review_get(&legacy, "queue=true").await).await;
+        assert!(
+            !queue.contains(&payment.to_string()),
+            "an unchanged review from an earlier build reopened (aggregate={aggregate})"
+        );
+        let (detail, cookie) = payment_review_detail(&panel, payment).await;
+        assert!(detail.contains("<dd>25 COINS</dd>"));
+        assert!(detail.contains("Last review recorded"));
+        assert!(!detail.contains("Flagged for review."));
+        let field = |name: &str| {
+            detail
+                .split_once(&format!("name=\"{name}\" value=\""))
+                .unwrap()
+                .1
+                .split('"')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let csrf = field("_csrf");
+        let form = field("version");
+        let path = "/admin/payment-review?lang=en";
+        let body = |request: Uuid, version: &str| {
+            format!(
+                "_csrf={csrf}&id={payment}&request_id={request}&version={version}&reason=evidence_reviewed"
+            )
+        };
+        assert_eq!(
+            commerce_post(&panel, path, &cookie, body(recorded_request, &version)).await,
+            StatusCode::SEE_OTHER,
+            "a retry of the recorded review is acknowledged (aggregate={aggregate})"
+        );
+        assert_eq!(h.count("commerce_operations").await, 1);
+
+        let review = Uuid::now_v7();
+        assert_eq!(
+            commerce_post(&panel, path, &cookie, body(review, &form)).await,
+            StatusCode::SEE_OTHER
+        );
+        let evidence: String = sqlx::query_scalar(
+            "SELECT COALESCE(result->>'evidence_version',result->>'review_version')
+             FROM commerce_operations WHERE id=$1",
+        )
+        .bind(review)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            evidence,
+            historical_review_version(&h.pool, payment, false).await,
+            "new reviews keep the single-reversal digest readable by the earlier build"
+        );
+
+        repay_review_debt(&h, 25).await;
+        let queue = payment_review_html(payment_review_get(&legacy, "queue=true").await).await;
+        assert!(queue.contains(&payment.to_string()));
+        assert_eq!(
+            commerce_post(&panel, path, &cookie, body(Uuid::now_v7(), &form)).await,
+            StatusCode::CONFLICT
+        );
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action='commerce.payment.reviewed'",
+        )
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        assert_eq!((h.count("commerce_operations").await, audits), (2, 1));
+        h.close().await;
+    }
+}
+
 #[tokio::test]
 async fn postgres_payment_review_sums_capture_debt_and_conflicts_after_repayment() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
