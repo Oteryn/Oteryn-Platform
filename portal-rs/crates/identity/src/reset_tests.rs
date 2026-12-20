@@ -1182,3 +1182,65 @@ async fn backup_reissue_restarts_in_the_same_browser_until_confirmed()
     ));
     db.close().await
 }
+
+#[tokio::test]
+async fn legacy_backup_reissue_grant_still_confirms() -> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let current = "original account password";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(password::hash(current)?)
+        .execute(&db.pool)
+        .await?;
+    let backup = "backup@example.test";
+    let browser = b"original browser";
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+    )
+    .bind(id)
+    .bind(backup)
+    .execute(&db.pool)
+    .await?;
+    request(&db.pool, backup, &key()).await?;
+    let raw = token(&db.pool).await?;
+    let grant = new_token()?;
+    let (candidate, digest) = Argon2Slot::acquire().await?.generate_candidate().await?;
+    // Persist the same random-grant shape as a start committed before the upgrade.
+    sqlx::query(
+        "UPDATE account_password_resets SET used_at=now(),key_reissue_grant_hash=$2,
+            key_reissue_key_hash=$3,key_reissue_expires_at=now()+interval '10 minutes',
+            key_reissue_email=recovery_email,key_reissue_backup_verified_at=backup_verified_at
+         WHERE account_id=$1",
+    )
+    .bind(id)
+    .bind(reissue_grant_hash(&grant, browser))
+    .bind(&digest)
+    .execute(&db.pool)
+    .await?;
+    assert!(matches!(
+        issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await,
+        Err(Error::Rejected)
+    ));
+    assert_eq!(
+        complete(&db.pool, input(backup, &raw)).await?,
+        Completion::Refused
+    );
+    confirm_key_reissue(
+        &db.pool,
+        Enabled(true),
+        &grant,
+        &candidate,
+        current,
+        browser,
+    )
+    .await?;
+    let stored: String = sqlx::query_scalar(
+        "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, digest);
+    db.close().await
+}
