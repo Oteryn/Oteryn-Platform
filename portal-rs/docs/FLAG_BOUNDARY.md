@@ -43,7 +43,7 @@ Browser and API 503 entries cover explicitly unavailable feature surfaces.
 | `OTERYN_ACCOUNT_BALANCE_ENABLED` | `G:/account` | — | Read-only balance section |
 | `OTERYN_ACCOUNT_CONSENTS_ENABLED` | `GP:/{lang}/account/consents` | — | account_consents, web_rate_limits |
 | `OTERYN_ACCOUNT_CREDENTIALS` | `GPU:/{prefix}/password/change` `G:/{prefix}/account/sudo` `P422:/{prefix}/account/sudo` `G:/{prefix}/account/security` | Sudo remains registered for closure. The probe omits the password field and receives a form refusal. | accounts, credential_security_events, web_sessions |
-| `OTERYN_ACCOUNT_EMAIL_CHANGE` | `GP:/{prefix}/account/security/email` `GP503:/{prefix}/email-change/confirm/{token}` `GP503:/{prefix}/email-change/revert/{token}` | identity.email-change | account_email_changes, account_backup_emails, account_email_change_mail, account_recovery_keys, accounts, web_sessions |
+| `OTERYN_ACCOUNT_EMAIL_CHANGE` | `GP:/{prefix}/account/security/email` `P:/{prefix}/account/security/email/manage` `GP503:/{prefix}/email-change/confirm/{token}` `GP503:/{prefix}/email-change/revert/{token}` | identity.email-change | account_email_changes, account_backup_emails, account_email_change_mail, account_recovery_keys, accounts, web_sessions |
 | `OTERYN_ACCOUNT_EMAIL_CHANGE` | `GP:/{prefix}/email-change/recover` | — | — |
 | `OTERYN_ACCOUNT_EXPORT_ENABLED` | `GP:/{lang}/account/privacy/export` | — | web_rate_limits |
 | `OTERYN_ACCOUNT_LOGIN` | `GP:/{lang}/login` `GP301:/login>/pl/login` | — | accounts, security_events, web_sessions, web_known_devices, web_rate_limits, outbox |

@@ -1350,8 +1350,13 @@ async fn postgres_request_keys_survive_upgrade_and_verified_legacy_erasure() -> 
             .await?;
     assert_eq!(keys, [(f.inviter.account, key)]);
 
-    // The insert-side constraint also fences an older producer that only
-    // looks in staff_invites and would otherwise reuse the erased key.
+    // Exercise the insert-side fence in the state left by versions that
+    // removed the invitation row and kept its separate request key.
+    let mut legacy = pool.begin().await?;
+    sqlx::query("DELETE FROM staff_invites WHERE id=$1")
+        .bind(old_invite)
+        .execute(&mut *legacy)
+        .await?;
     let duplicate = sqlx::query(
         "INSERT INTO staff_invites
              (id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key)
@@ -1362,13 +1367,28 @@ async fn postgres_request_keys_survive_upgrade_and_verified_legacy_erasure() -> 
     .bind(f.role)
     .bind(f.inviter.account)
     .bind(key)
-    .execute(pool)
+    .execute(&mut *legacy)
     .await;
-    assert!(matches!(duplicate, Err(sqlx::Error::Database(error)) if error.is_unique_violation()));
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM staff_invites")
-        .fetch_one(pool)
-        .await?;
-    assert_eq!(count, 0);
+    assert!(matches!(
+        duplicate,
+        Err(sqlx::Error::Database(error))
+            if error.is_unique_violation()
+                && error.constraint() == Some("staff_invite_requests_pkey")
+    ));
+    legacy.rollback().await?;
+    let retained: Vec<(Uuid, String, Option<Uuid>)> =
+        sqlx::query_as("SELECT id,email,request_key FROM staff_invites")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(retained, [(old_invite, "[redacted]".into(), Some(key))]);
+
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind=$1 AND idempotency_key=ANY($2)")
+            .bind(MAIL_KIND)
+            .bind([old_invite.to_string(), keyless_invite.to_string()].as_slice())
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(delivery_count, 0);
 
     sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
         .bind(f.inviter.account)
@@ -1732,6 +1752,9 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
     let mut detached = before;
     for row in &mut detached {
         row.1 = None;
+        if previous_version.is_some() {
+            row.2["legacy_recipient_verified"] = serde_json::Value::Bool(false);
+        }
     }
     let actual = read_invites().await?;
     assert!(

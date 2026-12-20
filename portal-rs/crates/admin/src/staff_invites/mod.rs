@@ -370,12 +370,13 @@ impl<A: AccountStateReader> Invites<A> {
         rbac::authorize_mutation(&mut tx, &[], &self.auth, actor, &ISSUE).await?;
         require_recent_password(&mut tx, actor).await?;
         // One snapshot sees either the original invitation or just the used key
-        // when retention has removed the recipient's data.
+        // when retention has removed or redacted the recipient's data.
         if let Some((id, matches)) = sqlx::query_as::<_, (Option<Uuid>, Option<bool>)>(
             "SELECT i.id, i.email=$3 AND i.role_ids=$4 AND i.locale=$5
              FROM staff_invite_requests r
              LEFT JOIN staff_invites i
                  ON i.invited_by=r.invited_by AND i.request_key=r.request_key
+                 AND i.email <> '[redacted]'
              WHERE r.invited_by=$1 AND r.request_key=$2",
         )
         .bind(actor.account)
