@@ -17,7 +17,7 @@ import { leagueProducer } from './league-producer.mjs';
 import {prepareBazaar,startBazaarProducer} from './support/bazaar-game.mjs';
 import {createGameClosureProducer,characterSourceAuthority} from './game-closure-producer.mjs';
 import { prepareGameApi } from './gameapi-stack.mjs';
-import { executeFixtureDdl } from './support/harness-database.mjs';
+import { allocateDisposableDatabase } from './support/harness-database.mjs';
 import { localPostgresUrl, withoutPostgresDefaults } from './postgres-url.mjs';
 dns.setDefaultResultOrder('ipv4first');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -55,20 +55,18 @@ process.on('SIGTERM',requestClose);
 
 async function start() {
  const queryName=`${dbName}_queries`;
- const databases=[dbName,testName,queryName];
  const nativePanelOffPort=18083;
  const nativePanelOffProxyPort=18448;
  const queryPort=18084;
  const queryProxyPort=18450;
- const admin=new pg.Client({connectionString:adminURL.href});await admin.connect();
- cleanup.push(()=>admin.end());
- for(const name of databases){
-  signal.throwIfAborted();
-  await executeFixtureDdl(admin.query.bind(admin), 'createDatabase', name);
-  cleanup.push(()=>executeFixtureDdl(admin.query.bind(admin), 'dropDatabase', name));
+ const databases=new Map();
+ for(const name of [dbName,testName,queryName]){
+  const {url,release}=await allocateDisposableDatabase(adminURL,name,{signal});
+  cleanup.push(release);
+  databases.set(name,url.href);
  }
  signal.throwIfAborted();
- const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
+ const databaseURL=name=>databases.get(name);
  const env=withoutPostgresDefaults(process.env);
  env.PORTAL_E2E_MATRIX_PROFILE='local';
  env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY ||= 'smtp';

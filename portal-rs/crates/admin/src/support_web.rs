@@ -1074,10 +1074,8 @@ async fn render_record(
             }
             if character_enabled
                 && (create
-                    || (record.status != "revoked"
-                        && character
-                            .as_ref()
-                            .is_some_and(|state| state.typed && !state.managed_by_console)))
+                    || (record.status == "active"
+                        && character.as_ref().is_some_and(|state| state.staff_editable)))
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }

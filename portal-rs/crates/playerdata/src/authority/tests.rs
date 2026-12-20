@@ -621,12 +621,18 @@ async fn postgres_journal_cursor_and_owner_read_wait_for_restore() {
     let bank_account = "019a0000-0000-7000-8000-000000000001";
     db.account(bank_account, "1", "1").await;
     let bank_app = app(&db, Arc::new(FixedClock(ITEMS_NOW)), true);
-    assert_eq!(
-        post(&bank_app, ITEMS_SAN, http::RECORDS_PATH, &bank)
+    for _ in 0..2 {
+        assert_eq!(
+            across_restore(
+                &db.pool,
+                id(bank_account),
+                post(&bank_app, ITEMS_SAN, http::RECORDS_PATH, &bank),
+            )
             .await
             .0,
-        StatusCode::OK
-    );
+            StatusCode::OK
+        );
+    }
     let (status, body) = across_restore(
         &db.pool,
         id(bank_account),
@@ -1119,6 +1125,73 @@ async fn postgres_game_login_is_promoted_by_a_baseline_watermark_only() {
     db.close().await;
 }
 
+/// Hold the disposition's first lock, then verify it can still acquire issuance
+/// and the account locks before the journal operation resumes.
+pub(crate) async fn across_restore<T>(
+    pool: &PgPool,
+    account: Uuid,
+    call: impl std::future::Future<Output = T>,
+) -> T {
+    use std::time::Duration;
+
+    let mut restore = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM character_restore_locks WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(&mut *restore)
+    .await
+    .unwrap();
+    let (result, (issuance_free, advisory_free, account_free)) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(call, async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                         WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(blocker)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let issuance_free: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+                        .fetch_one(&mut *restore)
+                        .await
+                        .unwrap();
+                let advisory_free: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,73))")
+                        .bind(account.to_string())
+                        .fetch_one(&mut *restore)
+                        .await
+                        .unwrap();
+                let account_free =
+                    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+                        .bind(account)
+                        .fetch_one(&mut *restore)
+                        .await;
+                restore.rollback().await.unwrap();
+                (issuance_free, advisory_free, account_free)
+            })
+        })
+        .await
+        .expect("journal caller did not finish after restore released its locks");
+    assert!(
+        issuance_free,
+        "journal caller held issuance while waiting for restore"
+    );
+    assert!(
+        advisory_free,
+        "journal caller held the account fence while waiting for restore"
+    );
+    account_free.expect("journal caller held the account row while waiting for restore");
+    result
+}
+
 /// Another account and a second character of the seller.
 const OTHER: &str = "0190f2a1-3b4c-7d5e-8f60-718293a4b5c8";
 const KEPT: &str = "01934f10-7c04-7001-805b-3b11223344a5";
@@ -1361,54 +1434,6 @@ async fn restore_test_waiter(pool: &PgPool, blocker: i32) -> i32 {
     .expect("expected a PostgreSQL lock waiter")
 }
 
-/// Hold the disposition's first lock, then verify it can still acquire issuance
-/// and the journal account lock before the actual caller resumes.
-pub(crate) async fn across_restore<T>(
-    pool: &PgPool,
-    account: Uuid,
-    call: impl std::future::Future<Output = T>,
-) -> T {
-    use std::time::Duration;
-
-    let mut restore = pool.begin().await.unwrap();
-    let blocker = sqlx::query_scalar(
-        "SELECT pg_backend_pid() FROM character_restore_locks WHERE id=1 FOR UPDATE",
-    )
-    .fetch_one(&mut *restore)
-    .await
-    .unwrap();
-    let (result, (issuance_free, account_free)) =
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(call, async {
-                restore_test_waiter(pool, blocker).await;
-                let issuance_free: bool =
-                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
-                        .fetch_one(&mut *restore)
-                        .await
-                        .unwrap();
-                let account_free: bool =
-                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,73))")
-                        .bind(account.to_string())
-                        .fetch_one(&mut *restore)
-                        .await
-                        .unwrap();
-                restore.commit().await.unwrap();
-                (issuance_free, account_free)
-            })
-        })
-        .await
-        .expect("journal caller did not finish after restore released its locks");
-    assert!(
-        issuance_free,
-        "journal caller held issuance while waiting for restore"
-    );
-    assert!(
-        account_free,
-        "journal caller held the account fence while waiting for restore"
-    );
-    result
-}
-
 #[tokio::test]
 async fn postgres_login_watermark_waits_for_restore_disposition_and_commits() {
     use oteryn_characters::restore::operator::{Decision, Operator, Recorded};
@@ -1594,8 +1619,15 @@ async fn postgres_login_history_waits_for_restore_before_account_and_issuance() 
     let app = app(&db, Arc::new(DbClock::new(db.pool.clone())), true);
     let event = Uuid::now_v7();
     let login = login_record(SELLER, CHARACTER, ["12", "9"], 1, event, now - 1000);
-    assert_eq!(record(&app, &login).await.0, StatusCode::OK);
-    login_watermark(&app, &db, SELLER, 1).await;
+    for _ in 0..2 {
+        assert_eq!(
+            across_restore(&db.pool, id(SELLER), record(&app, &login))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    across_restore(&db.pool, id(SELLER), login_watermark(&app, &db, SELLER, 1)).await;
 
     let mut disposition = db.pool.begin().await.unwrap();
     let blocker: i32 = sqlx::query_scalar(
@@ -4597,6 +4629,13 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
         .replace("1793836830", &(end - 30).to_string());
     assert_eq!(publish_segment(&app, &drop).await, StatusCode::OK);
     assert_eq!(publish_segment(&app, &segment).await, StatusCode::OK);
+    assert_eq!(
+        across_restore(&db.pool, account, read(account))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let mut heartbeat = db.pool.begin().await.unwrap();
     let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *heartbeat)

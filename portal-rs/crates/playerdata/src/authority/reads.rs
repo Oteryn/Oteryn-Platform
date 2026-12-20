@@ -470,8 +470,8 @@ impl CollectionEvidence {
         Ok(owned)
     }
 
-    /// Acquire the journal locks before any account row lock. They are held
-    /// through commit, including when called from a collection mutation.
+    /// Acquire the restore and journal locks before any account row lock.
+    /// Collection mutations hold these locks through commit.
     pub async fn lock_bestiary(
         tx: &mut Transaction<'_, Postgres>,
         actor: Uuid,

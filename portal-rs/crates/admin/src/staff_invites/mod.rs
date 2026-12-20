@@ -404,13 +404,15 @@ impl<A: AccountStateReader> Invites<A> {
         let proof =
             key.staff_invite_request_proof(actor.account, request_key, &email, &roles, locale)?;
         // The proof follows the retained invitation through recipient redaction.
-        // A disposed invitation leaves only its reserved request key.
+        // A disposed invitation leaves only its reserved request key, and so does
+        // a redacted legacy invitation that was issued before request proofs.
         if let Some((id, matches)) = sqlx::query_as::<_, (Option<Uuid>, Option<bool>)>(
             "SELECT i.id, (i.email=$3 AND i.role_ids=$4 AND i.locale=$5)
                        OR coalesce(i.email='[redacted]' AND i.request_proof=$6, false)
              FROM staff_invite_requests r
              LEFT JOIN staff_invites i
                  ON i.invited_by=r.invited_by AND i.request_key=r.request_key
+                AND (i.email<>'[redacted]' OR i.request_proof IS NOT NULL)
              WHERE r.invited_by=$1 AND r.request_key=$2",
         )
         .bind(actor.account)

@@ -9,6 +9,7 @@ export function localPostgresUrl(raw) {
         url.search || url.hash || !/^\/[^/\0]+$/.test(decodeURIComponent(url.pathname))) {
       throw new Error();
     }
+    pinLoopback(url);
     url.port ||= '5432';
     url.search = '';
     url.hash = '';
@@ -18,11 +19,16 @@ export function localPostgresUrl(raw) {
   }
 }
 
+export function pinLoopback(url) {
+  // Use the same endpoint in Node and SQLx on dual-stack hosts.
+  if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+}
+
 export function withoutPostgresDefaults(env) {
   const clean = { ...env };
   // SQLx loads these defaults before parsing the URL. In particular,
   // PGHOSTADDR takes precedence over the URL's hostname when connecting.
-  for (const key of ['PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGOPTIONS']) {
+  for (const key of ['PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGOPTIONS', 'PGSERVICE', 'PGSERVICEFILE']) {
     delete clean[key];
   }
   return clean;

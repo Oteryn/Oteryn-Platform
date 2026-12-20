@@ -760,7 +760,12 @@ async fn assert_expired_confirmation_resumes_login(
 }
 
 /// The portal browser stack, configured from the process environment.
-async fn browser_app(pool: &PgPool, host: &str, delivery: bool) -> TestResult<Router> {
+async fn browser_app(
+    pool: &PgPool,
+    host: &str,
+    include_credentials: bool,
+    delivery: bool,
+) -> TestResult<Router> {
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
@@ -778,7 +783,6 @@ async fn browser_app(pool: &PgPool, host: &str, delivery: bool) -> TestResult<Ro
             identity,
         ))
         .merge(crate::login_http::configured_router(pool.clone()))
-        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
         .merge(oteryn_admin::web::configured_guard(
             crate::credentials_http::staff_confirmation_routes(pool.clone()),
             pool.clone(),
@@ -793,6 +797,16 @@ async fn browser_app(pool: &PgPool, host: &str, delivery: bool) -> TestResult<Ro
         .merge(oteryn_admin::console::access::configured_router(
             pool.clone(),
         )?);
+    let app = if include_credentials {
+        app.merge(crate::credentials_http::configured_router(pool.clone(), false).0)
+    } else {
+        app
+    };
+    let app = app.merge(crate::credentials_http::configured_sanction_routes(
+        pool.clone(),
+    )?);
+    let (pass_routes, _) = oteryn_minigames::pass::web::configured_router(pool.clone());
+    let app = app.merge(pass_routes);
     let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
     let mut registry = oteryn_ui::Registry::default();
     registry.login = oteryn_identity::login::enabled();
@@ -843,7 +857,7 @@ async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestRes
     let email = "shared-operator@example.test";
     let (_, _, codes) = enrolled_staff_operator(pool, email).await?;
     let mut codes = codes.iter();
-    let app = browser_app(pool, PUBLIC, true).await?;
+    let app = browser_app(pool, PUBLIC, true, true).await?;
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -939,6 +953,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
             .env("OTERYN_ADMIN_CONSOLE", "true")
+            .env("OTERYN_SEASON_PASS_ENABLED", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
@@ -958,8 +973,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let email = "operator@example.test";
     let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
 
-    let app = browser_app(pool, STAFF, true).await?;
-    let signup_off = browser_app(pool, STAFF, false).await?;
+    let app = browser_app(pool, STAFF, true, true).await?;
+    let signup_off = browser_app(pool, STAFF, true, false).await?;
     for (router, delivery) in [(&app, true), (&signup_off, false)] {
         for host in [PUBLIC, STAFF] {
             for (path, lang) in [
@@ -1040,8 +1055,26 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         )
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
+    let dashboard = String::from_utf8(to_bytes(admin.into_body(), 128 * 1024).await?.to_vec())?;
+    // The configured navigation renders the publication link; see
+    // `postgres_staff_pass_publication_from_dashboard`. The retired route stays unlinked.
+    assert!(!dashboard.contains("href=\"/en/pass/operator\""));
+    let pass = app
+        .clone()
+        .oneshot(
+            browser_request("/en/admin/pass/operator", STAFF)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(pass.status(), StatusCode::OK);
+    let pass_html = String::from_utf8(to_bytes(pass.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(pass_html.contains("href=\"/admin?lang=en\""));
     staff_links_use_public_origin(&app, pool, account, &cookie).await?;
-    let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie, &totp).await?;
+    let staff_only = browser_app(pool, STAFF, false, true).await?;
+    let cookie =
+        postgres_staff_sanction_confirmation(&staff_only, &app, pool, account, cookie, &totp)
+            .await?;
     let admin = app
         .clone()
         .oneshot(
@@ -1343,6 +1376,7 @@ async fn staff_links_use_public_origin(
 
 async fn postgres_staff_sanction_confirmation(
     app: &Router,
+    credentials_app: &Router,
     pool: &PgPool,
     account: uuid::Uuid,
     mut cookie: String,
@@ -1386,10 +1420,12 @@ async fn postgres_staff_sanction_confirmation(
             Some(id) => format!("{path}?lang={lang}&id={id}"),
             None => format!("{path}?lang={lang}"),
         };
-        let confirmation = match review {
-            Some(id) => format!("/{lang}/account/sudo?return_to=sanction-reviews&review={id}"),
-            None => format!("/{lang}/account/sudo?return_to=sanction-reviews"),
-        };
+        let confirmation = oteryn_identity::navigation::sanction_review_path(
+            oteryn_identity::navigation::SANCTION_CONFIRMATION_PATH,
+            lang,
+            review,
+            None,
+        );
         let before = app.clone().oneshot(get(&detail, &cookie)?).await?;
         assert_eq!(before.status(), StatusCode::OK);
         let before = String::from_utf8(to_bytes(before.into_body(), 128 * 1024).await?.to_vec())?;
@@ -1423,8 +1459,21 @@ async fn postgres_staff_sanction_confirmation(
             "/en/account/sudo?return_to=sanction-reviews&review=invalid",
         ] {
             assert_eq!(
-                app.clone().oneshot(get(denied, &cookie)?).await?.status(),
+                credentials_app
+                    .clone()
+                    .oneshot(get(denied, &cookie)?)
+                    .await?
+                    .status(),
                 StatusCode::NOT_FOUND
+            );
+        }
+        for invalid in [
+            "/admin/console/sanctions/confirm?lang=en&id=invalid",
+            "/admin/console/sanctions/confirm?lang=invalid",
+        ] {
+            assert_eq!(
+                app.clone().oneshot(get(invalid, &cookie)?).await?.status(),
+                StatusCode::BAD_REQUEST
             );
         }
         let code = fresh_confirmation_code(pool, account, totp).await?;
@@ -1445,7 +1494,7 @@ async fn postgres_staff_sanction_confirmation(
         let next = app.clone().oneshot(get(&detail, &cookie)?).await?;
         assert_eq!(next.status(), StatusCode::OK);
         let next = String::from_utf8(to_bytes(next.into_body(), 128 * 1024).await?.to_vec())?;
-        assert!(!next.contains("return_to=sanction-reviews"));
+        assert!(!next.contains("/admin/console/sanctions/confirm"));
         if review.is_none() {
             let form = serde_urlencoded::to_string([
                 ("_csrf", csrf_token(&next)?.to_owned()),
@@ -2503,7 +2552,7 @@ async fn postgres_pending_staff_mfa_keeps_destination_after_another_login_get() 
         .ok_or("PostgreSQL required")?;
     let email = "pending-operator@example.test";
     let (account, _, codes) = enrolled_staff_operator(&db.pool, email).await?;
-    let app = browser_app(&db.pool, PUBLIC, true).await?;
+    let app = browser_app(&db.pool, PUBLIC, true, true).await?;
     let destination = "/en/admin/roles/confirm?view=active";
     let other = "/pl/admin/roles/confirm?view=pending";
     let sign_in = staff_login_url("en", destination)?;
@@ -2574,7 +2623,7 @@ async fn postgres_expired_staff_challenge_restarts_at_the_original_login() -> Te
         .ok_or("PostgreSQL required")?;
     let email = "expired-operator@example.test";
     let (account, _, codes) = enrolled_staff_operator(&db.pool, email).await?;
-    let app = browser_app(&db.pool, PUBLIC, true).await?;
+    let app = browser_app(&db.pool, PUBLIC, true, true).await?;
     let destination = "/pl/admin/roles/confirm?view=active";
     let sign_in = staff_login_url("pl", destination)?;
     let form = open_staff_login(&app, &sign_in, None).await?;
@@ -2642,7 +2691,7 @@ async fn postgres_shared_http_host_completes_mfa_from_the_public_origin() -> Tes
     let pool = &db.pool;
     let email = "shared-http-operator@example.test";
     let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
-    let app = browser_app(pool, HOST, true).await?;
+    let app = browser_app(pool, HOST, true, true).await?;
     let post = |path: &str, cookie: &str, origin: &str, data: String| {
         browser_request(path, HOST)
             .method(Method::POST)

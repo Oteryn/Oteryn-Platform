@@ -447,6 +447,7 @@ async fn run_configured(
             } else {
                 app
             };
+            let app = app.merge(credentials_http::configured_sanction_routes(db.clone())?);
             let app = app.merge(oteryn_admin::staff_invites::router(
                 db.clone(),
                 registration_delivery::staff_invite_key(&db),

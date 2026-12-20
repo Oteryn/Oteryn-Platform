@@ -3090,6 +3090,59 @@
       ]
     },
     {
+      "source": "templates/identity/email_change.html:2",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/security/email/manage",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "target",
+        "current_password",
+        "proof",
+        "recovery"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "cancel"
+        },
+        {
+          "name": "action",
+          "value": "remove_backup"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/identity/email_change.html:24",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/account/security/email",
+        "/account/security/email",
+        "/{lang}/email-change/recover",
+        "/email-change/recover",
+        "/{lang}/email-change/confirm/{token}",
+        "/email-change/confirm/{token}",
+        "/{lang}/email-change/revert/{token}",
+        "/email-change/revert/{token}"
+      ],
+      "fields": [
+        "_csrf",
+        "current_email",
+        "email",
+        "email_confirmation",
+        "current_password",
+        "proof",
+        "recovery",
+        "backup"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/minigames/league.html:38",
       "ordinal": 1,
       "action": "/{{ lang }}/league/prediction",
@@ -4262,7 +4315,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1115",
+      "source": "crates/admin/src/support_web.rs:1113",
       "ordinal": 1,
       "action": "{}/{}/step-up",
       "actionVariants": [
@@ -4277,7 +4330,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 1,
       "action": "{}/{}",
       "actionVariants": [
@@ -4300,7 +4353,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 2,
       "action": "{}/{}",
       "actionVariants": [
@@ -4322,7 +4375,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 3,
       "action": "{}/{}",
       "actionVariants": [
@@ -4344,7 +4397,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 4,
       "action": "{}/{}",
       "actionVariants": [
@@ -4388,7 +4441,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 5,
       "action": "{}/{}",
       "actionVariants": [
@@ -4410,7 +4463,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 6,
       "action": "{}/{}",
       "actionVariants": [
@@ -4433,7 +4486,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 7,
       "action": "{}/{}",
       "actionVariants": [
@@ -4470,7 +4523,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 8,
       "action": "{}/{}",
       "actionVariants": [
@@ -4522,7 +4575,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 9,
       "action": "{}/{}",
       "actionVariants": [
@@ -4542,7 +4595,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 10,
       "action": "{}/{}",
       "actionVariants": [
@@ -4562,7 +4615,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 11,
       "action": "{}/{}",
       "actionVariants": [
@@ -4583,7 +4636,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 12,
       "action": "{}/{}",
       "actionVariants": [
@@ -4624,7 +4677,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 13,
       "action": "{}/{}",
       "actionVariants": [
@@ -4644,7 +4697,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1130",
+      "source": "crates/admin/src/support_web.rs:1128",
       "ordinal": 14,
       "action": "{}/{}",
       "actionVariants": [
@@ -4678,7 +4731,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1310",
+      "source": "crates/admin/src/support_web.rs:1308",
       "ordinal": 1,
       "action": "{{ path }}/{{ request_key }}",
       "actionVariants": [
@@ -4908,7 +4961,7 @@
       ]
     },
     {
-      "source": "crates/identity/src/credentials_http.rs:227",
+      "source": "crates/identity/src/credentials_http.rs:228",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -4919,25 +4972,6 @@
         "password_confirmation",
         "step_up",
         "totp"
-      ],
-      "submits": [
-        {}
-      ]
-    },
-    {
-      "source": "crates/identity/src/email_change_http.rs:85",
-      "ordinal": 1,
-      "action": "",
-      "actionVariants": [],
-      "fields": [
-        "_csrf",
-        "current_email",
-        "email",
-        "email_confirmation",
-        "current_password",
-        "proof",
-        "recovery",
-        "backup"
       ],
       "submits": [
         {}
@@ -5692,10 +5726,20 @@
     },
     {
       "method": "POST",
+      "route": "/account/security/email/manage",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:55",
+          "handler": "manage"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:164",
+          "source": "crates/identity/src/credentials_http.rs:165",
           "handler": "revoke_native_device"
         }
       ]
@@ -5735,7 +5779,7 @@
       "route": "/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:152",
+          "source": "crates/identity/src/credentials_http.rs:153",
           "handler": "sudo"
         }
       ]
@@ -5775,7 +5819,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:706",
+          "source": "crates/admin/src/web.rs:708",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -5805,7 +5849,7 @@
       "route": "/admin/collection/fixed-sets",
       "sources": [
         {
-          "source": "crates/minigames/src/collection_pvp/fixed_sets.rs:174",
+          "source": "crates/minigames/src/collection_pvp/fixed_sets.rs:180",
           "handler": "publish"
         }
       ]
@@ -5917,6 +5961,23 @@
         {
           "source": "crates/admin/src/console/sanctions.rs:296",
           "handler": "apply::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/sanctions/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/staff_confirmation_http.rs:43",
+          "handler": "sudo",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.sanction.read"
+            ]
+          }
         }
       ]
     },
@@ -6095,7 +6156,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:710",
+          "source": "crates/admin/src/web.rs:712",
           "handler": "incidents::create::"
         }
       ]
@@ -6105,7 +6166,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:715",
+          "source": "crates/admin/src/web.rs:717",
           "handler": "incidents::assign::"
         }
       ]
@@ -6115,7 +6176,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:678",
+          "source": "crates/admin/src/web.rs:680",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -6125,7 +6186,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:670",
+          "source": "crates/admin/src/web.rs:672",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -6135,7 +6196,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:674",
+          "source": "crates/admin/src/web.rs:676",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -6355,7 +6416,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:690",
+          "source": "crates/admin/src/web.rs:692",
           "handler": "registration_policy::save::"
         }
       ]
@@ -6365,7 +6426,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:694",
+          "source": "crates/admin/src/web.rs:696",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -6375,7 +6436,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:665",
+          "source": "crates/admin/src/web.rs:667",
           "handler": "change::"
         }
       ]
@@ -6385,7 +6446,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:682",
+          "source": "crates/admin/src/web.rs:684",
           "handler": "invitations::create::"
         }
       ]
@@ -6395,7 +6456,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:686",
+          "source": "crates/admin/src/web.rs:688",
           "handler": "invitations::revoke::"
         }
       ]
@@ -6985,7 +7046,7 @@
       "route": "/email-change/confirm/{token}",
       "sources": [
         {
-          "source": "crates/identity/src/email_change_http.rs:59",
+          "source": "crates/identity/src/email_change_http.rs:63",
           "handler": "confirm"
         }
       ]
@@ -6995,7 +7056,7 @@
       "route": "/email-change/recover",
       "sources": [
         {
-          "source": "crates/identity/src/email_change_http.rs:55",
+          "source": "crates/identity/src/email_change_http.rs:59",
           "handler": "recover"
         }
       ]
@@ -7005,7 +7066,7 @@
       "route": "/email-change/revert/{token}",
       "sources": [
         {
-          "source": "crates/identity/src/email_change_http.rs:63",
+          "source": "crates/identity/src/email_change_http.rs:67",
           "handler": "revert"
         }
       ]
@@ -7175,7 +7236,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:157",
+          "source": "crates/identity/src/credentials_http.rs:158",
           "handler": "change"
         }
       ]
@@ -7642,10 +7703,20 @@
     },
     {
       "method": "POST",
+      "route": "/{lang}/account/security/email/manage",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:55",
+          "handler": "manage"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/{lang}/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:164",
+          "source": "crates/identity/src/credentials_http.rs:165",
           "handler": "revoke_native_device"
         }
       ]
@@ -7695,7 +7766,7 @@
       "route": "/{lang}/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:152",
+          "source": "crates/identity/src/credentials_http.rs:153",
           "handler": "sudo"
         }
       ]
@@ -7967,7 +8038,7 @@
       "route": "/{lang}/email-change/confirm/{token}",
       "sources": [
         {
-          "source": "crates/identity/src/email_change_http.rs:59",
+          "source": "crates/identity/src/email_change_http.rs:63",
           "handler": "confirm"
         }
       ]
@@ -7977,7 +8048,7 @@
       "route": "/{lang}/email-change/recover",
       "sources": [
         {
-          "source": "crates/identity/src/email_change_http.rs:55",
+          "source": "crates/identity/src/email_change_http.rs:59",
           "handler": "recover"
         }
       ]
@@ -7987,7 +8058,7 @@
       "route": "/{lang}/email-change/revert/{token}",
       "sources": [
         {
-          "source": "crates/identity/src/email_change_http.rs:63",
+          "source": "crates/identity/src/email_change_http.rs:67",
           "handler": "revert"
         }
       ]
@@ -8253,7 +8324,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:157",
+          "source": "crates/identity/src/credentials_http.rs:158",
           "handler": "change"
         }
       ]
@@ -8609,7 +8680,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:157",
+          "source": "crates/identity/src/credentials_http.rs:158",
           "handler": "change"
         }
       ]
@@ -8653,7 +8724,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:157",
+          "source": "crates/identity/src/credentials_http.rs:158",
           "handler": "change"
         }
       ]

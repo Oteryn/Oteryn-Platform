@@ -22,9 +22,9 @@ use sqlx::{PgConnection, PgPool, Row};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub(super) use oteryn_characters::ownership::shared_restore_fence;
 use oteryn_characters::ownership::{
     LiveFeed, account_epoch_with_feed, live_feed, ownership_with_feed, shared_issuance_fence,
-    shared_restore_fence,
 };
 pub use oteryn_characters::ownership::{Ownership, OwnershipCut};
 
@@ -346,8 +346,8 @@ pub(crate) mod tests;
 
 /// G-9 uses the same issuance, closure and restore fence as the other private
 /// journals; UUID stream admission alone cannot prove a reconciled restore.
+/// Callers take the restore fence before locking the account and stream.
 pub(crate) async fn session_fence(tx: &mut PgConnection, subject: Uuid) -> Result<u64> {
-    shared_restore_fence(tx).await?;
     account(tx, subject).await?;
     shared_issuance_fence(tx).await?;
     restore_generation(tx).await

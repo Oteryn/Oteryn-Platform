@@ -227,21 +227,14 @@ impl Restore {
                       "character_authority.restore_retired_create_unavailable").await?;
                 return Err(Error::Unavailable);
             }
-            let (count, v1, v2): (i64, i64, i64) = sqlx::query_as(
-                "SELECT count(*),
-                        count(*) FILTER (WHERE c.command IN ('CreateCharacter','TransferCharacterOwnership')),
-                        count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion','CancelCharacterDeletion','TransferCharacterWorld','ChangeCharacterSex'))
-                 FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id
-                 WHERE r.restore_event_id=$1",
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1",
             )
             .bind(notice.id)
             .fetch_one(&mut *tx)
             .await?;
-            if (v1 > 0 && !self.settings.exchange_available)
-                || (v2 > 0 && !self.services_exchange_available)
-                || v1.checked_add(v2) != Some(count)
-                || (enforcement_count > 0
-                    && self.enforcement.as_ref().is_some_and(|exchange| !exchange.available))
+            if enforcement_count > 0
+                && self.enforcement.as_ref().is_some_and(|exchange| !exchange.available)
             {
                 return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
             }
@@ -256,9 +249,29 @@ impl Restore {
             .await?;
             true
         };
-        let row=sqlx::query("SELECT reopened_count,(SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1 AND new_receipt_id IS NULL) AS outstanding FROM character_restore_notices WHERE restore_event_id=$1").bind(notice.id).fetch_one(&mut *tx).await?;
+        let row = sqlx::query(
+            "SELECT n.reopened_count, count(r.operation_id) AS outstanding,
+                    count(*) FILTER (WHERE c.command IN ('CreateCharacter','TransferCharacterOwnership')) AS v1,
+                    count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion',
+                        'CancelCharacterDeletion','TransferCharacterWorld','ChangeCharacterSex')) AS v2
+             FROM character_restore_notices n
+             LEFT JOIN character_restore_reopens r ON r.restore_event_id=n.restore_event_id
+                 AND r.new_receipt_id IS NULL
+             LEFT JOIN character_commands c ON c.id=r.operation_id
+             WHERE n.restore_event_id=$1 GROUP BY n.reopened_count",
+        )
+        .bind(notice.id)
+        .fetch_one(&mut *tx)
+        .await?;
         let mut outstanding: i64 = row.try_get("outstanding")?;
-        if outstanding > 0 && unservable_create(&mut tx, notice.id).await? {
+        let v1: i64 = row.try_get("v1")?;
+        let v2: i64 = row.try_get("v2")?;
+        if v1.checked_add(v2) != Some(outstanding)
+            || (v1 > 0
+                && (!self.settings.exchange_available
+                    || unservable_create(&mut tx, notice.id).await?))
+            || (v2 > 0 && !self.services_exchange_available)
+        {
             return self
                 .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
                 .await;

@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import crypto from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {pool,csrfRejected,submit,register,login,password,waitForLoginBudget} from './helpers.mjs';
+import {pool,csrfRejected,submit,register,login,password,waitForLoginBudget,disposableDatabaseEnv} from './helpers.mjs';
 export const unique=()=>`staff_rbac_${crypto.randomBytes(10).toString('hex')}`;
 // admin.spec writes this state; a shard without it signs in a seeded staff account instead.
 export async function staffState(browser,info){
@@ -145,12 +145,10 @@ async function seed(entity, input) {
  const portal = fileURLToPath(new URL('../', import.meta.url));
  const binary = process.env.PORTAL_E2E_BINARY ||
    path.resolve(process.env.CARGO_TARGET_DIR || path.join(portal, 'target'), 'debug/oteryn-portal');
- const database = pool();
  const result = spawnSync(binary, ['seed', entity, JSON.stringify(input)], {
    cwd: portal, encoding: 'utf8',
-   env: {...process.env, OTERYN_DATABASE_URL: database.options.connectionString, OTERYN_ENV: 'testing'},
+   env: {...disposableDatabaseEnv(), OTERYN_ENV: 'testing'},
  });
- await database.end();
  expect(result.status, `seed CLI provisioned ${entity}`).toBe(0);
  return JSON.parse(result.stdout);
 }

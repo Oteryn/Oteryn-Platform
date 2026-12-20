@@ -1640,9 +1640,9 @@ pub(crate) async fn staff_appeal_state(
     let Some(character_id) = character else {
         return Ok(None);
     };
-    let profile = match profile.as_deref() {
-        Some("MUTE") => EnforcementProfile::Mute,
-        Some("JAIL") => EnforcementProfile::Jail,
+    let (profile, game_profile) = match profile.as_deref() {
+        Some("MUTE") => (EnforcementProfile::Mute, Profile::Mute),
+        Some("JAIL") => (EnforcementProfile::Jail, Profile::Jail),
         _ => return Err(StaffError::Unavailable),
     };
     let head: Option<Latest> = sqlx::query_as(concat!(
@@ -1667,10 +1667,6 @@ pub(crate) async fn staff_appeal_state(
     // Mirror the acceptance checks of the GM appeal revocation.
     let game_appeal = managed_by_console.then(|| {
         use oteryn_admin::support::GameAppeal;
-        let profile = match profile {
-            EnforcementProfile::Mute => Profile::Mute,
-            EnforcementProfile::Jail => Profile::Jail,
-        };
         // Game holding nothing needs no revocation, whatever the profile switch says.
         let prior = head
             .as_ref()
@@ -1684,7 +1680,7 @@ pub(crate) async fn staff_appeal_state(
             });
         match prior {
             Some(None) => GameAppeal::Ready,
-            _ if !settings.allows_profile(profile) => GameAppeal::ProfileDisabled,
+            _ if !settings.allows_profile(game_profile) => GameAppeal::ProfileDisabled,
             Some(Some(_)) => GameAppeal::Ready,
             None => GameAppeal::AwaitingResult,
         }
@@ -1702,9 +1698,10 @@ pub(crate) async fn staff_appeal_state(
         profile,
         outcome,
         confirmed,
-        managed_by_console,
         game_appeal,
-        typed,
+        staff_editable: typed
+            && !managed_by_console
+            && (command_revision.is_none() || settings.allows_profile(game_profile)),
     }))
 }
 

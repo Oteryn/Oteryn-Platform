@@ -356,12 +356,15 @@ impl Service {
         {
             return Err(Error::InvalidInput);
         }
-        if state.revoked || staff_version(state.revision, workflow_version)? != version {
+        let decided_at_ms = decision_time(tx).await?;
+        if state.revoked
+            || state.expires_at_ms <= decided_at_ms
+            || staff_version(state.revision, workflow_version)? != version
+        {
             return Err(Error::Conflict);
         }
 
         let before = state.audit();
-        let decided_at_ms = decision_time(tx).await?;
         let intent = match status.as_str() {
             "active" => {
                 let time = |input: i64, current: i64| -> Result<i64, Error> {
@@ -408,7 +411,9 @@ impl Service {
             decided_at_ms,
         )
         .await?;
-        write_staff_notes(tx, id, moderator_notes).await?;
+        if intent == Intent::Replace {
+            write_staff_notes(tx, id, moderator_notes).await?;
+        }
         Ok((before, state.audit()))
     }
 

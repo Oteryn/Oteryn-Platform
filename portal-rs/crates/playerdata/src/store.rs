@@ -428,14 +428,13 @@ pub(crate) async fn shared_authority(
     Ok(())
 }
 
-/// Journal scopes hold the restore fence before joining the account and source
-/// lock order shared with erasure and expiry, matching restore disposition.
+/// Journal operations take the restore fence before the account and source locks.
 pub(crate) async fn lock_scope(
     tx: &mut Transaction<'_, Postgres>,
     account: &str,
     authority: &str,
 ) -> Result<()> {
-    oteryn_characters::ownership::shared_restore_fence(tx).await?;
+    crate::authority::shared_restore_fence(tx).await?;
     lock_account(tx, account).await?;
     shared_authority(tx, authority).await
 }

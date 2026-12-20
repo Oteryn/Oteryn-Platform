@@ -246,7 +246,9 @@ async fn postgres_legacy_issuance_replays_completed_submissions() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(state, (0, 1, 1));
+    // Disposal also erases the legacy invitation's mail job (migration
+    // 20261220160000), and the replay enqueues no new one.
+    assert_eq!(state, (0, 0, 1));
     assert!(
         staff::mail(pool, &key, id, "https://portal.example.invalid")
             .await

@@ -513,12 +513,11 @@ impl EnforcementProfile {
 
 #[derive(Debug, Clone)]
 pub struct CharacterEnforcement {
-    pub typed: bool,
+    pub staff_editable: bool,
     pub character_id: Uuid,
     pub profile: EnforcementProfile,
     pub outcome: EnforcementOutcome,
     pub confirmed: crate::console::enforcement::StateLabel,
-    pub managed_by_console: bool,
     /// Acceptance prerequisites of a console-issued Game restriction.
     pub game_appeal: Option<GameAppeal>,
 }
