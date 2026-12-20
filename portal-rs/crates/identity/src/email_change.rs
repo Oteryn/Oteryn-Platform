@@ -17,7 +17,9 @@ type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> +
 #[derive(Clone, Copy, Debug)]
 pub enum VerifiedProof {
     Current,
-    RetryUntil(OffsetDateTime),
+    /// An expired signed-out proposal may be renewed until the deadline. A
+    /// target-bound proof renews with a fingerprint older binaries refuse.
+    RetryUntil(OffsetDateTime, bool),
 }
 
 /// Verify account-bound MFA, consume a recovery key, or renew its expired signed-out proposal.
@@ -85,7 +87,7 @@ impl Security for TransactionalSecurity {
         Box::pin(async move {
             let stored = recovery_proof(pool, account, retry_expired)
                 .await?
-                .map(|(hash, _)| hash);
+                .map(|(hash, _, _)| hash);
             let valid = verify_recovery_key(stored.clone(), raw).await?;
             Ok(stored.filter(|_| valid))
         })
@@ -128,11 +130,14 @@ impl Security for TransactionalSecurity {
                 return Ok(Some(VerifiedProof::Current));
             }
             if retry_expired
-                && let Some((hash, Some(deadline))) =
+                && let Some((hash, Some(deadline), target_bound)) =
                     recovery_proof(db, Some(account), true).await?
                 && hash == proof
             {
-                return Ok(Some(VerifiedProof::RetryUntil(deadline)));
+                return Ok(Some(VerifiedProof::RetryUntil(
+                    deadline,
+                    target_bound.unwrap_or(false),
+                )));
             }
             Ok(None)
         })
@@ -152,19 +157,22 @@ async fn recovery_proof<'e>(
     db: impl sqlx::PgExecutor<'e>,
     account: Option<AccountId>,
     retry_expired: bool,
-) -> Result<Option<(String, Option<OffsetDateTime>)>, sqlx::Error> {
+) -> Result<Option<(String, Option<OffsetDateTime>, Option<bool>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT k.key_hash, retry.retry_until
+        "SELECT k.key_hash, retry.retry_until, retry.target_bound
          FROM account_recovery_keys k JOIN accounts a ON a.id=k.account_id
          LEFT JOIN LATERAL (
-             SELECT c.retry_until FROM account_email_changes c
+             SELECT c.retry_until,
+                    c.retry_key_fingerprint<>sha256(convert_to(k.key_hash,'UTF8')) AS target_bound
+             FROM account_email_changes c
              WHERE $2 AND k.used_at IS NOT NULL AND c.account_id=k.account_id
                AND c.kind='primary' AND c.old_email=a.email AND c.applied_at IS NULL
                AND c.cancelled_at IS NULL AND c.reverted_at IS NULL AND c.confirmed_at IS NULL
                AND c.expires_at<=clock_timestamp() AND c.retry_until>clock_timestamp()
                AND c.recovery_retry_until>clock_timestamp() AND c.recovery_key_used_at=k.used_at
                AND c.retry_generation=a.native_security_generation
-               AND c.retry_key_fingerprint=sha256(convert_to(k.key_hash,'UTF8'))
+               AND c.retry_key_fingerprint IN (sha256(convert_to(k.key_hash,'UTF8')),
+                   identity_email_recovery_target_fingerprint(k.key_hash,c.new_email))
          ) retry ON true
          WHERE k.account_id=$1 AND k.confirmed_at IS NOT NULL AND k.revoked_at IS NULL
            AND (k.used_at IS NULL OR retry.retry_until IS NOT NULL)",
@@ -468,7 +476,7 @@ impl Service {
         else {
             return Ok(Outcome::Refused);
         };
-        if matches!(verified_proof, VerifiedProof::RetryUntil(_)) {
+        if matches!(verified_proof, VerifiedProof::RetryUntil(..)) {
             let same_proposal: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM account_email_changes c
                    JOIN account_recovery_keys k ON k.account_id=c.account_id
@@ -544,7 +552,8 @@ impl Service {
                     requested_at+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,
                     least(requested_at+interval '8 days',$11),requested_at+interval '30 days',
                     requested_at,requested_at,
-                    CASE WHEN $9 THEN sha256(convert_to($10,'UTF8')) END,
+                    CASE WHEN $14 THEN identity_email_recovery_target_fingerprint($10,$5)
+                         WHEN $9 THEN sha256(convert_to($10,'UTF8')) END,
                     CASE WHEN $9 THEN a.native_security_generation END,
                     CASE WHEN $9 THEN coalesce($11,requested_at+interval '30 days') END,$12,
                     CASE WHEN $12::timestamptz IS NOT NULL THEN coalesce($11,requested_at+interval '30 days') END,
@@ -564,10 +573,11 @@ impl Service {
         .bind((!signed_in).then_some(proof))
         .bind(match verified_proof {
             VerifiedProof::Current => None,
-            VerifiedProof::RetryUntil(deadline) => Some(deadline),
+            VerifiedProof::RetryUntil(deadline, _) => Some(deadline),
         })
         .bind(key_used_at)
         .bind(assisted)
+        .bind(matches!(verified_proof, VerifiedProof::RetryUntil(_, true)))
         .execute(&mut *tx)
         .await?;
         mail::enqueue(

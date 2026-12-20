@@ -185,17 +185,26 @@ async fn request_with_policy(
         false
     };
     if !retry {
+        let legacy_jobs = if replace_live {
+            matching_legacy_jobs(&mut tx, id, key).await?
+        } else {
+            Vec::new()
+        };
         let token = new_token()?;
         // Lock the delivery witness against a worker claim. An unclaimed or
         // cancelled delivery permits a fresh proof after the cooldown, while
         // a valid proof with uncertain delivery keeps its one same-token retry.
+        // A job queued without a witness counts only when its sealed token
+        // matches the live proof; its witness is recorded with the request.
         let issued = sqlx::query(
             "WITH replaceable_delivery AS MATERIALIZED (
-                SELECT o.state,o.mail_cancelled_at IS NOT NULL AS cancelled
+                SELECT o.id,o.state,o.mail_cancelled_at IS NOT NULL AS cancelled,
+                    o.mail_reset_issued_at IS NULL AS legacy,r.created_at
                 FROM outbox o JOIN account_password_resets r ON r.account_id=$1
                 WHERE $5 AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
                   AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
-                  AND o.mail_reset_issued_at=r.created_at
+                  AND (o.mail_reset_issued_at=r.created_at
+                    OR (o.mail_reset_issued_at IS NULL AND o.id=ANY($7)))
                   AND ((o.state='pending' AND o.attempts=0)
                     OR (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0)
                     OR (o.state='dead' AND o.mail_cancelled_at IS NULL
@@ -203,9 +212,13 @@ async fn request_with_policy(
                         AND o.mail_reset_rejected_attempts=o.attempts))
                   AND NOT EXISTS (SELECT FROM outbox uncertain
                       WHERE uncertain.kind=o.kind AND uncertain.payload->>'account_id'=$1::uuid::text
-                        AND uncertain.mail_reset_issued_at=r.created_at
+                        AND (uncertain.mail_reset_issued_at=r.created_at
+                            OR (uncertain.mail_reset_issued_at IS NULL AND uncertain.id=ANY($7)))
                         AND uncertain.attempts>uncertain.mail_reset_rejected_attempts)
                 FOR UPDATE OF o SKIP LOCKED
+             ), recovered AS (
+                UPDATE outbox o SET mail_reset_issued_at=d.created_at
+                FROM replaceable_delivery d WHERE d.legacy AND o.id=d.id
              )
              INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
              SELECT $1,$2,clock_timestamp()+interval '60 minutes',$3,$4
@@ -246,6 +259,7 @@ async fn request_with_policy(
         .bind(verified_at)
         .bind(replace_live)
         .bind(SMTP_REJECTED)
+        .bind(&legacy_jobs)
         .execute(&mut *tx)
         .await?;
         if issued.rows_affected() == 1 {
@@ -256,6 +270,34 @@ async fn request_with_policy(
     tx.commit().await
 }
 type Timestamp = sqlx::types::time::OffsetDateTime;
+
+/// Reset jobs queued without an issuance witness whose sealed token matches
+/// the live proof. The caller locks and rechecks their delivery state.
+async fn matching_legacy_jobs(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    key: &DeliveryKey,
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    let candidates: Vec<(uuid::Uuid, Vec<u8>, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT o.id,r.token_hash,o.payload->'ciphertext'
+         FROM account_password_resets r JOIN outbox o
+           ON o.kind='email.password-reset' AND o.mail_reset_issued_at IS NULL
+          AND o.payload->>'account_id'=$1::uuid::text
+         WHERE r.account_id=$1 AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
+         ORDER BY o.created_at DESC,o.id DESC LIMIT 64",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(job, expected_hash, ciphertext)| {
+            let ciphertext = serde_json::from_value::<Vec<u8>>(ciphertext?).ok()?;
+            let token = key.open(&ciphertext)?;
+            bool::from(token_hash(&token).ct_eq(&expected_hash)).then_some(job)
+        })
+        .collect())
+}
 
 /// A definite SMTP rejection is safe to recover from by issuing a fresh proof.
 pub const SMTP_REJECTED: &str = "reset delivery rejected by SMTP";
@@ -339,6 +381,7 @@ async fn retry_uncertain_delivery(
                    OR (state='running' AND attempts>=max_attempts AND leased_until<=clock_timestamp())
                ))
                OR (state='dead' AND mail_reset_issued_at IS NULL
+                   AND attempts>mail_reset_rejected_attempts
                    AND created_at>clock_timestamp()-interval '61 minutes')
            )
          ORDER BY created_at DESC FOR UPDATE",

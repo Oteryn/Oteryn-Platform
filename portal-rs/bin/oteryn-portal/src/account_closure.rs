@@ -286,6 +286,7 @@ async fn intake_requires_configured_roster_publisher() -> Result<(), Box<dyn std
         let peer: std::net::SocketAddr = "127.0.0.1:12345".parse()?;
         let response =
             crate::account_lifecycle_http::configured_router(pool.clone(), runtime.terminations)
+                .map_err(|error| error.to_string())?
                 .layer(axum::Extension(oteryn_web::Language::En))
                 .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
                 .oneshot(

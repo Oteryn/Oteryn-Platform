@@ -583,7 +583,7 @@ async fn run_configured(
             let app = app.merge(account_lifecycle_http::configured_router(
                 db.clone(),
                 closure.terminations.clone(),
-            ));
+            )?);
             let app = app.merge(account_lifecycle_http::configured_operator_router(
                 db.clone(),
             )?);

@@ -21,6 +21,8 @@ pub type DeliveryFuture<'a> =
 pub enum DeliveryOutcome {
     Complete,
     Deferred(Option<&'static str>),
+    /// The job can never succeed; it is finished as dead without retries.
+    Rejected(String),
 }
 
 /// Domain handlers validate payloads and deduplicate effects using the stable job ID.
@@ -460,6 +462,9 @@ async fn execute_observed(
     let acknowledged = match result {
         Ok(DeliveryOutcome::Complete) => outbox::finish(pool, &job, None, false).await?,
         Err(error) => outbox::finish(pool, &job, Some(&error), false).await?,
+        Ok(DeliveryOutcome::Rejected(error)) => {
+            outbox::finish(pool, &job, Some(&error), true).await?
+        }
         Ok(DeliveryOutcome::Deferred(reason))
             if matches!(
                 job.kind.as_str(),
@@ -697,6 +702,7 @@ impl Handler for weekly::WeeklyEmail {
             match Handler::deliver(self, job).await? {
                 DeliveryOutcome::Complete => Ok(()),
                 DeliveryOutcome::Deferred(_) => Err("weekly report source unavailable".into()),
+                DeliveryOutcome::Rejected(error) => Err(error),
             }
         })
     }
@@ -1057,13 +1063,35 @@ pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
 impl Handler for oteryn_notify::Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
         Box::pin(async move {
-            self.notifications
-                .deliver(job, self.sender.as_ref())
-                .await
-                .map_err(|_| "email delivery failed".to_owned())
+            match Handler::deliver(self, job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred(_) => Err(NEWS_PORTAL_NOT_SERVING.into()),
+                DeliveryOutcome::Rejected(error) => Err(error),
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match oteryn_notify::Delivery::deliver(self, job).await {
+                Ok(oteryn_notify::Dispatch::Complete) => Ok(DeliveryOutcome::Complete),
+                Ok(oteryn_notify::Dispatch::Deferred) => {
+                    // Deferral clears the job's error, so report the wait here.
+                    tracing::warn!(id = %job.id, "{NEWS_PORTAL_NOT_SERVING}; News email kept queued");
+                    Ok(DeliveryOutcome::Deferred(None))
+                }
+                Ok(oteryn_notify::Dispatch::Unserved) => Err(NEWS_PORTAL_NOT_SERVING.to_owned()),
+                Ok(oteryn_notify::Dispatch::Rejected) => Ok(DeliveryOutcome::Rejected(
+                    "News email has no usable unsubscribe link".into(),
+                )),
+                Err(_) => Err("email delivery failed".to_owned()),
+            }
         })
     }
 }
+
+pub(crate) const NEWS_PORTAL_NOT_SERVING: &str =
+    "serving portal does not answer the unsubscribe probe";
 impl Registry {
     /// Identity supplies account state before email delivery can be enabled.
     #[allow(dead_code)]
@@ -1688,6 +1716,7 @@ mod tests {
             Arc::new(crate::account_lifecycle_http::TerminationBoundary),
         )?;
         let app = crate::account_lifecycle_http::configured_router(db.pool.clone(), terminations)
+            .map_err(|error| error.to_string())?
             .layer(Extension(oteryn_web::Language::En));
         let get_page = || async {
             let response = app

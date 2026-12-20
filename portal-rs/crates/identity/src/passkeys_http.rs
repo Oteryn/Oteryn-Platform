@@ -361,6 +361,8 @@ fn sign_in_path(lang: &str, login_enabled: bool) -> String {
         format!("/{lang}/account/passkeys")
     }
 }
+/// How long a sign-in ceremony may last when its browser binding allows it.
+const CEREMONY_SECONDS: u32 = 300;
 async fn begin_authenticate(
     service: &Passkeys,
     session: &BrowserSession,
@@ -372,7 +374,48 @@ async fn begin_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
-    serde_json::to_value(service.begin_authentication(binding).await?).map_err(|_| Error::Refused)
+    let mut tx = oteryn_db::transaction::begin_mutation(&service.pool).await?;
+    let deadline = session
+        .anonymous_deadline_in(&mut tx)
+        .await?
+        .ok_or(Error::Refused)?;
+    // A ceremony must not outlive the browser binding that finishes it.
+    let enough: bool = sqlx::query_scalar("SELECT $1>=clock_timestamp()+make_interval(secs=>$2)")
+        .bind(deadline)
+        .bind(f64::from(CEREMONY_SECONDS))
+        .fetch_one(&mut *tx)
+        .await?;
+    let rotation = if enough {
+        None
+    } else {
+        // Renewal that would drop a pending sign-in keeps the binding; the
+        // ceremony then ends with it instead of outliving its continuation.
+        match session
+            .renew_anonymous_in(&mut tx, CEREMONY_SECONDS)
+            .await?
+            .ok_or(Error::Refused)?
+        {
+            session::AnonymousRenewal::Renewed(rotation, deadline) => Some((rotation, deadline)),
+            session::AnonymousRenewal::Unchanged => None,
+        }
+    };
+    let (binding, deadline) = rotation
+        .as_ref()
+        .map_or((binding, deadline), |(rotation, deadline)| {
+            (rotation.csrf(), *deadline)
+        });
+    let challenge = service
+        .begin_authentication_in(&mut tx, binding, deadline)
+        .await?;
+    let mut response = serde_json::to_value(challenge).map_err(|_| Error::Refused)?;
+    if rotation.is_some() {
+        response["csrf"] = binding.into();
+    }
+    tx.commit().await?;
+    if let Some((rotation, _)) = rotation {
+        session::apply_rotation(session, rotation).await;
+    }
+    Ok(response)
 }
 async fn end_authenticate(
     service: &Passkeys,

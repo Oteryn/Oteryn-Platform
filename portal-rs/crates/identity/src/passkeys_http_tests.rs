@@ -366,6 +366,16 @@ async fn finish_browser_login(
     db: &database::Database,
     native_checkout: Option<&str>,
 ) -> (Uuid, serde_json::Value, String) {
+    finish_browser_login_within(db, native_checkout, None).await
+}
+
+/// `lifetime` ends the anonymous session's idle and absolute deadlines that
+/// soon, shorter than a full ceremony.
+async fn finish_browser_login_within(
+    db: &database::Database,
+    native_checkout: Option<&str>,
+    lifetime: Option<&str>,
+) -> (Uuid, serde_json::Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -410,6 +420,20 @@ async fn finish_browser_login(
         .execute(&db.pool)
         .await
         .unwrap();
+    let mut absolute = None;
+    if let Some(lifetime) = lifetime {
+        absolute = Some(
+            sqlx::query_scalar::<_, sqlx::types::time::OffsetDateTime>(
+                "UPDATE web_sessions SET idle_expires_at=clock_timestamp()+$1::interval,
+                    absolute_expires_at=clock_timestamp()+$1::interval
+                 RETURNING absolute_expires_at",
+            )
+            .bind(lifetime)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        );
+    }
     let start = app
         .clone()
         .oneshot(request("authenticate/start", "{}", CSRF, true))
@@ -418,6 +442,22 @@ async fn finish_browser_login(
     assert_eq!(start.status(), StatusCode::OK);
     let start: serde_json::Value =
         serde_json::from_slice(&to_bytes(start.into_body(), 65536).await.unwrap()).unwrap();
+    if let Some(absolute) = absolute {
+        // The pending sign-in keeps its binding: same CSRF token, same
+        // deadline, and a ceremony that ends with the session.
+        assert!(start.get("csrf").is_none());
+        let (kept, within): (sqlx::types::time::OffsetDateTime, bool) = sqlx::query_as(
+            "SELECT s.absolute_expires_at, c.expires_at<=least(s.idle_expires_at,s.absolute_expires_at)
+             FROM passkey_ceremonies c JOIN web_sessions s ON c.session_hash=sha256(s.csrf_token::bytea)
+             WHERE c.purpose='authenticate' AND s.csrf_token=$1",
+        )
+        .bind(CSRF)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, absolute);
+        assert!(within);
+    }
     let client = json!({"type":"webauthn.get","origin":"https://example.test",
         "challenge":start["options"]["publicKey"]["challenge"]})
     .to_string();
@@ -531,6 +571,34 @@ async fn native_passkey_login_preserves_checkout_return() {
             .unwrap();
     assert_eq!(stored, checkout);
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn passkey_login_near_the_absolute_deadline_keeps_its_continuation() {
+    // Ordinary sign-in with a stored return, then a native sign-in.
+    for native in [false, true] {
+        let db = database::Database::open()
+            .await
+            .unwrap()
+            .expect("PostgreSQL required");
+        let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
+        let (account, result, _) = finish_browser_login_within(
+            &db,
+            native.then_some(checkout.as_str()),
+            Some("2 minutes"),
+        )
+        .await;
+        assert_eq!(result["location"], RETURN_TARGET, "native: {native}");
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, native.then_some(checkout), "native: {native}");
+        db.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1213,4 +1281,204 @@ fn passkey_changes_return_to_an_available_destination() {
     // Without password sign-in there is no login page; stay on passkeys.
     assert_eq!(sign_in_path("pl", false), "/pl/account/passkeys");
     assert_eq!(sign_in_path("en", false), "/en/account/passkeys");
+}
+
+#[tokio::test]
+async fn postgres_passkey_login_renews_expiring_anonymous_binding() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    for lang in ["en", "pl"] {
+        let db = database::Database::open()
+            .await
+            .unwrap()
+            .expect("PostgreSQL required");
+        let account: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES ('passkey@example.test','unused','active',now(),'en') RETURNING id")
+            .fetch_one(&db.pool).await.unwrap();
+        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let public = pair.public_key_raw();
+        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(
+            &rustls::pki_types::PrivatePkcs8KeyDer::from(pair.serialize_der()).into(),
+        )
+        .unwrap()
+        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+        .unwrap();
+        let id = account.as_bytes();
+        let registered = json!({"cred": {
+            "cred_id": b64.encode(id), "cred": {"type_":"ES256","key":{"EC_EC2":{
+                "curve":"SECP256R1","x":b64.encode(&public[1..33]),"y":b64.encode(&public[33..])}}},
+            "counter":0,"user_verified":true,"backup_eligible":false,"backup_state":false,
+            "registration_policy":"required","extensions":{},"attestation":{"data":"None","metadata":"None"},
+            "attestation_format":"none"
+        }});
+        sqlx::query(
+            "INSERT INTO account_passkeys(account_id,credential_id,credential) VALUES ($1,$2,$3)",
+        )
+        .bind(account)
+        .bind(id.as_slice())
+        .bind(registered)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let app = app(&db, None).await;
+        // The anonymous browser binding ends long before a five-minute ceremony.
+        sqlx::query(
+            "UPDATE web_sessions SET idle_expires_at=clock_timestamp()+interval '20 seconds',
+                absolute_expires_at=clock_timestamp()+interval '20 seconds'",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let post = |path: &str, body: &str, cookie: &str, csrf: &str| {
+            let mut request = request(path, body, csrf, true);
+            *request.uri_mut() = format!("/{lang}/account/passkeys/{path}").parse().unwrap();
+            request
+                .headers_mut()
+                .insert(header::COOKIE, cookie.parse().unwrap());
+            request
+        };
+        let original = format!("{}={COOKIE}", session::COOKIE_NAME);
+        let start = app
+            .clone()
+            .oneshot(post("authenticate/start", "{}", &original, CSRF))
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let cookie = start
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|value| value.starts_with(session::COOKIE_NAME) && !value.contains("Max-Age=0"))
+            .expect("fresh anonymous cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_ne!(cookie, original);
+        let start: serde_json::Value =
+            serde_json::from_slice(&to_bytes(start.into_body(), 65536).await.unwrap()).unwrap();
+        let csrf = start["csrf"]
+            .as_str()
+            .expect("fresh anonymous CSRF")
+            .to_owned();
+        assert_ne!(csrf, CSRF);
+        let lease_inside_binding: bool = sqlx::query_scalar(
+            "SELECT c.expires_at<=least(s.idle_expires_at,s.absolute_expires_at)
+                    AND c.expires_at>clock_timestamp()+interval '4 minutes' AND s.account_id IS NULL
+             FROM passkey_ceremonies c JOIN web_sessions s ON c.session_hash=sha256(s.csrf_token::bytea)
+             WHERE c.purpose='authenticate'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(lease_inside_binding);
+        assert!(start["options"]["publicKey"]["timeout"].as_i64().unwrap() <= 300_000);
+        // Model 30 elapsed seconds, longer than the original browser binding.
+        sqlx::query(
+            "UPDATE web_sessions SET idle_expires_at=idle_expires_at-interval '30 seconds',
+                absolute_expires_at=absolute_expires_at-interval '30 seconds'",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE passkey_ceremonies SET expires_at=expires_at-interval '30 seconds'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let client = json!({"type":"webauthn.get","origin":"https://example.test",
+            "challenge":start["options"]["publicKey"]["challenge"]})
+        .to_string();
+        let mut data = Sha256::digest(b"example.test").to_vec();
+        data.extend([5, 0, 0, 0, 1]); // User present and verified, signature counter 1.
+        let mut signed = data.clone();
+        signed.extend(Sha256::digest(client.as_bytes()));
+        let finish = json!({"token":start["token"],"credential":{
+            "type":"public-key","id":b64.encode(id),"rawId":b64.encode(id),"extensions":{},
+            "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
+            "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
+        }})
+        .to_string();
+        // The renewed cookie with the replaced CSRF token is refused and the
+        // ceremony stays available for the renewed binding.
+        let stale = app
+            .clone()
+            .oneshot(post("authenticate/finish", &finish, &cookie, CSRF))
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+        let unconsumed: i64 = sqlx::query_scalar("SELECT count(*) FROM passkey_ceremonies")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(unconsumed, 1);
+        let response = app
+            .clone()
+            .oneshot(post("authenticate/finish", &finish, &cookie, &csrf))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let state: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM web_sessions WHERE account_id=$1),
+                    (SELECT count(*) FROM security_events WHERE account_id=$1 AND kind='login_succeeded')",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (1, 1));
+        db.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn postgres_passkey_renewal_keeps_data_only_within_the_absolute_deadline() {
+    // (idle, absolute, whether data and the absolute deadline are kept)
+    for (idle, absolute, kept) in [
+        ("20 seconds", "1 day", true),
+        ("20 seconds", "20 seconds", false),
+        ("1 hour", "20 seconds", false),
+    ] {
+        let db = database::Database::open()
+            .await
+            .unwrap()
+            .expect("PostgreSQL required");
+        let app = app(&db, None).await;
+        let before: sqlx::types::time::OffsetDateTime = sqlx::query_scalar(
+            "UPDATE web_sessions SET data='{\"marker\":true}',
+                idle_expires_at=clock_timestamp()+$1::interval,
+                absolute_expires_at=clock_timestamp()+$2::interval
+             RETURNING absolute_expires_at",
+        )
+        .bind(idle)
+        .bind(absolute)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let start = app
+            .clone()
+            .oneshot(request("authenticate/start", "{}", CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK, "{idle}/{absolute}");
+        let (data, after, long_enough): (serde_json::Value, sqlx::types::time::OffsetDateTime, bool) =
+            sqlx::query_as(
+                "SELECT data, absolute_expires_at,
+                        least(idle_expires_at,absolute_expires_at)>clock_timestamp()+interval '4 minutes'
+                 FROM web_sessions WHERE account_id IS NULL",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(long_enough, "{idle}/{absolute}");
+        if kept {
+            assert_eq!(data, serde_json::json!({"marker": true}));
+            assert_eq!(after, before);
+        } else {
+            assert_eq!(data, serde_json::json!({}));
+            assert!(after > before);
+        }
+        db.close().await.unwrap();
+    }
 }

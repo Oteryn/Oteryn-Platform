@@ -1555,7 +1555,8 @@ mod flag_boundary {
         let app = crate::account_lifecycle_http::configured_router(
             pool.clone(),
             runtime.terminations.clone(),
-        );
+        )
+        .map_err(|error| error.to_string())?;
         let path = "/en/account/privacy/delete";
         let response = browser_request(app.clone(), "GET", path, &cookie, "").await?;
         assert_eq!(response.status(), 200);
