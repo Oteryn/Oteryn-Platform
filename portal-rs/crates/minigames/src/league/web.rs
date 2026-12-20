@@ -257,7 +257,7 @@ struct Surface<A> {
     login_available: bool,
 }
 pub fn router<A: Authority + 'static>(league: League<A>) -> Router {
-    router_with_clock(league, || time::OffsetDateTime::now_utc().unix_timestamp())
+    router_with_clock(league, super::runtime::unix_now)
 }
 
 pub(super) fn router_with_clock<A: Authority + 'static>(
@@ -314,7 +314,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     let authority = super::runtime::GameAuthority::configured();
     public_router(
         League::from_owner_policy(pool, policy, authority),
-        || time::OffsetDateTime::now_utc().unix_timestamp(),
+        super::runtime::unix_now,
         crate::staging_samples(),
     )
 }

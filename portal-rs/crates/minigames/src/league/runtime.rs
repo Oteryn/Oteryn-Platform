@@ -8,8 +8,20 @@ use sqlx::{PgPool, Row};
 use std::sync::Arc;
 
 pub(super) fn now() -> Result<u64> {
-    u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp()).map_err(|_| Error::Unavailable)
+    u64::try_from(unix_now()).map_err(|_| Error::Unavailable)
 }
+/// The wall clock in Unix seconds; the test harness shifts it to its fixtures.
+pub(super) fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .saturating_sub(clock_shift())
+}
+#[cfg(not(test))]
+fn clock_shift() -> i64 {
+    0
+}
+#[cfg(test)]
+use super::tests::clock_shift;
 #[derive(Debug, Clone)]
 pub struct GameAuthority {
     pub(super) config: Option<Arc<Config>>,
