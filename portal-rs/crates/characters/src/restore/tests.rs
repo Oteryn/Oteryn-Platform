@@ -88,6 +88,8 @@ pub(super) fn app(pool: PgPool) -> axum::Router {
         identities(true),
     )
 }
+const LIST_PATH: &str = "/internal/v1/game-auth/character-commands/pending";
+const READ_PATH: &str = "/internal/v1/game-auth/character-commands/read";
 const RECEIPT_PATH: &str = "/internal/v1/game-auth/character-commands/receipt";
 fn receipt(generation: u64) -> String {
     RECEIPT
@@ -1041,16 +1043,18 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         Err(commands::Error::BacklogFull)
     ));
 
-    let app = app(pool.clone());
+    let exchange = app(pool.clone());
     let first = receipt(3);
     assert_eq!(
-        response(app.clone(), RECEIPT_PATH, &first, Some(2)).await.0,
+        response(exchange.clone(), RECEIPT_PATH, &first, Some(2))
+            .await
+            .0,
         StatusCode::OK
     );
     let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
     for _ in 0..2 {
         assert_eq!(
-            response(app.clone(), PATH, NOTICE, Some(1)).await,
+            response(exchange.clone(), PATH, NOTICE, Some(1)).await,
             (StatusCode::SERVICE_UNAVAILABLE, String::new())
         );
     }
@@ -1105,8 +1109,24 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+
+    // Reconstruct the exchange from the persisted reopen before retrying.
+    drop(exchange);
+    let exchange = app(pool.clone());
+    let pending = include_str!("../commands/fixtures/pending-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    let retired_read = include_str!("../commands/fixtures/read-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    let (status, list) = response(exchange.clone(), LIST_PATH, &pending, Some(2)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.contains(&current.operation_id.to_string()));
+    assert!(!list.contains(OP));
     assert_eq!(
-        response(app.clone(), PATH, NOTICE, Some(1)).await.0,
+        response(exchange.clone(), READ_PATH, &retired_read, Some(2)).await,
+        (StatusCode::NOT_FOUND, String::new())
+    );
+    assert_eq!(
+        response(exchange.clone(), PATH, NOTICE, Some(1)).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(commands.status(retired).await.unwrap().receipt_json, None);
@@ -1133,13 +1153,13 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
     // Game can still replace the receipt without a new intent.
     let replacement = receipt(4);
     assert_eq!(
-        response(app.clone(), RECEIPT_PATH, &replacement, Some(2))
+        response(exchange.clone(), RECEIPT_PATH, &replacement, Some(2))
             .await
             .0,
         StatusCode::OK
     );
     assert_eq!(
-        response(app, PATH, NOTICE, Some(1)).await,
+        response(exchange, PATH, NOTICE, Some(1)).await,
         (StatusCode::OK, wire::status(event, 1, 0))
     );
     let history: Vec<String> = sqlx::query_scalar(
@@ -1322,24 +1342,15 @@ async fn round2_v1_restore_without_services_exchange() {
 
     let pending = include_str!("../commands/fixtures/pending-request.json")
         .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
-    let missing_read = include_str!("../commands/fixtures/read-request.json")
-        .replace("oteryn:character-authority:primary", "oteryn-game-eu1")
-        .replace(OP, &Uuid::now_v7().to_string());
-    assert_eq!(
-        response(
-            app.clone(),
-            "/internal/v1/game-auth/character-commands/read",
-            &missing_read,
-            Some(2),
-        )
-        .await
-        .0,
-        StatusCode::NOT_FOUND,
-    );
     let read = include_str!("../commands/fixtures/read-request.json")
         .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
-    const LIST_PATH: &str = "/internal/v1/game-auth/character-commands/pending";
-    const READ_PATH: &str = "/internal/v1/game-auth/character-commands/read";
+    let missing_read = read.replace(OP, &Uuid::now_v7().to_string());
+    assert_eq!(
+        response(app.clone(), READ_PATH, &missing_read, Some(2))
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+    );
     let (status, list) = response(app.clone(), LIST_PATH, &pending, Some(2)).await;
     assert_eq!(status, StatusCode::OK);
     assert!(list.contains(OP));
@@ -1348,7 +1359,16 @@ async fn round2_v1_restore_without_services_exchange() {
         (StatusCode::OK, CURRENT_CREATE.to_owned())
     );
     assert_eq!(
-        response(app.clone(), RECEIPT_PATH, &receipt(4), Some(2))
+        response(app.clone(), READ_PATH, &read, Some(1)).await,
+        (StatusCode::UNAUTHORIZED, String::new())
+    );
+    assert_eq!(
+        response(app.clone(), READ_PATH, "{}", Some(2)).await,
+        (StatusCode::BAD_REQUEST, String::new())
+    );
+    let replacement = receipt(4);
+    assert_eq!(
+        response(app.clone(), RECEIPT_PATH, &replacement, Some(2))
             .await
             .0,
         StatusCode::OK
@@ -1357,6 +1377,11 @@ async fn round2_v1_restore_without_services_exchange() {
         response(app, PATH, NOTICE, Some(1)).await,
         (StatusCode::OK, wire::status(event, 1, 0))
     );
+    let settled = Commands::new(pool.clone(), command_settings())
+        .status(Uuid::parse_str(OP).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(settled.receipt_json.as_deref(), Some(replacement.as_str()));
     cleanup(pool, admin, schema).await;
 }
 
