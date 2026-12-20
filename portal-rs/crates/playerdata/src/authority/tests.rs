@@ -1959,16 +1959,27 @@ async fn postgres_pd2_02_return_transfer_admits_only_new_ownership_cut() {
     assert_eq!(record(&app, &fresh).await.0, StatusCode::OK);
     login_watermark(&app, &db, SELLER, 2).await;
     assert_eq!(history(&db, SELLER).await, vec![event]);
-    // Restored history may still include a row from the first period.
-    // Its revision identifies that period even if its timestamp overlaps.
+    // A revision from the first period contradicts a timestamp in the current cut.
+    let retained = Uuid::now_v7().to_string();
     db.exec(
         "INSERT INTO pd_game_logins(account_id,login_event_id,character_id,world_id,
             projection_epoch,recovery_generation,projection_revision,character_revision,
             source_revision,entered_at,left_at,end_reason)
-         SELECT account_id,uuidv7(),character_id,world_id,projection_epoch,recovery_generation,
+         SELECT account_id,$2::uuid,character_id,world_id,projection_epoch,recovery_generation,
                 projection_revision,9,source_revision,entered_at,left_at,end_reason
          FROM pd_game_logins WHERE login_event_id=$1::uuid",
-        &[&event.to_string()],
+        &[&event.to_string(), &retained],
+    )
+    .await;
+    assert!(matches!(
+        login_reader(&db).history(id(SELLER)).await,
+        Err(crate::logins::Error::Unavailable)
+    ));
+    // The time boundary hides the retained row once it belongs to the prior period.
+    db.exec(
+        "UPDATE pd_game_logins SET entered_at=entered_at-60000,left_at=left_at-60000
+         WHERE login_event_id=$1::uuid",
+        &[&retained],
     )
     .await;
     assert_eq!(history(&db, SELLER).await, vec![event]);

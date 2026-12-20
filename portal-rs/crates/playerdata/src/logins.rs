@@ -361,16 +361,13 @@ impl Logins {
                     .map(str::parse::<u64>)
                     .transpose()
                     .map_err(|_| Error::Unavailable)?;
-                if character_revision
-                    .zip(cut.ownership_character_revision)
-                    .is_some_and(|(actual, floor)| actual < floor)
-                {
-                    continue;
-                }
                 if before_period
                     || row.entered_at > now
                     || row.left_at.is_some_and(|left| left > now)
                     || row.world_id != cut.world_id
+                    || character_revision
+                        .zip(cut.ownership_character_revision)
+                        .is_some_and(|(actual, floor)| actual < floor)
                     || cut.epoch != base.epoch
                     || cut.recovery_generation != base.recovery_generation
                     || row.epoch != cut.epoch.to_string()
