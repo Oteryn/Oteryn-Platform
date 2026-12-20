@@ -398,6 +398,7 @@ impl Terminations {
                     .fetch_one(&mut *tx)
                     .await?;
                 if eligible && due {
+                    self.boundary.check_blockers(&mut tx, account).await?;
                     if crate::email_change::has_pending(&mut tx, account).await? {
                         return Err(Error::UnknownState);
                     }

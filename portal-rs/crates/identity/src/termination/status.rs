@@ -171,6 +171,7 @@ async fn read<'a>(
                 attempt.receipt->>'outcome' AS outcome,
                 attempt.receipt->>'result_code' AS result_code,
                 COALESCE(f.highest_epoch = record.epoch
+                    AND NOT EXISTS (SELECT FROM character_restore_notices WHERE acknowledged_at IS NULL)
                     AND attempt.receipt->'result_data'->>'closure_state' =
                         CASE WHEN t.cancelled_at IS NOT NULL THEN 'CANCELLED'
                              WHEN t.finalized_at IS NOT NULL THEN 'FINALIZED' END
