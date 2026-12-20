@@ -390,7 +390,10 @@ mod tests {
                 ..Flags::default()
             },
         };
-        let app = operator.router();
+        let app = operator.router().layer(Extension(CsrfConfig {
+            trusted_origins: vec!["https://public.example.invalid".into()],
+            ..CsrfConfig::default()
+        }));
         let path = "/en/admin/pass/operator";
         let season = Uuid::now_v7();
         let start = OffsetDateTime::now_utc() + Duration::days(45);
@@ -408,20 +411,22 @@ mod tests {
                 "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
             }],
         });
-        let post = |definition: &str| -> std::result::Result<_, axum::http::Error> {
-            let body = format!(
-                "_csrf={csrf}&definition={}",
-                definition.replace('+', "%2B").replace('&', "%26")
-            );
-            Ok(app.clone().oneshot(
-                Request::post(path)
-                    .header(header::HOST, &operator.host)
-                    .header(header::ORIGIN, "https://staff.example.invalid")
-                    .header(header::COOKIE, &cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(body))?,
-            ))
-        };
+        let post_from =
+            |definition: &str, origin: &str| -> std::result::Result<_, axum::http::Error> {
+                let body = format!(
+                    "_csrf={csrf}&definition={}",
+                    definition.replace('+', "%2B").replace('&', "%26")
+                );
+                Ok(app.clone().oneshot(
+                    Request::post(path)
+                        .header(header::HOST, &operator.host)
+                        .header(header::ORIGIN, origin)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))?,
+                ))
+            };
+        let post = |definition: &str| post_from(definition, "https://staff.example.invalid");
         let definition = definition.to_string();
         assert_eq!(post(&definition)?.await?.status(), StatusCode::FORBIDDEN);
         let role: Uuid = sqlx::query_scalar(
@@ -444,6 +449,12 @@ mod tests {
         assert_eq!(
             post("{}")?.await?.status(),
             StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_from(&definition, "https://public.example.invalid")?
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
         );
         assert_eq!(post(&definition)?.await?.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&definition)?.await?.status(), StatusCode::CONFLICT);

@@ -108,7 +108,8 @@ fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
 #[path = "staff_confirmation_http.rs"]
 mod staff_confirmation_http;
 pub use staff_confirmation_http::{
-    enforcement_routes as enforcement_confirmation_routes, routes as staff_confirmation_routes,
+    configured_sanction_routes, enforcement_routes as enforcement_confirmation_routes,
+    routes as staff_confirmation_routes,
 };
 
 /// Without general credentials, sudo exists only for a closure action that
@@ -276,7 +277,7 @@ async fn page(
     requires_totp: bool,
     login_enabled: bool,
     return_to: SudoReturn,
-    reference: Option<uuid::Uuid>,
+    (reference, before): (Option<uuid::Uuid>, Option<uuid::Uuid>),
 ) -> Result<Response, StatusCode> {
     let Some(account) = session.account_id().await else {
         return signed_out(lang, login_enabled, false);
@@ -332,7 +333,7 @@ async fn page(
                 "/account".into()
             }
             SudoReturn::Security => String::new(),
-            target => sudo_destination(target, lang, reference),
+            target => sudo_destination(target, lang, reference, before),
         },
         security_title: text(lang, "security-privacy"),
         security_links,
@@ -417,7 +418,7 @@ async fn show_password(
         false,
         login.0,
         SudoReturn::default(),
-        None,
+        (None, None),
     )
     .await
 }
@@ -465,7 +466,18 @@ async fn show_sudo(
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
-    let (return_to, _, before) = sudo_target(&uri)?;
+    let sanction = SanctionQuery::from_uri(&uri)?;
+    let (lang, return_to, reference, before) = if let Some(sanction) = sanction {
+        (
+            sanction.language()?,
+            SudoReturn::SanctionReviews,
+            sanction.id,
+            sanction.before,
+        )
+    } else {
+        let (target, _, reference) = sudo_target(&uri)?;
+        (lang, target, reference, None)
+    };
     let Some(account) = session.account_id().await else {
         return signed_out(lang, login.0, false);
     };
@@ -484,9 +496,43 @@ async fn show_sudo(
         requires_totp,
         login.0,
         return_to,
-        before,
+        (reference, before),
     )
     .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SanctionQuery {
+    lang: String,
+    id: Option<uuid::Uuid>,
+    before: Option<uuid::Uuid>,
+}
+
+impl SanctionQuery {
+    fn from_uri(uri: &axum::http::Uri) -> Result<Option<Self>, StatusCode> {
+        if uri.path() != oteryn_identity::navigation::SANCTION_CONFIRMATION_PATH {
+            return Ok(None);
+        }
+        let Query(query) = Query::<Self>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if (query.id.is_some() && query.before.is_some())
+            || [query.id, query.before]
+                .into_iter()
+                .flatten()
+                .any(|id| id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Some(query))
+    }
+
+    fn language(&self) -> Result<Language, StatusCode> {
+        match self.lang.as_str() {
+            "en" => Ok(Language::En),
+            "pl" => Ok(Language::Pl),
+            _ => Err(StatusCode::BAD_REQUEST),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -542,12 +588,21 @@ pub(crate) fn is_sanction_confirmation(uri: &axum::http::Uri) -> bool {
     matches!(sudo_target(uri), Ok((SudoReturn::SanctionReviews, _, _)))
 }
 
-fn sudo_destination(target: SudoReturn, lang: Language, reference: Option<uuid::Uuid>) -> String {
-    let path = target.path(lang.code());
-    match (target, reference) {
-        (SudoReturn::SanctionReviews, Some(id)) => format!("{path}&id={id}"),
-        _ => device_page_path(path, reference),
+fn sudo_destination(
+    target: SudoReturn,
+    lang: Language,
+    reference: Option<uuid::Uuid>,
+    before: Option<uuid::Uuid>,
+) -> String {
+    if matches!(target, SudoReturn::SanctionReviews) {
+        return oteryn_identity::navigation::sanction_review_path(
+            "/admin/console/sanctions",
+            lang.code(),
+            reference,
+            before,
+        );
     }
+    device_page_path(target.path(lang.code()), reference)
 }
 
 fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
@@ -671,13 +726,22 @@ async fn sudo(
     parts: axum::http::request::Parts,
     input: Result<Form<SudoInput>, FormRejection>,
 ) -> Result<Response, StatusCode> {
-    let target = sudo_target(&parts.uri);
+    let sanction = SanctionQuery::from_uri(&parts.uri)?;
+    let target = if sanction.is_some() {
+        Ok((SudoReturn::SanctionReviews, "", None))
+    } else {
+        sudo_target(&parts.uri)
+    };
     if !matches!(target, Ok((SudoReturn::Closure, _, _)))
         && let Err(rejection) = input
     {
         return Ok(rejection.into_response());
     }
     let (return_to, query, reference) = target?;
+    let (lang, reference, before) = match sanction {
+        Some(sanction) => (sanction.language()?, sanction.id, sanction.before),
+        None => (lang, reference, None),
+    };
     let closure = matches!(return_to, SudoReturn::Closure)
         .then(|| closure_actions(closure))
         .transpose()?;
@@ -738,6 +802,15 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if parts.uri.path() == oteryn_identity::navigation::SANCTION_CONFIRMATION_PATH {
+            let path = oteryn_identity::navigation::sanction_review_path(
+                parts.uri.path(),
+                lang.code(),
+                reference,
+                before,
+            );
+            return refuse_at(&session, &path).await;
+        }
         if matches!(return_to, SudoReturn::StaffInvites(_)) {
             return refuse_at(&session, &return_to.sudo_path(lang.code())).await;
         }
@@ -785,7 +858,9 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     session::apply_rotation(&session, rotation).await;
-    Ok(redirect(&sudo_destination(return_to, lang, reference)))
+    Ok(redirect(&sudo_destination(
+        return_to, lang, reference, before,
+    )))
 }
 
 #[cfg(test)]

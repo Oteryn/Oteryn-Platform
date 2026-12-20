@@ -5,6 +5,7 @@ CONFIRMATION = "crates/identity/src/staff_confirmation_http.rs"
 RBAC = "crates/admin/src/rbac/catalog.rs"
 ROLES = "/admin/roles/confirm"
 ENFORCEMENT = "/admin/moderation/enforcement/confirm"
+SANCTIONS = "/admin/console/sanctions/confirm"
 
 
 def section(source, pattern):
@@ -43,6 +44,11 @@ def guard(files, path, permissions):
             r"const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS:.*?= &\[([^\]]*)\]",
         )
         grants = re.findall(r"Permission::(\w+)", policy)
+    elif path == SANCTIONS:
+        grants = [section(
+            files[CONFIRMATION],
+            r"SANCTION_CONFIRMATION_PATH,.*?oteryn_admin::rbac::Permission::(\w+)",
+        )]
     else:
         raise ValueError(f"unresolved staff confirmation route {path!r}")
     return {"kind": "staff", "all": [permissions[name] for name in ["Access", *grants]]}

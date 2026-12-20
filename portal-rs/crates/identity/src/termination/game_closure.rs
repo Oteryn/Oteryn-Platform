@@ -8,6 +8,7 @@ mod wire;
 use super::*;
 use ed25519_dalek::{Signature, VerifyingKey};
 use prost::Message;
+use reconcile::ProjectionUse;
 use sha2::{Digest, Sha256, Sha512};
 pub use wire::{AccountClosureDecisionV1, Intent, Projection, Receipt, Watermark};
 
@@ -136,6 +137,7 @@ pub struct GameBoundary {
     recovery: Arc<dyn RecoveryFence>,
     publisher: Option<VerifyingKey>,
     authority: String,
+    restore_notice_authority: String,
     portfolio_authority: String,
 }
 impl GameBoundary {
@@ -156,9 +158,17 @@ impl GameBoundary {
             local,
             recovery,
             publisher: publisher.into(),
+            restore_notice_authority: authority.clone(),
             portfolio_authority: authority.clone(),
             authority,
         })
+    }
+    fn with_restore_notice_authority(mut self, authority: String) -> Result<Self> {
+        if !valid_authority(&authority) {
+            return Err(Error::InvalidInput);
+        }
+        self.restore_notice_authority = authority;
+        Ok(self)
     }
     pub fn with_portfolio_authority(mut self, authority: String) -> Self {
         self.portfolio_authority = authority;
@@ -249,13 +259,31 @@ impl GameBoundary {
         .bind(&receipt.recovery_generation)
         .fetch_one(&mut *tx)
         .await?;
+        let hash = digest(raw);
+        if historical
+            && !lost
+            && !current_exists
+            && receipt.outcome == "COMMITTED"
+            && self.restore_proof_floor(&mut tx, current).await?.is_some()
+        {
+            // A first live receipt from before the acknowledged restore needs
+            // independently refreshed proof of the committed decision.
+            self.require_published_decision(
+                &mut tx,
+                &receipt,
+                &hash,
+                (current, historical),
+                ProjectionUse::FirstReceipt,
+            )
+            .await?;
+        }
         if !lost && current_exists {
             let recorded = sqlx::query(
                 "INSERT INTO plat3_closure_receipt_conflicts(operation_id,receipt_sha256,receipt)
                  VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
             )
             .bind(operation)
-            .bind(digest(raw))
+            .bind(&hash)
             .bind(raw)
             .execute(&mut *tx)
             .await?
@@ -278,7 +306,6 @@ impl GameBoundary {
             tx.commit().await?;
             return Err(Error::Conflict);
         }
-        let hash = digest(raw);
         let supplemental = lost || primary_exists;
         if supplemental {
             let conflicting: bool = sqlx::query_scalar(
@@ -373,6 +400,22 @@ impl GameBoundary {
         let replay = existing
             .as_ref()
             .is_some_and(|(snapshot, _, _, invalid)| !invalid && snapshot == raw);
+        if let Some(record) = projection.closures.first()
+            && matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM plat3_closure_terminal_projections h
+                 JOIN plat3_closure_work w USING(termination_id)
+                 WHERE w.account_id=$1 AND h.termination_id=$2 AND NOT w.invalid
+                   AND h.snapshot_sha256=$3)",
+            )
+            .bind(account)
+            .bind(wire::id(&record.termination_id)?)
+            .bind(digest(raw))
+            .fetch_one(&mut *tx)
+            .await?
+        {
+            return Ok(());
+        }
         if incoming < highest {
             // Acknowledge the retained terminal publication without restoring
             // its eligibility as proof in the current feed epoch.
@@ -489,7 +532,8 @@ impl GameBoundary {
                 // Archive the outgoing terminal record only on a transition
                 // to a different termination. A quarantined snapshot must
                 // never become historical proof.
-                let old = Projection::parse(&old)?;
+                let old_raw = old;
+                let old = Projection::parse(&old_raw)?;
                 if let Some(record) = old.closures.first()
                     && matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
                     && projection
@@ -499,8 +543,8 @@ impl GameBoundary {
                         != Some(&record.termination_id)
                 {
                     sqlx::query(
-                        "INSERT INTO plat3_closure_terminal_projections(termination_id,epoch,record)
-                         SELECT w.termination_id,$2,$3::jsonb FROM plat3_closure_work w
+                        "INSERT INTO plat3_closure_terminal_projections(termination_id,epoch,record,snapshot_sha256)
+                         SELECT w.termination_id,$2,$3::jsonb,$5 FROM plat3_closure_work w
                          JOIN plat3_closure_commands c USING (termination_id)
                          JOIN plat3_closure_current_receipts r USING (operation_id)
                          CROSS JOIN LATERAL (
@@ -514,12 +558,14 @@ impl GameBoundary {
                            AND evidence.receipt->'result_data'->>'closure_state'=$3->>'closure_state'
                            AND evidence.receipt->'result_data'->>'lifecycle_generation'=$3->>'lifecycle_generation'
                            AND evidence.receipt->'result_data'->>'proof_sha256'=$3->>'proof_sha256'
-                         ON CONFLICT(termination_id) DO UPDATE SET epoch=EXCLUDED.epoch,record=EXCLUDED.record",
+                         ON CONFLICT(termination_id) DO UPDATE SET epoch=EXCLUDED.epoch,record=EXCLUDED.record,
+                             snapshot_sha256=EXCLUDED.snapshot_sha256",
                     )
                     .bind(wire::id(&record.termination_id)?)
                     .bind(&epoch)
                     .bind(sqlx::types::Json(record))
                     .bind(account)
+                    .bind(digest(&old_raw))
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -903,14 +949,46 @@ impl GameBoundary {
         if wire::number(&generation, true)? >= current {
             return Ok(None);
         }
+        self.restore_proof_floor(&mut tx, current).await
+    }
+
+    async fn restore_proof_floor(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        current: u64,
+    ) -> Result<Option<i64>> {
+        // Allow five seconds of source clock uncertainty and round up
+        // to the next whole wire second after the acknowledgement.
         Ok(sqlx::query_scalar(
-            "SELECT floor(extract(epoch FROM acknowledged_at))::bigint + 6
+            "SELECT floor(extract(epoch FROM max(acknowledged_at)))::bigint + 6
              FROM character_restore_notices
-             WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL",
+             WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL
+               AND notice_json::jsonb->>'source_authority'=$2",
         )
         .bind(format!("{current:020}"))
-        .fetch_optional(&mut *tx)
+        .bind(&self.restore_notice_authority)
+        .fetch_one(&mut **tx)
         .await?)
+    }
+
+    async fn close_proof_floor(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        current: u64,
+        historical: bool,
+        projection: &Projection,
+    ) -> Result<Option<i64>> {
+        if !historical {
+            return Ok(None);
+        }
+        let floor = self
+            .restore_proof_floor(tx, current)
+            .await?
+            .ok_or(Error::UnknownState)?;
+        if wire::time(&projection.source_observed_at)? < floor {
+            return Err(Error::UnknownState);
+        }
+        Ok(Some(floor))
     }
 
     async fn proof(
@@ -936,33 +1014,15 @@ impl GameBoundary {
         {
             return Err(Error::UnknownState);
         }
-        let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
-        let (wm, now) = self.fresh_watermark(tx).await?;
-        let (raw,signature,invalid):(Vec<u8>,Vec<u8>,bool)=sqlx::query_as("SELECT snapshot,signature,invalid FROM plat3_closure_snapshots WHERE account_id=$1 FOR UPDATE").bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        if publication_digest(&raw) != signature.as_slice() {
-            return Err(Error::UnknownState);
-        }
-        let projection = Projection::parse(&raw)?;
-        if invalid {
-            return Err(Error::UnknownState);
-        }
-        reconcile::require_matching_projection(
-            &projection,
-            &wm,
-            &receipt,
-            result,
-            &retained.receipt_sha256,
-            historical,
-        )?;
-        self.require_detached_portfolio(
+        self.require_published_decision(
             tx,
-            termination.account_id,
             &receipt,
-            result,
-            now,
-            historical,
+            &retained.receipt_sha256,
+            (current, historical),
+            ProjectionUse::Worker,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn require_detached_portfolio(
@@ -972,7 +1032,7 @@ impl GameBoundary {
         receipt: &Receipt,
         result: &wire::ClosureResult,
         now: u64,
-        historical: bool,
+        proof_floor: Option<i64>,
     ) -> Result<()> {
         if self.portfolio_authority.is_empty() {
             return Err(Error::UnknownState);
@@ -996,7 +1056,8 @@ impl GameBoundary {
                 JOIN account_character_snapshots s ON s.account_id=$1
                 WHERE f.id=1 AND f.highest_epoch=f.watermark_epoch
                     AND s.projection_epoch=f.highest_epoch
-                    AND CASE WHEN $8 THEN f.highest_epoch::numeric > $2::text::numeric
+                    AND CASE WHEN $8::bigint IS NOT NULL THEN
+                             f.highest_epoch::numeric > $2::text::numeric AND s.source_observed_at >= $8
                              ELSE f.highest_epoch=$2 AND s.projection_revision=$3 END
                     AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid
                     AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5
@@ -1011,7 +1072,7 @@ impl GameBoundary {
         .bind(wire::time(&receipt.decided_at)?)
         .bind(i64::try_from(now).map_err(|_| Error::UnknownState)?)
         .bind(i64::try_from(self.limits.stale_seconds).map_err(|_| Error::InvalidInput)?)
-        .bind(historical)
+        .bind(proof_floor)
         .fetch_one(&mut **tx)
         .await?;
         if !valid {

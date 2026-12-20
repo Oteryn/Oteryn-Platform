@@ -77,7 +77,6 @@ pub(crate) fn mount_configured(
     lookup_os: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let lookup = &|key: &str| lookup_os(key).and_then(|value| value.into_string().ok());
-    let enabled = |key| lookup(key).as_deref() == Some("true");
     let directory = |key| {
         lookup_os(key)
             .filter(|value| !value.is_empty())
@@ -105,12 +104,11 @@ pub(crate) fn mount_configured(
             PUZZLE_PERMISSION,
         )
     });
-    let fixed_sets = enabled("OTERYN_COLLECTION_SETS_ENABLED")
-        .then(|| {
-            oteryn_minigames::collection_pvp::fixed_sets::configured_operator_routes(pool.clone())
-        })
-        .flatten()
-        .map(|routes| (routes, Permission::ActivateStoreCatalog));
+    let fixed_sets = oteryn_minigames::collection_pvp::fixed_sets::configured_operator_routes(
+        pool.clone(),
+        lookup,
+    )
+    .map(|routes| (routes, Permission::ActivateStoreCatalog));
     mount(app, pool, puzzles, fixed_sets, lookup)
 }
 
@@ -171,6 +169,33 @@ mod tests {
             let response = app
                 .oneshot(
                     Request::post("/admin/puzzles/publish")
+                        .header("host", "staff.test")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn configured_fixed_sets_use_the_supplied_operator_settings()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        for (world, expected) in [
+            (None, StatusCode::NOT_FOUND),
+            (Some("invalid"), StatusCode::NOT_FOUND),
+            (Some("true"), StatusCode::FORBIDDEN),
+        ] {
+            let app = mount_configured(Router::new(), pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_PANEL" | "OTERYN_COLLECTION_SETS_ENABLED" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_WORLD_ENABLED" => world.map(Into::into),
+                "OTERYN_MFA_KEY" => Some("01".repeat(32).into()),
+                _ => None,
+            })?;
+            let response = app
+                .oneshot(
+                    Request::post("/admin/collection/fixed-sets")
                         .header("host", "staff.test")
                         .body(Body::empty())?,
                 )

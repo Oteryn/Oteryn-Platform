@@ -5858,6 +5858,193 @@
     ]
   },
   {
+    "template": "templates/identity/email_change.html",
+    "line": 2,
+    "action": "/{lang}/account/security/email/manage",
+    "method": "POST",
+    "route_pattern": "/{lang}/account/security/email/manage",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "action",
+      "current_password",
+      "proof",
+      "recovery",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/account/security/email",
+    "method": "POST",
+    "route_pattern": "/account/security/email",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/email-change/confirm/{token}",
+    "method": "POST",
+    "route_pattern": "/email-change/confirm/{token}",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/email-change/recover",
+    "method": "POST",
+    "route_pattern": "/email-change/recover",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/email-change/revert/{token}",
+    "method": "POST",
+    "route_pattern": "/email-change/revert/{token}",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/{lang}/account/security/email",
+    "method": "POST",
+    "route_pattern": "/{lang}/account/security/email",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/{lang}/email-change/confirm/{token}",
+    "method": "POST",
+    "route_pattern": "/{lang}/email-change/confirm/{token}",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/{lang}/email-change/recover",
+    "method": "POST",
+    "route_pattern": "/{lang}/email-change/recover",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/identity/email_change.html",
+    "line": 24,
+    "action": "/{lang}/email-change/revert/{token}",
+    "method": "POST",
+    "route_pattern": "/{lang}/email-change/revert/{token}",
+    "crate": "identity",
+    "fields": [
+      "_csrf",
+      "backup",
+      "current_email",
+      "current_password",
+      "email",
+      "email_confirmation",
+      "proof",
+      "recovery"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/minigames/league.html",
     "line": 38,
     "action": "/{lang}/league/prediction",
@@ -7068,7 +7255,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1115,
+    "line": 1113,
     "action": "/admin/moderation/enforcement/{id}/step-up",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}/step-up",
@@ -7083,7 +7270,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7106,7 +7293,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7128,7 +7315,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7150,7 +7337,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7174,7 +7361,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7196,7 +7383,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7219,7 +7406,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7244,7 +7431,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7272,7 +7459,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7292,7 +7479,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7312,7 +7499,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7333,7 +7520,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7362,7 +7549,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7382,7 +7569,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1130,
+    "line": 1128,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7404,7 +7591,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1310,
+    "line": 1308,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

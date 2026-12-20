@@ -42,9 +42,7 @@ pub(crate) async fn read_character_progress(
     let mut tx = pool.begin().await?;
     let account_id = actor.to_string();
     let character_id = character.to_string();
-    crate::store::lock_account(&mut tx, &account_id).await?;
-    crate::store::shared_authority(&mut tx, source).await?;
-    shared_restore_fence(&mut tx).await?;
+    crate::store::lock_scope(&mut tx, &account_id, source).await?;
     account(&mut tx, actor).await?;
     shared_issuance_fence(&mut tx).await?;
     let feed = live_feed(&mut tx).await?;

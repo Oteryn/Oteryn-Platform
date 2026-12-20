@@ -245,6 +245,18 @@ def bindings(path, source, all_sources):
     if path == "crates/bazaar/src/moderation_web.rs":
         paths = re.findall(r'\.route\(\s*"(/\{lang\}/account/bazaar/[^"]+)"', source)
         return {"": paths}
+    if path == "templates/identity/email_change.html":
+        owner = "crates/identity/src/email_change_http.rs"
+        router = all_sources[owner]
+        targets = [
+            target
+            for _, expression, handler in registrations(router)
+            if any(verb == "post" and name in {"request", "recover", "confirm", "revert"}
+                   for verb, name in WRITE.findall(handler))
+            for target in route_paths(owner, expression, {}, router, all_sources)
+        ]
+        actions = re.findall(r'{% call manage_form\("([^"]+)"', source)
+        return {"": targets, "{{ action }}": actions}
     if path == "templates/account/lifecycle.html":
         router = all_sources["crates/identity/src/account_lifecycle_http.rs"]
         targets = [
@@ -508,6 +520,14 @@ def route_paths(path, expression, constants, source, sources):
         checkout = sources["crates/payments/src/coin.rs"]
         pattern = section(source, r'let path = format!\("([^"]+)"\);')
         return [pattern.format(**dict(CONSTANT.findall(checkout)))]
+    crate_constant = re.fullmatch(r"oteryn_(\w+)::(\w+)::([A-Z_]+)", expression)
+    if crate_constant:
+        crate, module, name = crate_constant.groups()
+        directory = f"crates/{crate.replace('_', '-')}/src"
+        for module_file in (f"{directory}/{module}.rs", f"{directory}/{module}/mod.rs"):
+            value = dict(CONSTANT.findall(sources.get(module_file, ""))).get(name)
+            if value is not None:
+                return [value]
     qualified = re.fullmatch(r"(\w+)::([A-Z_]+)", expression)
     if qualified:
         module, name = qualified.groups()

@@ -456,8 +456,10 @@ fn configured_guard_with_permissions(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
         crate::rbac::GamePermissionFlags {
-            enabled: (permissions == [Permission::GameWorldRead]
-                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
+            enabled: (matches!(
+                permissions,
+                [Permission::GameWorldRead | Permission::GameSanctionRead]
+            ) && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
                 || (permissions == GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS
                     && lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true")),
             deploy: false,

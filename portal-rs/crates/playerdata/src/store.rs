@@ -427,6 +427,18 @@ pub(crate) async fn shared_authority(
         .await?;
     Ok(())
 }
+
+/// Journal operations take the restore fence before the account and source locks.
+pub(crate) async fn lock_scope(
+    tx: &mut Transaction<'_, Postgres>,
+    account: &str,
+    authority: &str,
+) -> Result<()> {
+    crate::authority::shared_restore_fence(tx).await?;
+    lock_account(tx, account).await?;
+    shared_authority(tx, authority).await
+}
+
 async fn stream(tx: &mut Transaction<'_, Postgres>, s: &Scope, progress: bool) -> Result<Cursor> {
     let key = stream_key(s);
     sqlx::query("INSERT INTO pd_streams(stream_key,authority,account_id,family,progress) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING").bind(&key).bind(&s.authority).bind(&s.account).bind(&s.family).bind(progress).execute(&mut **tx).await?;
@@ -511,8 +523,7 @@ impl Store {
         };
         let lease = self.authority.acquire(&r.scope).await?;
         let mut tx = self.pool.begin().await?;
-        lock_account(&mut tx, &r.scope.account).await?;
-        shared_authority(&mut tx, &r.scope.authority).await?;
+        lock_scope(&mut tx, &r.scope.account, &r.scope.authority).await?;
         // Record IDs are authority-wide, even across independent account locks.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,74))")
             .bind(format!("{}:{}", r.scope.authority, r.id))
@@ -720,8 +731,7 @@ impl Store {
         };
         let lease = self.authority.acquire(s).await?;
         let mut tx = self.pool.begin().await?;
-        lock_account(&mut tx, &s.account).await?;
-        shared_authority(&mut tx, &s.authority).await?;
+        lock_scope(&mut tx, &s.account, &s.authority).await?;
         if !lease.fence(&mut tx, s).await?.is_owner() {
             return Err(Error::Conflict);
         }
@@ -775,8 +785,7 @@ impl Store {
         };
         let lease = self.authority.acquire(&scope).await?;
         let mut tx = self.pool.begin().await?;
-        lock_account(&mut tx, &scope.account).await?;
-        shared_authority(&mut tx, &scope.authority).await?;
+        lock_scope(&mut tx, &scope.account, &scope.authority).await?;
         if !lease.fence(&mut tx, &scope).await?.is_owner() {
             return Err(Error::Conflict);
         }
@@ -869,8 +878,7 @@ impl Store {
         let now = time.now(progress)?;
         let lease = self.authority.acquire(s).await?;
         let mut tx = self.pool.begin().await?;
-        lock_account(&mut tx, &s.account).await?;
-        shared_authority(&mut tx, &s.authority).await?;
+        lock_scope(&mut tx, &s.account, &s.authority).await?;
         if journal_opted_out(&mut tx, &s.account).await?
             || !lease.fence(&mut tx, s).await?.is_owner()
         {

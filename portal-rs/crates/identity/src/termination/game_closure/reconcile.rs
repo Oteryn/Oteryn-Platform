@@ -75,6 +75,12 @@ impl RetainedReceipt {
     }
 }
 
+pub(super) enum ProjectionUse<'a> {
+    Worker,
+    FirstReceipt,
+    Operator(&'a [u8]),
+}
+
 impl GameBoundary {
     /// Inspect one termination by reference using the same audit permission as
     /// the account closure status page. No publication bytes leave this command.
@@ -215,7 +221,6 @@ impl GameBoundary {
         let current = self.recovery(tx).await?;
         let retained = RetainedReceipt::load(tx, operation, termination).await?;
         let (intent, receipt, historical) = retained.verify(&self.authority, current)?;
-        let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
         if intent.operation_id != operation.to_string()
             || intent.termination_id != termination.to_string()
             || intent.account_id != work.account_id.to_string()
@@ -228,36 +233,15 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
 
-        let (wm, now) = self.fresh_watermark(tx).await?;
-        let (raw, integrity, supersedes_quarantine): (Vec<u8>, Vec<u8>, bool) = sqlx::query_as(
-            "SELECT s.snapshot,s.signature,NOT EXISTS(
-                 SELECT 1 FROM plat3_closure_projection_evidence e WHERE e.account_id=s.account_id
-                   AND (e.epoch,e.revision)>=(s.epoch::numeric,s.revision::numeric))
-             FROM plat3_closure_snapshots s WHERE s.account_id=$1",
-        )
-        .bind(work.account_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::UnknownState)?;
-        if !supersedes_quarantine
-            || publication_digest(&raw) != integrity
-            || digest(&raw) != expected_projection_sha256
-        {
-            return Err(Error::UnknownState);
-        }
-        let projection = Projection::parse(&raw)?;
-        require_matching_projection(
-            &projection,
-            &wm,
-            &receipt,
-            result,
-            &retained.receipt_sha256,
-            historical,
-        )?;
-        if work.resolution.is_none() {
-            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, historical)
-                .await?;
-        }
+        let (projection, wm) = self
+            .require_published_decision(
+                tx,
+                &receipt,
+                &retained.receipt_sha256,
+                (current, historical),
+                ProjectionUse::Operator(expected_projection_sha256),
+            )
+            .await?;
         Ok(json!({
             "operation_id": operation,
             "receipt_sha256": wire::hex(&retained.receipt_sha256),
@@ -269,7 +253,52 @@ impl GameBoundary {
         }))
     }
 
-    pub(super) async fn fresh_watermark(
+    pub(super) async fn require_published_decision(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        receipt: &Receipt,
+        hash: &[u8],
+        (current, historical): (u64, bool),
+        purpose: ProjectionUse<'_>,
+    ) -> Result<(Projection, Watermark)> {
+        let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
+        let account = wire::id(&result.account_id)?;
+        let (wm, now) = self.fresh_watermark(tx).await?;
+        let (raw, integrity, invalid, supersedes_quarantine): (Vec<u8>, Vec<u8>, bool, bool) =
+            sqlx::query_as(
+                "SELECT s.snapshot,s.signature,s.invalid,NOT EXISTS(
+                     SELECT 1 FROM plat3_closure_projection_evidence e WHERE e.account_id=s.account_id
+                       AND (e.epoch,e.revision)>=(s.epoch::numeric,s.revision::numeric))
+                 FROM plat3_closure_snapshots s WHERE s.account_id=$1 FOR UPDATE",
+            )
+            .bind(account)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(Error::UnknownState)?;
+        let usable = match purpose {
+            ProjectionUse::Worker => !invalid,
+            // A superseding cut can qualify the receipt for operator review.
+            ProjectionUse::FirstReceipt => !invalid || supersedes_quarantine,
+            ProjectionUse::Operator(expected_hash) => {
+                supersedes_quarantine && digest(&raw) == expected_hash
+            }
+        };
+        if !usable || publication_digest(&raw) != integrity {
+            return Err(Error::UnknownState);
+        }
+        let projection = Projection::parse(&raw)?;
+        require_matching_projection(&projection, &wm, receipt, result, hash, historical)?;
+        if receipt.command == "CloseAccount" {
+            let proof_floor = self
+                .close_proof_floor(tx, current, historical, &projection)
+                .await?;
+            self.require_detached_portfolio(tx, account, receipt, result, now, proof_floor)
+                .await?;
+        }
+        Ok((projection, wm))
+    }
+
+    async fn fresh_watermark(
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(Watermark, u64)> {
@@ -312,7 +341,7 @@ pub(super) fn bind_retained_receipt(
     Ok(decided_generation < current)
 }
 
-pub(super) fn require_matching_projection(
+fn require_matching_projection(
     projection: &Projection,
     wm: &Watermark,
     receipt: &Receipt,

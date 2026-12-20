@@ -47,12 +47,26 @@ struct ExchangeState {
 /// work that Game cannot answer. Receipt locking uses the command transaction connection.
 pub fn router(
     restore: Restore,
-    mut command_settings: commands::Settings,
+    command_settings: commands::Settings,
     identities: Arc<IdentityMap>,
 ) -> Router {
-    if restore.settings.available() && restore.settings.exchange_available {
+    router_with_services(restore, command_settings, identities, None)
+}
+
+pub(crate) fn router_with_services(
+    mut restore: Restore,
+    mut command_settings: commands::Settings,
+    identities: Arc<IdentityMap>,
+    services_exchange: Option<bool>,
+) -> Router {
+    // A standalone recovery router can enable v1 independently. The combined
+    // router also honors an explicitly enabled v1 exchange when v2 is offline.
+    if restore.settings.available()
+        && services_exchange.unwrap_or(restore.settings.exchange_available)
+    {
         command_settings.enabled = true;
     }
+    restore = restore.with_services_exchange(services_exchange.unwrap_or(false));
     let commands =
         commands::Commands::new(restore.pool.clone(), command_settings.clone()).with_restore_lock();
     let slots = restore.pool.options().get_max_connections();
