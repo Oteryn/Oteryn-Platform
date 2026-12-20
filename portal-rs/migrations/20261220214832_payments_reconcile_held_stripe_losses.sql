@@ -33,12 +33,12 @@ WITH verified AS MATERIALIZED (
     JOIN coin_purchase_reversals r ON r.order_id = o.id AND r.payer_account_id = o.payer_account_id
        AND r.provider = 'stripe' AND r.outcome = 'fenced' AND NOT r.partial
        AND r.debited = 0 AND r.coins = o.coins
-       AND (r.kind = 'refund' OR (r.kind = 'chargeback' AND r.provider_event_id = p.provider_event_id))
+       AND r.kind = 'chargeback' AND r.provider_event_id = p.provider_event_id
     WHERE i.state = 'chargeback' AND o.receipt_id IS NULL
       AND o.environment IN ('stripe:testing', 'stripe:preprod', 'stripe:production')
       AND ((o.state = 'processing' AND o.review_required
             AND o.code = 'COIN_ORDER_REVERSAL_REVIEW_REQUIRED')
-           OR o.state = 'refunded' OR o.state = 'chargeback')
+           OR o.state = 'chargeback')
       AND NOT EXISTS (SELECT FROM invoices WHERE intent_id = i.id)
       AND NOT EXISTS (SELECT FROM wallet_operations WHERE id = i.id)
       AND NOT EXISTS (SELECT FROM wallet_purchase_lots WHERE purchase_id = o.id)

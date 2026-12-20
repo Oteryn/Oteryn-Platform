@@ -1081,7 +1081,7 @@ impl Service {
         }
 
         let loss = scoped_event_id(environment, merchant, &loss)?;
-        let retired = sqlx::query(
+        let retired_loss = sqlx::query(
             "INSERT INTO stripe_dispute_reinstatements(environment,merchant,event_id,order_id,reversal_id,loss_record)
              SELECT $1,$2,$3,$4,r.id,to_jsonb(r) FROM coin_capture_reversals r
              WHERE r.order_id=$4 AND r.event_id=$5 AND r.phase='lost' AND r.dispute_id=$6
@@ -1090,7 +1090,9 @@ impl Service {
         ).bind(environment).bind(merchant).bind(&event.event_id).bind(binding.order_id)
             .bind(&loss).bind(&dispute.id).bind(effect.amount.minor_units)
             .execute(&mut *tx).await?.rows_affected();
-        let retired = if retired == 0 && effect.amount.minor_units == binding.minor_units {
+        // A backfilled loss can also have a native fence for the same event.
+        // When only a native fence exists, preserve it as the reinstatement record.
+        let recorded_native_loss = if effect.amount.minor_units == binding.minor_units {
             sqlx::query(
                 "WITH retired AS (
                      DELETE FROM coin_purchase_reversals r
@@ -1099,13 +1101,13 @@ impl Service {
                      RETURNING r.id,to_jsonb(r) AS record
                  )
                  INSERT INTO stripe_dispute_reinstatements(environment,merchant,event_id,order_id,reversal_id,loss_record)
-                 SELECT $1,$2,$3,$4,id,record FROM retired",
+                 SELECT $1,$2,$3,$4,id,record FROM retired WHERE $6",
             ).bind(environment).bind(merchant).bind(&event.event_id).bind(binding.order_id)
-                .bind(loss).execute(&mut *tx).await?.rows_affected()
+                .bind(loss).bind(retired_loss == 0).execute(&mut *tx).await?.rows_affected()
         } else {
-            retired
+            0
         };
-        if retired == 0 {
+        if retired_loss == 0 && recorded_native_loss == 0 {
             return Ok(false);
         }
         let (_, _, covered) =
