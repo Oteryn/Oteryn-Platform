@@ -73,3 +73,8 @@ refuse redirects. The suite honors `HTTPS_PROXY` and, when explicitly supplied
 through `CODEX_PROXY_CERT`, Chromium trusts the proxy CA by public-key pin.
 The reporter prints test statuses and failure locations. Traces, screenshots,
 and video are disabled.
+
+## Bazaar readiness (gap 43)
+
+`gap-43.spec.mjs` runs with its own configuration:
+`npx playwright test -c staging/gap-43.config.mjs` from `portal-rs/e2e`.

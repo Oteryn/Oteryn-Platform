@@ -1,0 +1,8 @@
+{% extends "bazaar/layout.html" %}
+{% block title %}{{ self.t("authority-title") }}{% endblock %}
+{% block content %}
+<h1>{{ self.t("authority-title") }}</h1>
+<p>{{ self.t("authority-unavailable") }}</p>
+<nav aria-label="{{ self.t("navigation") }}"><a href="/{{ lang }}/bazaar/history">{{ self.history_text("history-title") }}</a> <a href="/{{ lang }}/account/bazaar/history">{{ self.history_text("own-title") }}</a></nav>
+<p><a class="op-link" href="/{{ lang }}/bazaar/readiness">{{ self.t("readiness-title") }}</a></p>
+{% endblock %}
