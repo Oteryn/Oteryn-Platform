@@ -2,7 +2,7 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State},
+    extract::{ConnectInfo, FromRequest, Multipart, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -146,15 +146,29 @@ pub(super) fn router(
     game_enabled: bool,
     intake_qualified: bool,
 ) -> Router {
-    let notifications = oteryn_notify::Unsubscribe::configured()
-        .ok()
-        .map(|unsubscribe| {
-            Arc::new(oteryn_notify::Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(AccountState(pool.clone())),
-                unsubscribe,
-            })
-        });
+    router_with_signer(
+        pool,
+        termination,
+        game_enabled,
+        intake_qualified,
+        oteryn_notify::Unsubscribe::configured().ok(),
+    )
+}
+
+fn router_with_signer(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+    intake_qualified: bool,
+    signer: Option<oteryn_notify::Unsubscribe>,
+) -> Router {
+    let notifications = signer.map(|unsubscribe| {
+        Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(AccountState(pool.clone())),
+            unsubscribe,
+        })
+    });
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
@@ -188,7 +202,7 @@ pub(super) fn router(
     if notifications.is_some() {
         routes = routes.merge(Router::new().route(
             "/{lang}/unsubscribe",
-            axum::routing::post(one_click_unsubscribe),
+            axum::routing::post(one_click_unsubscribe).options(probe_unsubscribe),
         ));
     }
     let routes = routes
@@ -630,6 +644,30 @@ async fn one_click_unsubscribe(
     one_click(request, multipart).await?;
     let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
     unsubscribe(&st, &limiter, l, peer, &headers, &q.token).await
+}
+
+// Verify the same token as the public handlers without creating a browser
+// session, consuming browser rate-limit quota, or changing consent.
+async fn probe_unsubscribe(
+    State(st): State<Services>,
+    Path(lang): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !matches!(lang.as_str(), "pl" | "en") {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let token = headers
+        .get(oteryn_notify::UNSUBSCRIBE_PROBE_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    unsubscribe_target(&st, token)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            (header::CACHE_CONTROL.as_str(), "no-store"),
+            (oteryn_notify::UNSUBSCRIBE_PROBE_READY, "1"),
+        ],
+    ))
 }
 
 fn unsubscribe_target<'a>(
@@ -1812,3 +1850,7 @@ mod proof_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "account_lifecycle_unsubscribe_tests.rs"]
+mod unsubscribe_tests;
