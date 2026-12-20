@@ -367,7 +367,7 @@ async fn finish_browser_login(
     native_checkout: Option<&str>,
     report: Option<&str>,
 ) -> (Uuid, serde_json::Value, String) {
-    finish_browser_login_within(db, native_checkout, None).await
+    finish_browser_login_within(db, native_checkout, report, None).await
 }
 
 /// `lifetime` ends the anonymous session's idle and absolute deadlines that
@@ -375,6 +375,7 @@ async fn finish_browser_login(
 async fn finish_browser_login_within(
     db: &database::Database,
     native_checkout: Option<&str>,
+    report: Option<&str>,
     lifetime: Option<&str>,
 ) -> (Uuid, serde_json::Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
@@ -640,6 +641,7 @@ async fn passkey_login_near_the_absolute_deadline_keeps_its_continuation() {
         let (account, result, _) = finish_browser_login_within(
             &db,
             native.then_some(checkout.as_str()),
+            None,
             Some("2 minutes"),
         )
         .await;
