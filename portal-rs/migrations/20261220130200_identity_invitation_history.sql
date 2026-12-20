@@ -1,8 +1,22 @@
-CREATE FUNCTION referral_email_is_shared(invite_id uuid, invite_kind text) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT invite_kind='new' AND EXISTS (
-        SELECT FROM referral_email_attempts WHERE invitation_id=invite_id OFFSET 1
-    );
+CREATE FUNCTION referral_email_is_shared(invite_id uuid, invite_kind text, recipient_owner uuid)
+RETURNS boolean LANGUAGE sql STABLE AS $$
+    -- A resend is shared only when address history identifies another mailbox
+    -- owner between sends. The supplied owner is bound to the invitation or
+    -- established by the verified legacy erasure request.
+    WITH send_span AS (
+        SELECT min(created_at) AS first_send, max(created_at) AS last_send
+        FROM referral_email_attempts WHERE invitation_id=invite_id
+    ), owners AS (
+        SELECT recipient_owner AS account_id
+        UNION
+        SELECT e.account_id
+        FROM referral_email_invitations i
+        CROSS JOIN send_span s
+        JOIN account_email_changes e ON lower(e.old_email)=lower(i.recipient)
+        WHERE i.id=invite_id AND e.kind='primary'
+          AND e.applied_at BETWEEN s.first_send AND s.last_send
+    )
+    SELECT invite_kind='new' AND count(DISTINCT account_id)>1 FROM owners;
 $$;
 
 CREATE OR REPLACE FUNCTION platform_dispose_account_records(closure_id uuid) RETURNS boolean
@@ -57,7 +71,7 @@ BEGIN
     SELECT ARRAY(
         SELECT i.id FROM referral_email_invitations i
         WHERE i.id=ANY(referral_ids)
-          AND (i.inviter_id=subject_id OR NOT referral_email_is_shared(i.id,i.kind))
+          AND (i.inviter_id=subject_id OR NOT referral_email_is_shared(i.id,i.kind,subject_id))
     ) INTO referral_ids;
     DELETE FROM referral_email_attempts WHERE invitation_id=ANY(referral_ids);
     DELETE FROM referral_email_invitations WHERE id=ANY(referral_ids);
@@ -160,7 +174,7 @@ BEGIN
         WHERE i.id=ANY(referral_ids) AND (
             i.inviter_id=subject_id OR (
                 (i.recipient_account_id IS NULL OR i.recipient_account_id=subject_id)
-                AND NOT referral_email_is_shared(i.id,i.kind)
+                AND NOT referral_email_is_shared(i.id,i.kind,subject_id)
             )
         )
     ) INTO referral_ids;

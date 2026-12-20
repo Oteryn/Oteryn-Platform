@@ -402,8 +402,8 @@ pub(crate) async fn history(
     // Keep cursor URLs keyed by ID, but page using the same order as the list.
     // Recovered baselines may have a higher ID than later editions.
     let before_saved_at: Option<time::OffsetDateTime> = match query.before {
-        Some(id) => Some(
-            sqlx::query_scalar(
+        Some(id) => {
+            let saved_at = sqlx::query_scalar(
                 "SELECT saved_at FROM editorial_revisions
                  WHERE kind=$1 AND object_key=$2 AND locale=$3 AND id=$4",
             )
@@ -413,9 +413,14 @@ pub(crate) async fn history(
             .bind(id)
             .fetch_optional(&mut *connection)
             .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .ok_or(StatusCode::NOT_FOUND)?,
-        ),
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            // Deleted news history accepts the legacy empty-page bound.
+            let archived_end = id == 1 && current.is_none() && matches!(target, Target::News(_));
+            if saved_at.is_none() && !archived_end {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            saved_at
+        }
         None => None,
     };
     let mut rows: Vec<Revision> = sqlx::query_as(
@@ -423,7 +428,7 @@ pub(crate) async fn history(
                 to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS timestamp,
                 to_char(saved_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS \"UTC\"') AS saved_at
          FROM editorial_revisions r WHERE kind=$1 AND object_key=$2 AND locale=$3
-           AND ($4::timestamptz IS NULL OR (r.saved_at, r.id) < ($4, $5))
+           AND ($5::bigint IS NULL OR (r.saved_at, r.id) < ($4::timestamptz, $5))
          ORDER BY r.saved_at DESC, r.id DESC LIMIT 11",
     ).bind(kind).bind(&key).bind(locale).bind(before_saved_at).bind(query.before)
      .fetch_all(&mut *connection).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;

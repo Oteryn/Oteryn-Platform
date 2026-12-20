@@ -1584,7 +1584,7 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
         let response = legacy
             .clone()
             .oneshot(
-                Request::get(uri)
+                Request::get(uri.as_str())
                     .extension(ConnectInfo(
                         "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
                     ))
@@ -1594,6 +1594,16 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
             .await
             .unwrap();
         assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let (path, query) = uri.split_once('?').unwrap();
+            let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(html.contains(&format!(r#"<link rel="canonical" href="{path}">"#)));
+            assert!(html.contains(&format!(
+                r#"<link rel="alternate" hreflang="pl" href="/pl{}?{query}">"#,
+                &path[3..]
+            )));
+        }
     }
     let uri = format!(
         "/atlas/spawns?version={version}&publication={stale}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"

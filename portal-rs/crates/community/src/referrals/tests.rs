@@ -4258,6 +4258,82 @@ async fn redeemed_referral_mail_is_disposed_for_browser_and_signup() {
 }
 
 #[tokio::test]
+async fn reissued_new_referral_erases_two_sends_for_one_mailbox_owner() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let inviter = db.account().await;
+    for (mailbox, bound) in [
+        ("accepted-twice@example.test", true),
+        ("legacy-twice@example.test", false),
+    ] {
+        db.campaign
+            .email(inviter, mailbox, Kind::New)
+            .await
+            .unwrap();
+        let code: Uuid = sqlx::query_scalar(
+            "UPDATE referral_email_invitations SET created_at=now()-interval '65 days'
+             WHERE recipient=$1 RETURNING id",
+        )
+        .bind(mailbox)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        db.campaign
+            .email(inviter, mailbox, Kind::New)
+            .await
+            .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES($1,'test-only','en','active',clock_timestamp()) RETURNING id",
+        )
+        .bind(mailbox)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if bound {
+            db.campaign.accept(owner, code).await.unwrap();
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM referral_email_attempts WHERE invitation_id=$1",
+            )
+            .bind(code)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+            2
+        );
+        let closure = dispose_referral_mailbox(&db, owner).await;
+        if !bound {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT platform_erase_legacy_invitations($1,$2,$3)")
+                    .bind(closure)
+                    .bind(vec![code])
+                    .bind(Vec::<Uuid>::new())
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM referral_email_invitations
+                    WHERE id=$1 OR recipient=$2 OR recipient_account_id=$3)
+                 OR EXISTS(SELECT FROM referral_email_attempts WHERE invitation_id=$1)",
+            )
+            .bind(code)
+            .bind(mailbox)
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
 async fn reissued_new_referral_keeps_history_shared_by_mailbox_owners() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open().await.expect("PostgreSQL required");
@@ -4281,6 +4357,17 @@ async fn reissued_new_referral_keeps_history_shared_by_mailbox_owners() {
         .bind(mailbox)
     };
     let previous = register().fetch_one(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+             revert_hash,immediate,apply_after,expires_at,revert_until,confirmed_at,applied_at)
+         VALUES($1,'primary',$2,'former-new-owner@example.test',sha256(convert_to('confirm','UTF8')),
+                sha256(convert_to('revert','UTF8')),true,now(),now(),now(),now(),now())",
+    )
+    .bind(previous)
+    .bind(mailbox)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     sqlx::query("UPDATE accounts SET email='former-new-owner@example.test' WHERE id=$1")
         .bind(previous)
         .execute(&db.pool)

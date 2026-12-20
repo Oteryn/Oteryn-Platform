@@ -421,12 +421,11 @@ async function atlasSpawns(publication, manifests, redraw, scheduleDraw, install
       input.readOnly=true;
       announce(outcome, '');
       try {
-        // Keep the original coordinates with the operation when retrying the same text.
-        if (attempt?.text !== input.value) {
-          attempt = {
-            version:publication, x:state.x, y:state.y, floor:state.z,
-            text:input.value, operation_id:crypto.randomUUID(),
-          };
+        const payload = {
+          version:publication, x:state.x, y:state.y, floor:state.z, text:input.value,
+        };
+        if (!attempt || Object.entries(payload).some(([key, value]) => attempt[key] !== value)) {
+          attempt = {...payload, operation_id:crypto.randomUUID()};
         }
         const response = await mutate(url,'POST',attempt);
         if (onSaved) await onSaved(response);

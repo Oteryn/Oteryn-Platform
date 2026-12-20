@@ -1031,7 +1031,7 @@ struct Detail {
     facts: Vec<(String, String)>,
     editorial: String,
     route: String,
-    suffix: &'static str,
+    suffix: String,
 }
 impl Detail {
     fn t(&self, key: &str) -> String {
@@ -1167,11 +1167,10 @@ async fn detail(
     render(Detail {
         title: card.title.clone(),
         entity: card,
-        route: match query.version {
-            Some(version) => format!("/wiki/{kind}/{}?version={version}", segment(key)),
-            None => format!("/wiki/{kind}/{}", segment(key)),
-        },
-        suffix: "",
+        route: format!("/wiki/{kind}/{}", segment(key)),
+        suffix: query
+            .version
+            .map_or_else(String::new, |version| format!("?version={version}")),
         lang,
         kind: kind.into(),
         key: key.into(),

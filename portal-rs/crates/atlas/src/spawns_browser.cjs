@@ -232,9 +232,6 @@ async function huntingPlacesLayer(browser, page, origin) {
     });
     await page.keyboard.press('Enter');
     await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
-    await page.locator('#atlas').focus();
-    await page.keyboard.press('ArrowRight');
-    await page.waitForURL(url => url.searchParams.get('x') === '228');
     await save.focus();
     await page.keyboard.press('Enter');
     await page.getByRole('link',{name:'Browser marker',exact:true}).waitFor();
@@ -244,6 +241,29 @@ async function huntingPlacesLayer(browser, page, origin) {
     const waypoint = await page.getByRole('link',{name:'Browser marker',exact:true}).getAttribute('href');
     assert.equal((await page.request.get(new URL(waypoint, origin).href)).status(), 200);
     await focused(save);
+    const movedAttempts = [];
+    await page.route(markerPath, async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      movedAttempts.push(route.request().postDataJSON());
+      if (movedAttempts.length === 1) return route.fulfill({status: 422});
+      return route.continue();
+    });
+    await markerInput.fill('Moved marker');
+    await save.click();
+    await page.getByRole('status').filter({hasText:'Unavailable or invalid input. Please try again.'}).waitFor();
+    await page.locator('#atlas').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForURL(url => url.searchParams.get('x') === '228');
+    await save.click();
+    const moved = page.getByRole('link', {name:'Moved marker', exact:true});
+    await moved.waitFor();
+    assert.equal(movedAttempts.length, 2);
+    assert.equal(movedAttempts[0].x, 100);
+    assert.equal(movedAttempts[1].x, 228);
+    assert.equal(movedAttempts[0].text, movedAttempts[1].text);
+    assert.notEqual(movedAttempts[0].operation_id, movedAttempts[1].operation_id);
+    assert.match(await moved.getAttribute('href'), /\/7\/228\/200\?/);
+    await page.unroute(markerPath);
     // Hold the spawns load behind the report refusal: a late load must not erase the refusal.
     let release; const held=new Promise(resolve=>{release=resolve;});
     await page.route('**/atlas/spawns?*',async route=>{await held; await route.continue();});
