@@ -162,8 +162,9 @@ impl Filter {
         let today = OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
         if self.game_after.is_some() && self.game_before.is_some()
             || self.game_before.as_ref().is_some_and(|cursor| {
-            cursor.day > today || cursor.day < today - time::Duration::days(1)
-        }) {
+                cursor.day > today || cursor.day < today - time::Duration::days(1)
+            })
+        {
             return Err(Error::BadInput);
         }
         Ok(())
@@ -920,43 +921,49 @@ pub(crate) async fn page<B: Backend>(
                     .as_ref()
                     .is_none_or(|cursor| cursor.peer != next.peer)
             }) {
-                game_next = Some(page_query(&filter, lang, filter.before, Some(snapshot.query_id), None)?);
+                game_next = Some(page_query(
+                    &filter,
+                    lang,
+                    filter.before,
+                    Some(snapshot.query_id),
+                    None,
+                )?);
             }
             if filter.has_local_game_filter() {
                 game_partial = Some(tr(lang, "game-audit-partial"));
             }
             let scope_free = tr(lang, "game-target-none");
             let mut lines: Vec<_> = snapshot
-                    .rows
-                    .iter()
-                    .filter(|r| {
-                        filter.request_id.is_none_or(|id| id == r.request_id)
-                            && filter.admin.is_none_or(|id| id.to_string() == r.admin)
-                            && filter
-                                .operation
-                                .as_ref()
-                                .is_none_or(|op| op == &r.operation)
-                            && r.target.matches(&filter)
-                    })
-                    .take(PAGE_SIZE)
-                    .map(|r| {
-                        let target = filter
-                            .target
-                            .as_deref()
-                            .or_else(|| r.target.selected(filter.target_kind))
-                            .unwrap_or(&scope_free);
-                        format!(
-                            "{} · {} · {} · {} · {} · {} · {}",
-                            r.request_id,
-                            r.ledger_id,
-                            r.admin,
-                            r.operation,
-                            target,
-                            r.status,
-                            r.observed_at,
-                        )
-                    })
-                    .collect();
+                .rows
+                .iter()
+                .filter(|r| {
+                    filter.request_id.is_none_or(|id| id == r.request_id)
+                        && filter.admin.is_none_or(|id| id.to_string() == r.admin)
+                        && filter
+                            .operation
+                            .as_ref()
+                            .is_none_or(|op| op == &r.operation)
+                        && r.target.matches(&filter)
+                })
+                .take(PAGE_SIZE)
+                .map(|r| {
+                    let target = filter
+                        .target
+                        .as_deref()
+                        .or_else(|| r.target.selected(filter.target_kind))
+                        .unwrap_or(&scope_free);
+                    format!(
+                        "{} · {} · {} · {} · {} · {} · {}",
+                        r.request_id,
+                        r.ledger_id,
+                        r.admin,
+                        r.operation,
+                        target,
+                        r.status,
+                        r.observed_at,
+                    )
+                })
+                .collect();
             if lines.is_empty() && game_next.is_some() {
                 lines.push(tr(lang, "game-audit-page-empty"));
             }

@@ -256,7 +256,7 @@ pub(crate) async fn create(
             }
             crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite)
                 .await?;
-            return Ok(id);
+            return Ok(Some(id));
         }
     }
     let (policy, limit, window_seconds) = STAFF_INVITATION_ISSUANCE;

@@ -575,7 +575,7 @@ async fn postgres_character_services_navigation_stays_on_staff_panel() -> TestRe
         )
         .await?;
     let ordinary = db.account("character-owner@example.invalid", None).await?;
-    let app = db.compose(configured_router(db.pool.clone())?);
+    let app = db.compose(configured_router(db.pool.clone(), false)?);
     let disabled = character_services_router(db.pool.clone(), panel_config(false));
     for lang in ["en", "pl"] {
         let path = format!("/{lang}/admin/character-services");

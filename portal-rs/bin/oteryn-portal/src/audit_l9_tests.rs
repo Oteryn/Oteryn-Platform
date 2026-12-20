@@ -1261,7 +1261,7 @@ async fn production_staff_invitation_delivers_localized_links() -> Result {
         .await?;
     let browser = browser(pool, Some(staff)).await?;
     crate::test_staff::browser(pool, staff, &browser.0).await?;
-    let admin = oteryn_admin::web::configured_router(pool.clone())?;
+    let admin = oteryn_admin::web::configured_router(pool.clone(), false)?;
     for lang in ["en", "pl"] {
         let mut form = request(
             "POST",

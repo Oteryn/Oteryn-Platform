@@ -793,10 +793,18 @@ async fn show_challenge(
     if native_query.is_empty() && (staff.is_some() || shared.is_some()) {
         login_query = staff_login_query(staff.as_deref(), shared.as_deref());
         if login_query.is_empty() {
-            login_query = session
-                                .get(if staff.is_some() { STAFF_CHALLENGE_RETURN } else { SHARED_CHALLENGE_RETURN })
+            let mut target = session
+                .get(if staff.is_some() {
+                    STAFF_CHALLENGE_RETURN
+                } else {
+                    SHARED_CHALLENGE_RETURN
+                })
                 .await
-                .map_err(unavailable)?
+                .map_err(unavailable)?;
+            if target.is_none() {
+                target = session.get(STAFF_RETURN).await.map_err(unavailable)?;
+            }
+            login_query = target
                 .as_deref()
                 .and_then(staff_host::shared_return_path)
                 .filter(|target| staff.is_none() || *target != "/admin")
@@ -1043,7 +1051,11 @@ async fn establish(
             .await
             .map_err(unavailable)?;
     let mut response = if staff {
-        staff_host::login_destination(data[STAFF_CHALLENGE_RETURN_KEY].as_str())
+        staff_host::login_destination(
+            data[STAFF_CHALLENGE_RETURN_KEY]
+                .as_str()
+                .or_else(|| data[STAFF_RETURN.name()].as_str()),
+        )
     } else {
         let chosen = selected.is_some();
         let (target, key) = match selected {

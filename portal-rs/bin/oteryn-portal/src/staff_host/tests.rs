@@ -2422,7 +2422,7 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
     let email = "pass-operator@example.test";
     let (account, _, codes) = enrolled_staff_operator(pool, email).await?;
     let cookie = if panel_enabled {
-        finish_mfa(&app, STAFF, "/en/login", email, &codes[0], "/admin").await?
+        finish_mfa(&app, pool, STAFF, "/en/login", email, &codes[0], "/admin").await?
     } else {
         String::new()
     };

@@ -1501,6 +1501,15 @@ async fn game_audit_pagination(
     assert!(links[0].contains("&before=") && !links[0].contains("&game_after="));
     assert!(links[1].contains(&format!("game_after={first_id}")) && !links[1].contains("&before="));
     assert!(!first_html.contains(peer));
+    let changed_target = links[1].replace("target=world-a", "target=world-b");
+    assert_ne!(changed_target, links[1]);
+    assert_eq!(
+        browser_response(reads, cookie, &changed_target)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(poll(internal).await?.is_empty());
     browser_get(reads, cookie, &links[1]).await?;
     let older = next_ledger_query(internal).await?;
     assert_eq!(older.params.0["cursor"], peer);
