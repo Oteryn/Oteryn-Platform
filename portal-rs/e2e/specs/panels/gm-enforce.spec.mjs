@@ -535,6 +535,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   const create = '/admin/moderation/enforcement/create';
   expect((await page.goto(create)).status()).toBe(200);
   const form = page.locator('form').filter({ has: page.locator('[value=issue_game_sanction]') });
+  await expect(form).toBeVisible();
   const { target, fields } = await formPayload(form);
   const effective = Math.floor(Date.now() / 1000);
   const input = {
@@ -589,6 +590,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);
+  expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
   expect((await post(page, target, input)).status()).toBe(303);
   expect((await post(page, target, input)).status()).toBe(303);
   expect((await post(page, target, { ...input, reason_code: '43' })).status()).toBe(409);
@@ -596,6 +598,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   const readGame = enforcementGame();
   const applied = await readGame(operation, {
     account_id: owner.id, character_id: character, profile: 'JAIL', intent: 'APPLY', decision_revision: 1,
+    policy_revision: Number(process.env.PORTAL_GAME_ENFORCEMENT_POLICY_REVISION),
   });
   const stream = applied.command.sanction_stream_id;
   expect(await query('SELECT operation_id FROM support_enforcement_commands WHERE sanction_stream_id=$1', [stream]))

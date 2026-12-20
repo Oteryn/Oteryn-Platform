@@ -404,13 +404,9 @@ pub async fn with_chrome(
                 (
                     axum::http::StatusCode::CONFLICT,
                     Some(TicketConflict::StaleVersion { recovery_path }),
-                ) => oteryn_ui::stale_form(&chrome, recovery_path),
+                ) => oteryn_ui::ticket_conflict(&chrome, Some(recovery_path)),
                 (axum::http::StatusCode::CONFLICT, Some(TicketConflict::State)) => {
-                    oteryn_ui::error_with_message(
-                        &chrome,
-                        status,
-                        &chrome.text("error-409-ticket-state-description"),
-                    )
+                    oteryn_ui::ticket_conflict(&chrome, None)
                 }
                 (axum::http::StatusCode::FORBIDDEN, None) if ticket_refusal => {
                     oteryn_ui::error_with_message(
