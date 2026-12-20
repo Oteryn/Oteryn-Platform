@@ -2091,3 +2091,159 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_shared_http_host_completes_mfa_from_the_public_origin() -> TestResult {
+    const CHILD: &str = "SHARED_HTTP_HOST_MFA_TEST_CHILD";
+    const HOST: &str = "localhost";
+    if std::env::var_os(CHILD).is_none() {
+        for panel in ["true", "false"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "postgres_shared_http_host_completes_mfa_from_the_public_origin",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", HOST)
+                .env("OTERYN_PUBLIC_ORIGIN", format!("http://{HOST}"))
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+                .env("OTERYN_ADMIN_CONSOLE", "true")
+                .env("OTERYN_ACCOUNT_MFA", "true")
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .env("OTERYN_ENV", "testing")
+                .env("APP_ENV", "testing")
+                .status()?;
+            assert!(result.success(), "panel {panel}");
+        }
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "shared-http-operator@example.test";
+    let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
+    let app = browser_app(pool, HOST).await?;
+    let post = |path: &str, cookie: &str, origin: &str, data: String| {
+        browser_request(path, HOST)
+            .method(Method::POST)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, origin)
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(data))
+    };
+    let public_origin = format!("http://{HOST}");
+    let response = app
+        .clone()
+        .oneshot(browser_request("/en/login", HOST).body(Body::empty())?)
+        .await?;
+    let (cookie, csrf, _) = form_page(response).await?;
+    let form = serde_urlencoded::to_string([
+        ("_csrf", csrf.as_str()),
+        ("email", email),
+        ("password", "test password"),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(post("/en/login", &cookie, &public_origin, form)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let pending_cookie = session_cookie(&response)?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request("/en/mfa/challenge", HOST)
+                .header(header::COOKIE, &pending_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let csrf = csrf_token(&html)?;
+    let code = codes.first().ok_or("code")?;
+    let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", code.as_str())])?;
+    // An HTTPS origin for the same host is a different browser origin.
+    let refused = app
+        .clone()
+        .oneshot(post(
+            "/en/mfa/challenge",
+            &pending_cookie,
+            &format!("https://{HOST}"),
+            data.clone(),
+        )?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(post(
+            "/en/mfa/challenge",
+            &pending_cookie,
+            &public_origin,
+            data,
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/");
+    let cookie = session_cookie(&response)?;
+    assert_ne!(cookie, pending_cookie);
+
+    let page = app
+        .clone()
+        .oneshot(
+            browser_request("/en/account/sudo", HOST)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+    let csrf = csrf_token(&html)?;
+    let code = fresh_confirmation_code(pool, account, &totp).await?;
+    let data = serde_urlencoded::to_string([
+        ("_csrf", csrf),
+        ("current_password", "test password"),
+        ("totp", code.as_str()),
+    ])?;
+    let response = app
+        .clone()
+        .oneshot(post("/en/account/sudo", &cookie, &public_origin, data)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let rotated = session_cookie(&response)?;
+    let token: String = sqlx::query_scalar(
+        "SELECT csrf_token FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE a.email=$1 AND s.sudo_until>now()",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await?;
+    let logout = || serde_urlencoded::to_string([("_csrf", token.as_str())]);
+    let refused = app
+        .clone()
+        .oneshot(post(
+            "/en/logout",
+            &rotated,
+            &format!("https://{HOST}"),
+            logout()?,
+        )?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(post("/en/logout", &rotated, &public_origin, logout()?)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/");
+    let sessions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM web_sessions s JOIN accounts a ON a.id=s.account_id WHERE a.email=$1",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(sessions, 0);
+    Ok(())
+}
