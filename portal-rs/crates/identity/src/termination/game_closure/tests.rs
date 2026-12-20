@@ -949,6 +949,111 @@ async fn first_historical_close_with_restore_authority(
 }
 
 #[tokio::test]
+async fn postgres_first_historical_close_receipt_can_be_reviewed_after_projection_conflict()
+-> TestResult {
+    use axum::http::StatusCode;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let account = db.account().await?;
+    let actor = r5_operator(&db).await?;
+    let (termination, intent) = issue(&db, &service(&db, b.clone()), account).await;
+    let now = r5_now(&db).await?;
+    let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
+    seed_surviving_close_restore(&db, &b.authority, 5, now).await?;
+    recovery.0.store(5, Ordering::SeqCst);
+
+    let post = |path, bytes| r5_ingest(&db, b.clone(), path, bytes, true);
+    let send_receipt = || post("character-commands/receipt", receipt.clone());
+    assert_eq!(send_receipt().await?, StatusCode::SERVICE_UNAVAILABLE);
+    let pending = b.pending_intents(&db.pool, 0, 10).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        Intent::parse(&pending[0])?.operation_id,
+        intent.operation_id
+    );
+
+    projection.source_observed_at = now.to_string();
+    projection.projection_epoch = "4".into();
+    watermark
+        .projection_epoch
+        .clone_from(&projection.projection_epoch);
+    let mut wrong = projection.clone();
+    wrong.closures[0].receipt_digest = wire::hex(&digest(b"unrelated receipt"));
+    assert_eq!(
+        post("account-closure", serde_json::to_vec(&wrong)?).await?,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post("account-closure/watermark", serde_json::to_vec(&watermark)?).await?,
+        StatusCode::OK
+    );
+    publish_empty_portfolio(&db, &b, &intent, now).await;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4' WHERE id=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1' WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(send_receipt().await?, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        post("account-closure", serde_json::to_vec(&projection)?).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(send_receipt().await?, StatusCode::SERVICE_UNAVAILABLE);
+
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    let snapshot = serde_json::to_vec(&projection)?;
+    assert_eq!(
+        post("account-closure", snapshot.clone()).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let (first, replay) = tokio::join!(send_receipt(), send_receipt());
+    assert_eq!((first?, replay?), (StatusCode::OK, StatusCode::OK));
+    assert!(b.pending_intents(&db.pool, 0, 10).await?.is_empty());
+    let restarted = boundary(settings(), Arc::new(Recovery(AtomicU64::new(5))));
+    assert_eq!(
+        r5_ingest(
+            &db,
+            restarted.clone(),
+            "character-commands/receipt",
+            receipt.clone(),
+            true
+        )
+        .await?,
+        StatusCode::OK
+    );
+    let (retained, payload): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT r.receipt,a.payload FROM plat3_closure_receipts r
+         JOIN plat3_closure_audit_outbox a USING(operation_id) WHERE r.operation_id=$1",
+    )
+    .bind(wire::id(&intent.operation_id)?)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(retained, receipt);
+    let payload = AccountClosureDecisionV1::decode(payload.as_slice())?;
+    assert_eq!(payload.receipt, receipt);
+    assert_eq!(payload.recovery_generation, 3);
+
+    let worker = service(&db, restarted.clone());
+    assert_eq!(worker.run_worker(100).await?.blocked, 1);
+    assert!(
+        restarted
+            .reconcile_quarantine(&db.pool, actor, termination.id, &digest(&snapshot))
+            .await?
+    );
+    assert_eq!(worker.run_worker(100).await?.finalized, 1);
+    assert_eq!(worker.run_worker(100).await?.finalized, 0);
+    db.close().await
+}
+
+#[tokio::test]
 async fn historical_close_replies_advertise_the_restore_proof_floor() -> TestResult {
     use axum::{
         body::{Body, to_bytes},
@@ -2681,6 +2786,50 @@ async fn operator_status_keeps_restoration_after_a_fresh_closure() -> TestResult
     delayed_resolution_commit_resolves_original_command(false, true).await
 }
 
+#[derive(askama::Template)]
+#[template(
+    path = "account/lifecycle/status.html",
+    config = "../../templates/account/lifecycle/askama.toml"
+)]
+struct RenderedClosureStatus<'a> {
+    closure: Option<&'a super::super::status::ClosureStatus>,
+    messages: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
+}
+
+impl RenderedClosureStatus<'_> {
+    fn text(&self, key: &str) -> String {
+        let message = self.messages.get_message(key).unwrap();
+        self.messages
+            .format_pattern(message.value().unwrap(), None, &mut vec![])
+            .into_owned()
+    }
+}
+
+fn assert_closure_status_messages(
+    status: &super::super::status::ClosureStatus,
+    expected: [&str; 2],
+) -> TestResult {
+    use askama::Template;
+    for ((lang, resource), expected) in [
+        ("pl", include_str!("../../account_lifecycle_pl.ftl")),
+        ("en", include_str!("../../account_lifecycle_en.ftl")),
+    ]
+    .into_iter()
+    .zip(expected)
+    {
+        let resource = fluent_bundle::FluentResource::try_new(resource.to_owned()).unwrap();
+        let mut messages = fluent_bundle::FluentBundle::new(vec![lang.parse()?]);
+        messages.add_resource(resource).unwrap();
+        let html = RenderedClosureStatus {
+            closure: Some(status),
+            messages,
+        }
+        .render()?;
+        assert!(html.contains(expected), "missing {lang} status: {html}");
+    }
+    Ok(())
+}
+
 async fn delayed_resolution_commit_resolves_original_command(
     finalize: bool,
     start_another: bool,
@@ -2784,6 +2933,21 @@ async fn delayed_resolution_commit_resolves_original_command(
         .ok_or("missing closure")?;
     assert_eq!(status.platform, platform_state);
     assert_eq!(status.game, GameState::Confirmed);
+    assert_eq!(s.latest_status(account).await?.as_ref(), Some(&status));
+    assert_closure_status_messages(
+        &status,
+        if finalize {
+            [
+                "Gra potwierdziła decyzję o zamknięciu konta.",
+                "Game confirmed the final closure decision.",
+            ]
+        } else {
+            [
+                "Gra potwierdziła przywrócenie konta.",
+                "Game confirmed restoration.",
+            ]
+        },
+    )?;
     if start_another {
         let (next, intent) = issue(&db, &s, account).await;
         let (_, mut next_projection, _) =
@@ -2976,6 +3140,73 @@ async fn delayed_resolution_commit_resolves_original_command(
     );
     assert_eq!(s.latest_status(account).await?.as_ref(), Some(&status));
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_first_surviving_resolution_requires_newer_complete_cut() -> TestResult {
+    use axum::http::StatusCode;
+
+    for finalize in [false, true] {
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+        let b = boundary(settings(), recovery.clone());
+        let s = service(&db, b.clone());
+        let account = db.account().await?;
+        let (termination, close) = issue(&db, &s, account).await;
+        publish(&db, &b, &close, true).await;
+        if finalize {
+            assert!(s.finalize(account).await?);
+        } else {
+            s.cancel(
+                account,
+                &ActorProof(account.to_string()),
+                "termination test password",
+            )
+            .await?;
+        }
+        let intent = r5_resolution(&db, termination.id).await?;
+        let now = r5_now(&db).await?;
+        let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
+        seed_surviving_close_restore(&db, &b.authority, 5, now).await?;
+        recovery.0.store(5, Ordering::SeqCst);
+
+        let post = |path, bytes| r5_ingest(&db, b.clone(), path, bytes, true);
+        let send_receipt = || post("character-commands/receipt", receipt.clone());
+        assert_eq!(send_receipt().await?, StatusCode::SERVICE_UNAVAILABLE);
+        projection.projection_revision = "2".into();
+        assert_eq!(
+            post("account-closure", serde_json::to_vec(&projection)?).await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            post("account-closure/watermark", serde_json::to_vec(&watermark)?).await?,
+            StatusCode::OK
+        );
+        assert_eq!(send_receipt().await?, StatusCode::SERVICE_UNAVAILABLE);
+        projection.projection_epoch = "4".into();
+        projection.projection_revision = "1".into();
+        assert_eq!(
+            post("account-closure", serde_json::to_vec(&projection)?).await?,
+            StatusCode::OK
+        );
+        assert_eq!(send_receipt().await?, StatusCode::SERVICE_UNAVAILABLE);
+
+        watermark
+            .projection_epoch
+            .clone_from(&projection.projection_epoch);
+        assert_eq!(
+            post("account-closure/watermark", serde_json::to_vec(&watermark)?).await?,
+            StatusCode::OK
+        );
+        assert_eq!(send_receipt().await?, StatusCode::OK);
+        let status = operator_status(&db.pool, &termination.id.to_string())
+            .await?
+            .ok_or("missing closure")?;
+        assert_eq!(status.game, GameState::Confirmed);
+        assert_eq!(s.latest_status(account).await?.as_ref(), Some(&status));
+        db.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -3581,6 +3812,54 @@ async fn restore_late_cancel_receipt_keeps_recovery_pending() -> TestResult {
 #[tokio::test]
 async fn restore_late_finalize_receipt_keeps_recovery_pending() -> TestResult {
     restore_late_receipt(Some("FINALIZE"), ReceiptOrder::DelayedFirst).await
+}
+
+#[tokio::test]
+async fn postgres_rolled_back_resolution_refusal_waits_for_current_reply() -> TestResult {
+    use axum::http::StatusCode;
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(4)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let (termination, _) = issue(&db, &s, account).await;
+    s.cancel(
+        account,
+        &ActorProof(account.to_string()),
+        "termination test password",
+    )
+    .await?;
+    let resolution = r5_resolution(&db, termination.id).await?;
+    let now = r5_now(&db).await?;
+    let (raw, _, _) = publications(&resolution, now, &b.authority);
+    let old = r5_rejection(&raw, "CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION")?;
+    seed_surviving_close_restore(&db, &b.authority, 5, now).await?;
+    recovery.0.store(5, Ordering::SeqCst);
+
+    let send = |bytes| r5_ingest(&db, b.clone(), "character-commands/receipt", bytes, true);
+    let pending = || async {
+        b.pending_intents(&db.pool, 0, 10)
+            .await?
+            .iter()
+            .map(|raw| Intent::parse(raw).map(|intent| intent.operation_id))
+            .collect::<Result<Vec<_>>>()
+    };
+    assert_eq!(send(old.clone()).await?, StatusCode::OK);
+    assert!(pending().await?.contains(&resolution.operation_id));
+    let mut reply = Receipt::parse(&old)?;
+    reply.recovery_generation = "5".into();
+    let current = serde_json::to_vec(&reply)?;
+    assert_eq!(send(current.clone()).await?, StatusCode::OK);
+    let operations = pending().await?;
+    let next = r5_resolution(&db, termination.id).await?;
+    assert!(!operations.contains(&resolution.operation_id));
+    assert!(operations.contains(&next.operation_id));
+    assert_eq!(next.expected_recovery_generation, "5");
+    assert_eq!(next.lifecycle_generation, resolution.lifecycle_generation);
+    assert_eq!(next.decision, resolution.decision);
+    assert_eq!(send(current).await?, StatusCode::OK);
+    db.close().await
 }
 
 #[tokio::test]
