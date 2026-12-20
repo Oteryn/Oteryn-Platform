@@ -97,13 +97,17 @@ impl Restore {
             false
         } else {
             // Game can have lost either closure operation at the restored generation.
-            let (has_view, has_table): (bool, bool) = sqlx::query_as(
-                "SELECT to_regclass('plat3_closure_current_receipts') IS NOT NULL,
-                        to_regclass('plat3_closure_receipts') IS NOT NULL",
+            let (has_eligible, has_view, has_table, has_conflicts): (bool, bool, bool, bool) = sqlx::query_as(
+                "SELECT to_regclass('plat3_closure_eligible_receipts') IS NOT NULL,
+                        to_regclass('plat3_closure_current_receipts') IS NOT NULL,
+                        to_regclass('plat3_closure_receipts') IS NOT NULL,
+                        to_regclass('plat3_closure_receipt_conflicts') IS NOT NULL",
             )
             .fetch_one(&mut *tx)
             .await?;
-            let closure_check = if has_view {
+            let closure_check = if has_eligible {
+                Some("SELECT EXISTS(SELECT 1 FROM plat3_closure_eligible_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
+            } else if has_view {
                 Some("SELECT EXISTS(SELECT 1 FROM plat3_closure_current_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
             } else if has_table {
                 Some("SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
@@ -115,6 +119,14 @@ impl Restore {
                     .bind(&notice.restored)
                     .fetch_one(&mut *tx)
                     .await?
+            {
+                return Err(Error::Unavailable);
+            }
+            if !has_eligible && has_conflicts
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM plat3_closure_receipt_conflicts
+                     WHERE (convert_from(receipt,'UTF8')::jsonb->>'recovery_generation')::numeric >= $1::text::numeric)",
+                ).bind(&notice.restored).fetch_one(&mut *tx).await?
             {
                 return Err(Error::Unavailable);
             }
