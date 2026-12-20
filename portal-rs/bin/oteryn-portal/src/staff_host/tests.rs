@@ -558,6 +558,7 @@ async fn postgres_public_password_login_accepts_default_port_origins() -> TestRe
 
 async fn finish_mfa(
     app: &Router,
+    pool: &PgPool,
     host: &str,
     sign_in: &str,
     email: &str,
@@ -631,6 +632,22 @@ async fn finish_mfa(
     assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
     let pending_cookie = session_cookie(&response)?;
     assert_ne!(pending_cookie, cookie);
+    if host != PUBLIC {
+        let raw = pending_cookie
+            .split_once('=')
+            .ok_or("pending session cookie")?
+            .1;
+        sqlx::query(
+            "UPDATE web_sessions SET data=data||jsonb_build_object('identity.staff_return','/admin/system')
+             WHERE id_hash=$1",
+        )
+        .bind(oteryn_identity::mfa::digest(raw))
+        .execute(pool)
+        .await?;
+    }
+    if host == PUBLIC && destination.contains("return_to=staff-invites") {
+        assert_expired_confirmation_resumes_login(app, pool, &pending_cookie, destination).await?;
+    }
     let response = app
         .clone()
         .oneshot(
@@ -647,6 +664,18 @@ async fn finish_mfa(
         assert!(html.contains("<title>Account security · Oteryn</title>"));
         assert!(html.contains("id=\"portal-navigation\""));
     }
+    if host == STAFF && destination == "/admin" {
+        let public = app
+            .clone()
+            .oneshot(
+                browser_request("/en/mfa/challenge", PUBLIC)
+                    .header(header::COOKIE, &pending_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(public.status(), StatusCode::FOUND);
+        assert_eq!(public.headers()[header::LOCATION], "/en/login");
+    }
     let csrf = csrf_token(&html)?;
     let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
     let response = app
@@ -662,9 +691,63 @@ async fn finish_mfa(
         }
     );
     assert_eq!(response.headers()[header::LOCATION], destination);
+    if host == STAFF {
+        let replay = app
+            .clone()
+            .oneshot(post(
+                "/en/mfa/challenge",
+                &pending_cookie,
+                "_csrf=invalid".into(),
+            )?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
     let authenticated_cookie = session_cookie(&response)?;
     assert_ne!(authenticated_cookie, pending_cookie);
     Ok(authenticated_cookie)
+}
+
+async fn assert_expired_confirmation_resumes_login(
+    app: &Router,
+    pool: &PgPool,
+    cookie: &str,
+    destination: &str,
+) -> TestResult {
+    let raw = cookie.split_once('=').ok_or("pending session cookie")?.1;
+    let session = oteryn_identity::mfa::digest(raw);
+    let expiry: time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT t.expires_at FROM account_mfa_tokens t JOIN web_sessions s
+         ON t.token_hash=sha256(convert_to(s.data->>'mfa_pending','UTF8')) WHERE s.id_hash=$1",
+    )
+    .bind(&session)
+    .fetch_one(pool)
+    .await?;
+    let update = |expiry| {
+        sqlx::query(
+            "UPDATE account_mfa_tokens t SET expires_at=$2 FROM web_sessions s
+             WHERE t.token_hash=sha256(convert_to(s.data->>'mfa_pending','UTF8')) AND s.id_hash=$1",
+        )
+        .bind(&session)
+        .bind(expiry)
+        .execute(pool)
+    };
+    update(time::OffsetDateTime::now_utc() - time::Duration::seconds(1)).await?;
+    let response = app
+        .clone()
+        .oneshot(
+            browser_request("/en/mfa/challenge", PUBLIC)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    update(expiry).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let query = serde_urlencoded::to_string([("next", destination)])?;
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/en/login?{query}")
+    );
+    Ok(())
 }
 
 /// The portal browser stack, configured from the process environment.
@@ -757,7 +840,7 @@ async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestRes
     let query = location.strip_prefix("/login?").ok_or("admin sign-in")?;
     let sign_in = format!("/en/login?{query}");
     let code = codes.next().ok_or("code")?;
-    finish_mfa(&app, PUBLIC, &sign_in, email, code, path).await?;
+    finish_mfa(&app, pool, PUBLIC, &sign_in, email, code, path).await?;
 
     for rejected in [
         "/en/forum",
@@ -768,7 +851,7 @@ async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestRes
         let query = serde_urlencoded::to_string([("next", rejected)])?;
         let sign_in = format!("/en/login?{query}");
         let code = codes.next().ok_or("code")?;
-        finish_mfa(&app, PUBLIC, &sign_in, email, code, "/en/").await?;
+        finish_mfa(&app, pool, PUBLIC, &sign_in, email, code, "/en/").await?;
     }
     Ok(())
 }
@@ -827,6 +910,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let mut codes = codes.iter();
     let cookie = finish_mfa(
         &app,
+        pool,
         STAFF,
         location,
         email,
@@ -910,6 +994,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let location = response.headers()[header::LOCATION].to_str()?;
     let cookie = finish_mfa(
         &app,
+        pool,
         "STAFF.example.test:443",
         location,
         email,
@@ -921,6 +1006,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         let query = serde_urlencoded::to_string([("next", rejected)])?;
         finish_mfa(
             &app,
+            pool,
             STAFF,
             &format!("/en/login?{query}"),
             email,
@@ -931,6 +1017,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     }
     let public_cookie = finish_mfa(
         &app,
+        pool,
         PUBLIC,
         "/en/login?next=%2Fadmin",
         email,
@@ -1323,7 +1410,7 @@ async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
     let app = crate::registration_delivery::admission(app, true, true);
     let app = configured(oteryn_web::register::configured(app))?;
     let sign_in = "/en/login?next=%2Fadmin%2Froles";
-    let cookie = finish_mfa(&app, STAFF, sign_in, email, &codes[0], "/admin/roles").await?;
+    let cookie = finish_mfa(&app, pool, STAFF, sign_in, email, &codes[0], "/admin/roles").await?;
     let get = |path: &str, cookie: &str| -> TestResult<Request<Body>> {
         Ok(browser_request(path, STAFF)
             .header(header::COOKIE, cookie)
@@ -2006,7 +2093,7 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
         .ok_or("PostgreSQL required")?;
     let pool = &db.pool;
     let email = "shared-operator@example.test";
-    let (_, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let (account, totp, codes) = enrolled_staff_operator(pool, email).await?;
     let config = PanelConfig {
         admin_panel: true,
         host: PUBLIC.to_owned(),
@@ -2039,7 +2126,11 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
     let mut codes = codes.iter();
 
     for lang in ["en", "pl"] {
-        let confirm = format!("/{lang}/admin/roles/confirm");
+        let approval = uuid::Uuid::now_v7();
+        let before = uuid::Uuid::now_v7();
+        let confirm = format!(
+            "/{lang}/admin/roles/confirm?return_to=staff-invites&approval={approval}&before={before}"
+        );
         let response = app
             .clone()
             .oneshot(browser_request(&confirm, PUBLIC).body(Body::empty())?)
@@ -2055,6 +2146,7 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
         );
         let cookie = finish_mfa(
             &app,
+            pool,
             PUBLIC,
             &location,
             email,
@@ -2071,6 +2163,59 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
             )
             .await?;
         assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!(
+            "href=\"/admin/staff-invites?lang={lang}&#38;approval={approval}&#38;before={before}\""
+        )));
+        let resumed = app
+            .clone()
+            .oneshot(
+                browser_request(&location, PUBLIC)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(resumed.status(), StatusCode::FOUND);
+        assert_eq!(resumed.headers()[header::LOCATION], confirm);
+        let csrf = csrf_token(&html)?;
+        let code = fresh_confirmation_code(pool, account, &totp).await?;
+        for (submitted_csrf, password, status, destination) in [
+            ("invalid", "test password", StatusCode::FORBIDDEN, None),
+            (csrf, "invalid", StatusCode::FOUND, Some(confirm.clone())),
+            (
+                csrf,
+                "test password",
+                StatusCode::FOUND,
+                Some(format!(
+                    "/admin/staff-invites?lang={lang}&approval={approval}&before={before}"
+                )),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    browser_request(&confirm, PUBLIC)
+                        .method(Method::POST)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::ORIGIN, format!("https://{PUBLIC}"))
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(serde_urlencoded::to_string([
+                            ("_csrf", submitted_csrf),
+                            ("current_password", password),
+                            ("totp", code.as_str()),
+                        ])?))?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::LOCATION)
+                    .map(|value| value.to_str())
+                    .transpose()?,
+                destination.as_deref()
+            );
+        }
     }
 
     // Other validated admin destinations also survive; rejected ones fall
@@ -2081,6 +2226,7 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
     ] {
         finish_mfa(
             &app,
+            pool,
             PUBLIC,
             sign_in,
             email,

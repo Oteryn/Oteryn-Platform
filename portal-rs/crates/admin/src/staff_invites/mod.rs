@@ -369,10 +369,13 @@ impl<A: AccountStateReader> Invites<A> {
         rbac::mutation_budget(&mut tx).await?;
         rbac::authorize_mutation(&mut tx, &[], &self.auth, actor, &ISSUE).await?;
         require_recent_password(&mut tx, actor).await?;
-        // One snapshot sees either the original invitation or just the used key
-        // when retention has removed the recipient's data.
+        let proof =
+            key.staff_invite_request_proof(actor.account, request_key, &email, &roles, locale)?;
+        // The proof follows the retained invitation through recipient redaction.
+        // A disposed invitation leaves only its reserved request key.
         if let Some((id, matches)) = sqlx::query_as::<_, (Option<Uuid>, Option<bool>)>(
-            "SELECT i.id, i.email=$3 AND i.role_ids=$4 AND i.locale=$5
+            "SELECT i.id, (i.email=$3 AND i.role_ids=$4 AND i.locale=$5)
+                       OR coalesce(i.email='[redacted]' AND i.request_proof=$6, false)
              FROM staff_invite_requests r
              LEFT JOIN staff_invites i
                  ON i.invited_by=r.invited_by AND i.request_key=r.request_key
@@ -383,6 +386,7 @@ impl<A: AccountStateReader> Invites<A> {
         .bind(&email)
         .bind(&roles)
         .bind(locale)
+        .bind(proof.as_slice())
         .fetch_optional(&mut *tx)
         .await?
         {
@@ -411,12 +415,12 @@ impl<A: AccountStateReader> Invites<A> {
         let ciphertext = key.seal(&token)?;
         let id = Uuid::now_v7();
         let (created, expires): (time::OffsetDateTime, time::OffsetDateTime) = sqlx::query_as(
-            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key,requires_approval)
-             VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp()+interval '48 hours',$7,$8)
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,request_key,requires_approval,request_proof)
+             VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp(),statement_timestamp()+interval '48 hours',$7,$8,$9)
              RETURNING created_at,expires_at",
         )
         .bind(id).bind(email).bind(&roles).bind(actor.account).bind(token_hash(&token))
-        .bind(locale).bind(request_key).bind(requires_approval).fetch_one(&mut *tx).await?;
+        .bind(locale).bind(request_key).bind(requires_approval).bind(proof.as_slice()).fetch_one(&mut *tx).await?;
         oteryn_db::outbox::enqueue(
             &mut tx,
             MAIL_KIND,

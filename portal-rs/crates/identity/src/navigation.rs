@@ -215,11 +215,30 @@ pub enum SudoReturn {
     #[serde(rename = "roles")]
     StaffRoles,
     #[serde(skip)]
-    StaffInvites,
+    StaffInvites(StaffInviteReturn),
     #[serde(skip)]
     StaffEnforcement,
     #[serde(rename = "sanction-reviews")]
     SanctionReviews,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+pub struct StaffInviteReturn {
+    pub approval: Option<uuid::Uuid>,
+    pub before: Option<uuid::Uuid>,
+}
+
+impl StaffInviteReturn {
+    fn filters(self) -> String {
+        let mut query = String::new();
+        if let Some(approval) = self.approval {
+            query.push_str(&format!("&approval={approval}"));
+        }
+        if let Some(before) = self.before {
+            query.push_str(&format!("&before={before}"));
+        }
+        query
+    }
 }
 
 impl SudoReturn {
@@ -231,7 +250,9 @@ impl SudoReturn {
             Self::Mfa => "mfa",
             Self::NativeDevices => "account/security/native-devices",
             Self::StaffRoles => return "/admin/roles".into(),
-            Self::StaffInvites => return format!("/admin/staff-invites?lang={lang}"),
+            Self::StaffInvites(invites) => {
+                return format!("/admin/staff-invites?lang={lang}{}", invites.filters());
+            }
             Self::StaffEnforcement => return "/admin/moderation/enforcement/create".into(),
             Self::SanctionReviews => return format!("/admin/console/sanctions?lang={lang}"),
         };
@@ -246,7 +267,7 @@ impl SudoReturn {
             Self::Mfa => "?return_to=mfa",
             Self::NativeDevices => "?return_to=native-devices",
             Self::StaffRoles => "?return_to=roles",
-            Self::StaffInvites => "?return_to=staff-invites",
+            Self::StaffInvites(_) => "?return_to=staff-invites",
             Self::StaffEnforcement => "",
             Self::SanctionReviews => "?return_to=sanction-reviews",
         }
@@ -255,7 +276,13 @@ impl SudoReturn {
     pub fn sudo_path(self, lang: &str) -> String {
         match self {
             Self::StaffRoles => format!("/{lang}/admin/roles/confirm"),
-            Self::StaffInvites => format!("/{lang}/admin/roles/confirm{}", self.query()),
+            Self::StaffInvites(invites) => {
+                format!(
+                    "/{lang}/admin/roles/confirm{}{}",
+                    self.query(),
+                    invites.filters()
+                )
+            }
             Self::StaffEnforcement => format!("/{lang}/{GAME_ENFORCEMENT_CONFIRMATION}"),
             _ => format!("/{lang}/account/sudo{}", self.query()),
         }
