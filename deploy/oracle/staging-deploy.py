@@ -995,14 +995,12 @@ def ready(directory, tunnel=True):
             return False
         run(['docker', 'exec', worker, '/app/oteryn-portal', 'check-readiness',
              'worker', started], timeout=3)
-        if run(inspect, output=True, timeout=2).strip() != started:
-            return False
         if 'staging-gateway' in character_profile(directory).get('services', {}):
             compose(directory, 'exec', '-T', 'staging-gateway', '/app/oteryn-portal',
                     'check-readiness', 'gateway', timeout=3,
                     env={'COMPOSE_PROFILES': 'character-services'})
         # A configured connector that lost its edge fails live readiness.
-        return not tunnel or tunnel_ready(directory)
+        return (not tunnel or tunnel_ready(directory)) and run(inspect, output=True, timeout=2).strip() == started
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
@@ -1606,6 +1604,9 @@ def observe(command, selector=None):
         directory = ROOT / 'run' / sha
         if selector and not explicit_attempt and os.environ.get(SSH_ENV) == '1':
             attempt = optional_text(directory / 'ssh-attempt').strip()
+            if not attempt:
+                print(f'No retained SSH staging attempt for {sha}')
+                return 2
         try:
             live = sha == active_deployment() or sha == active_qualification()
             receipt, status = reconcile_status(directory, live, attempt or None)
