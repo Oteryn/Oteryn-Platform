@@ -83,6 +83,27 @@ print(perf_counter() - started)
                 self.assertIn(("POST", action.replace("{{ context.language }}", "{lang}")), routes)
 
 
+    def test_email_change_forms_resolve_to_registered_routes(self):
+        generated = inventory()
+        forms = {
+            form["action"]: form for form in generated["forms"]
+            if form["source"].startswith("templates/identity/email_change.html:")
+        }
+        suffixes = (
+            "/account/security/email", "/email-change/recover",
+            "/email-change/confirm/{token}", "/email-change/revert/{token}",
+        )
+        expected = {prefix + suffix for prefix in ("", "/{lang}") for suffix in suffixes}
+        self.assertEqual(set(forms[""]["actionVariants"]), expected)
+        manage = "/{{ lang }}/account/security/email/manage"
+        self.assertEqual(
+            {submit["value"] for submit in forms[manage]["submits"] if submit.get("name") == "action"},
+            {"cancel", "remove_backup"},
+        )
+        routes = {row["route"] for row in generated["routes"] if row["method"] == "POST"}
+        self.assertLessEqual(expected | {manage.replace("{{ lang }}", "{lang}"),
+                                        "/admin/console/sanctions/confirm"}, routes)
+
     def test_support_forms_resolve_by_area(self):
         generated = inventory()
         routes = {(row["method"], row["route"]) for row in generated["routes"]}

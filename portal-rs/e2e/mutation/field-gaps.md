@@ -10,10 +10,10 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 | --- | ---: | ---: |
 | admin | 609 | 596 |
 | content | 149 | 149 |
+| identity | 137 | 137 |
 | forum | 91 | 91 |
 | web | 91 | 91 |
 | bazaar | 82 | 82 |
-| identity | 76 | 76 |
 | wiki | 68 | 68 |
 | minigames | 52 | 52 |
 | community | 47 | 47 |
@@ -155,11 +155,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/panel.html:5` · `POST /admin/roles` · `account`, `action`, `role`
 - `templates/admin/registration_policy.html:19` · `POST /admin/registration-policy` · `attempt_limit`, `challenge_limit`, `enabled`, `rate_window_seconds`, `reason_en`, `reason_pl`, `revision`, `work_bits`, `work_ttl_seconds`
 - `templates/admin/registration_policy.html:71` · `POST /admin/registration-policy/confirm` · `current_password`, `totp`
-- `templates/admin/roles.html:56` · `POST /admin/roles` · `account`, `action`, `request_key`, `role`
-- `templates/admin/roles.html:83` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
-- `templates/admin/roles.html:101` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:112` · `POST /admin/roles` · `action`, `key`, `permissions`
-- `templates/admin/roles.html:122` · `POST /admin/roles` · `action`, `permission_revisions`, `permissions`, `role`
+- `templates/admin/roles.html:57` · `POST /admin/roles` · `account`, `action`, `request_key`, `role`
+- `templates/admin/roles.html:84` · `POST /admin/roles` · `action`, `grant_request`, `reason`, `version`
+- `templates/admin/roles.html:102` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:113` · `POST /admin/roles` · `action`, `key`, `permissions`
+- `templates/admin/roles.html:123` · `POST /admin/roles` · `action`, `permission_revisions`, `permissions`, `role`
 - `templates/admin/staff-invite.html:28` · `POST /{lang}/staff-invite` · `token`
 - `templates/admin/staff-invites.html:19` · `POST /admin/staff-invites` · `approve`, `reason`
 - `templates/admin/staff-invites.html:29` · `POST /admin/staff-invites` · `email`, `reason`, `request_key`, `role`
@@ -176,22 +176,22 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/community/world_uptime.html:69` · `POST /admin/world-operations` · `summary_en`, `summary_pl`
 - `templates/status/staff.html:62` · `POST /admin/status/incidents/{id}/update` · `message_en`, `message_pl`, `publication_key`
 - `templates/status/staff.html:70` · `POST /admin/status/incidents/{id}/resolve` · `message_en`, `message_pl`, `publication_key`
-- `crates/admin/src/support_web.rs:1090` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1105` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
-- `crates/admin/src/support_web.rs:1284` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
+- `crates/admin/src/support_web.rs:1088` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1103` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
+- `crates/admin/src/support_web.rs:1282` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
 
 ## content
 
@@ -224,6 +224,38 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/events/calendar.html:19` · `GET /{lang}/events/calendar/month` · `month`
 - `templates/events/calendar.html:26` · `POST /{lang}/events/calendar/month` · `zone`
 - `templates/today/section.html:4` · `GET /{lang}/today` · `date`, `world`
+
+## identity
+
+- `templates/account/lifecycle/operator.html:13` · `GET /admin/account-closure` · `lang`, `reference`
+- `templates/account/lifecycle.html:16` · `POST /{lang}/account/notifications` · `baseline`, `confirmation`, `current_password`, `events_email`, `forum_digest_email`, `mail_locale`, `news_email`, `news_portal`, `operational_email`, `operational_present`, `support_email`, `support_portal`, `token`
+- `templates/account/lifecycle.html:16` · `POST /{lang}/account/privacy/delete` · `baseline`, `confirmation`, `current_password`, `events_email`, `forum_digest_email`, `mail_locale`, `news_email`, `news_portal`, `operational_email`, `operational_present`, `support_email`, `support_portal`, `token`
+- `templates/account/lifecycle.html:16` · `POST /{lang}/account/privacy/delete/cancel` · `baseline`, `confirmation`, `current_password`, `events_email`, `forum_digest_email`, `mail_locale`, `news_email`, `news_portal`, `operational_email`, `operational_present`, `support_email`, `support_portal`, `token`
+- `templates/account/login/page.html:8` · `POST /{lang}/login` · `email`, `password`
+- `templates/account/mfa/page.html:8` · `POST /{lang}/login` · `email`, `password`
+- `templates/account/mfa/page.html:19` · `POST /{lang}/mfa/disable` · `email`, `recovery_key`
+- `templates/account/mfa/page.html:36` · `POST /{lang}/mfa/replace/confirm` · `code`, `password`
+- `templates/account/mfa/page.html:41` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
+- `templates/account/mfa/page.html:53` · `POST /{lang}/mfa/enroll` · `password`
+- `templates/account/mfa/page.html:59` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
+- `templates/account/mfa/page.html:75` · `POST /{lang}/mfa/devices` · `device`
+- `templates/account/mfa/page.html:84` · `POST /{lang}/mfa/native-devices` · `family`
+- `templates/account/native_devices.html:33` · `POST /account/security/native-devices` · `family`
+- `templates/account/native_devices.html:33` · `POST /{lang}/account/security/native-devices` · `family`
+- `templates/account/profile.html:19` · `POST /{lang}/account/profile` · `display_name`
+- `templates/account/reset/page.html:7` · `POST /{lang}/forgot-password` · `email`, `password`, `password_confirmation`, `token`
+- `templates/account/reset/page.html:7` · `POST /{lang}/reset-password` · `email`, `password`, `password_confirmation`, `token`
+- `templates/account/reset/page.html:7` · `POST /{lang}/reset-password/reissue/start` · `email`, `password`, `password_confirmation`, `token`
+- `templates/account/reset/reissue.html:15` · `POST /{lang}/reset-password/reissue/confirm` · `current_password`, `grant`, `recovery_key`
+- `templates/identity/email_change.html:2` · `POST /{lang}/account/security/email/manage` · `action`, `current_password`, `proof`, `recovery`, `target`
+- `templates/identity/email_change.html:24` · `POST /account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /{lang}/account/security/email` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/confirm/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/recover` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
+- `templates/identity/email_change.html:24` · `POST /{lang}/email-change/revert/{token}` · `backup`, `current_email`, `current_password`, `email`, `email_confirmation`, `proof`, `recovery`
 
 ## forum
 
@@ -303,29 +335,6 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/bazaar/stats.html:28` · `GET /{lang}/bazaar/stats/compare` · `left`, `right`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/account/bazaar/{listing}/bids` · `proof`, `{{ name }}`
 - `templates/store/op_confirmation.html:15` · `POST /{lang}/account/bazaar/{listing}/control` · `proof`, `{{ name }}`
-
-## identity
-
-- `templates/account/lifecycle/operator.html:13` · `GET /admin/account-closure` · `lang`, `reference`
-- `templates/account/lifecycle.html:16` · `POST /{lang}/account/notifications` · `baseline`, `confirmation`, `current_password`, `events_email`, `forum_digest_email`, `mail_locale`, `news_email`, `news_portal`, `operational_email`, `operational_present`, `support_email`, `support_portal`, `token`
-- `templates/account/lifecycle.html:16` · `POST /{lang}/account/privacy/delete` · `baseline`, `confirmation`, `current_password`, `events_email`, `forum_digest_email`, `mail_locale`, `news_email`, `news_portal`, `operational_email`, `operational_present`, `support_email`, `support_portal`, `token`
-- `templates/account/lifecycle.html:16` · `POST /{lang}/account/privacy/delete/cancel` · `baseline`, `confirmation`, `current_password`, `events_email`, `forum_digest_email`, `mail_locale`, `news_email`, `news_portal`, `operational_email`, `operational_present`, `support_email`, `support_portal`, `token`
-- `templates/account/login/page.html:8` · `POST /{lang}/login` · `email`, `password`
-- `templates/account/mfa/page.html:8` · `POST /{lang}/login` · `email`, `password`
-- `templates/account/mfa/page.html:19` · `POST /{lang}/mfa/disable` · `email`, `recovery_key`
-- `templates/account/mfa/page.html:36` · `POST /{lang}/mfa/replace/confirm` · `code`, `password`
-- `templates/account/mfa/page.html:41` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
-- `templates/account/mfa/page.html:53` · `POST /{lang}/mfa/enroll` · `password`
-- `templates/account/mfa/page.html:59` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
-- `templates/account/mfa/page.html:75` · `POST /{lang}/mfa/devices` · `device`
-- `templates/account/mfa/page.html:84` · `POST /{lang}/mfa/native-devices` · `family`
-- `templates/account/native_devices.html:33` · `POST /account/security/native-devices` · `family`
-- `templates/account/native_devices.html:33` · `POST /{lang}/account/security/native-devices` · `family`
-- `templates/account/profile.html:19` · `POST /{lang}/account/profile` · `display_name`
-- `templates/account/reset/page.html:7` · `POST /{lang}/forgot-password` · `email`, `password`, `password_confirmation`, `token`
-- `templates/account/reset/page.html:7` · `POST /{lang}/reset-password` · `email`, `password`, `password_confirmation`, `token`
-- `templates/account/reset/page.html:7` · `POST /{lang}/reset-password/reissue/start` · `email`, `password`, `password_confirmation`, `token`
-- `templates/account/reset/reissue.html:15` · `POST /{lang}/reset-password/reissue/confirm` · `current_password`, `grant`, `recovery_key`
 
 ## wiki
 
