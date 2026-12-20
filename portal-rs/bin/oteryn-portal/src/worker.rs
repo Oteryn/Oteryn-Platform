@@ -1748,6 +1748,11 @@ mod tests {
             .bind(termination)
             .execute(&db.pool)
             .await?;
+        // Cancelling the generation-1 closure advanced the lifecycle.
+        query("INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,2)")
+            .bind(account)
+            .execute(&db.pool)
+            .await?;
         query(
             "INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,resolution)
              VALUES($1,$2,1,uuidv7(),'CANCEL')",
