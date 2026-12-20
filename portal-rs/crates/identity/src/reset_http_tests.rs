@@ -110,6 +110,68 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
 }
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+#[tokio::test]
+async fn disabled_reset_is_unreachable_and_unlinked_in_both_languages() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_DISABLED_RESET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "reset_http::tests::disabled_reset_is_unreachable_and_unlinked_in_both_languages",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_PASSWORD_RESET", "false")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return Ok(());
+    }
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug='support')")
+        .execute(&db.pool).await?;
+    let app =
+        configured_router(db.pool.clone()).merge(oteryn_content::pages::router(db.pool.clone()));
+    for lang in ["en", "pl"] {
+        for (method, route) in [
+            ("GET", "forgot-password"),
+            ("POST", "forgot-password"),
+            ("GET", "reset-password"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(format!("/{lang}/{route}"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        }
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/{lang}/support"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = String::from_utf8(axum::body::to_bytes(r.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains(&format!("href=\"/{lang}/forgot-password\"")));
+    }
+    assert_eq!(oteryn_db::outbox::counts(&db.pool).await?.pending, 0);
+    let mut worker = crate::worker::Registry::default();
+    crate::reset_delivery::register(&mut worker, db.pool.clone())?;
+    assert!(!worker.handles("email.password-reset"));
+    db.close().await
+}
+
 fn post(path: &str, cookie: &str, body: String) -> axum::http::Request<axum::body::Body> {
     let mut request = axum::http::Request::new(axum::body::Body::from(body));
     *request.method_mut() = axum::http::Method::POST;
