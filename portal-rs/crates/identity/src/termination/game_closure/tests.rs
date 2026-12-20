@@ -2999,6 +2999,23 @@ async fn delayed_resolution_commit_resolves_original_command(
                 .platform,
             PlatformState::Pending
         );
+        let notice: Uuid = sqlx::query_scalar(
+            "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
+             VALUES(uuidv7(),'{\"restored_generation\":\"4\"}',lpad('5',20,'0')) RETURNING restore_event_id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            operator_status(&db.pool, &t.id.to_string())
+                .await?
+                .ok_or("missing cancelled closure")?
+                .game,
+            GameState::Unavailable
+        );
+        sqlx::query("DELETE FROM character_restore_notices WHERE restore_event_id=$1")
+            .bind(notice)
+            .execute(&db.pool)
+            .await?;
         let mut watermark = Watermark::parse(include_bytes!("../fixtures/watermark.json"))?;
         watermark.source_authority.clone_from(&b.authority);
         watermark.projection_epoch = "4".into();
@@ -3615,6 +3632,37 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     assert!(b.inspect_quarantine(&db.pool, actor, t.id).await?.is_none());
     assert!(s.finalize(account).await?);
     assert!(!s.finalize(account).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn worker_rechecks_boundary_blockers_before_issuing_close() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let game = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    let worker = service(&db, game.clone());
+    let closure = request(&worker, account).await;
+    db.due(closure.id).await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         VALUES($1,uuidv7(),uuidv7(),'Closure Fixture','AVAILABLE')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(worker.run_worker(1).await?.blocked, 1);
+    assert!(game.pending_intents(&db.pool, 0, 10).await?.is_empty());
+
+    sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.run_worker(1).await?.blocked, 1);
+    let intents = game.pending_intents(&db.pool, 0, 10).await?;
+    assert_eq!(intents.len(), 1);
+    let close = Intent::parse(&intents[0])?;
+    assert_eq!(close.termination_id, closure.id.to_string());
+    assert_eq!(close.command, "CloseAccount");
     db.close().await
 }
 
