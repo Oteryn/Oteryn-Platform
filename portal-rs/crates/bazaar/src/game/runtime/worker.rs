@@ -8,6 +8,7 @@ enum RefusedCharacterCustody {
     UnlockedClosed,
     SellerLock,
     RejectedBind { bind: Uuid, transfer: Uuid },
+    ExpiredBind { bind: Uuid, transfer: Uuid },
     Escrowed,
     UnpublishedBind { bind: Uuid, transfer: Uuid },
     Fenced,
@@ -249,9 +250,9 @@ impl Runtime {
         let refusal: Option<String> = row.try_get("refusal_code")?;
         if matches!(l.state, State::Draft | State::Cancelled)
             && l.kind == Kind::Character
-            && refusal.is_some()
+            && let Some(refusal) = &refusal
         {
-            self.recover_refused_character(&mut tx, &l).await?;
+            self.recover_refused_character(&mut tx, &l, refusal).await?;
             tx.commit().await?;
             return Ok(());
         }
@@ -309,7 +310,14 @@ impl Runtime {
                         Kind::Item if receipt.command == Command::Escrow => {
                             self.cancel_listing(&mut tx, id).await?;
                         }
-                        Kind::Character => self.recover_refused_character(&mut tx, &l).await?,
+                        Kind::Character => {
+                            self.recover_refused_character(
+                                &mut tx,
+                                &l,
+                                text(&receipt.value, "result_code")?,
+                            )
+                            .await?
+                        }
                         Kind::Item => {}
                     }
                 }
@@ -346,9 +354,21 @@ impl Runtime {
         // A recorded settlement refusal drives only the return leg; the normal
         // path below would otherwise stage a fresh settlement transfer.
         if l.kind == Kind::Character && l.state == State::AwaitingDelivery && refusal.is_some() {
-            self.compensate_bind(&mut tx, &l).await?;
-            tx.commit().await?;
-            return Ok(());
+            if refusal.as_deref() == Some("CHAR_CMD_INTENT_EXPIRED")
+                && super::characters::retire_legacy_settlement_bind(self.authority(), &mut tx, id)
+                    .await?
+            {
+                sqlx::query(
+                    "UPDATE bazaar_authority_assets SET refusal_code=NULL WHERE listing_id=$1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                self.compensate_bind(&mut tx, &l).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
         }
         if l.state == State::AwaitingDelivery {
             // Retire a hold only with proof of an irreversible handoff. The row
@@ -1065,6 +1085,17 @@ impl Runtime {
             .map_err(core_error)?
         {
             self.finish_cancellation(tx, l).await?;
+            if l.kind == Kind::Character && l.form == Form::Auction && l.state == State::Active {
+                // Once custody is proven, the legacy expiry no longer describes this listing.
+                sqlx::query(
+                    "UPDATE bazaar_authority_assets SET refusal_code=NULL
+                     WHERE listing_id=$1 AND NOT cancel_requested
+                       AND refusal_code='CHAR_CMD_INTENT_EXPIRED'",
+                )
+                .bind(l.id)
+                .execute(&mut **tx)
+                .await?;
+            }
         }
         Ok(())
     }
@@ -1112,8 +1143,9 @@ impl Runtime {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         listing: &Listing,
+        refusal: &str,
     ) -> Result<(), Error> {
-        match self.refused_character_custody(tx, listing).await? {
+        match self.refused_character_custody(tx, listing, refusal).await? {
             RefusedCharacterCustody::RejectedClosed | RefusedCharacterCustody::UnlockedClosed => {
                 if listing.state == State::Draft {
                     self.cancel_listing(tx, listing.id).await?;
@@ -1123,6 +1155,22 @@ impl Runtime {
             RefusedCharacterCustody::RejectedBind { bind, transfer } => {
                 self.retire_refused_bind(tx, bind, transfer).await?;
                 self.unlock(tx, listing).await?;
+            }
+            RefusedCharacterCustody::ExpiredBind { bind, transfer } => {
+                self.retire_refused_bind(tx, bind, transfer).await?;
+                if super::characters::cancelling_legacy_escrow_expiry(tx, listing.id).await? {
+                    self.unlock(tx, listing).await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE bazaar_authority_assets SET refusal_code=NULL WHERE listing_id=$1",
+                    )
+                    .bind(listing.id)
+                    .execute(&mut **tx)
+                    .await?;
+                    // Stage the retry before releasing the listing lock to cancellation.
+                    self.transfer(tx, listing, "BAZAAR_LISTING_ESCROW", None)
+                        .await?;
+                }
             }
             RefusedCharacterCustody::Escrowed => self.stage_return(tx, listing).await?,
             RefusedCharacterCustody::UnpublishedBind { bind, transfer } => {
@@ -1144,6 +1192,7 @@ impl Runtime {
         &self,
         db: &mut PgConnection,
         listing: &Listing,
+        refusal: &str,
     ) -> Result<RefusedCharacterCustody, Error> {
         use RefusedCharacterCustody::*;
         let locks: Vec<Uuid> = sqlx::query_scalar(
@@ -1190,6 +1239,16 @@ impl Runtime {
         }
         if no_transfer {
             return Ok(SellerLock);
+        }
+        if refusal == "CHAR_CMD_INTENT_EXPIRED" {
+            sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+                .execute(&mut *db)
+                .await?;
+            if let Some((bind, transfer)) =
+                self.authority().expired_escrow_bind(db, listing.id).await?
+            {
+                return Ok(ExpiredBind { bind, transfer });
+            }
         }
         if let Some((bind, transfer)) = self
             .authority()
@@ -1313,7 +1372,11 @@ pub(crate) async fn listing_batch(pool: &PgPool, generation: u64) -> Result<Vec<
                                   AND p.original_reserve<p.price AND p.price<=$3))
                 AND (a.refusal_code IS NULL OR a.cancel_requested OR EXISTS(
                     SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
-                     AND o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
+                     AND (o.command IN ('ReturnBazaarItem','UnlockBazaarCharacter','PayoutBazaarGold')
+                          OR (l.kind='character' AND l.form='auction' AND l.leader IS NULL
+                              AND a.refusal_code='CHAR_CMD_INTENT_EXPIRED'
+                              AND o.command='BindBazaarCharacterTransfer'
+                              AND o.intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN'))
                 )))
             OR (l.kind='item' AND l.state='cancelled' AND EXISTS(
                 SELECT 1 FROM bazaar_game_outbox o

@@ -471,7 +471,8 @@ async fn run_configured(
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
             let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(oteryn_store::web_entitlements::mount(db.clone()));
-            let app = app.merge(coin_purchases::configured_router(db.clone()));
+            let (checkout, checkout_availability) = coin_purchases::configured_router(db.clone());
+            let app = app.merge(checkout);
             let wiki_entities =
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
             let wiki_entities_enabled = wiki_entities.enabled();
@@ -657,7 +658,8 @@ async fn run_configured(
                     password: password_recovery,
                     email: email_change_enabled,
                     ..Default::default()
-                }));
+                }))
+                .layer(axum::Extension(checkout_availability));
             let app = app.merge(search_routes::configured(
                 db.clone(),
                 wiki_entities_enabled,
