@@ -118,8 +118,11 @@ async fn pages_escape_input_localize_and_use_accessible_components() -> TestResu
         assert!(body.contains("script"));
         assert!(!body.contains("<world>"));
         assert!(!body.contains("<script>"));
+        assert!(!body.contains("<header"));
         for marker in [
             "width=device-width",
+            r##"class="op-skip" href="#main""##,
+            "<nav aria-label=",
             "for=\"name\"",
             "for=\"world\"",
             "aria-describedby=\"rules\"",

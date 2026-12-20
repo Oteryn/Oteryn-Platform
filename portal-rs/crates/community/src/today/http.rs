@@ -367,7 +367,7 @@ async fn extend(State(state): State<Surface>, request: Request, next: Next) -> R
         if let Some(i) = html.find("</header>") {
             html.insert_str(i, &widget);
         } else if today && let Some(i) = html.find("<body>") {
-            html.insert_str(i + 6, &format!("<header>{widget}</header>"));
+            html.insert_str(i + 6, &widget);
         }
     }
     if today && let Some(i) = html.find("</main>") {

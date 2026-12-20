@@ -322,7 +322,12 @@ async fn today_postgres_success_replay_history_and_public_render() -> Result {
     assert!(html.contains("name=\"world\""));
     assert!(html.contains("Część źródeł jest niedostępna."));
     assert!(!html.contains("Wszystkie źródła są teraz niedostępne."));
-    assert!(html.contains("<header>"));
+    assert!(!html.contains("<header>"));
+    let widget = html
+        .find("<aside class=\"op-theme op-card op-stack\" aria-label=")
+        .ok_or("missing daily widget")?;
+    let main = html.find("<main").ok_or("missing main landmark")?;
+    assert!(widget < main);
     assert!(!html.contains("reset_epoch"));
     if let Ok(path) = std::env::var("PORTAL_TODAY_RENDER_PATH") {
         std::fs::write(path, &html)?;

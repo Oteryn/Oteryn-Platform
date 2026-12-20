@@ -1,4 +1,8 @@
 {% extends "account/register_base.html" %}
+{% block preloads %}
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/fonts/cinzel-latin.woff2">
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/fonts/cinzel-latin-ext.woff2">
+{% endblock %}
 {% block content %}
 <h1>{{ self.text("register-title") }}</h1>
 {% if !errors.is_empty() || character_invalid %}<p class="op-error" role="alert">{{ self.text("register-errors") }}</p>{% endif %}

@@ -13,7 +13,7 @@ use axum::{
         Path, Query, Request as HttpRequest, State,
         rejection::{FormRejection, PathRejection},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -326,8 +326,7 @@ struct QueueFilter {
     after: Option<Uuid>,
     premium_account: Option<String>,
     // Site-wide locale switch parameter carried by admin navigation links.
-    #[serde(rename = "lang")]
-    _lang: Option<String>,
+    lang: Option<String>,
     intent: Option<String>,
     event: Option<String>,
 }
@@ -389,7 +388,11 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     headers: HeaderMap,
     Query(filter): Query<QueueFilter>,
 ) -> Response {
-    let locale = Locale::from_headers(&headers);
+    let locale = match filter.lang.as_deref() {
+        Some("en") => Locale("en"),
+        Some("pl") => Locale("pl"),
+        _ => Locale::from_headers(&headers),
+    };
     let intent = filter.intent.as_deref().filter(|id| !id.is_empty());
     let event = filter.event.as_deref().filter(|id| !id.is_empty());
     if !s.flags.payments && (intent.is_some() || event.is_some()) {
@@ -577,7 +580,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         Ok(v) => v,
         Err(_) => return failure(locale, Error::Unavailable),
     };
-    oteryn_web::render(&Page {
+    let mut response = oteryn_web::render(&Page {
         locale,
         reconciliation: qualification.is_some(),
         qualification,
@@ -606,7 +609,11 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         wallet_lookup,
         premium_lookup,
         premium_status,
-    })
+    });
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LANGUAGE, HeaderValue::from_static(locale.0));
+    response
 }
 #[derive(Deserialize)]
 struct Input {
