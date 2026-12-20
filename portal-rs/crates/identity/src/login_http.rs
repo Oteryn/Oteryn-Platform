@@ -19,7 +19,7 @@ use oteryn_identity::{
 };
 use oteryn_web::{
     CspNonce, Language,
-    chrome::TurnstileCsp,
+    chrome::{ReportReturn, TurnstileCsp},
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     register::SignupAvailable,
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
@@ -112,6 +112,7 @@ struct LoginPage {
     failed: bool,
     passkeys_enabled: bool,
     native_query: String,
+    report_query: String,
     recovery_links: RecoveryLinks,
     recovery_notice: String,
     turnstile: Widget,
@@ -159,7 +160,7 @@ async fn page(
     passkeys_enabled: bool,
     recovery_links: RecoveryLinks,
     turnstile: Widget,
-    form_query: String,
+    (form_query, report_query): (String, String),
     (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
@@ -174,6 +175,7 @@ async fn page(
         failed,
         passkeys_enabled,
         native_query: form_query,
+        report_query,
         recovery_links,
         recovery_notice: if turnstile.error.is_empty() {
             take_recovery_notice(session, language).await?
@@ -218,14 +220,22 @@ pub(crate) type RecoverySurface = (
 async fn show(
     (Extension(language), Extension(session)): LoginBrowser,
     (uri, checkout): (Uri, CheckoutAvailability),
-    (headers, shared): (HeaderMap, Option<Extension<SharedStaffHost>>),
+    (headers, shared, report): (
+        HeaderMap,
+        Option<Extension<SharedStaffHost>>,
+        Option<Extension<ReportReturn>>,
+    ),
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
     (links, flags): RecoverySurface,
     (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
-    let target = attempt.target(&session).await?;
+    let report = report.as_deref().filter(|_| staff.is_none());
+    let target = attempt
+        .target(&session)
+        .await?
+        .or_else(|| report.map(|report| report.path().to_owned()));
     if session.account_id().await.is_some() {
         if let Some(staff) = &staff {
             return Ok(staff_host::login_destination(staff.destination()));
@@ -236,7 +246,6 @@ async fn show(
         remember_character_create(language, &session, &uri).await?;
     }
     if staff.is_none() && target.is_none() {
-        remember_weekly_report(&session, &uri).await?;
         remember_staff_return(&session, &uri, shared.is_some()).await?;
     }
     session
@@ -260,7 +269,7 @@ async fn show(
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
-        form_query(attempt, staff.as_deref()),
+        (form_query(attempt, staff.as_deref()), report_query(report)),
         (staff, signup),
     )
     .await
@@ -283,22 +292,30 @@ pub(crate) type AdmittedTurnstileForm = (TurnstileForm, Option<Extension<Turnsti
 #[derive(Clone, Copy)]
 pub(crate) struct TurnstileAdmission;
 
+type PasswordRequest = (
+    Extension<RateLimiter>,
+    Option<Extension<ConnectInfo<SocketAddr>>>,
+    HeaderMap,
+    Uri,
+    Option<Extension<ReportReturn>>,
+);
+
 async fn submit(
     (State(pool), checkout): (State<PgPool>, CheckoutAvailability),
     (Extension(language), Extension(session)): LoginBrowser,
-    (Extension(limiter), peer, headers, uri): (
-        Extension<RateLimiter>,
-        Option<Extension<ConnectInfo<SocketAddr>>>,
-        HeaderMap,
-        Uri,
-    ),
+    (Extension(limiter), peer, headers, uri, report): PasswordRequest,
     ((Extension(nonce), verifier, rejection), admitted): AdmittedTurnstileForm,
     (links, flags): RecoverySurface,
     (staff, signup): LoginSurface,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
-    let query = form_query(attempt, staff.as_deref());
+    let report = report.as_deref().filter(|_| staff.is_none());
+    let query = format!(
+        "{}{}",
+        form_query(attempt, staff.as_deref()),
+        report_query(report)
+    );
     if rejection.is_some() {
         attempt.target(&session).await?;
         return page(
@@ -307,7 +324,7 @@ async fn submit(
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
-            form_query(attempt, staff.as_deref()),
+            (form_query(attempt, staff.as_deref()), report_query(report)),
             (staff, signup),
         )
         .await;
@@ -325,7 +342,10 @@ async fn submit(
         record_password_submission(&pool, source, None).await?;
         return Ok(e.response(language, false));
     }
-    let target = attempt.target(&session).await?;
+    let target = attempt
+        .target(&session)
+        .await?
+        .or_else(|| report.map(|report| report.path().to_owned()));
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
         return refuse(language, &session, &query).await;
@@ -364,7 +384,7 @@ async fn submit(
             &session,
             proof,
             staff.as_deref(),
-            (target, checkout),
+            (target, checkout, report),
         )
         .await
     } else {
@@ -492,7 +512,7 @@ async fn establish(
     session: &BrowserSession,
     proof: login::Authorization,
     staff: Option<&StaffHost>,
-    (target, checkout): (Option<String>, CheckoutAvailability),
+    (target, checkout, report): (Option<String>, CheckoutAvailability, Option<&ReportReturn>),
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     rotate_password_session(
@@ -517,9 +537,10 @@ async fn establish(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return Ok(redirect(&format!(
-            "/{}/login{}",
+            "/{}/login{}{}",
             language.code(),
-            form_query(LoginAttempt::default(), staff)
+            form_query(LoginAttempt::default(), staff),
+            report_query(report)
         )));
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
@@ -590,7 +611,7 @@ pub(crate) fn test_login_router(pool: PgPool) -> Router {
 
 #[cfg(test)]
 #[path = "login_http_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
@@ -624,26 +645,8 @@ fn accepted_return(target: &str, checkout: CheckoutAvailability) -> bool {
         || login::weekly_report_return(target)
 }
 
-pub(crate) async fn remember_weekly_report(
-    session: &BrowserSession,
-    uri: &Uri,
-) -> Result<(), StatusCode> {
-    #[derive(serde::Deserialize)]
-    struct ReportReturn {
-        report: String,
-    }
-
-    if let Some(query) = uri.query().filter(|query| query.len() <= 512)
-        && let Ok(query) = serde_urlencoded::from_str::<ReportReturn>(query)
-        && login::weekly_report_return(&query.report)
-        && session.account_id().await.is_none()
-    {
-        session
-            .set(RETURN, &Some(query.report))
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    }
-    Ok(())
+pub(crate) fn report_query(report: Option<&ReportReturn>) -> String {
+    report.map(ReportReturn::query).unwrap_or_default()
 }
 
 /// A public host that also serves the staff panel keeps a validated admin
@@ -725,9 +728,9 @@ pub(crate) fn mfa_return(
     checkout: CheckoutAvailability,
 ) -> (Option<String>, Option<&'static str>) {
     if let Some(bound) = data.get("mfa_return") {
-        let target = bound
-            .as_str()
-            .filter(|target| accepted_return(target, checkout));
+        let target = bound.as_str().filter(|target| {
+            accepted_return(target, checkout) || login::report_return_section(target).is_some()
+        });
         // A different tab may have replaced the fallback since the challenge started.
         let key = [login::RETURN_KEY, login::NATIVE_RETURN_KEY]
             .into_iter()

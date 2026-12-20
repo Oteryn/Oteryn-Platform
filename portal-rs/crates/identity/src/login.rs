@@ -201,6 +201,42 @@ pub fn authorize_return(target: &str) -> bool {
         })
 }
 
+/// The enabled navigation section that owns a local report destination.
+pub fn report_return_section(target: &str) -> Option<&'static str> {
+    if target.len() > 2048
+        || !target
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'#' && byte != b'\\')
+    {
+        return None;
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    match path
+        .strip_prefix("/en/")
+        .or_else(|| path.strip_prefix("/pl/"))?
+    {
+        "account/journal/reports" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Selection {
+                #[serde(rename = "week")]
+                _week: Option<i64>,
+                #[serde(rename = "format")]
+                _format: Option<String>,
+                #[serde(rename = "dataset")]
+                _dataset: Option<String>,
+            }
+            serde_urlencoded::from_str::<Selection>(query).ok()?;
+            Some("reports")
+        }
+        "account/journal/reports/notes" | "account/journal/reports/notes/export" => Some("reports"),
+        "account/journal/reports/weekly-note" | "account/journal/reports/weekly-note/export" => {
+            Some("weekly-notes")
+        }
+        _ => None,
+    }
+}
+
 /// The two owner-report pages addressed by the weekly email links.
 pub fn weekly_report_return(target: &str) -> bool {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));

@@ -10,6 +10,7 @@ use axum::{
 use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{
     Language,
+    chrome::ReportReturn,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionLayer},
 };
@@ -111,7 +112,7 @@ fn language(lang: &str) -> Result<Language, StatusCode> {
 struct Page {
     lang: &'static str,
     csrf: String,
-    native_query: String,
+    login_query: String,
     account: bool,
     ids: Vec<Uuid>,
 }
@@ -163,7 +164,7 @@ async fn manage(
     if session.account_id().await.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    page(state, lang, uri, Extension(session)).await
+    page(state, lang, uri, Extension(session), None).await
 }
 
 async fn page(
@@ -171,11 +172,15 @@ async fn page(
     Path(lang): Path<String>,
     uri: Uri,
     Extension(session): Extension<BrowserSession>,
+    report: Option<Extension<ReportReturn>>,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
     let account = session.account_id().await;
     let attempt = crate::login_http::LoginAttempt::parse(&uri, false)?;
-    let target = attempt.target(&session).await?;
+    let target = attempt
+        .target(&session)
+        .await?
+        .or_else(|| report.as_deref().map(|report| report.path().to_owned()));
     if account.is_some()
         && let Some(target) = target
     {
@@ -189,13 +194,18 @@ async fn page(
     } else {
         Vec::new()
     };
+    let native_query = attempt.query();
     let page = Page {
         lang: lang.code(),
         csrf: session
             .csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        native_query: attempt.query(),
+        login_query: if native_query.is_empty() {
+            crate::login_http::report_query(report.as_deref())
+        } else {
+            native_query
+        },
         account: account.is_some(),
         ids,
     };
@@ -424,7 +434,7 @@ async fn end_authenticate(
     input: Completion,
     _: &std::collections::HashMap<String, String>,
     uri: &Uri,
-    checkout: CheckoutAvailability,
+    (checkout, report): (CheckoutAvailability, Option<Extension<ReportReturn>>),
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -480,6 +490,7 @@ async fn end_authenticate(
     tx.commit().await?;
     session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
+    let target = target.or_else(|| report.as_deref().map(|report| report.path().to_owned()));
     if let Some(target) = crate::login_http::selected_return(session, target, checkout).await? {
         result["location"] = target.into();
     }
@@ -550,7 +561,7 @@ async fn remove(
 endpoint!(register_start, begin_register, Password);
 endpoint!(register_finish, end_register, Completion);
 endpoint!(authenticate_start, begin_authenticate, Empty);
-endpoint!(authenticate_finish, end_authenticate, Completion, checkout: CheckoutAvailability);
+endpoint!(authenticate_finish, end_authenticate, Completion, continuation: (CheckoutAvailability, Option<Extension<ReportReturn>>));
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;

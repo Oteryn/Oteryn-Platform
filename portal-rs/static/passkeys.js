@@ -8,7 +8,7 @@
     const encode = value => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     let reloadOnRetry = false;
     async function post(path, body) {
-        const query = path === "/authenticate/finish" ? (root.dataset.nativeQuery ?? "") : "";
+        const query = path === "/authenticate/finish" ? (root.dataset.loginQuery ?? "") : "";
         const response = await fetch(root.dataset.base + path + query, {
             method: "POST", credentials: "same-origin", cache: "no-store",
             headers: {"Content-Type": "application/json", "X-CSRF-Token": root.dataset.csrf},
