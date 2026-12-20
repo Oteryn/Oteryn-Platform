@@ -138,7 +138,7 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
   // The article header links the other edition through hreflang and returns
   // to this locale's Wiki home through the plain "Oteryn Wiki" link.
   const other = locale === 'pl' ? 'en' : 'pl';
-  await expect(anonymous.page.locator(`header a[hreflang="${other}"]`))
+  await expect(anonymous.page.locator(`nav.op-card a[hreflang="${other}"]`))
    .toHaveAttribute('href', `/${other}/wiki/articles/${slug}`);
   const wikiHome = anonymous.page.getByRole('link', { name: 'Oteryn Wiki', exact: true });
   await expect(wikiHome).toHaveAttribute('href', home);

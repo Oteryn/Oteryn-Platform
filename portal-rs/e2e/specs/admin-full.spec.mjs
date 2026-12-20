@@ -299,7 +299,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
             tabs.push(`/console/commands?lang=${lang}`);
           }
           if (has('game.world.read')) tabs.push(`/admin/${lang}/world-directories`);
-          const links = page.locator('header nav.op-tabs a');
+          const links = page.locator('nav.op-tabs[data-panel="gm"] a');
           await expect(links).toHaveCount(tabs.length);
           expect(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))).toEqual(tabs);
           await expect(page.locator('main form[method=post]')).toHaveCount(0);
@@ -535,17 +535,17 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
 
   for (const [index, [section, operations]] of Object.entries(consoleOperations).entries()) {
     const path = `/console/${section}`;
-    const nav = page.locator('header nav.op-tabs');
+    const nav = page.locator('nav.op-tabs[data-panel="gm"]');
     await expect(nav.getByRole('link')).toHaveText(navLabels);
     await expect(nav.getByRole('link', { name: reportsLabel, exact: true }))
       .toHaveAttribute('href', `/console/reports/metrics?lang=${lang}`);
     await nav.locator(`a[href="${path}?lang=${lang}"]`).click();
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(titles[index]);
-    const skip = page.locator('a[href="#content"]');
+    const skip = page.locator('a[href="#main"]');
     await expect(skip).toHaveText(polish ? 'Przejdź do treści' : 'Skip to content');
     await skip.click();
-    await expect(page).toHaveURL(/#content$/);
+    await expect(page).toHaveURL(/#main$/);
     const form = page.locator('main form[method=get]');
     await expect(form.locator('label')).toHaveText(polish
       ? ['Identyfikator agenta', 'Identyfikator świata lub węzła (opcjonalny, tylko szczegóły)']
@@ -575,9 +575,9 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     await poll.click();
     await expect(form.locator('[name=agent]')).toHaveValue('disconnected');
     if (details) await expect(form.locator('[name=target]')).toHaveValue('example');
-    await page.locator(`header a[hreflang="${polish ? 'en' : 'pl'}"]`).click();
+    await page.locator(`nav.op-row a[hreflang="${polish ? 'en' : 'pl'}"]`).click();
     await expect(page.locator('html')).toHaveAttribute('lang', polish ? 'en' : 'pl');
-    await page.locator(`header a[hreflang="${lang}"]`).click();
+    await page.locator(`nav.op-row a[hreflang="${lang}"]`).click();
 
     // A disconnected agent hides the POST form, but the endpoint must still refuse it.
     for (const operation of operations) {

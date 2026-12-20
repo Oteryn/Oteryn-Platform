@@ -91,12 +91,12 @@ async function navigateConsole(page, lang, player) {
     approvals: language(lang, 'Zatwierdzenia', 'Approvals'),
   };
   await visit(page, consolePath('access', lang));
-  const areas = await page.locator('header nav.op-panel a').evaluateAll(links =>
+  const areas = await page.locator('nav.op-panel a').evaluateAll(links =>
     links.map(link => new URL(link.href).pathname)
       .filter(path => ['players', 'audit', 'access', 'approvals'].some(area => path === '/admin/console/' + area)));
   expect(areas).toEqual(Object.keys(labels).map(area => '/admin/console/' + area));
   for (const [area, title] of Object.entries(labels)) {
-    const link = page.locator('header nav.op-panel a').getByText(title, { exact: true });
+    const link = page.locator('nav.op-panel a').getByText(title, { exact: true });
     await expect(link).toHaveAttribute('href', consolePath(area, lang));
     const [response] = await Promise.all([
       page.waitForNavigation({ waitUntil: 'domcontentloaded' }), link.click(),

@@ -67,7 +67,7 @@ test('puzzles and collection protect every player route and show localized empty
   await expect(page.locator('main h2')).toHaveText(puzzle.badges);
   await expect(page.locator('main form')).toHaveCount(0);
   const other = lang === 'en' ? 'pl' : 'en';
-  const switchLanguage = page.locator(`header.site-header a[hreflang=${other}][href='/${other}/puzzles']`);
+  const switchLanguage = page.locator(`nav.site-header a[hreflang=${other}][href='/${other}/puzzles']`);
   await expect(switchLanguage).toHaveText(puzzle['other-language']);
   await switchLanguage.click();
   await expect(page).toHaveURL(new RegExp(`/${other}/puzzles$`));

@@ -170,7 +170,7 @@ async function opsPage(page, lang, entry, allGrants, navigation) {
   }
   expect((await page.goto(query(path, { lang }))).status()).toBe(200);
   await pageHeading(page, lang, title);
-  const visible = await navPaths(page, 'header nav[data-panel=gm] a');
+  const visible = await navPaths(page, 'nav[data-panel=gm] a');
   navigation[path] = visible;
   expect.soft(visible.filter(link => ops.some(candidate => candidate.path === link)), `operation navigation on ${path}`)
     .toEqual(ops.filter(candidate => allGrants.includes(candidate.grant)).map(candidate => candidate.path));
