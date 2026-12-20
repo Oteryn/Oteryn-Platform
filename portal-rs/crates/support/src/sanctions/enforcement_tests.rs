@@ -926,6 +926,7 @@ async fn postgres_late_apply_refusal_allows_new_stream_during_pending_expiry() -
             .env("OTERYN_LCFA_ENABLED", "true")
             .env("OTERYN_LCFA_SOURCE_AUTHORITY", "game")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE","JAIL"]"#)
             .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9")
             .status()?;
         assert!(child.success());
@@ -1356,6 +1357,57 @@ async fn postgres_expiry_keeps_originating_policy_revision() -> TestResult {
     let command: serde_json::Value = serde_json::from_slice(&expired[0])?;
     assert_eq!(command["policy_revision"], sanction.policy_revision);
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_expiry_idle_tick_avoids_publication_counter() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty().await?.ok_or("PostgreSQL required")?;
+    let result = async {
+        oteryn_db::migrate(&db.pool).await?;
+        let sanction = apply();
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                    ($2,'staff@example.invalid','fixture','active','en')",
+        )
+        .bind(sanction.account_id)
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        persist_platform_sanction(&mut tx, &sanction, id(1), None)
+            .await
+            .map_err(|error| format!("persist restriction: {error:?}"))?;
+        persist_typed_decision(&mut tx, &sanction).await?;
+        record(&mut tx, &mute(), &sanction)
+            .await?
+            .ok_or("missing APPLY")?;
+        tx.commit().await?;
+
+        let worker = Expiry::new(db.pool.clone(), mute());
+        worker.reconcile().await?;
+        let expires = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'",
+            )
+            .fetch_one(&db.pool)
+        };
+        assert_eq!(expires().await?, 1);
+        let mut locked = db.pool.begin().await?;
+        // Any lookup of the publication counter would wait for this table lock.
+        sqlx::query("LOCK TABLE support_enforcement_counter IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locked)
+            .await?;
+        let idle = worker.reconcile().await;
+        locked.rollback().await?;
+        idle?;
+        assert_eq!(expires().await?, 1);
+        Ok(())
+    }
+    .await;
+    db.cleanup().await?;
+    result
 }
 
 #[tokio::test]

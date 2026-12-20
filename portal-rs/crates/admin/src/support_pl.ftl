@@ -47,7 +47,7 @@ appeal-reviewing = Odwołanie w trakcie rozpatrywania
 appeal-accepted = Odwołanie uwzględnione
 appeal-rejected = Odwołanie odrzucone
 forum-post = Zobacz wpis na forum
-appeal_invalid = Wybierz rozstrzygnięcie i wpisz najwyżej 4000 znaków. Uzasadnienie nie może być puste, gdy odwołanie zostaje przyjęte lub odrzucone.
+appeal_invalid = Wybierz, czy utrzymać, czy uchylić sankcję, i wpisz uzasadnienie decyzji. Uzasadnienie nie może być puste, a wynik może mieć najwyżej 4000 znaków.
 appeal_return = Wróć do odwołania
 
 enforcement = Kary platformy
@@ -146,3 +146,6 @@ appeal-totp-limited = Za dużo prób. Odczekaj minutę przed następną próbą.
 appeal-accept-refused = Nie udało się uwzględnić odwołania. Wróć do odwołania, aby sprawdzić jego aktualny stan i wymagania.
 appeal-back = Wróć do odwołania
 appeal-totp-invalid = Wpisz sześciocyfrowy kod z aplikacji uwierzytelniającej.
+error-409-stale-description = Formularz jest nieaktualny.
+error-409-open-form = Otwórz aktualny formularz
+error-409-ticket-state-description = Ta czynność jest niedostępna w obecnym stanie zgłoszenia.

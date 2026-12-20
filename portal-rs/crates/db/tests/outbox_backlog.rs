@@ -90,10 +90,23 @@ async fn scheduled_failure_remains_visible_until_health_window_expires() -> Resu
     )
     .execute(&pool)
     .await?;
-    let jobs = outbox::claim(&pool, 1, 60).await?;
+    let jobs = oteryn_db::test_support::claim_pre_mail_accounting(&pool, 1, 60).await?;
     assert_eq!(jobs.len(), 1);
     let job = &jobs[0];
-    assert!(outbox::finish(&pool, job, Some("cleanup failed"), false).await?);
+    assert_eq!(
+        sqlx::query(
+            "UPDATE outbox SET state='dead', leased_until=NULL, last_error='cleanup failed',
+                updated_at=now()
+             WHERE id=$1 AND attempts=$2 AND attempts>=max_attempts
+               AND state='running' AND leased_until>now()",
+        )
+        .bind(job.id)
+        .bind(job.attempts)
+        .execute(&pool)
+        .await?
+        .rows_affected(),
+        1,
+    );
 
     // Recent legacy failures may already exist when the retention index is installed.
     sqlx::query(

@@ -334,17 +334,24 @@ fn status(error: Error, lang: &str) -> Response {
 }
 
 fn ticket_conflict(lang: &str, message: &str, current_ticket: Option<&str>) -> Response {
-    let mut body = format!("<p>{}</p>", escape(&oteryn_ui::text(lang, message)));
+    let mut body = format!("<p>{}</p>", escape(&text(lang, message)));
     if let Some(path) = current_ticket {
         body.push_str(&format!(
             "<p><a href=\"{}\">{}</a></p>",
             escape(path),
-            escape(&oteryn_ui::text(lang, "error-409-open-form"))
+            escape(&text(lang, "error-409-open-form"))
         ));
     }
+    let conflict = match current_ticket {
+        Some(path) => oteryn_web::chrome::TicketConflict::StaleVersion {
+            recovery_path: path.to_owned(),
+        },
+        None => oteryn_web::chrome::TicketConflict::State,
+    };
     (
         StatusCode::CONFLICT,
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Extension(conflict),
         shell(lang, body),
     )
         .into_response()
@@ -1466,13 +1473,19 @@ async fn change<A: AccountStateReader, B: Backend>(
     {
         Ok(()) => Redirect::to(&destination).into_response(),
         Err(Error::Invalid) if matches!(input.command, Command::Appeal { .. }) => {
+            let message = text(lang, "appeal_invalid");
             let body = format!(
                 "<p>{}</p><a href=\"{}/{id}\">{}</a>",
-                escape(&text(lang, "appeal_invalid")),
+                escape(&message),
                 base(area),
                 escape(&text(lang, "appeal_return"))
             );
-            (StatusCode::UNPROCESSABLE_ENTITY, shell(lang, body)).into_response()
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Extension(oteryn_ui::RefusalMessage(message)),
+                shell(lang, body),
+            )
+                .into_response()
         }
         Err(error)
             if matches!(&input.command,
@@ -1498,6 +1511,11 @@ async fn change<A: AccountStateReader, B: Backend>(
         Err(Error::TicketStateConflict) if area == Area::Tickets => {
             ticket_conflict(lang, "error-409-ticket-state-description", None)
         }
+        Err(Error::Conflict) if area == Area::Reports => (
+            Extension(oteryn_web::chrome::TicketConflict::Moderation),
+            status(Error::Conflict, lang),
+        )
+            .into_response(),
         Err(error) => status(error, lang),
     }
 }

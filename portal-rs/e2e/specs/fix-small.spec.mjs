@@ -32,7 +32,7 @@ async function finishStaffLogin(page, account, code) {
   await expect(page).toHaveURL(url =>
     url.origin === new URL(staffUrl('/')).origin && url.pathname.endsWith('/mfa/challenge')
   );
-  await submit(page, 'form[action$="/mfa/challenge"]', {code});
+  await submit(page, 'form:is([action$="/mfa/challenge"], [action*="/mfa/challenge?"])', {code});
   expect((await page.goto(staffUrl('/admin'))).status()).toBe(200);
 }
 

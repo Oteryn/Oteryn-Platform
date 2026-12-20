@@ -320,16 +320,16 @@ test('protected invitations retain queued mail until current authority and indep
     );
     expect(original).toMatchObject({state:'pending',attempts:0,waits_for_approval:true,approved_by:null});
 
-    const claimBeforeApproval=async()=>{
+    const claimBeforeApproval=async(claims)=>{
       // Make this disposable job due so the real worker checks it before approval.
       await query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1",[original.id]);
       await expect.poll(async()=>{
         const [job]=await query(
-          "SELECT state,attempts,run_after>clock_timestamp() AS deferred FROM outbox WHERE id=$1",
+          "SELECT state,attempts,mail_attempts_credited,mail_delivery_attempt,run_after>clock_timestamp() AS deferred FROM outbox WHERE id=$1",
           [original.id],
         );
         return job;
-      },{timeout:30_000}).toEqual({state:'pending',attempts:0,deferred:true});
+      },{timeout:30_000}).toEqual({state:'pending',attempts:claims,mail_attempts_credited:claims,mail_delivery_attempt:null,deferred:true});
       const mail=await page.request.get('/__mail');
       expect(mail.status()).toBe(200);
       const messages=await mail.json();
@@ -337,9 +337,9 @@ test('protected invitations retain queued mail until current authority and indep
       expect(await memberships(recipient.email)).toEqual([]);
     };
     await query('DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2',[issuer.id,support.id]);
-    await claimBeforeApproval();
+    await claimBeforeApproval(1);
     await query('INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)',[issuer.id,support.id]);
-    await claimBeforeApproval();
+    await claimBeforeApproval(2);
 
     await confirmStaffPassword(approverPage,lang,approver);
     expect((await approverPage.goto(approvalPath)).status()).toBe(200);
@@ -355,9 +355,12 @@ test('protected invitations retain queued mail until current authority and indep
     expect(await query('SELECT approved_by FROM staff_invites WHERE id=$1',[invite])).toEqual([{approved_by:approver.id}]);
     const link=await invitation(page,recipient.email,lang);
     await expect.poll(async()=>{
-      const [job]=await query('SELECT state,attempts FROM outbox WHERE id=$1',[original.id]);
+      const [job]=await query(
+        'SELECT state,attempts,mail_attempts_credited,mail_delivery_attempt FROM outbox WHERE id=$1',
+        [original.id],
+      );
       return job;
-    }).toEqual({state:'done',attempts:1});
+    }).toEqual({state:'done',attempts:3,mail_attempts_credited:2,mail_delivery_attempt:3});
     await login(page,lang,recipient);
     const codes=await enrollMfa(page,lang,recipient);
     await loginWithRecoveryCode(page,lang,recipient,codes[0]);

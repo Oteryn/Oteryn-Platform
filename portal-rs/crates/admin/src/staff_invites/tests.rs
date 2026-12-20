@@ -1864,10 +1864,41 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
                 DELIVERY_ATTEMPT_BUDGET,
             )
             .await?;
+            assert_eq!(
+                sqlx::query("UPDATE staff_invites SET approved_by=$2 WHERE id=$1")
+                    .bind(id)
+                    .bind(original.account)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected(),
+                1,
+            );
+            assert_eq!(
+                sqlx::query(
+                    "UPDATE outbox SET run_after=clock_timestamp()
+                     WHERE kind=$1 AND idempotency_key=$2 AND state='pending'",
+                )
+                .bind(MAIL_KIND)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected(),
+                1,
+            );
+            record(
+                &mut tx,
+                original.account,
+                id,
+                "staff.invite.approved",
+                json!({"approved_by":null}),
+                json!({"approved_by":original.account,"roles":[platform],"reason":REASON}),
+            )
+            .await?;
             tx.commit().await?;
             id
         } else {
-            f.invites
+            let id = f
+                .invites
                 .create(
                     f.inviter,
                     &f.key,
@@ -1876,9 +1907,10 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
                     locale,
                     request(Uuid::now_v7()),
                 )
-                .await?
+                .await?;
+            f.invites.approve(original, id, REASON).await?;
+            id
         };
-        f.invites.approve(original, id, REASON).await?;
         let payload: String = sqlx::query_scalar(
             "SELECT payload::text FROM outbox WHERE kind=$1 AND idempotency_key=$2",
         )
@@ -1988,6 +2020,9 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
         row.1 = None;
         if previous_version.is_some() {
             row.2["request_proof"] = serde_json::Value::Null;
+            row.3["mail_attempts_credited"] = json!(0);
+            row.3["mail_delivery_attempt"] = serde_json::Value::Null;
+            row.3["mail_wake_attempt"] = serde_json::Value::Null;
         }
     }
     let actual = read_invites().await?;

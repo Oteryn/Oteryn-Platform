@@ -135,26 +135,28 @@ pub(crate) async fn page<B: Backend>(
     if matches!(uri.path(), EN_PATH | PL_PATH) {
         page.language_paths = Some((PL_PATH, EN_PATH));
     }
-    if let Some(Extension(commands)) = commands {
+    if let Some(Extension(commands)) = commands.as_ref() {
         state.check(actor, Permission::Access.as_str()).await?;
-        page.command_approvals = inbox(&commands, actor, lang).await?;
-        if page.command_approvals.is_none() {
-            return Err(Error::Denied);
+        page.command_approvals = inbox(commands, actor, lang).await?;
+        if page.command_approvals.is_some() {
+            super::record_console_view(
+                &state.pool,
+                actor,
+                Uuid::now_v7(),
+                "approvals.commands",
+                serde_json::Value::Null,
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            audit_view(&state.pool, actor, uri.path()).await?;
+            return page.response();
         }
-        super::record_console_view(
-            &state.pool,
-            actor,
-            Uuid::now_v7(),
-            "approvals.commands",
-            serde_json::Value::Null,
-        )
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        audit_view(&state.pool, actor, uri.path()).await?;
-        return page.response();
     }
     state.check(actor, PERMISSION.as_str()).await?;
     let pending = state.backend.for_session(session).approvals(actor).await?;
+    if commands.is_some() && pending.is_none() {
+        return Err(Error::Denied);
+    }
     let lines = if let Some(rows) = pending {
         super::record_console_view(
             &state.pool,

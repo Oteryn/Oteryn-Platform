@@ -2318,6 +2318,7 @@ struct DueExpiry {
 
 #[derive(sqlx::FromRow)]
 struct RefusedExpiry {
+    position: i64,
     operation_id: Uuid,
     sanction_stream_id: Uuid,
     decision_revision: i64,
@@ -2332,7 +2333,6 @@ pub struct Expiry {
     pool: PgPool,
     profiles: Profiles,
     cursor: tokio::sync::Mutex<Option<(i64, Uuid)>>,
-    recovery_cursor: tokio::sync::Mutex<i64>,
 }
 impl Expiry {
     pub fn new(pool: PgPool, profiles: Profiles) -> Self {
@@ -2340,7 +2340,6 @@ impl Expiry {
             pool,
             profiles,
             cursor: tokio::sync::Mutex::new(None),
-            recovery_cursor: tokio::sync::Mutex::new(0),
         }
     }
 
@@ -2379,17 +2378,13 @@ impl Expiry {
                 .map(|&(stream, _, time)| (time, stream));
             page
         };
-        let mut recovery_cursor = self.recovery_cursor.lock().await;
-        let expired_positions: Vec<i64> = sqlx::query_scalar(
-            "SELECT position FROM support_enforcement_commands
-             WHERE intent='EXPIRE' AND position>$1 ORDER BY position LIMIT $2",
-        )
-        .bind(*recovery_cursor)
-        .bind(PAGE_SIZE)
-        .fetch_all(&mut *tx)
-        .await?;
+        let expired_positions: Vec<_> = self
+            .refused_expiries(&mut tx, None, now, PAGE_SIZE)
+            .await?
+            .into_iter()
+            .map(|expiry| expiry.position)
+            .collect();
         if page.is_empty() && expired_positions.is_empty() {
-            *recovery_cursor = 0;
             return Ok(());
         }
 
@@ -2498,24 +2493,20 @@ impl Expiry {
                 .await?;
         }
         tx.commit().await?;
-        *recovery_cursor = expired_positions
-            .last()
-            .filter(|_| expired_positions.len() as i64 == PAGE_SIZE)
-            .copied()
-            .unwrap_or(0);
         Ok(())
     }
 
     // Older workers could publish an expiry using a different policy from the
     // timed decision. Both receipts must still be current before retrying it.
-    async fn recover_wrong_policy(
+    async fn refused_expiries(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        positions: &[i64],
+        positions: Option<&[i64]>,
         now: i64,
-    ) -> Result<(), Error> {
-        let candidates: Vec<RefusedExpiry> = sqlx::query_as(
-            "SELECT failed.operation_id,failed.sanction_stream_id,failed.decision_revision,
+        limit: i64,
+    ) -> Result<Vec<RefusedExpiry>, Error> {
+        Ok(sqlx::query_as(
+            "SELECT failed.position,failed.operation_id,failed.sanction_stream_id,failed.decision_revision,
                     failed.profile,failed.account_id,failed.character_id,original.policy_revision
              FROM support_enforcement_commands failed
              JOIN support_enforcement_current_results refusal
@@ -2531,7 +2522,8 @@ impl Expiry {
                    AND confirmed.terminal AND confirmed.state IN ('APPLIED','REPLACED')
                  ORDER BY c.position DESC LIMIT 1
              ) original ON true
-             WHERE failed.position=ANY($1) AND failed.intent='EXPIRE' AND original.expires_at_ms<=$2
+             WHERE ($1::bigint[] IS NULL OR failed.position=ANY($1))
+               AND failed.intent='EXPIRE' AND original.expires_at_ms<=$2
                AND ((failed.profile='MUTE' AND $3) OR (failed.profile='JAIL' AND $4))
                AND convert_from(refusal.result,'UTF8')::jsonb @> jsonb_build_object(
                    'result_code','CAPABILITY_CONFLICT','stream_state','ACTIVE',
@@ -2544,14 +2536,26 @@ impl Expiry {
                  WHERE newer.sanction_stream_id=failed.sanction_stream_id
                    AND (newer.decision_revision,newer.position)>(failed.decision_revision,failed.position)
                )
-             ORDER BY failed.position",
+             ORDER BY failed.position LIMIT $5",
         )
         .bind(positions)
         .bind(now)
         .bind(self.profiles.enabled(Profile::Mute))
         .bind(self.profiles.enabled(Profile::Jail))
+        .bind(limit)
         .fetch_all(&mut **tx)
-        .await?;
+        .await?)
+    }
+
+    async fn recover_wrong_policy(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        positions: &[i64],
+        now: i64,
+    ) -> Result<(), Error> {
+        let candidates = self
+            .refused_expiries(tx, Some(positions), now, positions.len() as i64)
+            .await?;
         for item in candidates {
             let profile = Profile::parse(&item.profile).ok_or(Error::Encoding)?;
             let operation_id = Uuid::now_v7();

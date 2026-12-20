@@ -176,22 +176,22 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/community/world_uptime.html:69` · `POST /admin/world-operations` · `summary_en`, `summary_pl`
 - `templates/status/staff.html:62` · `POST /admin/status/incidents/{id}/update` · `message_en`, `message_pl`, `publication_key`
 - `templates/status/staff.html:70` · `POST /admin/status/incidents/{id}/resolve` · `message_en`, `message_pl`, `publication_key`
-- `crates/admin/src/support_web.rs:1108` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1123` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
-- `crates/admin/src/support_web.rs:1303` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
+- `crates/admin/src/support_web.rs:1115` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1130` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
+- `crates/admin/src/support_web.rs:1310` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
 
 ## content
 
@@ -314,11 +314,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/account/mfa/page.html:8` · `POST /{lang}/login` · `email`, `password`
 - `templates/account/mfa/page.html:19` · `POST /{lang}/mfa/disable` · `email`, `recovery_key`
 - `templates/account/mfa/page.html:39` · `POST /{lang}/mfa/replace/confirm` · `code`, `password`
-- `templates/account/mfa/page.html:45` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
-- `templates/account/mfa/page.html:58` · `POST /{lang}/mfa/enroll` · `password`
-- `templates/account/mfa/page.html:64` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
-- `templates/account/mfa/page.html:80` · `POST /{lang}/mfa/devices` · `device`
-- `templates/account/mfa/page.html:89` · `POST /{lang}/mfa/native-devices` · `family`
+- `templates/account/mfa/page.html:44` · `POST /{lang}/mfa/confirm` · `code`, `password`, `step_up`
+- `templates/account/mfa/page.html:57` · `POST /{lang}/mfa/enroll` · `password`
+- `templates/account/mfa/page.html:63` · `POST /{lang}/mfa/manage` · `action`, `code`, `password`
+- `templates/account/mfa/page.html:79` · `POST /{lang}/mfa/devices` · `device`
+- `templates/account/mfa/page.html:88` · `POST /{lang}/mfa/native-devices` · `family`
 - `templates/account/native_devices.html:33` · `POST /account/security/native-devices` · `family`
 - `templates/account/native_devices.html:33` · `POST /{lang}/account/security/native-devices` · `family`
 - `templates/account/profile.html:19` · `POST /{lang}/account/profile` · `display_name`

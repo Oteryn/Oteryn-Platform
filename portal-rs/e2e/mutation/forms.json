@@ -167,7 +167,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:45",
+      "source": "templates/account/mfa/page.html:44",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/confirm",
       "actionVariants": [],
@@ -182,7 +182,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:58",
+      "source": "templates/account/mfa/page.html:57",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/enroll",
       "actionVariants": [],
@@ -195,7 +195,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:64",
+      "source": "templates/account/mfa/page.html:63",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/manage",
       "actionVariants": [],
@@ -222,7 +222,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:80",
+      "source": "templates/account/mfa/page.html:79",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/devices",
       "actionVariants": [],
@@ -235,7 +235,7 @@
       ]
     },
     {
-      "source": "templates/account/mfa/page.html:89",
+      "source": "templates/account/mfa/page.html:88",
       "ordinal": 1,
       "action": "/{{ lang }}/mfa/native-devices",
       "actionVariants": [],
@@ -4207,7 +4207,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1108",
+      "source": "crates/admin/src/support_web.rs:1115",
       "ordinal": 1,
       "action": "{}/{}/step-up",
       "actionVariants": [
@@ -4222,7 +4222,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 1,
       "action": "{}/{}",
       "actionVariants": [
@@ -4245,7 +4245,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 2,
       "action": "{}/{}",
       "actionVariants": [
@@ -4267,7 +4267,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 3,
       "action": "{}/{}",
       "actionVariants": [
@@ -4289,7 +4289,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 4,
       "action": "{}/{}",
       "actionVariants": [
@@ -4333,7 +4333,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 5,
       "action": "{}/{}",
       "actionVariants": [
@@ -4355,7 +4355,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 6,
       "action": "{}/{}",
       "actionVariants": [
@@ -4378,7 +4378,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 7,
       "action": "{}/{}",
       "actionVariants": [
@@ -4415,7 +4415,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 8,
       "action": "{}/{}",
       "actionVariants": [
@@ -4467,7 +4467,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 9,
       "action": "{}/{}",
       "actionVariants": [
@@ -4487,7 +4487,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 10,
       "action": "{}/{}",
       "actionVariants": [
@@ -4507,7 +4507,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 11,
       "action": "{}/{}",
       "actionVariants": [
@@ -4528,7 +4528,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 12,
       "action": "{}/{}",
       "actionVariants": [
@@ -4569,7 +4569,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 13,
       "action": "{}/{}",
       "actionVariants": [
@@ -4589,7 +4589,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1123",
+      "source": "crates/admin/src/support_web.rs:1130",
       "ordinal": 14,
       "action": "{}/{}",
       "actionVariants": [
@@ -4623,7 +4623,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1303",
+      "source": "crates/admin/src/support_web.rs:1310",
       "ordinal": 1,
       "action": "{{ path }}/{{ request_key }}",
       "actionVariants": [

@@ -401,7 +401,7 @@ impl Events {
                     || !original_window
                         .map_or(current_window_matches, |window| window == creation_window)
                 {
-                    return Err(Error::Invalid);
+                    return Err(Error::Conflict);
                 }
                 crate::revalidate(
                     auth,

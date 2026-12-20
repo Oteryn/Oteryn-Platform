@@ -192,6 +192,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         if scenario == Some("game_sanction_notice") {
             child
                 .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+                .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
                 .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9");
         }
         child

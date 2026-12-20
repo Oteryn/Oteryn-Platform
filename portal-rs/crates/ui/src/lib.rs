@@ -621,6 +621,17 @@ pub fn ticket_conflict(chrome: &Chrome, recovery_path: Option<&str>) -> Response
     )
 }
 
+/// Render a moderation conflict with the shared support heading and neutral conflict detail.
+pub fn moderation_conflict(chrome: &Chrome) -> Response {
+    render_error(
+        chrome,
+        StatusCode::CONFLICT,
+        Some(&chrome.text("error-409-ticket-title")),
+        &chrome.text("error-409-description"),
+        None,
+    )
+}
+
 /// Render a refusal with a link to the current page for recovery from a stale form.
 pub fn error_with_link(
     chrome: &Chrome,

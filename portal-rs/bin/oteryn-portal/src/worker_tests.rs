@@ -3083,10 +3083,28 @@ async fn postgres_weekly_worker_quarantines_legacy_attempts_on_upgrade() -> Test
 
     let (_, reports) = weekly_worker_fixture(&db).await?;
     let sender = Arc::new(oteryn_notify::CaptureSender::default());
-    let mut registry = weekly_worker(reports, sender.clone())?;
-    queue_weekly_delivery(&db, &mut registry).await?;
+    let registry = weekly_worker(reports, sender.clone())?;
+    db.enqueue(weekly::SCHEDULE_JOB, "weekly-test", 2).await?;
+    let [schedule]: [Job; 1] = oteryn_db::test_support::claim_pre_mail_accounting(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "missing legacy weekly schedule claim")?;
+    assert_eq!(schedule.kind, weekly::SCHEDULE_JOB);
+    registry.handlers[weekly::SCHEDULE_JOB].run(&schedule).await?;
+    assert_eq!(
+        query(
+            "UPDATE outbox SET state='done', leased_until=NULL, last_error=NULL, updated_at=now()
+             WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>now()",
+        )
+        .bind(schedule.id)
+        .bind(schedule.attempts)
+        .execute(&db.pool)
+        .await?
+        .rows_affected(),
+        1,
+    );
     // A legacy worker could have called SMTP before losing its lease.
-    let [job]: [Job; 1] = outbox::claim(&db.pool, 1, 60)
+    let [job]: [Job; 1] = oteryn_db::test_support::claim_pre_mail_accounting(&db.pool, 1, 60)
         .await?
         .try_into()
         .map_err(|_| "missing legacy weekly claim")?;

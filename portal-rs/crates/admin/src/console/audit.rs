@@ -850,7 +850,6 @@ pub(crate) async fn page<B: Backend>(
     {
         page.show_approvals();
     }
-    let game = game_available;
     if platform {
         let binding_alerts = state
             .check(
@@ -912,7 +911,7 @@ pub(crate) async fn page<B: Backend>(
         kind: filter.target_kind.map(TargetKind::form_value),
     });
     let mut game_partial = None;
-    if game {
+    let (lines, game_next) = {
         let mut game_next = None;
         let lines = if let Some(snapshot) = &ledger {
             if snapshot.next_cursor.as_ref().is_some_and(|next| {
@@ -971,18 +970,19 @@ pub(crate) async fn page<B: Backend>(
         } else {
             None
         };
-        page.game_section(
-            "game-source",
-            lines,
-            game_next,
-            ledger
-                .as_ref()
-                .map(|snapshot| (snapshot.observed_at.as_str(), snapshot.partial)),
-        );
-    }
+        (lines, game_next)
+    };
+    page.game_section(
+        "game-source",
+        lines,
+        game_next,
+        ledger
+            .as_ref()
+            .map(|snapshot| (snapshot.observed_at.as_str(), snapshot.partial)),
+    );
     page.source = tr(
         lang,
-        match (platform, game) {
+        match (platform, game_available) {
             (true, true) => "combined-source",
             (true, false) => "platform-audit-source",
             _ => "game-source",

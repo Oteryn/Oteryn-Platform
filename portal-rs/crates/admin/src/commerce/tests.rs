@@ -7742,7 +7742,7 @@ async fn pg_reconciliation_recovers_browser_topup_at_attempt_limit()
     .bind(h.target)
     .execute(&h.pool)
     .await?;
-    let [expired] = oteryn_db::outbox::claim(&h.pool, 1, 60)
+    let [expired] = oteryn_db::test_support::claim_pre_mail_accounting(&h.pool, 1, 60)
         .await?
         .try_into()
         .map_err(|_| "expected the original job's final claim")?;
@@ -7751,7 +7751,11 @@ async fn pg_reconciliation_recovers_browser_topup_at_attempt_limit()
         .bind(expired.id)
         .execute(&h.pool)
         .await?;
-    assert!(oteryn_db::outbox::claim(&h.pool, 1, 60).await?.is_empty());
+    assert!(
+        oteryn_db::test_support::claim_pre_mail_accounting(&h.pool, 1, 60)
+            .await?
+            .is_empty()
+    );
     oteryn_db::migrate(&h.pool).await?;
 
     let make_app = |wallet, payments| {

@@ -47,7 +47,7 @@ appeal-reviewing = Appeal under review
 appeal-accepted = Appeal accepted
 appeal-rejected = Appeal rejected
 forum-post = View forum post
-appeal_invalid = Choose a decision and use at most 4,000 characters for the outcome. For Accepted or Rejected, enter a non-blank decision reason.
+appeal_invalid = Choose whether to uphold or overturn the sanction and enter a non-blank decision reason. Use at most 4,000 characters for the outcome.
 appeal_return = Back to appeal
 
 enforcement = Platform sanctions
@@ -146,3 +146,6 @@ appeal-totp-limited = Too many attempts. Wait a minute before trying again.
 appeal-accept-refused = The appeal could not be accepted. Return to the appeal for its current status and requirements.
 appeal-back = Back to the appeal
 appeal-totp-invalid = Enter the six-digit code from your authenticator.
+error-409-stale-description = The form is out of date.
+error-409-open-form = Open current form
+error-409-ticket-state-description = This action is unavailable in the current ticket state.

@@ -825,6 +825,21 @@ class StagingDeploy(unittest.TestCase):
         builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
         self.assertIn(f'COPY --from=architecture {spec} /docs/architecture/{spec}', builder)
 
+    def test_build_context_refuses_unapproved_cargo_sources(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        portal = checkout / 'portal-rs'
+        portal.mkdir(parents=True)
+        lock = portal / 'Cargo.lock'
+        for name, source in (
+            ('askama', staging.ASKAMA_PATCH_SOURCE.replace(staging.ASKAMA_PATCH_REV, 'a' * 40)),
+            ('other-crate', staging.ASKAMA_PATCH_SOURCE),
+        ):
+            with self.subTest(name=name, source=source):
+                lock.write_text(f'[[package]]\nname = "{name}"\nsource = "{source}"\n')
+                with self.assertRaisesRegex(staging.Refusal, 'staging Cargo dependencies must use crates.io'):
+                    staging.build_context(checkout, browser=False)
+
     def test_pg_context_refuses_missing_or_symlinked_bazaar_lifecycle_table(self):
         staging = self.staging
         checkout = self.root / 'src' / SHA
@@ -1137,8 +1152,10 @@ class StagingDeploy(unittest.TestCase):
         with patch.object(staging, 'test_accounts', return_value={}), \
                 patch.object(staging.secrets, 'token_urlsafe', return_value='fixed'):
             staging.configure(self.root, SHA)
-        digest = hashlib.sha256((self.root / 'portal.env').read_bytes()).hexdigest()
-        self.assertEqual(digest, '78604078120172ff9f8990ffb59e09d7d97fe07d5817017bdd9d8394a2835c92')
+        portal = (self.root / 'portal.env').read_bytes()
+        self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
+        digest = hashlib.sha256(portal).hexdigest()
+        self.assertEqual(digest, '928e6123e6e9f7d34de437201cf0b3b5bc2c9e8c9d087445ce8354927e0e9a4d')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):

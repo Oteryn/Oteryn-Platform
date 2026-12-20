@@ -637,14 +637,11 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     let identity = crate::web::PortalIdentity::configured(pool.clone());
     let channel = super::StoredChannel::configured(pool.clone())?;
     let commands = channel.commands(flags.console);
-    let approval_review = channel.signer.is_some() && commands.enabled().is_ok();
-    let mut backend = StoredMetadata::new(
-        pool.clone(),
-        flags,
-        identity.clone(),
-        crate::control::Config::from_env(),
-    )
-    .with_channel(channel);
+    let control = crate::control::Config::from_env();
+    let command_review = channel.signer.is_some() && commands.enabled().is_ok();
+    let approval_review = control.enabled || command_review;
+    let mut backend =
+        StoredMetadata::new(pool.clone(), flags, identity.clone(), control).with_channel(channel);
     backend.approval_review = approval_review;
     let mut app = router(
         pool.clone(),
@@ -660,8 +657,11 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         backend,
     });
     let localized = super::approvals::localized_routes(state, commands.clone());
+    if command_review && !control.enabled {
+        app = app.layer(Extension(commands));
+    }
     if localized.has_routes() {
-        app = app.layer(Extension(commands)).merge(
+        app = app.merge(
             crate::web::guarded(
                 localized,
                 pool,
