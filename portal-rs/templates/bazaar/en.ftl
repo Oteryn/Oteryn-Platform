@@ -69,7 +69,6 @@ no = No
 blessings = Blessings
 authority-title = Character auctions unavailable
 authority-unavailable = Accepted character custody and signing authority are unavailable. No listing, bid or transfer can be accepted.
-
 readiness-title = Bazaar readiness
 readiness-pending = Production qualification pending
 readiness-intro = Character and item trading awaits Game contract acceptance and joint verification.

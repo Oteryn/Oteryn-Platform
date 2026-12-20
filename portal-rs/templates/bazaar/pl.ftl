@@ -69,7 +69,6 @@ no = Nie
 blessings = Błogosławieństwa
 authority-title = Aukcje postaci są niedostępne
 authority-unavailable = Brak zatwierdzonego źródła uprawnień do depozytu i podpisu postaci. Wystawienie, licytacja i przeniesienie są niedostępne.
-
 readiness-title = Gotowość bazaru
 readiness-pending = Kwalifikacja produkcyjna w toku
 readiness-intro = Handel postaciami i przedmiotami czeka na akceptację kontraktu gry i wspólną weryfikację.
