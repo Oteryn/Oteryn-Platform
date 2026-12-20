@@ -5,7 +5,7 @@ use axum::{
     extract::{MatchedPath, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -1494,6 +1494,125 @@ pub(crate) fn session_changed(english: bool) -> Response {
         .into_response()
 }
 
+const RESTART_SESSION_QUERY: &str = "restart_session=1";
+
+fn login_navigation(path: &str) -> bool {
+    matches!(
+        path,
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    )
+}
+
+fn same_origin_get(request: &Request) -> bool {
+    let mut sites = request.headers().get_all("sec-fetch-site").iter();
+    request.method() == Method::GET
+        && sites.next().is_some_and(|site| site == "same-origin")
+        && sites.next().is_none()
+}
+
+/// A superseded cookie on a sign-in page keeps the browser's cookie and offers
+/// an explicit restart. Only that same-origin GET continues with an empty session.
+/// A native sign-in page links back to its own authorization request instead.
+fn superseded_login(request: &Request, native_restart: Option<&str>) -> Option<Response> {
+    if same_origin_get(request) && request.uri().query() == Some(RESTART_SESSION_QUERY) {
+        return None;
+    }
+    let href = native_restart.map_or_else(|| format!("?{RESTART_SESSION_QUERY}"), str::to_owned);
+    let path = request.uri().path();
+    let language = crate::surface::path_language(path)
+        .unwrap_or_else(|| crate::surface::negotiate(request.headers()));
+    let (message, link) = match language {
+        crate::Language::En => ("Your session changed.", "Start a new sign-in"),
+        crate::Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
+    };
+    let lang = language.code();
+    let Ok(href) = askama::filters::escape(&href, askama::filters::Html);
+    let page = Html(format!(
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
+         <title>{message}</title></head><body><main><h1>{message}</h1>\
+         <p><a href=\"{href}\">{link}</a></p></main></body></html>"
+    ));
+    Some(
+        (
+            StatusCode::CONFLICT,
+            [
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::CONTENT_LANGUAGE, lang),
+            ],
+            page,
+        )
+            .into_response(),
+    )
+}
+
+const OAUTH_AUTHORIZE: &str = "/oauth/authorize";
+
+/// The restart link for a stored native authorization request.
+fn oauth_restart_link(target: &str) -> Option<String> {
+    let query = target.strip_prefix("/oauth/authorize?")?;
+    oteryn_identity::login::authorize_return(target)
+        .then(|| format!("{OAUTH_AUTHORIZE}?{RESTART_SESSION_QUERY}&{query}"))
+}
+
+/// Strip the restart marker from a same-origin authorization GET before the
+/// regular OAuth query validation. Returns whether the marker was present.
+fn prepare_oauth_restart(request: &mut Request) -> bool {
+    if request.uri().path() != OAUTH_AUTHORIZE || !same_origin_get(request) {
+        return false;
+    }
+    let Some(query) = request
+        .uri()
+        .query()
+        .and_then(|query| query.strip_prefix(RESTART_SESSION_QUERY)?.strip_prefix('&'))
+    else {
+        return false;
+    };
+    let Ok(uri) = format!("{OAUTH_AUTHORIZE}?{query}").parse::<axum::http::Uri>() else {
+        return false;
+    };
+    *request.uri_mut() = uri.clone();
+    request
+        .extensions_mut()
+        .insert(axum::extract::OriginalUri(uri));
+    true
+}
+
+impl BrowserSession {
+    /// The authorization request a superseded native sign-in page belongs to.
+    /// It is read from the successor of the presented token only, and never
+    /// resolves an account, CSRF token or live session for this request.
+    async fn superseded_native_restart(
+        &self,
+        uri: &axum::http::Uri,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let (Some(presented_hash), Some(attempt)) = (
+            &self.presented_hash,
+            uri.query()
+                .and_then(|query| query.strip_prefix("native_login="))
+                .and_then(|id| Uuid::parse_str(id).ok()),
+        ) else {
+            return Ok(None);
+        };
+        if !oteryn_gameauth::oauth::Config::from_env().enabled {
+            return Ok(None);
+        }
+        let target: Option<String> = sqlx::query_scalar(
+            "SELECT attempt->>'target'
+             FROM web_session_cookie_history h
+             JOIN web_sessions s ON s.session_id=h.successor_id,
+                 jsonb_array_elements(s.data->'native_login_attempts') AS attempt
+             WHERE h.id_hash=$1 AND h.expires_at>clock_timestamp() AND attempt->>'id'=$2
+               AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()
+             LIMIT 1",
+        )
+        .bind(presented_hash)
+        .bind(attempt.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(target.as_deref().and_then(oauth_restart_link))
+    }
+}
+
 async fn with_session(
     layer: SessionLayer,
     mut request: Request,
@@ -1542,6 +1661,7 @@ async fn with_session(
         bounded_refresh: layer.bounded_refresh,
     };
     let form_read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let oauth_restart = prepare_oauth_restart(&mut request);
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
             if session.presented_hash.is_some() && session.existing_csrf_token().await.is_none() {
@@ -1553,6 +1673,26 @@ async fn with_session(
                             request.extensions_mut().insert(SupersededVerification);
                             None
                         }
+                        Ok(true) if login_navigation(request.uri().path()) => {
+                            let native =
+                                match session.superseded_native_restart(request.uri()).await {
+                                    Ok(native) => native,
+                                    Err(_) => {
+                                        return (
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            [(header::CACHE_CONTROL, "private, no-store")],
+                                        )
+                                            .into_response();
+                                    }
+                                };
+                            if let Some(conflict) = superseded_login(&request, native.as_deref()) {
+                                return conflict;
+                            }
+                            None
+                        }
+                        // An explicit same-origin restart of an authorization
+                        // request continues with an empty session.
+                        Ok(true) if oauth_restart => None,
                         Ok(true) => Some(StatusCode::CONFLICT),
                         Ok(false) => None,
                         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
