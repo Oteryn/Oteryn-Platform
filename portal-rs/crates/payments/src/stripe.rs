@@ -665,10 +665,12 @@ struct Refund {
 }
 
 impl StripeProvider {
-    /// Read the authenticated refund list for the captured charge. An
-    /// untagged historical request is attributable only by its original
-    /// idempotent POST, so a matching amount leaves that booking unresolved.
-    /// A complete list with no attributable disposition returns `None`.
+    /// Read the authenticated refund list for the captured charge. A payout
+    /// ID proven by the authenticated POST attributes the refund even if its
+    /// metadata changes. Without that proof, an untagged historical request
+    /// is attributable only by its original idempotent POST, so a matching
+    /// amount leaves that booking unresolved. A complete list with no
+    /// attributable disposition returns `None`.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
@@ -676,8 +678,19 @@ impl StripeProvider {
         tagged: bool,
         no_payout_evidence: Option<&RefundOutcome>,
     ) -> Result<(i64, Option<RefundOutcome>), Error> {
-        self.read_refund_list(capture, refund, tagged, no_payout_evidence, false)
-            .await
+        let mut db = self.pool.acquire().await?;
+        let verified =
+            crate::refund_policy::verified_payout_in(&mut db, refund.order, refund.request_id)
+                .await?;
+        drop(db);
+        self.read_refund_list(
+            capture,
+            refund,
+            (tagged, verified.as_deref()),
+            no_payout_evidence,
+            false,
+        )
+        .await
     }
 
     pub(crate) async fn read_unpaid_refund(
@@ -688,7 +701,7 @@ impl StripeProvider {
         // Even a legacy untagged payout of the same amount is ambiguous. Any
         // nonterminal row can still settle, so require a complete terminal list.
         let (refunded, outcome) = self
-            .read_refund_list(capture, refund, false, None, true)
+            .read_refund_list(capture, refund, (false, None), None, true)
             .await?;
         if outcome.is_some() {
             return Err(Error::IllegalTransition);
@@ -700,7 +713,7 @@ impl StripeProvider {
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
-        tagged: bool,
+        (tagged, verified): (bool, Option<&str>),
         no_payout_evidence: Option<&RefundOutcome>,
         require_terminal: bool,
     ) -> Result<(i64, Option<RefundOutcome>), Error> {
@@ -756,7 +769,11 @@ impl StripeProvider {
                 {
                     return Err(Error::IllegalTransition);
                 }
-                if entry.metadata.get("oteryn_refund") == Some(&request) {
+                let attributed = match verified {
+                    Some(reference) => row.id == reference,
+                    None => entry.metadata.get("oteryn_refund") == Some(&request),
+                };
+                if attributed {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);
                     }
@@ -782,6 +799,9 @@ impl StripeProvider {
                 return Err(Error::Unavailable);
             }
             if !page.has_more {
+                if verified.is_some() && !matches!(&own, Some(RefundOutcome::Paid(_))) {
+                    return Err(Error::Unavailable);
+                }
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {

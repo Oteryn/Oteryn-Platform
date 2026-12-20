@@ -1,3 +1,5 @@
+mod readback;
+
 use std::{sync::Arc, time::Duration};
 
 use oteryn_db::outbox::{Cleanup, OffsetDateTime};
@@ -359,12 +361,25 @@ impl Recovery {
         let merchant = self.0.provider.merchant.as_deref().ok_or(Error::Disabled)?;
         // Independent claims share the worker deadline. A slow create retry
         // must leave the inbox its own full readback and apply budget.
-        let (checkout, event) = tokio::join!(
+        let (checkout, event, readback) = tokio::join!(
             self.recover_checkout(merchant),
             self.0.recover_event(merchant),
+            self.review_readback(merchant),
         );
         checkout?;
-        event
+        event?;
+        readback
+    }
+
+    /// A checkout reviewed at its key deadline can release its unpaid slot
+    /// only after a complete provider readback. A failed or inconclusive read
+    /// keeps review and is retried later.
+    async fn review_readback(&self, merchant: &str) -> Result<(), Error> {
+        let readback = self.0.provider.review_checkout_readback(merchant);
+        match sqlx::__rt::timeout(RECOVERY_BUDGET, readback).await {
+            Ok(Ok(()) | Err(Error::InvalidInput | Error::Unavailable)) | Err(_) => Ok(()),
+            Ok(Err(error)) => Err(error),
+        }
     }
 
     async fn recover_checkout(&self, merchant: &str) -> Result<(), Error> {

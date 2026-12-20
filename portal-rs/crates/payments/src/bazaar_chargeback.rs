@@ -188,6 +188,12 @@ impl CoinPurchases {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_maturity_flag(mut self, enabled: bool) -> Self {
+        self.native = self.native.with_test_maturity_flag(enabled);
+        self
+    }
+
     fn refund_dispatch(
         pool: PgPool,
         environment: String,

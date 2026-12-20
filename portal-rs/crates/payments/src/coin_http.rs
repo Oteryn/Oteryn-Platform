@@ -222,16 +222,38 @@ async fn orders(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    reply(
-        async {
-            let (service, payer) = payer(&service, &headers).await?;
-            if query.is_some_and(|query| !query.is_empty()) {
-                return Err(CoinError::Invalid);
+    let history = async {
+        let (service, payer) = payer(&service, &headers).await?;
+        service
+            .order_history(payer, false, history_cursor(query.as_deref())?)
+            .await
+    }
+    .await;
+    match history {
+        Ok((orders, next)) => {
+            let mut response = Json(orders).into_response();
+            if let Some(next) = next
+                && let Ok(link) =
+                    HeaderValue::from_str(&format!("<{API}/orders?after={next}>; rel=\"next\""))
+            {
+                response.headers_mut().insert(header::LINK, link);
             }
-            service.native_orders(payer).await
+            response
         }
-        .await,
-    )
+        Err(error) => refusal(error),
+    }
+}
+
+/// The only accepted history query is one canonical `after` order ID.
+fn history_cursor(query: Option<&str>) -> Result<Option<Uuid>, CoinError> {
+    match query {
+        None | Some("") => Ok(None),
+        Some(query) => query
+            .strip_prefix("after=")
+            .and_then(canonical_id)
+            .map(Some)
+            .ok_or(CoinError::Invalid),
+    }
 }
 
 async fn create(State(service): State<Service>, headers: HeaderMap, body: Body) -> Response {

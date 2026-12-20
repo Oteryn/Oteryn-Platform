@@ -1624,6 +1624,7 @@ struct QualifiedRemote {
     refund_conflict: bool,
     external_refund_on_post: bool,
     lose_refund_response: bool,
+    list_posted_refund: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
     state: Mutex<RemoteState>,
@@ -1642,6 +1643,7 @@ struct RemoteState {
     refund_bodies: Vec<String>,
     refund_reads: usize,
     successful_refund: Option<Value>,
+    refund_list_fields: BTreeMap<String, Value>,
     requests: Vec<(String, String)>,
     sessions: BTreeMap<String, Value>,
 }
@@ -1694,11 +1696,13 @@ impl Transport for QualifiedRemote {
                     }
                     let refund = json!({"id":"re_qualified","status":if self.refuse_refund {"failed"} else {"succeeded"},"amount":amount,
                                        "currency":"pln","payment_intent":form.get("payment_intent")});
-                    if self.lose_refund_response {
+                    if self.lose_refund_response || self.list_posted_refund {
                         let mut refund = refund.clone();
                         refund["metadata"] =
                             json!({"oteryn_refund":form.get("metadata[oteryn_refund]")});
                         state.successful_refund = Some(refund);
+                    }
+                    if self.lose_refund_response {
                         return Err(Error::Unavailable);
                     }
                     refund
@@ -1723,17 +1727,16 @@ impl Transport for QualifiedRemote {
                     } else {
                         Vec::new()
                     };
+                    let state = self.state.lock().map_err(|_| Error::Unavailable)?;
                     if (!self.lose_refund_response
                         || self.external_refunded.load(Ordering::SeqCst)
                         || self.show_saved_refund.load(Ordering::SeqCst))
-                        && let Some(mut refund) = self
-                            .state
-                            .lock()
-                            .map_err(|_| Error::Unavailable)?
-                            .successful_refund
-                            .clone()
+                        && let Some(mut refund) = state.successful_refund.clone()
                     {
                         refund["charge"] = json!(charge);
+                        for (key, value) in &state.refund_list_fields {
+                            refund[key] = value.clone();
+                        }
                         rows.push(refund);
                     }
                     json!({"data":rows,"has_more":false})
@@ -3895,6 +3898,149 @@ async fn postgres_prevented_stripe_dispute_is_journaled_without_debit() -> TestR
 }
 
 #[tokio::test]
+async fn postgres_stripe_maturity_gates_native_issuance() -> TestResult {
+    const API: &str = "/api/v1/native-account/coin-purchases";
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let app = |maturity| -> TestResult<Router> {
+        let service = CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings(&provider)?,
+            provider.clone(),
+            Arc::new(TestCoinHost(h.pool.clone())),
+        )
+        .with_test_maturity_flag(maturity);
+        Ok(crate::coin_http::router(
+            h.pool.clone(),
+            Some(Arc::new(service)),
+        ))
+    };
+    let send = |app: Router, method, path: String, payer, body| async move {
+        Ok::<_, Box<dyn std::error::Error>>(
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer fixture-{payer}"))
+                    .body(body)?,
+            )
+            .await?,
+        )
+    };
+    let get_catalogue = |app| {
+        send(
+            app,
+            "GET",
+            format!("{API}/catalogue"),
+            h.payer,
+            Body::empty(),
+        )
+    };
+    let off = app(false)?;
+    let on = app(true)?;
+    assert_eq!(
+        get_catalogue(off.clone()).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let catalogue = get_catalogue(on.clone()).await?;
+    assert_eq!(catalogue.status(), StatusCode::OK);
+    let catalogue: Value = serde_json::from_slice(&to_bytes(catalogue.into_body(), 65536).await?)?;
+    let package = &catalogue["packages"][0];
+    let quote: Uuid = serde_json::from_value(package["quote_id"].clone())?;
+    let request = Uuid::now_v7();
+    let request_body = json!({
+        "version": 1,
+        "request_id": request,
+        "quote_id": quote,
+        "package_id": package["id"],
+        "character_id": null,
+    });
+    let post = |app, payer| {
+        send(
+            app,
+            "POST",
+            format!("{API}/orders"),
+            payer,
+            Body::from(request_body.to_string()),
+        )
+    };
+    assert_eq!(
+        post(off.clone(), h.payer).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post(on.clone(), Uuid::now_v7()).await?.status(),
+        StatusCode::CONFLICT
+    );
+
+    let policy: String =
+        sqlx::query_scalar("SELECT maturity_policy::text FROM coin_purchase_quotes WHERE id=$1")
+            .bind(quote)
+            .fetch_one(&h.pool)
+            .await?;
+    sqlx::query(
+        "UPDATE coin_purchase_quotes SET maturity_policy=maturity_policy || '{\"trust_purchases\":0}'::jsonb
+         WHERE id=$1",
+    )
+    .bind(quote)
+    .execute(&h.pool)
+    .await?;
+    assert_eq!(
+        post(on.clone(), h.payer).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM coin_purchase_quotes),
+                (SELECT count(*) FROM coin_purchase_quotes WHERE consumed_at IS NOT NULL),
+                (SELECT count(*) FROM coin_purchase_orders)",
+    )
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(state, (1, 0, 0));
+    sqlx::query("UPDATE coin_purchase_quotes SET maturity_policy=$2::text::jsonb WHERE id=$1")
+        .bind(quote)
+        .bind(policy)
+        .execute(&h.pool)
+        .await?;
+
+    let placed = post(on, h.payer).await?;
+    assert_eq!(placed.status(), StatusCode::OK);
+    let mut placed: Value = serde_json::from_slice(&to_bytes(placed.into_body(), 65536).await?)?;
+    assert!(placed["checkout_url"].is_string());
+    let replay = post(off.clone(), h.payer).await?;
+    assert_eq!(replay.status(), StatusCode::OK);
+    // With issuance off the replay is the same order without a payment link.
+    placed["checkout_url"] = Value::Null;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&to_bytes(replay.into_body(), 65536).await?)?,
+        placed
+    );
+    for suffix in ["orders".to_owned(), format!("requests/{request}")] {
+        let response = send(
+            off.clone(),
+            "GET",
+            format!("{API}/{suffix}"),
+            h.payer,
+            Body::empty(),
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await?;
+        assert!(std::str::from_utf8(&body)?.contains(&request.to_string()));
+    }
+    let durable: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM coin_purchase_orders WHERE request_id=$1 AND quote_id=$2),
+                (SELECT count(*) FROM coin_purchase_quotes WHERE id=$2 AND consumed_at IS NOT NULL),
+                (SELECT count(*) FROM stripe_checkouts)",
+    )
+    .bind(request)
+    .bind(quote)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(durable, (1, 1, 0));
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_checkout_requires_a_policy_for_the_configured_merchant() -> TestResult {
     let remote = Arc::new(QualifiedRemote::default());
     let (h, provider) = Harness::qualified(remote.clone()).await?;
@@ -5175,7 +5321,7 @@ async fn staff_pre_credit_refund_after_dispute(restored: bool) -> TestResult {
     assert!(oteryn_db::outbox::finish(&h.pool, &retry[0], None, false).await?);
     h.assert_state(&order, OrderState::Refunded, 0).await?;
     let settled = [h.coins.order(h.payer, order.request_id).await?];
-    assert_eq!(h.coins.browser_orders(h.payer).await?, settled);
+    assert_eq!(h.coins.order_history(h.payer, true, None).await?.0, settled);
     assert_eq!(
         h.coins.catalogue(h.payer, None).await?.recent_orders,
         settled
@@ -10322,7 +10468,7 @@ async fn postgres_exhausted_native_refund_is_visible_to_the_browser_payer() -> T
     let exhausted = crate::refund_policy::EXHAUSTED_CODE.to_owned();
     // A refund still being delivered stays queued everywhere.
     assert_eq!(
-        codes(h.coins.browser_orders(h.payer).await?),
+        codes(h.coins.order_history(h.payer, true, None).await?.0),
         [queued.as_str()]
     );
     assert_eq!(
@@ -10347,9 +10493,15 @@ async fn postgres_exhausted_native_refund_is_visible_to_the_browser_payer() -> T
         .order;
     assert_eq!(shown.code, exhausted);
     assert_eq!(shown.display_state(), "coin-refund-exhausted");
-    assert_eq!(codes(h.coins.browser_orders(h.payer).await?), [exhausted]);
+    assert_eq!(
+        codes(h.coins.order_history(h.payer, true, None).await?.0),
+        [exhausted]
+    );
     // The native client contract keeps its frozen code set.
-    assert_eq!(codes(h.coins.native_orders(h.payer).await?), [queued]);
+    assert_eq!(
+        codes(h.coins.order_history(h.payer, false, None).await?.0),
+        [queued]
+    );
     h.close().await
 }
 
@@ -11942,4 +12094,419 @@ async fn postgres_pre_credit_won_dispute_distinguishes_tagged_from_legacy_readba
         h.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_stripe_first_payout_proof_survives_settlement_rollback() -> TestResult {
+    use crate::refund_policy::Dispatch;
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let remote = Arc::new(QualifiedRemote {
+        list_posted_refund: true,
+        external_refunded: AtomicBool::new(true),
+        external_refund_amount: Some(50),
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "qualified_refund",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+        .await?;
+    let [job]: [_; 1] = outbox::claim(&h.pool, 5, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected one refund job")?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_payout_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test settlement failure'; END $$;
+         CREATE TRIGGER refuse_payout_settlement BEFORE INSERT ON audit_log FOR EACH ROW
+             WHEN (NEW.action='coin_purchase.refund_dispatched')
+             EXECUTE FUNCTION refuse_payout_settlement()",
+    )
+    .execute(&h.pool)
+    .await?;
+    let worker = || {
+        Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider.clone()),
+        )
+    };
+    assert!(matches!(
+        worker().deliver(&job).await,
+        Err(Error::Database(_))
+    ));
+    assert!(outbox::finish(&h.pool, &job, Some("settlement rolled back"), true).await?);
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    let reserved: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$1)")
+            .bind(booking.request_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert!(reserved);
+
+    sqlx::query("DROP TRIGGER refuse_payout_settlement ON audit_log")
+        .execute(&h.pool)
+        .await?;
+    sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+    remote
+        .state
+        .lock()
+        .map_err(|_| "remote fixture lock")?
+        .refund_list_fields
+        .insert("metadata".into(), json!({}));
+    assert_eq!(worker().clean().await, Ok(()), "reuse the first POST proof");
+    let settled: bool = sqlx::query_scalar(
+        "SELECT state='done' AND NOT EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$2)
+                AND EXISTS (SELECT FROM coin_capture_reversals WHERE order_id=$3 AND minor_units=249 AND coins=10)
+         FROM outbox WHERE id=$1",
+    ).bind(job.id).bind(booking.request_id).bind(order.order_id).fetch_one(&h.pool).await?;
+    assert!(settled);
+    h.assert_state(&order, OrderState::Paid, 50).await?;
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_switching_to_stripe_leaves_sandbox_orders_replayable() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote {
+        sandbox: true,
+        ..QualifiedRemote::default()
+    }))
+    .await?;
+    let sandbox = CoinPurchases::new(
+        h.pool.clone(),
+        CoinSettings {
+            environment: "testing".into(),
+            ..settings(&provider)?
+        },
+        crate::TestProvider::new(&[9; 32])?,
+        Arc::new(TestCoinHost(h.pool.clone())),
+    );
+    let mut first = None;
+    for _ in 0..crate::coin_store::MAX_OUTSTANDING_QUOTES {
+        let catalogue = sandbox.catalogue(h.payer, None).await?;
+        let package = catalogue.packages.first().ok_or("package fixture")?;
+        let request = CoinOrderRequest {
+            request_id: Uuid::now_v7(),
+            package_id: package.id,
+            quote_id: package.quote_id,
+            character_id: None,
+        };
+        let order = sandbox.create_order(h.payer, &request).await?;
+        first.get_or_insert((request, order));
+    }
+    let (request, order) = first.ok_or("sandbox order missing")?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '25 hours' WHERE environment='testing'")
+        .execute(&h.pool).await?;
+    let stripe_expiry = crate::order_expiry::OrderExpiry::with_stripe(
+        h.pool.clone(),
+        provider.environment.clone(),
+        provider.clone(),
+    );
+    assert_eq!(stripe_expiry.run().await?, 0);
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    let stripe = h.new_order().await?;
+    h.start(&stripe).await?;
+    assert_eq!(
+        h.coins.create_order(h.payer, &request).await?,
+        CoinOrder {
+            checkout_url: None,
+            ..order.clone()
+        }
+    );
+    assert!(matches!(
+        sandbox.catalogue(h.payer, None).await,
+        Err(CoinError::Unavailable)
+    ));
+    let restored = crate::order_expiry::OrderExpiry::configured(h.pool.clone(), |key| match key {
+        "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+        "OTERYN_ENV" => Some("testing".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+        _ => None,
+    })
+    .ok_or("sandbox expiry missing")?;
+    assert_eq!(restored.run().await?, 32);
+    let replay = sandbox.create_order(h.payer, &request).await?;
+    assert_eq!(replay.state, OrderState::Failed);
+    assert_eq!(replay.order_id, order.order_id);
+    h.close().await
+}
+
+struct ReadbackRemote {
+    merchant: &'static str,
+    pages: Mutex<std::collections::VecDeque<(&'static str, Value)>>,
+}
+
+impl Transport for ReadbackRemote {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            let response = match request.uri().path() {
+                "/v1/account" => json!({"id": self.merchant}),
+                "/v1/checkout/sessions" => {
+                    let query: BTreeMap<_, _> = form_urlencoded::parse(
+                        request.uri().query().ok_or(Error::InvalidInput)?.as_bytes(),
+                    )
+                    .collect();
+                    assert_eq!(query["limit"], "50");
+                    assert!(query["created[gte]"].parse::<i64>().is_ok());
+                    let (cursor, page) = self
+                        .pages
+                        .lock()
+                        .map_err(|_| Error::Unavailable)?
+                        .pop_front()
+                        .ok_or(Error::InvalidInput)?;
+                    assert_eq!(
+                        query
+                            .get("starting_after")
+                            .map_or("", |value| value.as_ref()),
+                        cursor
+                    );
+                    page
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&response).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_stripe_expired_key_releases_capacity_only_after_complete_readback() -> TestResult
+{
+    let (h, mut worker) = Harness::qualified(Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::BeforeCommit),
+        ..QualifiedRemote::default()
+    }))
+    .await?;
+    let unresolved = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, unresolved.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    for _ in 1..crate::coin_store::MAX_OUTSTANDING_QUOTES {
+        h.new_order().await?;
+    }
+    sqlx::query("UPDATE coin_purchase_quotes SET created_at=now()-interval '26 hours'")
+        .execute(&h.pool)
+        .await?;
+    sqlx::query("UPDATE stripe_checkout_requests SET created_at=now()-interval '25 hours' WHERE order_id=$1")
+        .bind(unresolved.order_id).execute(&h.pool).await?;
+
+    let due = || {
+        sqlx::query("UPDATE stripe_checkout_requests SET retry_at=now() WHERE order_id=$1")
+            .bind(unresolved.order_id)
+            .execute(&h.pool)
+    };
+    let order = || h.coins.order(h.payer, unresolved.request_id);
+    worker.transport = Arc::new(ReadbackRemote {
+        merchant: "acct_wrong",
+        pages: Mutex::default(),
+    });
+    h.run_recovery(&worker).await?;
+    assert_eq!(order().await?.state, OrderState::Processing);
+    assert!(matches!(
+        h.coins.reconcile(h.payer, unresolved.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    assert!(matches!(
+        h.coins.catalogue(h.payer, None).await,
+        Err(CoinError::Unavailable)
+    ));
+    let replay_binding = || {
+        sqlx::query_as::<_, (Uuid, String, String)>(
+        "SELECT request_key,request_body,status FROM stripe_checkout_requests WHERE order_id=$1"
+    ).bind(unresolved.order_id).fetch_one(&h.pool)
+    };
+    let binding = replay_binding().await?;
+
+    let page = |data: Value, has_more| {
+        json!({
+            "object":"list","url":"/v1/checkout/sessions","data":data,"has_more":has_more,
+        })
+    };
+    let unrelated = json!({"id":"cs_unrelated","object":"checkout.session","livemode":true,
+        "client_reference_id":Uuid::now_v7()});
+    due().await?;
+    h.run_recovery(&worker).await?;
+    assert_eq!(order().await?.state, OrderState::Processing);
+    worker.transport = Arc::new(ReadbackRemote {
+        merchant: MERCHANT,
+        pages: Mutex::new(
+            [
+                ("", page(json!([]), true)),
+                ("", page(json!([unrelated]), true)),
+            ]
+            .into(),
+        ),
+    });
+    due().await?;
+    let (left, right) = tokio::join!(h.run_recovery(&worker), h.run_recovery(&worker));
+    left?;
+    right?;
+    assert_eq!(order().await?.state, OrderState::Processing);
+    due().await?;
+    h.run_recovery(&worker).await?;
+    assert_eq!(order().await?.state, OrderState::Processing);
+    // Recreate the worker with an empty in-memory transport. The next page must
+    // use the cursor committed by the previous worker.
+    worker.transport = Arc::new(ReadbackRemote {
+        merchant: MERCHANT,
+        pages: Mutex::new([("cs_unrelated", page(json!([]), false))].into()),
+    });
+    due().await?;
+    h.run_recovery(&worker).await?;
+    let resolved = order().await?;
+    assert_eq!(resolved.state, OrderState::Failed);
+    assert_eq!(resolved.code, crate::order_expiry::CANCELLED_CODE);
+    assert!(!resolved.review_required);
+    assert_eq!(replay_binding().await?, binding);
+    due().await?;
+    h.run_recovery(&worker).await?;
+    assert_eq!(order().await?, resolved);
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM audit_log WHERE action='coin_purchase.cancelled' AND request_id=$1
+         AND after->>'reason'='stripe_checkout_absent'"
+    ).bind(binding.0).fetch_one(&h.pool).await?, 1);
+    assert_eq!(
+        h.coins
+            .create_order(
+                h.payer,
+                &CoinOrderRequest {
+                    request_id: unresolved.request_id,
+                    package_id: unresolved.package_id,
+                    quote_id: unresolved.quote_id,
+                    character_id: None,
+                }
+            )
+            .await?,
+        resolved
+    );
+    h.new_order().await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_stripe_expired_key_preserves_review_when_provider_found_a_session() -> TestResult
+{
+    let (h, mut worker) = Harness::qualified(Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::AfterCommit),
+        ..QualifiedRemote::default()
+    }))
+    .await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    sqlx::query("UPDATE stripe_checkout_requests SET created_at=now()-interval '25 hours' WHERE order_id=$1")
+        .bind(order.order_id).execute(&h.pool).await?;
+    let session_id = format!("cs_{}", order.order_id.simple());
+    worker.transport = Arc::new(ReadbackRemote {
+        merchant: MERCHANT,
+        pages: Mutex::new(
+            [(
+                "",
+                json!({
+                    "object":"list", "url":"/v1/checkout/sessions", "has_more":false,
+                    "data":[{
+                        "id":session_id, "object":"checkout.session", "livemode":true,
+                        "client_reference_id":order.order_id,
+                    }],
+                }),
+            )]
+            .into(),
+        ),
+    });
+    h.run_recovery(&worker).await?;
+    let due = || {
+        sqlx::query("UPDATE stripe_checkout_requests SET retry_at=now() WHERE order_id=$1")
+            .bind(order.order_id)
+            .execute(&h.pool)
+    };
+    for _ in 0..2 {
+        due().await?;
+        h.run_recovery(&worker).await?;
+    }
+    let public = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(public.state, OrderState::Processing);
+    assert!(public.review_required);
+    assert!(public.checkout_url.is_none());
+    let evidence: Vec<String> = sqlx::query_scalar(
+        "SELECT after->>'session_id' FROM audit_log
+         WHERE request_id=$1 AND action='stripe.checkout_review_readback' AND after->>'outcome'='session_found'",
+    ).bind(order.order_id).fetch_all(&h.pool).await?;
+    assert_eq!(evidence, [session_id]);
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_stripe_expired_key_recovers_an_expired_unpaid_session() -> TestResult {
+    let (h, mut worker) = Harness::qualified(Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::AfterCommit),
+        ..QualifiedRemote::default()
+    }))
+    .await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    sqlx::query("UPDATE stripe_checkout_requests SET created_at=now()-interval '25 hours' WHERE order_id=$1")
+        .bind(order.order_id).execute(&h.pool).await?;
+    let session_id = format!("cs_{}", order.order_id.simple());
+    worker.transport = Arc::new(ReadbackRemote {
+        merchant: MERCHANT,
+        pages: Mutex::new([("", json!({
+            "object":"list", "url":"/v1/checkout/sessions", "has_more":false,
+            "data":[{
+                "id":session_id, "object":"checkout.session", "livemode":true,
+                "client_reference_id":order.order_id, "metadata":{"purchase_id":order.order_id},
+                "amount_total":499, "currency":"pln", "status":"expired", "payment_status":"unpaid",
+            }],
+        }))].into()),
+    });
+    h.run_recovery(&worker).await?;
+    sqlx::query("UPDATE stripe_checkout_requests SET retry_at=now() WHERE order_id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    h.run_recovery(&worker).await?;
+    let resolved = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(resolved.state, OrderState::Failed);
+    assert_eq!(resolved.code, crate::order_expiry::CANCELLED_CODE);
+    assert_eq!(resolved.checkout_url, None);
+    assert_eq!(sqlx::query_scalar::<_, String>(
+        "SELECT after->>'session_id' FROM audit_log WHERE request_id=$1 AND action='coin_purchase.cancelled'
+             AND after->>'reason'='stripe_checkout_expired'"
+    ).bind(order.order_id).fetch_one(&h.pool).await?, session_id);
+    h.close().await
 }
