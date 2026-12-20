@@ -311,11 +311,11 @@ const supportTest = test.extend({
       const replyCopy = lang === 'pl' ? 'Pomoc odpowiedziała na Twoje zgłoszenie.' : 'Support replied to your ticket.';
       const statusCopy = lang === 'pl' ? 'Zmienił się status Twojego zgłoszenia.' : 'Your support ticket status changed.';
       const [heading, description, openForm] = lang === 'pl'
-        ? ['Konflikt zmian', 'Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.', 'Otwórz aktualny formularz']
-        : ['Change conflict', 'The form is out of date. Open the current page and try again.', 'Open current form'];
+        ? ['Konflikt zmian', 'Ten formularz jest nieaktualny.', 'Otwórz aktualny formularz']
+        : ['Update conflict', 'This form is out of date.', 'Open the latest form'];
       const stateCopy = lang === 'pl'
-        ? 'Ta czynność jest niedostępna w obecnym stanie zgłoszenia.'
-        : 'This action is unavailable in the current ticket state.';
+        ? 'Ta akcja jest niedostępna w bieżącym stanie zgłoszenia.'
+        : 'This action is unavailable in the ticket’s current state.';
       await use({ account, staff, staffPage, context, lang, other, subject, replyCopy, statusCopy,
         heading, description, openForm, stateCopy });
     } finally {

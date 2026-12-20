@@ -226,6 +226,38 @@ class CustodyTests(unittest.TestCase):
         self.enterContext(patch.object(Path, 'glob', return_value=[cert]))
         self.enterContext(patch.object(SUP, 'invoke', side_effect=command))
 
+    def test_legacy_acknowledged_certificate_upgrades_without_restart(self):
+        cert, _ = self.gameplay_certificates()
+        pair = self.pair(cert)
+        self.install_pair(pair)
+        SUP.atomic(self.root / 'certificate-refresh.json',
+                   json.dumps(dict(generation='legacy', pending=False)).encode())
+        restarts = []
+        self.refresh_entry_point(cert, lambda args, **_: restarts.append(args))
+
+        SUP.main()
+
+        self.assertEqual(restarts, [])
+        self.assertEqual(SUP.certificate_refresh_state(),
+                         dict(generation='legacy:' + SUP.pair_digest(pair), pending=False))
+
+    def test_legacy_pending_certificate_can_be_acknowledged(self):
+        cert, _ = self.gameplay_certificates()
+        pair = self.pair(cert)
+        self.install_pair(pair)
+        pending = dict(generation='legacy', pending=True)
+        SUP.atomic(self.root / 'certificate-refresh.json', json.dumps(pending).encode())
+        self.refresh_entry_point(cert, lambda *_args, **_kwargs: self.fail('unexpected restart'))
+
+        with SUP.certificate_lock():
+            self.assertEqual(SUP.copy_certificate(launch=True), 'legacy')
+            SUP.acknowledge_certificate('other-generation')
+            self.assertEqual(SUP.certificate_refresh_state(), pending)
+            SUP.acknowledge_certificate('legacy')
+
+        self.assertEqual(SUP.certificate_refresh_state(),
+                         dict(generation='legacy:' + SUP.pair_digest(pair), pending=False))
+
     def test_certificate_refresh_retries_an_interrupted_restart(self):
         cert, secrets = self.gameplay_certificates()
         restarts = []
@@ -1275,6 +1307,105 @@ class CustodyTests(unittest.TestCase):
 
     def retained(self):
         return json.loads((self.root / 'current.json').read_text())
+
+    def test_fallback_does_not_acknowledge_a_generation_for_other_bytes(self):
+        source, _ = self.gameplay_certificates()
+        with patch.object(Path, 'glob', return_value=[source]):
+            pending = SUP.copy_certificate()
+            self.install_pair(self.previous)
+            source.with_suffix('.key').unlink()
+            fallback = SUP.copy_certificate(launch=True)
+            self.assertNotEqual(fallback, pending)
+            SUP.acknowledge_certificate(pending)
+            self.assertTrue(SUP.certificate_refresh_state()['pending'])
+            SUP.acknowledge_certificate(fallback)
+            self.assertFalse(SUP.certificate_refresh_state()['pending'])
+
+    def test_retained_stopped_assignment_requires_exact_reconciliation(self):
+        state = self.retained_ready()
+        state.update(phase='assigning', ops_attempted=True)
+        for result, expected in (('assignment=confirmed', 'authorizing'),
+                                 ('assignment=absent', 'assigning')):
+            with self.subTest(result=result), patch.object(SUP, 'STOP', False):
+                SUP.save(state)
+                request = 'assign-oracle-' + state['cycle'] + '.json'
+                (self.base / 'state' / request).touch()
+                current = {'Id': 'game-id', 'State': {'Running': False, 'Status': 'exited'},
+                           'Config': {'Labels': {'io.oteryn.launch-cycle': state['cycle']}}}
+                with patch.object(SUP, 'inspect', return_value=current), \
+                     patch.object(SUP, 'wait_database', return_value=True), \
+                     patch.object(SUP, 'wait_ops', return_value=True), \
+                     patch.object(SUP, 'copy_certificate', return_value=None), \
+                     patch.object(SUP, 'ops', return_value=self.result(result)) as ops, \
+                     patch.object(SUP, 'pause', side_effect=SUP.request_stop):
+                    if expected == 'assigning':
+                        with self.assertRaisesRegex(RuntimeError, 'assignment/report unresolved'):
+                            SUP.supervise()
+                    else:
+                        SUP.supervise()
+                self.assertEqual(ops.call_args.args[1:3], ('assignment', 'reconcile'))
+                self.assertIn(request, ops.call_args.args)
+                saved = json.loads((self.root / 'current.json').read_text())
+                self.assertEqual(saved['phase'], expected)
+                if expected == 'authorizing':
+                    self.assertNotEqual(saved['cycle'], state['cycle'])
+                    self.assertEqual(saved['previous'], state['node_id'])
+
+    def test_stop_hook_verifies_shutdown_without_entering_supervision(self):
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--ensure-stopped']), \
+             patch.object(SUP, 'stop_game') as stop, \
+             patch.object(SUP, 'supervise') as supervise:
+            self.assertEqual(SUP.exit_status(), 0)
+            stop.assert_called_once_with()
+            supervise.assert_not_called()
+
+    def test_stop_hook_after_crash_leaves_retained_worker_for_restart(self):
+        state = self.state('assigning')
+        state['ops_attempted'] = True
+        SUP.save(state)
+        worker = SUP.ops_name(state, 'assignment')
+        active = True
+
+        def docker(args, **_):
+            nonlocal active
+            if args[1] == 'stop' and worker in args:
+                active = False
+            return self.result()
+
+        with patch.object(SUP.os, 'geteuid', return_value=0), \
+             patch.object(SUP.sys, 'argv', ['game-supervisor.py', '--ensure-stopped']), \
+             patch.object(SUP.subprocess, 'run', side_effect=docker):
+            self.assertEqual(SUP.exit_status(), 0)
+
+        def complete_worker(key, timeline, _, request):
+            if key == 'listing' and active:
+                if timeline.count(key) == 1:
+                    return self.result('still-active-id')
+                request.write_bytes(b'exact durable input')
+
+        timeline = self.recover_start('assigning', complete_worker, fields={'ops_attempted': True})
+        self.assertEqual(timeline.count('listing'), 2)
+        self.assertEqual(timeline.count('assignment-reconcile'), 1)
+        self.assertNotIn('assignment-replace', timeline)
+        self.assertNotIn('compose', timeline)
+
+    def test_stop_hook_refuses_lock_contention_and_unknown_arguments(self):
+        for args in (['--ensure-stopped'], ['--ensure-stopped', 'extra']):
+            with self.subTest(args=args), (self.root / 'lock').open('w') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(SUP.os, 'geteuid', return_value=0), \
+                     patch.object(SUP.sys, 'argv', ['game-supervisor.py', *args]), \
+                     patch.object(SUP, 'stop_game') as stop, \
+                     patch.object(SUP, 'supervise') as supervise:
+                    self.assertEqual(SUP.exit_status(), 78)
+                    stop.assert_not_called()
+                    supervise.assert_not_called()
+                    if len(args) > 1:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                        self.assertEqual(SUP.exit_status(), 78)
+                        stop.assert_not_called()
+                        supervise.assert_not_called()
 
     def test_timer_refuses_mixed_pair_and_accepts_completed_caddy_renewal(self):
         cert, _ = self.gameplay_certificates()

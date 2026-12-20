@@ -22,7 +22,9 @@ constructs `PublicationAuthority` from the guard's `CheckContext` and
 `MutationAuthorization` extensions. On the supplied transaction it rechecks
 `Access` and `PublishWiki` via `rbac::authorize_mutation` and appends
 `puzzles.daily.published` via `audit::append`, targeting the puzzle ID.
-The audit record carries only the date, kind and world UUID.
+The audit record carries only the date, kind and world UUID. An authorized
+retry of the same request by the same staff account returns the original
+puzzle ID. A competing request for an occupied slot returns a conflict.
 
 The staff request sends JSON with `day` (YYYY-MM-DD), `definition` (the
 serialized `Definition`) and optional `media`. Supply the staff Origin and

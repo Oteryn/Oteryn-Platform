@@ -54,8 +54,9 @@ control sign-in, sign-out, MFA and recovery. Password reset email links use
 the configured public origin.
 
 Staff sign in with a password and MFA on the dedicated host. The sign-in flow
-returns to `/admin` by default and preserves a requested same-host path under
-`/admin` through MFA. The public host continues to serve the player portal.
+returns to `/admin` by default and preserves same-host `/admin` and `/console`
+destinations through MFA, including their English and Polish URL prefixes. The
+public host continues to serve the player portal.
 Daily puzzle operators use the [publication CLI and JSON format](crates/minigames/src/puzzles/README.md#publish-a-utc-day).
 
 ## Display-name cutover on an existing database

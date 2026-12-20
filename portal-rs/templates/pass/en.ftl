@@ -25,6 +25,7 @@ points-required = More season points needed
 reward-earned = Reward earned
 game-delivery = Game delivery
 operations = Season pass operations
+staff-dashboard = Admin panel
 availability = Feature availability
 wallet-testing = Sandbox Wallet enabled
 season-schedule = Active and upcoming seasons

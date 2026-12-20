@@ -7,6 +7,7 @@ No spent launch authorization is replayed by Docker or systemd.
 from contextlib import contextmanager
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -270,6 +271,10 @@ def validate_pair(pair):
             raise RetryableGameError('Game certificate hostname or validity check failed')
 
 
+def pair_digest(pair):
+    return hashlib.sha256(b''.join(hashlib.sha256(data).digest() for data in pair)).hexdigest()
+
+
 def copy_certificate(*, launch=False):
     """Reconcile both files under the certificate lock and return any pending generation.
 
@@ -291,12 +296,19 @@ def copy_certificate(*, launch=False):
         updates = [(target, data) for target, old, data in zip(certificate_paths(), installed_pair(), pair)
                    if old != data]
         refresh = certificate_refresh_state()
-        if updates or refresh is None or (ROOT / CERTIFICATE_PENDING).exists():
-            # Persist the restart intent before touching either file. The first run
-            # also establishes what legacy installations are actually serving.
-            refresh = dict(generation=uuid.uuid4().hex, pending=True)
+        digest = pair_digest(pair)
+        restart_marker = ROOT / CERTIFICATE_PENDING
+        if refresh and ':' not in refresh['generation'] and not updates and not restart_marker.exists():
+            # Keep a pending legacy generation until its retained launch acknowledges it.
+            if not refresh['pending']:
+                refresh['generation'] += ':' + digest
+                atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
+        elif (refresh is None or refresh['generation'].partition(':')[2] != digest
+              or (updates and not refresh['pending']) or restart_marker.exists()):
+            # Persist the restart intent before touching either file.
+            refresh = dict(generation=uuid.uuid4().hex + ':' + digest, pending=True)
             atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
-            (ROOT / CERTIFICATE_PENDING).unlink(missing_ok=True)
+            restart_marker.unlink(missing_ok=True)
         for target, data in updates:
             atomic(target, data, 1001)
     except OSError as error:
@@ -306,9 +318,15 @@ def copy_certificate(*, launch=False):
 
 def acknowledge_certificate(generation):
     """Acknowledge a ready launch under the certificate lock."""
-    if generation is not None and certificate_refresh_state() == dict(generation=generation, pending=True):
-        receipt = dict(generation=generation, pending=False)
-        atomic(ROOT / 'certificate-refresh.json', json.dumps(receipt).encode())
+    if generation is None or certificate_refresh_state() != dict(generation=generation, pending=True):
+        return
+    if ':' not in generation:
+        pair = installed_pair()
+        if not all(pair):
+            return
+        generation += ':' + pair_digest(pair)
+    receipt = dict(generation=generation, pending=False)
+    atomic(ROOT / 'certificate-refresh.json', json.dumps(receipt).encode())
 
 
 def step_wait_receipts():
@@ -362,6 +380,7 @@ class RetryableStopError(RetryableGameError):
 
 
 def stop_game():
+    verify = ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$']
     deadline = STOP_DEADLINE if STOP else time.monotonic() + SHUTDOWN_BUDGET
     reason = 'could not verify the Game container stopped'
     while (remaining := deadline - time.monotonic()) > 0:
@@ -379,7 +398,7 @@ def stop_game():
             break
         try:
             running = subprocess.run(
-                ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
+                verify,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(5, remaining), check=True,
             )
         except (OSError, subprocess.SubprocessError):
@@ -475,6 +494,24 @@ def require_release_launch():
     raise RuntimeError('pending Game deployment requires explicit reconciliation')
 
 
+def resolve_assignment(state, baseline):
+    request = 'assign-oracle-' + state['cycle'] + '.json'
+    common = ['--report-config', REPORT, '--node-config', INSIDE + '/node/node.toml']
+    return resolve_ops(
+        state, 'assignment', request,
+        lambda: ['replace', *common, '--request', request, '--node-identity', baseline['node_identity'],
+                 '--world', baseline['world_id'], '--channel', baseline['channel_id'],
+                 '--node-id', state['node_id'], '--revision', state['revision']],
+        ['reconcile', *common, '--request', request],
+        'assignment/report unresolved; reconcile its exact retained request',
+    )
+
+
+def next_cycle(previous):
+    cycle = uuid.uuid4().hex
+    return dict(cycle=cycle, previous=previous, launch='launch-oracle-' + cycle + '.json', phase='authorizing')
+
+
 def start(state, baseline, certificate_generation=None):
     if STOP:
         return
@@ -528,16 +565,7 @@ def start(state, baseline, certificate_generation=None):
     if STOP:
         return
     if state['phase'] == 'assigning':
-        request = 'assign-oracle-' + state['cycle'] + '.json'
-        common = ['--report-config', REPORT, '--node-config', INSIDE + '/node/node.toml']
-        if not resolve_ops(
-            state, 'assignment', request,
-            lambda: ['replace', *common, '--request', request, '--node-identity', baseline['node_identity'],
-                     '--world', baseline['world_id'], '--channel', baseline['channel_id'],
-                     '--node-id', state['node_id'], '--revision', state['revision']],
-            ['reconcile', *common, '--request', request],
-            'assignment/report unresolved; reconcile its exact retained request',
-        ):
+        if not resolve_assignment(state, baseline):
             return
         for _, logs in observe_receipt(state, registration=False):
             if re.search(r'readiness.*ready=true', logs):
@@ -587,12 +615,33 @@ def supervise():
         raise RuntimeError('node differs from root-owned migration scope')
     if not wait_database():
         return
-    state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
+    try:
+        state = json.loads((ROOT / 'current.json').read_text())
+    except FileNotFoundError:
+        state = None
+    else:
+        if not isinstance(state, dict) or state.get('phase') not in ('authorizing', 'starting', 'assigning', 'ready'):
+            raise RuntimeError('invalid retained Game phase')
     while not STOP:
         try:
             current = inspect()
         except GameInspectionError as error:
             print('oracle_game_supervisor_inspect_retry: ' + str(error), file=sys.stderr, flush=True)
+            pause(3)
+            continue
+        if STOP:
+            break
+        if (state and state['phase'] == 'assigning' and current and not current['State']['Running']
+                and current['State'].get('Status') == 'exited'):
+            if not matches_cycle(current, state):
+                fail('assigned container identity differs; reconcile the retained cycle')
+            request = BASE / 'state' / ('assign-oracle-' + state['cycle'] + '.json')
+            if state.get('ops_attempted') or request.exists():
+                if not resolve_assignment(state, baseline):
+                    return
+            check_shutdown()
+            state = next_cycle(state['node_id'])
+            save(state)
             pause(3)
             continue
         if state and state['phase'] == 'ready' and current and current['State']['Running']:
@@ -604,8 +653,7 @@ def supervise():
                     acknowledge_certificate(generation)
         if state is None or (state['phase'] == 'ready' and (not current or not current['State']['Running'])):
             previous = state['node_id'] if state else baseline['previous']
-            cycle = uuid.uuid4().hex
-            state = dict(cycle=cycle, previous=previous, launch='launch-oracle-' + cycle + '.json', phase='authorizing')
+            state = next_cycle(previous)
             if STOP:
                 break
             save(state)
@@ -625,20 +673,28 @@ def supervise():
 def main():
     if os.geteuid() != 0:
         raise RuntimeError('root required')
+    args = sys.argv[1:]
+    if args not in ([], ['--refresh-certificate'], ['--ensure-stopped']):
+        raise RuntimeError('invalid Game supervisor arguments')
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if len(sys.argv) == 2 and sys.argv[1] == '--refresh-certificate':
+    if args == ['--refresh-certificate']:
         with certificate_lock():
             pending = copy_certificate()
         # The new supervisor needs the certificate lock while launching Game.
         if pending is not None:
             invoke(['systemctl', 'try-restart', 'oteryn-game.service'], timeout=300)
         return
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
+    if not args:
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
     fd = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args == ['--ensure-stopped']:
+            # A restarted controller waits for retained ops before inspecting their files.
+            stop_game()
+            return
         try:
             supervise()
         except ShutdownRequested:

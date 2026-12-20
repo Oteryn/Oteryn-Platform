@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 #[path = "email_change_mail.rs"]
 mod mail;
+#[path = "email_change_readiness.rs"]
+pub mod readiness;
 pub use mail::{Worker, text};
 
 type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;

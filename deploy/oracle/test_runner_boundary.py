@@ -40,6 +40,7 @@ class RunnerBoundary(unittest.TestCase):
             (rust / 'Dockerfile').touch()
             (oracle / 'public-platform.compose.yml').touch()
             (oracle / 'prepare-platform-witness.sh').touch()
+            (oracle / 'maintenance.py').write_bytes(Path(__file__).with_name('maintenance.py').read_bytes())
             secrets = host / 'platform-secrets'
             secrets.mkdir()
             for name in ('gateway-token', 'gateway-token.sha256'):
@@ -56,7 +57,9 @@ class RunnerBoundary(unittest.TestCase):
 if [[ $1 == network ]]; then exit 0; fi
 while [[ $1 != config && $1 != ps && $1 != run && $1 != stop && $1 != up ]]; do shift; done
 printf '%s\n' "$*" >> "$COMMANDS"
-if [[ $* == 'ps --all --quiet platform' ]]; then
+if [[ $* == 'config --format json worker' ]]; then
+    printf '%s\n' "$WORKER_CONFIG"
+elif [[ $* == 'ps --all --quiet platform' ]]; then
     printf '%s' "$INSTALLED"
 elif [[ $* == 'run --rm -T --no-deps platform check-image' ]]; then
     cat > "$OVERRIDE"
@@ -66,7 +69,10 @@ fi
             docker.chmod(0o755)
             commands, override = root / 'commands', root / 'override.yml'
             environment = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'],
-                               COMMANDS=str(commands), OVERRIDE=str(override))
+                               COMMANDS=str(commands), OVERRIDE=str(override),
+                               WORKER_CONFIG='{"services":{"worker":{"environment":{'
+                               '"OTERYN_ACCOUNT_EMAIL_CHANGE":"true",'
+                               '"OTERYN_SMTP_FROM":"security@example.invalid"}}}}')
             for installed, legal in (('existing', 'check-signup-legal'),
                                      ('', 'check-signup-legal-upgrade')):
                 for asset_status in (0, 1):
@@ -87,10 +93,27 @@ fi
                             self.assertEqual(len(steps), 2)
                         else:
                             self.assertEqual(steps[2:], [
+                                'config --format json worker',
                                 'ps --all --quiet platform', f'run --rm -T --no-deps worker {legal}',
                                 'stop platform worker', 'run --rm -T --no-deps migrate',
                                 'up -d --no-deps platform worker gateway', 'ps',
                             ])
+
+            for config, error in (
+                ('{"services":{"worker":{"environment":{"OTERYN_ACCOUNT_EMAIL_CHANGE":"true"}}}}',
+                 'OTERYN_SMTP_FROM'),
+                ('invalid JSON', 'Could not resolve the retained worker environment'),
+            ):
+                with self.subTest(config=config):
+                    commands.write_text('')
+                    result = subprocess.run(
+                        ['bash', str(script), str(source)], capture_output=True, text=True,
+                        env=dict(environment, INSTALLED='existing', ASSET_STATUS='0', WORKER_CONFIG=config),
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(error, result.stderr)
+                    self.assertNotIn('stop ', commands.read_text())
+                    self.assertNotIn('up ', commands.read_text())
 
     def test_manual_prepare_selects_first_install_and_serializes_writer_changes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -102,6 +125,7 @@ fi
             (checkout / 'portal-rs/Dockerfile').touch()
             (oracle / 'public-platform.compose.yml').touch()
             (oracle / 'prepare-platform-witness.sh').touch()
+            (oracle / 'maintenance.py').write_bytes(Path(__file__).with_name('maintenance.py').read_bytes())
             for name in ('platform.env', 'platform-migrate.env'):
                 path = host / name
                 path.touch(mode=0o600)
@@ -119,6 +143,9 @@ fi
             docker = host / 'docker'
             docker.write_text("""#!/usr/bin/env bash
 printf '%s %s\\n' "${OTERYN_ORACLE_FIRST_INSTALL-unset}" "$*" >> "$TEST_HOST/calls"
+if [[ "$*" == *'config --format json worker' ]]; then
+    echo '{"services":{"worker":{}}}'
+fi
 if [[ "$*" == *'ps --all --quiet platform' && "$TEST_INSTALLED" == yes ]]; then
     echo platform-id
 fi

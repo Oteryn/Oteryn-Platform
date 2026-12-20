@@ -135,5 +135,29 @@ print(perf_counter() - started)
         self.assertIn({"name": "status", "value": "closed"}, form["submits"])
 
 
+    def assert_staff_confirmation(self, suffix, grants):
+        [row] = [row for row in inventory()["routes"] if row["route"].endswith(suffix)]
+        self.assertEqual((row["method"], row["route"]), ("POST", f"/{{lang}}{suffix}"))
+        self.assertEqual(len(row["sources"]), 2)
+        locales = []
+        for source in row["sources"]:
+            self.assertEqual(source["handler"], "sudo")
+            self.assertEqual(source["guard"], {"kind": "staff", "all": grants})
+            file, line = source["source"].rsplit(":", 1)
+            self.assertEqual(file, "crates/identity/src/staff_confirmation_http.rs")
+            lines = (Path(__file__).resolve().parents[2] / file).read_text().splitlines()
+            registration = "\n".join(lines[int(line) - 1:int(line) + 1])
+            locales.append(registration.split('"/', 1)[1].split("/", 1)[0])
+        self.assertCountEqual(locales, ["pl", "en"])
+
+    def test_staff_roles_confirmation_writes_keep_both_grant_guarded_registrations(self):
+        self.assert_staff_confirmation("/admin/roles/confirm", ["admin.access", "admin.roles.grant"])
+
+    def test_game_sanction_confirmation_writes_keep_both_issuance_guarded_registrations(self):
+        self.assert_staff_confirmation("/admin/moderation/enforcement/confirm", [
+            "admin.access", "support.enforcement.manage", "game.sanction.read", "game.sanction.enforce",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -481,7 +481,7 @@ async fn preview(
     let draft_notice = legal_notice(&lang, &slug, &version, &title, &markdown);
     let page = Page {
         title,
-        body: render_markdown(&markdown),
+        body: render_markdown_with_tickets(&markdown, tickets_enabled(), None),
         version: edition_line(&version, &effective),
         draft_notice,
         preview_notice: preview::notice(&lang),

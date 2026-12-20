@@ -238,7 +238,7 @@ async fn staff_duplicate_create_requests_return_one_receipt() -> TestResult {
         .account("manager@example.invalid", Some("platform_admin"))
         .await?;
     let target = db.account(RECIPIENT, None).await?;
-    let app = db.compose(configured_router(db.pool.clone())?);
+    let app = db.compose(configured_router(db.pool.clone(), false)?);
 
     let path = "/admin/newsletter";
     let key = actor.hidden(&app, path, "request_key").await?;
@@ -328,7 +328,7 @@ async fn staff_collision_retries_recover_world_and_invitation_receipts() -> Test
     let other = db
         .account("another@example.invalid", Some("platform_admin"))
         .await?;
-    let app = db.compose(configured_router(db.pool.clone())?);
+    let app = db.compose(configured_router(db.pool.clone(), false)?);
 
     let world: Uuid = sqlx::query_scalar(
         "INSERT INTO world_status(id,name) VALUES(uuidv7(),'World') RETURNING id",
@@ -419,7 +419,7 @@ async fn legacy_invite_redemption_waits_for_panel_reenable() -> TestResult {
         .await?;
     let recipient = db.account(RECIPIENT, None).await?;
     let outsider = db.account("outsider@example.invalid", None).await?;
-    let enabled = db.compose(configured_router(db.pool.clone())?);
+    let enabled = db.compose(configured_router(db.pool.clone(), false)?);
     let off = db.compose(invitations::acceptance_router(
         db.pool.clone(),
         panel_config(false),
@@ -516,7 +516,7 @@ async fn character_service_counts_require_staff_host_panel_and_mfa() -> TestResu
         .account("operator@example.invalid", Some("game_master_senior"))
         .await?;
     let other = db.account("player@example.invalid", None).await?;
-    let enabled = configured_router(db.pool.clone())?;
+    let enabled = configured_router(db.pool.clone(), false)?;
     let off = character_services_router(db.pool.clone(), panel_config(false));
     for lang in ["en", "pl"] {
         let path = format!("/{lang}/admin/character-services");
@@ -555,6 +555,58 @@ async fn character_service_counts_require_staff_host_panel_and_mfa() -> TestResu
             .await?
             .status(),
         StatusCode::FORBIDDEN
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_character_services_navigation_stays_on_staff_panel() -> TestResult {
+    if child(
+        "web::staff_review_tests::postgres_character_services_navigation_stays_on_staff_panel",
+    )? {
+        return Ok(());
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::open().await?;
+    let staff = db
+        .account(
+            "character-staff@example.invalid",
+            Some("game_master_senior"),
+        )
+        .await?;
+    let ordinary = db.account("character-owner@example.invalid", None).await?;
+    let app = db.compose(configured_router(db.pool.clone(), false)?);
+    let disabled = character_services_router(db.pool.clone(), panel_config(false));
+    for lang in ["en", "pl"] {
+        let path = format!("/{lang}/admin/character-services");
+        let admin = format!("/admin?lang={lang}");
+        let response = staff.request(&app, STAFF, &admin, None).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 500_000).await?.to_vec())?;
+        assert!(html.contains(&format!("href=\"{path}\"")));
+        let response = staff.request(&app, STAFF, &path, None).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 500_000).await?.to_vec())?;
+        assert!(html.contains(&format!("href=\"{admin}\"")));
+        assert_eq!(
+            staff.request(&app, PUBLIC, &path, None).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ordinary.request(&app, STAFF, &path, None).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            staff.request(&disabled, STAFF, &path, None).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        staff
+            .request(&app, STAFF, "/invalid/admin/character-services", None)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
     );
     db.close().await
 }

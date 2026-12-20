@@ -590,7 +590,23 @@ async fn postgres_operator_contributions_require_staff_guards()
         let json: serde_json::Value =
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
         let id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
-        assert_eq!(submit(&csrf, payload).await?.status(), StatusCode::CONFLICT);
+        let replay_app =
+            operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
+        let replay = publish(replay_app, staff_host, &csrf, payload).await?;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(replay.into_body(), 4096).await?
+            )?,
+            json
+        );
+        let mut competing = document.clone();
+        competing["definition"]["correct_choice"] = 0.into();
+        assert_eq!(submit(&csrf, competing.to_string()).await?.status(), StatusCode::CONFLICT);
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action='puzzles.daily.published' AND target=$1")
+            .bind(id.to_string()).fetch_one(&pool).await?;
+        assert_eq!(audit_count, 1);
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM puzzles_daily")
             .fetch_all(&pool)
             .await?;
@@ -656,15 +672,20 @@ async fn postgres_operator_contributions_require_staff_guards()
                     "{kind} should refuse a file outside its asset root",
                 );
                 fs::remove_file(&asset)?;
-                fs::rename(outside, asset)?;
+                fs::rename(outside, &asset)?;
                 let response = publish(app.clone(), staff_host, &csrf, payload.clone()).await?;
                 assert_eq!(response.status(), StatusCode::CREATED, "{kind} publication");
                 let json: serde_json::Value =
                     serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
                 let new_id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
+                fs::remove_file(&asset)?;
+                let replay = publish(app.clone(), staff_host, &csrf, payload).await?;
+                assert_eq!(replay.status(), StatusCode::CREATED);
                 assert_eq!(
-                    publish(app.clone(), staff_host, &csrf, payload).await?.status(),
-                    StatusCode::CONFLICT,
+                    serde_json::from_slice::<serde_json::Value>(
+                        &axum::body::to_bytes(replay.into_body(), 4096).await?
+                    )?,
+                    json
                 );
                 let (image, audit_count): (Vec<u8>, i64) = sqlx::query_as(
                     "SELECT image, (SELECT count(*) FROM audit_log

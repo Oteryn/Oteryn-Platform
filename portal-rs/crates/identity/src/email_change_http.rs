@@ -21,34 +21,27 @@ use std::sync::Arc;
 use uuid::Uuid;
 const FLASH: SessionKey<String> = SessionKey::new("email_change_status");
 pub fn configured_router(pool: PgPool) -> Router {
-    let enabled = std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() == Ok("true");
-    let origin = oteryn_notify::smtp::configured_public_origin().unwrap_or_default();
+    let Some(origin) = readiness::configured_web_origin(|key| std::env::var(key).ok()) else {
+        return Router::new();
+    };
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = vec![origin.clone()];
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
         return Router::new();
     };
-    let mail_ready = matches!(
-        Worker::configured(pool.clone()),
-        Ok(Some(worker)) if worker.service.ready()
-    );
     router(
         Service {
             pool,
-            enabled,
+            enabled: true,
             origin,
             security: Arc::new(TransactionalSecurity(mfa)),
         },
         sessions,
-        mail_ready,
     )
     .layer(Extension(BrowserLogin::configured()))
 }
 
-#[derive(Clone, Copy)]
-struct MailDeliveryReady(bool);
-
-fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router {
+fn router(service: Service, sessions: SessionLayer) -> Router {
     if !service.ready() {
         return Router::new();
     }
@@ -84,7 +77,6 @@ fn router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router 
                 oteryn_web::ratelimit::supply,
             ))
             .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
-            .layer(Extension(MailDeliveryReady(mail_ready)))
             .with_state(service),
     )
 }
@@ -280,11 +272,7 @@ async fn finish(
 }
 async fn request(
     State(service): State<Service>,
-    (Extension(l), Extension(login), Extension(MailDeliveryReady(mail_ready))): (
-        Extension<Language>,
-        Extension<BrowserLogin>,
-        Extension<MailDeliveryReady>,
-    ),
+    (Extension(l), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
     Extension(s): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -301,7 +289,10 @@ async fn request(
     if let Err(r) = limit(l, &limiter, peer, &headers, Some(account), None).await {
         return Ok(*r);
     }
-    if !mail_ready {
+    if !readiness::agreed(&service.pool, &service.origin)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let (outcome, recovery) = match form {
@@ -339,10 +330,7 @@ async fn request(
 }
 async fn recover(
     State(service): State<Service>,
-    (Extension(l), Extension(MailDeliveryReady(mail_ready))): (
-        Extension<Language>,
-        Extension<MailDeliveryReady>,
-    ),
+    Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -371,7 +359,10 @@ async fn recover(
             }
         }
     }
-    if !mail_ready {
+    if !readiness::agreed(&service.pool, &service.origin)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let outcome = match form {

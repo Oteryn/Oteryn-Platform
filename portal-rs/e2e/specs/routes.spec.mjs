@@ -22,7 +22,7 @@ export const sample = (route, lang) => route
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
 const seen = new Set();
-for (const row of rows) {
+for (const row of rows.filter(row => !row.spec)) {
  const title = routeCase(row);
  if (seen.has(title)) throw new Error('Duplicate route expectation: ' + title);
  seen.add(title);

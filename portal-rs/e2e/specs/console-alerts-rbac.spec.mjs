@@ -61,7 +61,7 @@ test('a new ordinary MFA challenge ignores an abandoned dashboard challenge', as
   await expect(page).toHaveURL('/login?next=%2Fadmin');
   await waitForLoginBudget();
   await submit(page, 'main form', credentials);
-  await expect(page).toHaveURL(`/${lang}/mfa/challenge`);
+  await expect(page).toHaveURL(`/${lang}/mfa/challenge?next=%2Fadmin`);
 
   await visit(page, `/${lang}/login`, 200);
   await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
