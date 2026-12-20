@@ -342,7 +342,7 @@ mod reads;
 pub use reads::{CollectionEvidence, JournalEvidence, JournalLoginAuthority, LoginPromoter};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// G-9 uses the same issuance, closure and restore fence as the other private
 /// journals; UUID stream admission alone cannot prove a reconciled restore.
