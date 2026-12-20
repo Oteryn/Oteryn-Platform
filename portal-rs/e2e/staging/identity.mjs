@@ -7,6 +7,7 @@ const copy = {
     verified: 'Twój adres e-mail został zweryfikowany.',
     verifySubject: 'Potwierdź adres e-mail',
     loginError: 'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.',
+    mfaCodeError: 'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji albo nieużytego kodu odzyskiwania.',
     resetSubject: 'Zresetuj hasło do Oteryn',
     resetNotice: 'Jeśli konto z tym adresem istnieje, wysłaliśmy link do zresetowania hasła.',
     resetError: 'Link jest nieprawidłowy lub wygasł albo hasła nie są identyczne. W razie potrzeby poproś o nowy link.',
@@ -17,6 +18,7 @@ const copy = {
     verified: 'Your e-mail has been verified.',
     verifySubject: 'Verify your email address',
     loginError: 'The request could not be verified. Check your details and try again.',
+    mfaCodeError: 'The code could not be verified. Try a current authenticator code or an unused recovery code.',
     resetSubject: 'Reset your Oteryn password',
     resetNotice: 'If an account exists for that email, a password reset link has been sent.',
     resetError: 'This password reset link is invalid or expired, or the passwords do not match. Request a new link if needed.',
@@ -42,7 +44,7 @@ export async function register(page, lang, account) {
 export async function verifyEmail(page, lang, account, mail) {
   const link = await mailLink(mail, account.email, copy[lang].verifySubject, lang, 'verify');
   await visit(page, link);
-  await submit(page, link, 200);
+  await submit(page, link, 200, { password: account.password });
   await expect(page.locator('main [role=status]')).toHaveText(copy[lang].verified);
 }
 

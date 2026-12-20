@@ -36,7 +36,7 @@ async function challenge(page, lang, code, accepted) {
   if (accepted) {
     await visit(page, `/${lang}/account`);
   } else {
-    await expect(page.locator('main [role=alert]'), `POST ${path} generic refusal`).toHaveText(copy[lang].loginError);
+    await expect(page.locator('main [role=alert]'), `POST ${path} code refusal`).toHaveText(copy[lang].mfaCodeError);
   }
 }
 

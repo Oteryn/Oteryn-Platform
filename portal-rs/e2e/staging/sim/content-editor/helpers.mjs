@@ -306,7 +306,7 @@ export async function verifyPlayer(page, account, since) {
   const body = await readMail(page.request, account.email, () => true, since);
   const locale = await openMailLink(page, body,
     /https?:\/\/[^\s"'<>/]+(\/(?:en|pl)\/verify-email\?token=[a-f0-9]{64})/);
-  expect(await submit(page, 'main form'), 'Email verification confirmation').toBe(200);
+  expect(await submit(page, 'main form', { password: account.password }), 'Email verification confirmation').toBe(200);
   await expect(page.getByRole('status')).toHaveText({
     en: 'Your e-mail has been verified.',
     pl: 'Twój adres e-mail został zweryfikowany.',

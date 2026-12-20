@@ -227,7 +227,7 @@ export async function registerPlayer(page, lang, suffix) {
   const link = await mailLink(page.request, email, since, /^\/(pl|en)\/verify-email$/);
   await guardedStep('Player email verification did not complete', async () => {
     expect((await page.goto(link)).status()).toBe(200);
-    expect(await form(page, '/verify-email', {})).toBe(200);
+    expect(await form(page, '/verify-email', { password: pass })).toBe(200);
     await expect(page.locator('main')).toContainText(lang === 'pl'
       ? 'Twój adres e-mail został zweryfikowany.' : 'Your e-mail has been verified.');
   });
