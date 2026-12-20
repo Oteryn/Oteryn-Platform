@@ -258,7 +258,7 @@ async function crawl(context, origin, project, start, reportData, actor) {
           row.external++;
           continue;
         }
-        if (link.target.startsWith('javascript:') || !link.href?.trim()) {
+        if (/^(javascript|data|vbscript):/i.test(link.target.trim()) || !link.href?.trim()) {
           issue('link href', 'Anchor lacks a navigable href', `${layout}:19`);
           continue;
         }
