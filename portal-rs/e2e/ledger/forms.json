@@ -2254,7 +2254,7 @@
     "line": 3,
     "action": "/admin/data/{table}",
     "method": "GET",
-    "route_pattern": null,
+    "route_pattern": "/admin/data/{table}",
     "crate": "admin",
     "fields": [
       "direction",
@@ -4471,8 +4471,8 @@
     "line": 17,
     "action": "/admin/{lang}/bazaar/readiness",
     "method": "GET",
-    "route_pattern": null,
-    "crate": "web",
+    "route_pattern": "/admin/{lang}/bazaar/readiness",
+    "crate": "admin",
     "fields": [
       "listing"
     ],

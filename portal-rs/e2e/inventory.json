@@ -127,6 +127,19 @@
       ]
     },
     {
+      "route": "/admin/{lang}/bazaar/readiness",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/bazaar/readiness.rs:28"
+      ]
+    },
+    {
       "route": "/admin/{lang}/bazaar",
       "crate": "admin",
       "flags": [
@@ -137,7 +150,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/bazaar.rs:236"
+        "crates/admin/src/bazaar.rs:239"
       ]
     },
     {
@@ -446,7 +459,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:591"
+        "crates/admin/src/console/access.rs:598"
       ]
     },
     {
@@ -460,7 +473,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:576"
+        "crates/admin/src/console/access.rs:580"
       ]
     },
     {
@@ -474,7 +487,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:577"
+        "crates/admin/src/console/access.rs:581"
       ]
     },
     {
@@ -488,7 +501,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:578"
+        "crates/admin/src/console/access.rs:582"
       ]
     },
     {
@@ -502,7 +515,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/access.rs:580"
+        "crates/admin/src/console/access.rs:584"
       ]
     },
     {
@@ -1230,6 +1243,61 @@
       ]
     },
     {
+      "route": "/admin/data",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/data_browser/mod.rs:68"
+      ]
+    },
+    {
+      "route": "/admin/data/{table}",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/data_browser/mod.rs:69"
+      ]
+    },
+    {
+      "route": "/admin/data/{table}/row",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/data_browser/mod.rs:70"
+      ]
+    },
+    {
+      "route": "/admin/data/{table}/insert",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/data_browser/mod.rs:74"
+      ]
+    },
+    {
       "route": "/admin/downloads",
       "crate": "admin",
       "flags": [
@@ -1492,7 +1560,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/players/http.rs:103"
+        "crates/admin/src/players/http.rs:99"
       ]
     },
     {
@@ -1507,7 +1575,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/players/http.rs:104"
+        "crates/admin/src/players/http.rs:100"
       ]
     },
     {
@@ -1521,7 +1589,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:68"
+        "crates/admin/src/staff_invites/web.rs:69"
       ]
     },
     {
@@ -1534,7 +1602,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:69"
+        "crates/admin/src/staff_invites/web.rs:70"
       ]
     },
     {
@@ -1547,7 +1615,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:70"
+        "crates/admin/src/staff_invites/web.rs:71"
       ]
     },
     {
@@ -1561,7 +1629,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_invites/web.rs:73"
+        "crates/admin/src/staff_invites/web.rs:74"
       ]
     },
     {
@@ -1573,7 +1641,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/staff_web.rs:255"
+        "crates/admin/src/staff_web.rs:248"
       ]
     },
     {
@@ -1862,7 +1930,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:283"
+        "crates/admin/src/web.rs:280"
       ]
     },
     {
@@ -1881,7 +1949,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:657"
+        "crates/admin/src/web.rs:662"
       ]
     },
     {
@@ -1901,7 +1969,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:662"
+        "crates/admin/src/web.rs:667"
       ]
     },
     {
@@ -1920,7 +1988,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:665"
+        "crates/admin/src/web.rs:670"
       ]
     },
     {
@@ -1939,7 +2007,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:666"
+        "crates/admin/src/web.rs:671"
       ]
     },
     {
@@ -1958,7 +2026,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:667"
+        "crates/admin/src/web.rs:672"
       ]
     },
     {
@@ -1977,7 +2045,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:671"
+        "crates/admin/src/web.rs:676"
       ]
     },
     {
@@ -1996,7 +2064,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:675"
+        "crates/admin/src/web.rs:680"
       ]
     },
     {
@@ -2015,7 +2083,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:683"
+        "crates/admin/src/web.rs:688"
       ]
     },
     {
@@ -2034,7 +2102,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:701"
+        "crates/admin/src/web.rs:707"
       ]
     },
     {
@@ -2054,7 +2122,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:702"
+        "crates/admin/src/web.rs:708"
       ]
     },
     {
@@ -2074,7 +2142,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:706"
+        "crates/admin/src/web.rs:712"
       ]
     },
     {
@@ -2093,7 +2161,7 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/web.rs:710"
+        "crates/admin/src/web.rs:716"
       ]
     },
     {
@@ -2112,7 +2180,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/web.rs:711"
+        "crates/admin/src/web.rs:717"
       ]
     },
     {
@@ -2153,7 +2221,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/bestiary/web.rs:120"
+        "crates/atlas/src/bestiary/web.rs:129"
       ]
     },
     {
@@ -2166,7 +2234,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/bestiary/web.rs:125"
+        "crates/atlas/src/bestiary/web.rs:134"
       ]
     },
     {
@@ -2177,7 +2245,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/delivery/http.rs:77"
+        "crates/atlas/src/delivery/http.rs:55"
       ]
     },
     {
@@ -2188,7 +2256,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/delivery/http.rs:79"
+        "crates/atlas/src/delivery/http.rs:57"
       ]
     },
     {
@@ -2284,7 +2352,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/web.rs:86"
+        "crates/atlas/src/web.rs:95"
       ]
     },
     {
@@ -2299,7 +2367,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/web.rs:87"
+        "crates/atlas/src/web.rs:96"
       ]
     },
     {
@@ -2314,7 +2382,7 @@
         "GET"
       ],
       "sources": [
-        "crates/atlas/src/web.rs:88"
+        "crates/atlas/src/web.rs:97"
       ]
     },
     {
@@ -2339,7 +2407,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:98",
-        "crates/bazaar/src/game/runtime/browser.rs:291"
+        "crates/bazaar/src/game/runtime/browser.rs:295"
       ]
     },
     {
@@ -2351,7 +2419,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:99",
-        "crates/bazaar/src/game/runtime/browser.rs:297"
+        "crates/bazaar/src/game/runtime/browser.rs:301"
       ]
     },
     {
@@ -2363,8 +2431,8 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:100",
-        "crates/bazaar/src/characters/http.rs:147",
-        "crates/bazaar/src/game/runtime/browser.rs:300"
+        "crates/bazaar/src/characters/http.rs:174",
+        "crates/bazaar/src/game/runtime/browser.rs:304"
       ]
     },
     {
@@ -2377,7 +2445,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:101",
-        "crates/bazaar/src/game/runtime/browser.rs:298"
+        "crates/bazaar/src/game/runtime/browser.rs:302"
       ]
     },
     {
@@ -2389,7 +2457,7 @@
       ],
       "sources": [
         "crates/bazaar/src/characters/http.rs:105",
-        "crates/bazaar/src/game/runtime/browser.rs:302"
+        "crates/bazaar/src/game/runtime/browser.rs:306"
       ]
     },
     {
@@ -2403,9 +2471,9 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:292",
-        "crates/bazaar/src/items/web.rs:76",
-        "crates/bazaar/src/items/web.rs:99"
+        "crates/bazaar/src/game/runtime/browser.rs:296",
+        "crates/bazaar/src/items/web.rs:82",
+        "crates/bazaar/src/items/web.rs:105"
       ]
     },
     {
@@ -2419,7 +2487,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:293"
+        "crates/bazaar/src/game/runtime/browser.rs:297"
       ]
     },
     {
@@ -2432,9 +2500,9 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:299",
-        "crates/bazaar/src/items/web.rs:77",
-        "crates/bazaar/src/items/web.rs:103"
+        "crates/bazaar/src/game/runtime/browser.rs:303",
+        "crates/bazaar/src/items/web.rs:83",
+        "crates/bazaar/src/items/web.rs:109"
       ]
     },
     {
@@ -2447,7 +2515,7 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:301"
+        "crates/bazaar/src/game/runtime/browser.rs:305"
       ]
     },
     {
@@ -2460,7 +2528,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/game/runtime/browser.rs:303"
+        "crates/bazaar/src/game/runtime/browser.rs:307"
       ]
     },
     {
@@ -2471,7 +2539,7 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/history/mod.rs:29"
+        "crates/bazaar/src/history/mod.rs:38"
       ]
     },
     {
@@ -2483,7 +2551,7 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/history/mod.rs:30"
+        "crates/bazaar/src/history/mod.rs:42"
       ]
     },
     {
@@ -2494,8 +2562,8 @@
         "GET"
       ],
       "sources": [
-        "crates/bazaar/src/items/web.rs:78",
-        "crates/bazaar/src/items/web.rs:104"
+        "crates/bazaar/src/items/web.rs:84",
+        "crates/bazaar/src/items/web.rs:110"
       ]
     },
     {
@@ -2506,8 +2574,8 @@
         "POST"
       ],
       "sources": [
-        "crates/bazaar/src/items/web.rs:79",
-        "crates/bazaar/src/items/web.rs:105"
+        "crates/bazaar/src/items/web.rs:85",
+        "crates/bazaar/src/items/web.rs:111"
       ],
       "notApplicable": "Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404."
     },
@@ -2544,6 +2612,17 @@
       ],
       "sources": [
         "crates/bazaar/src/moderation_web.rs:217"
+      ]
+    },
+    {
+      "route": "/{lang}/bazaar/readiness",
+      "crate": "bazaar",
+      "flags": [],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/bazaar/src/qualification.rs:15"
       ]
     },
     {
@@ -3925,7 +4004,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages/staff.rs:48"
+        "crates/content/src/pages/staff.rs:54"
       ]
     },
     {
@@ -3941,7 +4020,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/pages/staff.rs:49"
+        "crates/content/src/pages/staff.rs:55"
       ]
     },
     {
@@ -3956,7 +4035,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages/staff.rs:50"
+        "crates/content/src/pages/staff.rs:56"
       ]
     },
     {
@@ -3971,7 +4050,7 @@
         "POST"
       ],
       "sources": [
-        "crates/content/src/pages/staff.rs:51"
+        "crates/content/src/pages/staff.rs:57"
       ]
     },
     {
@@ -3986,7 +4065,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages/staff.rs:55"
+        "crates/content/src/pages/staff.rs:61"
       ]
     },
     {
@@ -4000,7 +4079,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:197"
+        "crates/content/src/pages.rs:214"
       ]
     },
     {
@@ -4014,7 +4093,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:199"
+        "crates/content/src/pages.rs:216"
       ]
     },
     {
@@ -4028,7 +4107,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:207"
+        "crates/content/src/pages.rs:224"
       ]
     },
     {
@@ -4042,7 +4121,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/pages.rs:221"
+        "crates/content/src/pages.rs:238"
       ]
     },
     {
@@ -4332,7 +4411,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:163"
+        "crates/identity/src/account_lifecycle_http.rs:242"
       ]
     },
     {
@@ -4349,8 +4428,8 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:164",
-        "crates/identity/src/account_lifecycle_http.rs:171"
+        "crates/identity/src/account_lifecycle_http.rs:243",
+        "crates/identity/src/account_lifecycle_http.rs:250"
       ]
     },
     {
@@ -4366,7 +4445,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:165"
+        "crates/identity/src/account_lifecycle_http.rs:244"
       ]
     },
     {
@@ -4383,8 +4462,8 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:178",
-        "crates/identity/src/account_lifecycle_http.rs:189"
+        "crates/identity/src/account_lifecycle_http.rs:257",
+        "crates/identity/src/account_lifecycle_http.rs:268"
       ]
     },
     {
@@ -4400,7 +4479,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:179"
+        "crates/identity/src/account_lifecycle_http.rs:258"
       ]
     },
     {
@@ -4417,7 +4496,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/account_lifecycle_http.rs:780"
+        "crates/identity/src/account_lifecycle_http.rs:871"
       ]
     },
     {
@@ -4431,7 +4510,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:162"
+        "crates/identity/src/credentials_http.rs:153"
       ]
     },
     {
@@ -4460,7 +4539,7 @@
         "PUT"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:167"
+        "crates/identity/src/credentials_http.rs:158"
       ]
     },
     {
@@ -4488,7 +4567,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:173"
+        "crates/identity/src/credentials_http.rs:164"
       ]
     },
     {
@@ -4515,7 +4594,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/credentials_http.rs:174"
+        "crates/identity/src/credentials_http.rs:165"
       ]
     },
     {
@@ -4535,23 +4614,19 @@
     {
       "route": "/{lang}/account/security/email",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:58"
+        "crates/identity/src/email_change_http.rs:51"
       ]
     },
     {
       "route": "/account/security/email",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
@@ -4561,25 +4636,43 @@
       ]
     },
     {
+      "route": "/{lang}/account/security/email/manage",
+      "crate": "identity",
+      "flags": [],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/email_change_http.rs:55"
+      ]
+    },
+    {
+      "route": "/account/security/email/manage",
+      "crate": "identity",
+      "flags": [],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/identity/src/email_change_http.rs:prefix alias"
+      ]
+    },
+    {
       "route": "/{lang}/email-change/recover",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:62"
+        "crates/identity/src/email_change_http.rs:59"
       ]
     },
     {
       "route": "/email-change/recover",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
@@ -4591,23 +4684,19 @@
     {
       "route": "/{lang}/email-change/confirm/{token}",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:66"
+        "crates/identity/src/email_change_http.rs:63"
       ]
     },
     {
       "route": "/email-change/confirm/{token}",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
@@ -4619,23 +4708,19 @@
     {
       "route": "/{lang}/email-change/revert/{token}",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
       ],
       "sources": [
-        "crates/identity/src/email_change_http.rs:70"
+        "crates/identity/src/email_change_http.rs:67"
       ]
     },
     {
       "route": "/email-change/revert/{token}",
       "crate": "identity",
-      "flags": [
-        "OTERYN_ACCOUNT_EMAIL_CHANGE"
-      ],
+      "flags": [],
       "methods": [
         "GET",
         "POST"
@@ -4668,7 +4753,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/login_http.rs:49"
+        "crates/identity/src/login_http.rs:54"
       ]
     },
     {
@@ -4679,8 +4764,8 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/login_http.rs:50",
-        "crates/identity/src/login_http.rs:51"
+        "crates/identity/src/login_http.rs:55",
+        "crates/identity/src/login_http.rs:56"
       ]
     },
     {
@@ -4692,7 +4777,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/login_http.rs:54"
+        "crates/identity/src/login_http.rs:59"
       ]
     },
     {
@@ -4704,8 +4789,8 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/login_http.rs:55",
-        "crates/identity/src/login_http.rs:56"
+        "crates/identity/src/login_http.rs:60",
+        "crates/identity/src/login_http.rs:61"
       ]
     },
     {
@@ -4721,7 +4806,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:173"
+        "crates/identity/src/mfa_http.rs:179"
       ]
     },
     {
@@ -4753,7 +4838,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:177"
+        "crates/identity/src/mfa_http.rs:183"
       ]
     },
     {
@@ -4785,7 +4870,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:181"
+        "crates/identity/src/mfa_http.rs:187"
       ]
     },
     {
@@ -4816,7 +4901,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:185"
+        "crates/identity/src/mfa_http.rs:191"
       ]
     },
     {
@@ -4846,7 +4931,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:186"
+        "crates/identity/src/mfa_http.rs:192"
       ]
     },
     {
@@ -4876,7 +4961,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:187"
+        "crates/identity/src/mfa_http.rs:193"
       ]
     },
     {
@@ -4906,7 +4991,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:188"
+        "crates/identity/src/mfa_http.rs:194"
       ]
     },
     {
@@ -4936,7 +5021,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:189"
+        "crates/identity/src/mfa_http.rs:195"
       ]
     },
     {
@@ -4966,7 +5051,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:190"
+        "crates/identity/src/mfa_http.rs:196"
       ]
     },
     {
@@ -4997,7 +5082,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:195"
+        "crates/identity/src/mfa_http.rs:201"
       ]
     },
     {
@@ -5029,7 +5114,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/mfa_http.rs:198"
+        "crates/identity/src/mfa_http.rs:204"
       ]
     },
     {
@@ -5058,7 +5143,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:64"
+        "crates/identity/src/passkeys_http.rs:66"
       ]
     },
     {
@@ -5071,7 +5156,7 @@
         "GET"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:65"
+        "crates/identity/src/passkeys_http.rs:67"
       ]
     },
     {
@@ -5084,7 +5169,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:69"
+        "crates/identity/src/passkeys_http.rs:71"
       ]
     },
     {
@@ -5097,7 +5182,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:73"
+        "crates/identity/src/passkeys_http.rs:75"
       ]
     },
     {
@@ -5110,7 +5195,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:77"
+        "crates/identity/src/passkeys_http.rs:79"
       ]
     },
     {
@@ -5123,7 +5208,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:81"
+        "crates/identity/src/passkeys_http.rs:83"
       ]
     },
     {
@@ -5136,7 +5221,7 @@
         "POST"
       ],
       "sources": [
-        "crates/identity/src/passkeys_http.rs:85"
+        "crates/identity/src/passkeys_http.rs:87"
       ]
     },
     {
@@ -5495,6 +5580,7 @@
       "route": "/{lang}/admin/roles/confirm",
       "crate": "identity",
       "flags": [
+        "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL"
       ],
       "methods": [
@@ -5510,6 +5596,7 @@
       "route": "/{lang}/admin/moderation/enforcement/confirm",
       "crate": "identity",
       "flags": [
+        "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_PANEL",
         "PORTAL_GAME_ENFORCEMENT_ENABLED"
       ],
@@ -5639,13 +5726,14 @@
       "route": "/admin/collection/fixed-sets",
       "crate": "minigames",
       "flags": [
-        "OTERYN_ADMIN_PANEL"
+        "OTERYN_ADMIN_PANEL",
+        "OTERYN_COLLECTION_SETS_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/collection_pvp/fixed_sets.rs:174"
+        "crates/minigames/src/collection_pvp/fixed_sets.rs:180"
       ]
     },
     {
@@ -5702,7 +5790,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/operator.rs:49"
+        "crates/minigames/src/pass/operator.rs:50"
       ]
     },
     {
@@ -5716,7 +5804,7 @@
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:133"
+        "crates/minigames/src/pass/web.rs:131"
       ]
     },
     {
@@ -5730,7 +5818,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:142"
+        "crates/minigames/src/pass/web.rs:140"
       ]
     },
     {
@@ -5744,7 +5832,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:146"
+        "crates/minigames/src/pass/web.rs:144"
       ]
     },
     {
@@ -5758,7 +5846,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:150"
+        "crates/minigames/src/pass/web.rs:148"
       ]
     },
     {
@@ -5771,7 +5859,7 @@
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/http.rs:44"
+        "crates/minigames/src/puzzles/http.rs:45"
       ]
     },
     {
@@ -5784,7 +5872,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/http.rs:45"
+        "crates/minigames/src/puzzles/http.rs:46"
       ]
     },
     {
@@ -5797,7 +5885,7 @@
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/http.rs:46"
+        "crates/minigames/src/puzzles/http.rs:47"
       ]
     },
     {
@@ -5810,7 +5898,7 @@
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/puzzles/publication.rs:127"
+        "crates/minigames/src/puzzles/publication.rs:133"
       ]
     },
     {
@@ -6039,7 +6127,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/hunts_web.rs:808"
+        "crates/playerdata/src/hunts_web.rs:822"
       ]
     },
     {
@@ -6161,7 +6249,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/progress/web.rs:69"
+        "crates/playerdata/src/progress/web.rs:70"
       ]
     },
     {
@@ -6175,7 +6263,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/progress/web.rs:70"
+        "crates/playerdata/src/progress/web.rs:71"
       ]
     },
     {
@@ -6189,7 +6277,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/progress/web.rs:71"
+        "crates/playerdata/src/progress/web.rs:72"
       ]
     },
     {
@@ -6230,7 +6318,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:477"
+        "crates/playerdata/src/reports/http.rs:504"
       ]
     },
     {
@@ -6244,7 +6332,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:478"
+        "crates/playerdata/src/reports/http.rs:505"
       ]
     },
     {
@@ -6257,7 +6345,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:482"
+        "crates/playerdata/src/reports/http.rs:509"
       ]
     },
     {
@@ -6270,7 +6358,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:486"
+        "crates/playerdata/src/reports/http.rs:513"
       ]
     },
     {
@@ -6284,7 +6372,7 @@
         "POST"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:487"
+        "crates/playerdata/src/reports/http.rs:514"
       ]
     },
     {
@@ -6297,7 +6385,7 @@
         "GET"
       ],
       "sources": [
-        "crates/playerdata/src/reports/http.rs:494"
+        "crates/playerdata/src/reports/http.rs:521"
       ]
     },
     {
@@ -7405,8 +7493,8 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/surface.rs:42",
-        "crates/web/src/surface.rs:43"
+        "crates/web/src/surface.rs:43",
+        "crates/web/src/surface.rs:44"
       ]
     },
     {
@@ -7417,8 +7505,8 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/surface.rs:44",
-        "crates/web/src/surface.rs:45"
+        "crates/web/src/surface.rs:45",
+        "crates/web/src/surface.rs:46"
       ]
     },
     {
@@ -7429,7 +7517,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/surface.rs:46"
+        "crates/web/src/surface.rs:47"
       ]
     },
     {
@@ -7440,7 +7528,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/surface.rs:52"
+        "crates/web/src/surface.rs:53"
       ]
     },
     {
@@ -7451,7 +7539,7 @@
         "GET"
       ],
       "sources": [
-        "crates/web/src/surface.rs:53"
+        "crates/web/src/surface.rs:54"
       ]
     },
     {
@@ -7478,7 +7566,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:392"
+        "crates/wiki/src/entities.rs:422"
       ]
     },
     {
@@ -7491,7 +7579,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:393"
+        "crates/wiki/src/entities.rs:423"
       ]
     },
     {
@@ -7504,7 +7592,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:394"
+        "crates/wiki/src/entities.rs:424"
       ]
     },
     {
@@ -7517,7 +7605,7 @@
         "GET"
       ],
       "sources": [
-        "crates/wiki/src/entities.rs:396"
+        "crates/wiki/src/entities.rs:426"
       ]
     },
     {
