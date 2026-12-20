@@ -610,12 +610,37 @@ async fn postgres_configured_purchase_hides_buy_without_roster_publisher() -> Te
     configured_purchase(CheckoutCase::PublisherMissing).await
 }
 
+#[tokio::test]
+async fn postgres_configured_purchase_fences_roster_changes() -> TestResult {
+    configured_purchase(CheckoutCase::RosterFence).await
+}
+
+async fn wait_for_purchase_blocked_by(connection: &mut sqlx::PgConnection) -> TestResult {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                                AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *connection)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CheckoutCase {
     Flags,
     Item,
     Replay,
     PublisherMissing,
+    RosterFence,
 }
 
 async fn configured_purchase(case: CheckoutCase) -> TestResult {
@@ -710,10 +735,30 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
         let form = format!(
             "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1",
         );
-        let response = app
-            .clone()
-            .oneshot(post_request("/en/shop", &cookie, form.clone())?)
-            .await?;
+        let request = post_request("/en/shop", &cookie, form.clone())?;
+        let response = if offered && case == CheckoutCase::RosterFence {
+            // Keep the purchase between ownership validation and its debit.
+            let mut catalog_writer = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM store_active_catalog WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *catalog_writer)
+                .await?;
+            let purchase = tokio::spawn(app.clone().oneshot(request));
+            wait_for_purchase_blocked_by(&mut catalog_writer).await?;
+            // A roster publisher takes this row lock before replacing a snapshot.
+            let mut publisher = db.pool.begin().await?;
+            let blocked =
+                sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE NOWAIT")
+                    .fetch_one(&mut *publisher)
+                    .await;
+            assert!(
+                matches!(blocked, Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03"))
+            );
+            publisher.rollback().await?;
+            catalog_writer.commit().await?;
+            purchase.await??
+        } else {
+            app.clone().oneshot(request).await?
+        };
         assert_eq!(
             response.status(),
             if offered {
@@ -808,6 +853,37 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
                 .fetch_one(&db.pool)
                 .await?;
             assert_eq!(orders, 1);
+            assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
+        }
+        if offered && case == CheckoutCase::RosterFence {
+            // The publisher wins the fence first. The purchase must read its
+            // committed removal after the wait.
+            let mut publisher = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *publisher)
+                .await?;
+            sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+                .bind(buyer)
+                .execute(&mut *publisher)
+                .await?;
+            let fresh = Uuid::now_v7();
+            let request = post_request(
+                "/pl/shop",
+                &cookie,
+                form.replace(&operation.to_string(), &fresh.to_string()),
+            )?;
+            let purchase = tokio::spawn(app.clone().oneshot(request));
+            wait_for_purchase_blocked_by(&mut publisher).await?;
+            publisher.commit().await?;
+            assert_eq!(purchase.await??.status(), StatusCode::FORBIDDEN);
+            assert!(
+                !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM store_purchase_requests WHERE purchase_request_id=$1)",
+                )
+                .bind(fresh)
+                .fetch_one(&db.pool)
+                .await?
+            );
             assert_eq!(domain.wallet.balance(buyer).await?.available, 25);
         }
         if offered && case == CheckoutCase::Flags {
@@ -1884,7 +1960,11 @@ async fn postgres_sandbox_topup_mount_requires_a_test_checkout_adapter() -> Test
             .await?;
         assert_eq!(status_page.status(), StatusCode::OK);
         let html = body(status_page).await?;
-        assert!(html.contains("Choose a test payment result."));
+        assert!(html.contains(if enabled {
+            "Choose a test payment result."
+        } else {
+            "Test payment pending."
+        }));
         assert!(!html.contains("/shop/test-checkout/"));
     }
     db.close().await
