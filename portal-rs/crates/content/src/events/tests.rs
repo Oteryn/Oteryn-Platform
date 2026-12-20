@@ -1634,12 +1634,17 @@ async fn postgres_event_create_replays_same_form() {
             .unwrap()
     };
     let mutation = |csrf: &str, key: &str, title: &str| {
+        let key_field = if key.is_empty() {
+            String::new()
+        } else {
+            format!("&request_key={key}")
+        };
         Request::post("/admin/events")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("_csrf={csrf}&request_key={key}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
+            .body(Body::from(format!("_csrf={csrf}{key_field}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
             .unwrap()
     };
     let key = field("request_key");
@@ -1663,6 +1668,21 @@ async fn postgres_event_create_replays_same_form() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::SEE_OTHER);
     assert_eq!(created.headers()["location"], replay.headers()["location"]);
+    let legacy = app
+        .clone()
+        .oneshot(mutation(csrf, "", "Event"))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::SEE_OTHER);
+    assert_eq!(created.headers()["location"], legacy.headers()["location"]);
+    assert_eq!(
+        app.clone()
+            .oneshot(mutation(csrf, "", "Changed"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     for (key, title, status) in [
         (key, "Changed", StatusCode::CONFLICT),
         (

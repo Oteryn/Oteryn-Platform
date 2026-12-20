@@ -53,6 +53,8 @@ pub struct Filter {
     pub target: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     pub before: Option<Cursor>,
+    #[serde(default, deserialize_with = "optional")]
+    pub game_after: Option<Uuid>,
 }
 fn optional<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
@@ -69,7 +71,10 @@ where
 impl Filter {
     pub fn validate(&self) -> Result<(), Error> {
         language(self.lang.as_deref())?;
-        if self.request_id.is_some_and(|id| id.is_nil()) || self.admin.is_some_and(|id| id.is_nil())
+        if [self.request_id, self.admin, self.game_after]
+            .into_iter()
+            .flatten()
+            .any(|id| id.is_nil())
         {
             return Err(Error::BadInput);
         }
@@ -236,10 +241,15 @@ async fn platform_rows(
     let has_more = events.len() > PAGE_SIZE;
     events.truncate(PAGE_SIZE);
     let next_query = if has_more {
-        Some(next_query(
+        let last = events.last().ok_or(Error::Unavailable)?;
+        Some(page_query(
             filter,
             lang,
-            events.last().ok_or(Error::Unavailable)?,
+            Some(Cursor {
+                created_at: last.created_at,
+                id: last.id,
+            }),
+            filter.game_after,
         )?)
     } else {
         None
@@ -278,22 +288,33 @@ async fn platform_rows(
     })
 }
 
-fn next_query(filter: &Filter, lang: &str, last: &Event) -> Result<String, Error> {
-    let timestamp = last
-        .created_at
-        .to_offset(UtcOffset::UTC)
-        .format(&Rfc3339)
+fn page_query(
+    filter: &Filter,
+    lang: &str,
+    before: Option<Cursor>,
+    game_after: Option<Uuid>,
+) -> Result<String, Error> {
+    let before = before
+        .map(|cursor| {
+            cursor
+                .created_at
+                .to_offset(UtcOffset::UTC)
+                .format(&Rfc3339)
+                .map(|timestamp| format!("{timestamp}~{}", cursor.id))
+        })
+        .transpose()
         .map_err(|_| Error::Unavailable)?;
-    let cursor = format!("{timestamp}~{}", last.id);
     let request_id = filter.request_id.map(|id| id.to_string());
     let admin = filter.admin.map(|id| id.to_string());
+    let game_after = game_after.map(|id| id.to_string());
     let pairs = [
         ("lang", Some(lang)),
         ("request_id", request_id.as_deref()),
         ("admin", admin.as_deref()),
         ("operation", filter.operation.as_deref()),
         ("target", filter.target.as_deref()),
-        ("before", Some(cursor.as_str())),
+        ("before", before.as_deref()),
+        ("game_after", game_after.as_deref()),
     ];
     serde_urlencoded::to_string(
         pairs
@@ -629,7 +650,7 @@ pub(crate) async fn page<B: Backend>(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     headers: axum::http::HeaderMap,
-    Query(filter): Query<Filter>,
+    Query(mut filter): Query<Filter>,
 ) -> Result<Response, Error> {
     let platform = state.check(actor, "audit.view").await.is_ok();
     let game = state.check(actor, "game.audit.read").await.is_ok();
@@ -645,6 +666,10 @@ pub(crate) async fn page<B: Backend>(
         .is_ok()
     {
         page.show_approvals();
+    }
+    let game = game && state.backend.advertised("admin.ledger.query").await;
+    if !game {
+        filter.game_after = None;
     }
     if platform {
         let binding_alerts = state
@@ -663,7 +688,7 @@ pub(crate) async fn page<B: Backend>(
             after: tr(lang, "audit-diff-after"),
         });
     }
-    let ledger = if game && state.backend.advertised("admin.ledger.query").await {
+    let ledger = if game {
         let result = async {
             let ledger = state
                 .backend
@@ -687,6 +712,11 @@ pub(crate) async fn page<B: Backend>(
             Ok(ledger) => ledger,
             // The Game ledger and its read audit fail independently of the
             // Platform log, which is still shown to a viewer allowed to read it.
+            Err(error @ Error::Read(super::GameReadError::InvalidTarget, _))
+                if filter.game_after.is_some() =>
+            {
+                return Err(error);
+            }
             Err(_) if platform => None,
             Err(error) => return Err(error),
         }
@@ -694,10 +724,15 @@ pub(crate) async fn page<B: Backend>(
         None
     };
     let ledger_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
+    let next_game_query = ledger
+        .as_ref()
+        .filter(|snapshot| snapshot.partial)
+        .map(|snapshot| page_query(&filter, lang, filter.before, Some(snapshot.query_id)))
+        .transpose()?;
     page.game_section(
         "game-source",
         ledger.as_ref().map(|snapshot| {
-            snapshot
+            let mut lines: Vec<_> = snapshot
                 .rows
                 .iter()
                 .filter(|r| {
@@ -725,9 +760,13 @@ pub(crate) async fn page<B: Backend>(
                         r.observed_at
                     )
                 })
-                .collect()
+                .collect();
+            if lines.is_empty() && next_game_query.is_some() {
+                lines.push(tr(lang, "game-audit-page-empty"));
+            }
+            lines
         }),
-        None,
+        next_game_query,
         ledger
             .as_ref()
             .map(|snapshot| (snapshot.observed_at.as_str(), snapshot.partial)),

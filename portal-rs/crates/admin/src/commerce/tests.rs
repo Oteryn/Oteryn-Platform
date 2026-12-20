@@ -5696,6 +5696,51 @@ async fn postgres_unbound_checkout_review_records_order_evidence() {
 }
 
 #[tokio::test]
+async fn postgres_payment_intent_command_requires_review_adapter() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PORTAL_TEST_DATABASE_URL");
+    let actor = context(&h.pool, h.actor).await;
+    let intent = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES ($1,$2,'test',$3,100,'PLN','chargeback')",
+    )
+    .bind(intent)
+    .bind(h.target)
+    .bind(intent.to_string())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let configured = Commerce::new(
+        h.pool.clone(),
+        Authority(h.pool.clone()),
+        domain_effects(h.pool.clone(), flags(), None),
+        flags(),
+    );
+    assert!(matches!(
+        configured
+            .submit(actor, request(intent, Command::Reconcile))
+            .await,
+        Err(Error::Disabled)
+    ));
+    assert_eq!(h.count("commerce_operations").await, 0);
+    assert!(matches!(
+        h.service()
+            .submit(actor, request(Uuid::nil(), Command::Reconcile))
+            .await,
+        Err(Error::Invalid)
+    ));
+    assert!(
+        h.service()
+            .submit(actor, request(intent, Command::Reconcile))
+            .await
+            .is_ok()
+    );
+    assert_eq!(h.count("commerce_operations").await, 1);
+    h.close().await;
+}
+
+#[tokio::test]
 async fn reconcile_loads_charged_back_intent() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(h) = Harness::new().await else {

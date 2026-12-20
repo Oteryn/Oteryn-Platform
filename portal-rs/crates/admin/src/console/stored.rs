@@ -18,6 +18,12 @@ pub struct StoredChannel {
     pub(super) signer: Option<(Arc<signer::KeyRing>, String)>,
     bindings: Vec<crate::control_http::AgentBinding>,
 }
+pub(super) enum SnapshotScope<'a> {
+    Global,
+    Ledger(Option<Uuid>),
+    Player(&'a super::players::Input),
+}
+
 struct QuerySpec<'a> {
     operation: &'a str,
     permission: &'a str,
@@ -877,9 +883,14 @@ impl StoredChannel {
         admission: SnapshotAdmission<'_>,
         operation: &str,
         permission: &str,
-        input: Option<&super::players::Input>,
+        scope: SnapshotScope<'_>,
         mut params: Value,
     ) -> Result<Option<(Uuid, String, Value)>, Error> {
+        let (input, page_source) = match scope {
+            SnapshotScope::Global => (None, None),
+            SnapshotScope::Ledger(source) => (None, source),
+            SnapshotScope::Player(input) => (Some(input), input.page_source(operation)),
+        };
         let world = input.and_then(|input| input.world.as_deref());
         let scoped_search = operation == "player.search" && control::dispatch::enabled();
         let agent = self.owner(None, operation, None).await?;
@@ -901,7 +912,7 @@ impl StoredChannel {
                 ..Default::default()
             }
         };
-        if let Some(source) = input.and_then(|input| input.page_source(operation)) {
+        if let Some(source) = page_source {
             // The browser supplies a request ID. Only a verified result for this
             // actor, operation and target can supply the cursor for the next read.
             let prior = self
@@ -916,6 +927,12 @@ impl StoredChannel {
                 .await?
                 .filter(|request| request.status == control::Status::Succeeded)
                 .ok_or(Error::Read(GameReadError::InvalidTarget))?;
+            if operation == "admin.ledger.query"
+                && (prior.params["admin_id"] != params["admin_id"]
+                    || prior.params["operation"] != params["operation"])
+            {
+                return Err(Error::Read(GameReadError::InvalidTarget));
+            }
             let result = self
                 .verified_result(&agent, Some(&prior))
                 .await?
@@ -923,6 +940,7 @@ impl StoredChannel {
             let cursor = result.result.0["next_cursor"]
                 .as_str()
                 .ok_or(Error::Read(GameReadError::InvalidTarget))?;
+            // The cursor belongs to the original query, including its time window.
             params = prior.params;
             params
                 .as_object_mut()

@@ -803,14 +803,21 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
             self.account
         }
 
-        async fn authorize_and_audit(
+        async fn authorize(
             &self,
-            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-            publication: &Publication,
+            _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         ) -> Result<(), Error> {
             if !self.permitted {
                 return Err(Error::Forbidden);
             }
+            Ok(())
+        }
+
+        async fn audit(
+            &self,
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            publication: &Publication,
+        ) -> Result<(), Error> {
             sqlx::query("INSERT INTO audit_log (actor,action,target,before,after,request_id) VALUES ($1,'puzzles.daily.published',$2,'{}',$3,$4)")
                 .bind(self.account)
                 .bind(publication.id.to_string())
@@ -911,11 +918,31 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
     let id: Uuid = serde_json::from_value(response["id"].clone())?;
     assert_eq!(response, serde_json::json!({ "id": id }));
     assert_eq!(db.service.today(db.account).await?[0].id, id);
+    let replay = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(replay.status(), StatusCode::CREATED);
     assert_eq!(
-        submit(Some(editor), payload.clone()).await?.status(),
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(replay.into_body(), 4096).await?)?,
+        serde_json::json!({ "id": id })
+    );
+    let mut competing = payload.clone();
+    competing["definition"]["correct_choice"] = 0.into();
+    assert_eq!(
+        submit(Some(editor), competing).await?.status(),
         StatusCode::CONFLICT
     );
-    let mut future = payload;
+    assert_eq!(
+        submit(
+            Some(Editor {
+                permitted: false,
+                ..editor
+            }),
+            payload.clone()
+        )
+        .await?
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let mut future = payload.clone();
     future["day"] = db.today.next_day().unwrap().to_string().into();
     assert_eq!(
         submit(None, future.clone()).await?.status(),
@@ -955,7 +982,26 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
         submit(Some(editor), future.clone()).await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let replay_without_assets = submit(Some(editor), payload.clone()).await?;
+    assert_eq!(replay_without_assets.status(), StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(replay_without_assets.into_body(), 4096).await?
+        )?,
+        serde_json::json!({ "id": id })
+    );
     std::fs::write(active_manifest, manifest_bytes)?;
+    // Represent a publication committed before browser receipts were introduced.
+    sqlx::query("DELETE FROM puzzle_browser_publication_receipts WHERE puzzle_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let older = submit(Some(editor), payload).await?;
+    assert_eq!(older.status(), StatusCode::CREATED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&to_bytes(older.into_body(), 4096).await?)?,
+        serde_json::json!({ "id": id })
+    );
     db.world.deny("synthetic-creature", "wolf").await?;
     assert_eq!(
         submit(Some(editor), future).await?.status(),
