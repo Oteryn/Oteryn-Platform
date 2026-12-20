@@ -16,6 +16,7 @@
     "edge-certificate-expiry.yml",
     "edge-security-emulation.yml",
     "full-stack-gate.yml",
+    "game-pin-bump.yml",
     "game-auth-ticket-concurrency.yml",
     "github-actions-storage-hygiene.yml",
     "historical-branch-audit.yml",
