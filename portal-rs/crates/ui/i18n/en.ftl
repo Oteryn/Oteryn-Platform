@@ -503,9 +503,10 @@ staff-action-reason = Action reason
 staff-action-reason-invalid = Choose an approved reason.
 error-409-title = Change conflict
 error-409-description = The record changed or the action conflicts with its current state.
-error-409-open-form = Open current form
-error-409-stale-description = The form is out of date. Open the current page and try again.
-error-409-ticket-state-description = This action is unavailable in the current ticket state.
+error-409-ticket-title = Update conflict
+error-409-open-form = Open the latest form
+error-409-stale-description = This form is out of date.
+error-409-ticket-state-description = This action is unavailable in the ticket’s current state.
 error-403-ticket-sign-in-unavailable = Support tickets require a signed-in account. Sign-in is currently unavailable.
 error-403-places-sign-in-unavailable = Hunting places require a signed-in account. Sign-in is currently unavailable.
 

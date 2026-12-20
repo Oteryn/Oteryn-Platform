@@ -85,8 +85,7 @@ fn puzzles_requested(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
 /// Navigation and publication require both the puzzle flag and effective World reads.
 pub fn configured_flags_from(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
     Flags {
-        daily_puzzles: puzzles_requested(lookup)
-            && oteryn_world::configured_world_enabled_from(lookup),
+        daily_puzzles: oteryn_core::daily_puzzles_enabled_from(lookup),
     }
 }
 

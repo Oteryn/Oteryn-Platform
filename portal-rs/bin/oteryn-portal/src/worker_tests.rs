@@ -120,10 +120,10 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
         .await?;
         tx.commit().await?;
 
-        for (panel, expected) in [
-            ("false", ("pending", 0)),
-            ("true", ("pending", 0)),
-            ("true", ("done", 1)),
+        for (panel, expected, expected_error) in [
+            ("false", ("pending", 0, 0), None),
+            ("true", ("pending", 1, 1), Some("staff invitation signing key does not match")),
+            ("true", ("done", 2, 1), None),
         ] {
             let result = std::process::Command::new(std::env::current_exe()?)
                 .args([
@@ -147,12 +147,15 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
                 String::from_utf8_lossy(&result.stdout),
                 String::from_utf8_lossy(&result.stderr)
             );
-            let (state, attempts): (String, i32) =
-                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+            let (state, attempts, credited, error, released): (String, i32, i32, Option<String>, bool) =
+                outbox::query_as("SELECT state,attempts,mail_attempts_credited,last_error,leased_until IS NULL FROM outbox WHERE id=$1")
                     .bind(job)
                     .fetch_one(&db.pool)
                     .await?;
-            assert_eq!((state.as_str(), attempts), expected);
+            assert_eq!((state.as_str(), attempts, credited), expected);
+            assert_eq!(error.as_deref(), expected_error);
+            assert!(released);
+            assert_eq!(attempts - credited, expected.1 - expected.2);
             if panel == "true" && state == "pending" {
                 query("UPDATE staff_invitations SET revoked_at=clock_timestamp() WHERE id=$1")
                     .bind(invitation)
@@ -2391,6 +2394,17 @@ async fn configured_referral_job_commits_stalled_delivery_backoffs_before_deadli
       FROM change CROSS JOIN generate_series(1,8) n")
       .bind(inviter).execute(&db.pool).await?;
     let registry = configured(db.pool.clone()).await?;
+    use oteryn_identity::email_change::readiness::{self, Presence, Role};
+    let origin = registry.email_change_origin.as_ref().ok_or("email change worker origin")?;
+    let _web = Presence::start(db.pool.clone(), Role::Web, origin.clone());
+    let _worker = Presence::start(db.pool.clone(), Role::Worker, origin.clone());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !readiness::agreed(&db.pool, origin).await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
     let referrals = db.enqueue("referrals.process", "stalled-smtp", 1).await?;
     let changes = db.enqueue("identity.email-change", "stalled-smtp", 1).await?;
     assert_eq!(registry.batch(&db.pool).await?, 2);
@@ -3069,10 +3083,28 @@ async fn postgres_weekly_worker_quarantines_legacy_attempts_on_upgrade() -> Test
 
     let (_, reports) = weekly_worker_fixture(&db).await?;
     let sender = Arc::new(oteryn_notify::CaptureSender::default());
-    let mut registry = weekly_worker(reports, sender.clone())?;
-    queue_weekly_delivery(&db, &mut registry).await?;
+    let registry = weekly_worker(reports, sender.clone())?;
+    db.enqueue(weekly::SCHEDULE_JOB, "weekly-test", 2).await?;
+    let [schedule]: [Job; 1] = oteryn_db::test_support::claim_pre_mail_accounting(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "missing legacy weekly schedule claim")?;
+    assert_eq!(schedule.kind, weekly::SCHEDULE_JOB);
+    registry.handlers[weekly::SCHEDULE_JOB].run(&schedule).await?;
+    assert_eq!(
+        query(
+            "UPDATE outbox SET state='done', leased_until=NULL, last_error=NULL, updated_at=now()
+             WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>now()",
+        )
+        .bind(schedule.id)
+        .bind(schedule.attempts)
+        .execute(&db.pool)
+        .await?
+        .rows_affected(),
+        1,
+    );
     // A legacy worker could have called SMTP before losing its lease.
-    let [job]: [Job; 1] = outbox::claim(&db.pool, 1, 60)
+    let [job]: [Job; 1] = oteryn_db::test_support::claim_pre_mail_accounting(&db.pool, 1, 60)
         .await?
         .try_into()
         .map_err(|_| "missing legacy weekly claim")?;

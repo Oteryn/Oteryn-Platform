@@ -920,11 +920,22 @@ async fn assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(pool: &PgP
     )
     .await?;
     tx.commit().await?;
-    let old = outbox::claim(pool, 64, 3600)
-        .await?
-        .into_iter()
-        .find(|claim| claim.id == job)
-        .ok_or("outbox did not return the original invite claim")?;
+    // Use the pre-upgrade claim SQL against the pre-upgrade schema.
+    let (id, kind, payload, attempts) = sqlx::query_as(
+        "UPDATE outbox SET state='running',attempts=attempts+1,
+                    leased_until=now()+interval '1 hour',updated_at=now()
+         WHERE id=$1 AND state='pending' AND run_after<=now()
+         RETURNING id,kind,payload::text,attempts",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await?;
+    let old = outbox::Job {
+        id,
+        kind,
+        payload,
+        attempts,
+    };
     assert_eq!(old.attempts, 1);
 
     MIGRATOR.run_to(20261202100300, pool).await?;
@@ -945,6 +956,15 @@ async fn assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(pool: &PgP
         .bind(job)
         .execute(pool)
         .await?;
+    oteryn_db::migrate(pool).await?;
+    let columns: (i32, Option<i32>, Option<i32>) = sqlx::query_as(
+        "SELECT mail_attempts_credited,mail_delivery_attempt,mail_wake_attempt FROM outbox WHERE id=$1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(columns, (0, None, None));
+
     let current = outbox::claim(pool, 64, 3600)
         .await?
         .into_iter()

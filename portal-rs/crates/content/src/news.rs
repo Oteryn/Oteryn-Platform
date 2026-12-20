@@ -1192,6 +1192,54 @@ async fn save_change(
         "cms.news_created"
     };
     let end = paired.as_ref().and_then(|window| window.end);
+    if id.is_none() && input.request_key.is_none() {
+        // Use the initial revision to compare the full creation input.
+        let previous: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT n.id, (r.snapshot->>'slug', r.snapshot->>'title', r.snapshot->>'body',
+                        r.snapshot->>'title_pl', r.snapshot->>'body_pl',
+                        (r.snapshot->>'published_at')::timestamptz,
+                        (r.snapshot->>'translation_published_at')::timestamptz,
+                        (r.snapshot->>'expires_at')::timestamptz,
+                        (r.snapshot->>'is_changelog')::bool, r.snapshot->'tags',
+                        (r.snapshot->>'media_id')::uuid)
+                 IS NOT DISTINCT FROM
+                       ($1,$3,$4,NULLIF($5,''),NULLIF($6,''),
+                        NULLIF($7,'')::timestamptz,NULLIF($8,'')::timestamptz,
+                        $9::timestamptz,$10::bool,$11::jsonb,$12::uuid)
+             FROM news n
+             JOIN audit_log a ON a.target=n.id::text AND a.action='cms.news_created' AND a.actor=$2
+             JOIN LATERAL (
+                 SELECT actor, snapshot FROM editorial_revisions
+                 WHERE kind='news' AND object_key=n.id::text AND locale=''
+                 ORDER BY id LIMIT 1
+             ) r ON r.actor=a.actor AND r.snapshot->>'created_at'=r.snapshot->>'updated_at'
+             WHERE n.slug=$1",
+        )
+        .bind(&input.slug)
+        .bind(context.account)
+        .bind(&input.title)
+        .bind(&input.body)
+        .bind(&input.title_pl)
+        .bind(&input.body_pl)
+        .bind(&input.published_at)
+        .bind(&input.translation_published_at)
+        .bind(end)
+        .bind(is_changelog.unwrap_or_default())
+        .bind(json!(tags.as_deref().unwrap_or_default()))
+        .bind(media.flatten())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if let Some((id, exact)) = previous {
+            if !exact {
+                return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            crate::revalidate(auth, &mut tx, context, &permissions)
+                .await
+                .map_err(crate::media::authorization_status)?;
+            return Ok(saved_news(id, input.lang.as_deref()));
+        }
+    }
     let id: Uuid = if let Some(id) = id {
         sqlx::query_scalar(
             "WITH revision AS MATERIALIZED (

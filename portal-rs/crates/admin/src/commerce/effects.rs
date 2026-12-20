@@ -45,6 +45,10 @@ pub trait PaymentActions: Send + Sync {
         RefundProviders::default()
     }
 
+    fn supports_payment_intent_review(&self) -> bool {
+        false
+    }
+
     fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -66,6 +70,10 @@ impl<
 {
     fn refund_providers(&self) -> RefundProviders {
         self.payments.refund_providers()
+    }
+
+    fn supports_payment_intent_review(&self) -> bool {
+        self.payments.supports_payment_intent_review()
     }
 
     async fn inspect(
@@ -627,6 +635,10 @@ impl PaymentActions for TestPaymentAdapter {
             legacy: self.enabled,
             coin: false,
         }
+    }
+
+    fn supports_payment_intent_review(&self) -> bool {
+        self.enabled
     }
 
     async fn inspect(

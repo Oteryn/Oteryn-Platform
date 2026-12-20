@@ -248,9 +248,11 @@ async fn postgres_publication_versions_validation_and_refusals() {
         events.save(&auth, c, None, bad).await,
         Err(Error::Invalid)
     ));
+    let mut duplicate = draft("event");
+    duplicate.en.title = "Different event".into();
     assert!(matches!(
-        events.save(&auth, c, None, draft("event")).await,
-        Err(Error::Invalid)
+        events.save(&auth, c, None, duplicate).await,
+        Err(Error::Conflict)
     ));
     let denied = Authorizer::new(
         db.pool.clone(),
@@ -1605,6 +1607,42 @@ async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
 }
 
 #[tokio::test]
+async fn postgres_keyless_event_create_distinguishes_conflict_from_invalid_input() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let (actor, auth, _) = db.author().await;
+    let actor = context(actor);
+    let events = Events::new(db.pool.clone());
+    let original = draft("keyless-event");
+    let id = events
+        .save(&auth, actor, None, original.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        events
+            .save(&auth, actor, None, original.clone())
+            .await
+            .unwrap(),
+        id,
+    );
+    let mut changed = original.clone();
+    changed.ends_at += time::Duration::hours(1);
+    assert!(matches!(
+        events.save(&auth, actor, None, changed).await,
+        Err(Error::Conflict)
+    ));
+    let mut invalid = original;
+    invalid.ends_at = invalid.starts_at;
+    assert!(matches!(
+        events.save(&auth, actor, None, invalid).await,
+        Err(Error::Invalid)
+    ));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_event_create_replays_same_form() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open()
@@ -1634,12 +1672,17 @@ async fn postgres_event_create_replays_same_form() {
             .unwrap()
     };
     let mutation = |csrf: &str, key: &str, title: &str| {
+        let key_field = if key.is_empty() {
+            String::new()
+        } else {
+            format!("&request_key={key}")
+        };
         Request::post("/admin/events")
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Body::from(format!("_csrf={csrf}&request_key={key}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
+            .body(Body::from(format!("_csrf={csrf}{key_field}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
             .unwrap()
     };
     let key = field("request_key");
@@ -1663,6 +1706,21 @@ async fn postgres_event_create_replays_same_form() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::SEE_OTHER);
     assert_eq!(created.headers()["location"], replay.headers()["location"]);
+    let legacy = app
+        .clone()
+        .oneshot(mutation(csrf, "", "Event"))
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), StatusCode::SEE_OTHER);
+    assert_eq!(created.headers()["location"], legacy.headers()["location"]);
+    assert_eq!(
+        app.clone()
+            .oneshot(mutation(csrf, "", "Changed"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
     for (key, title, status) in [
         (key, "Changed", StatusCode::CONFLICT),
         (

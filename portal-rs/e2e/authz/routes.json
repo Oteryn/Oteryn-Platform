@@ -26997,7 +26997,7 @@
     },
     {
       "listener": "public",
-      "path": "/{lang}/pass/operator",
+      "path": "/{lang}/admin/pass/operator",
       "method": "GET",
       "registrations": [
         {
@@ -27014,7 +27014,7 @@
     },
     {
       "listener": "public",
-      "path": "/{lang}/pass/operator",
+      "path": "/{lang}/admin/pass/operator",
       "method": "HEAD",
       "registrations": [
         {
@@ -27032,7 +27032,7 @@
     },
     {
       "listener": "public",
-      "path": "/{lang}/pass/operator",
+      "path": "/{lang}/admin/pass/operator",
       "method": "POST",
       "registrations": [
         {

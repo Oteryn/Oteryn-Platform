@@ -1,5 +1,5 @@
 use super::{
-    Error,
+    Error, browser_session_expiry,
     player::{self, LAST_PAGE, PAGE_SIZE, PlayerAction, Sanction},
 };
 use askama::Template;
@@ -273,8 +273,17 @@ fn failure_page(locale: Locale, key: &'static str, status: StatusCode) -> Respon
     .response(status)
 }
 
-async fn owner(session: &BrowserSession, locale: Locale) -> Result<Uuid, Failure> {
-    session.account_id().await.ok_or(Failure::Login(locale))
+async fn owner(pool: &PgPool, session: &BrowserSession, locale: Locale) -> Result<Uuid, Failure> {
+    let owner = session.account_id().await.ok_or(Failure::Login(locale))?;
+    let hash = session
+        .identity_hash()
+        .await
+        .ok_or(Failure::Login(locale))?;
+    browser_session_expiry(pool, owner, &hash)
+        .await
+        .map_err(|error| Failure::Sanction(locale, error.into()))?
+        .ok_or(Failure::Login(locale))?;
+    Ok(owner)
 }
 
 #[derive(Deserialize)]
@@ -289,7 +298,7 @@ async fn history(
     paging: Result<Query<Paging>, QueryRejection>,
 ) -> Result<Response, Failure> {
     let locale = Locale::parse(&lang)?;
-    let owner = owner(&session, locale).await?;
+    let owner = owner(&routes.pool, &session, locale).await?;
     let Query(paging) = paging.map_err(|_| Failure::BadRequest(locale))?;
     let page = paging.page.unwrap_or(1);
     let mut rows = player::history(&routes.pool, owner, page)
@@ -310,12 +319,13 @@ async fn history(
 }
 
 async fn target(
+    pool: &PgPool,
     lang: &str,
     raw_id: &str,
     session: &BrowserSession,
 ) -> Result<(Locale, Uuid, Uuid), Failure> {
     let locale = Locale::parse(lang)?;
-    let owner = owner(session, locale).await?;
+    let owner = owner(pool, session, locale).await?;
     let id = raw_id.parse().map_err(|_| Failure::BadRequest(locale))?;
     crate::sanctions::valid_id(id).map_err(|_| Failure::BadRequest(locale))?;
     Ok((locale, owner, id))
@@ -326,7 +336,7 @@ async fn detail(
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, Failure> {
-    let (locale, owner, id) = target(&lang, &id, &session).await?;
+    let (locale, owner, id) = target(&routes.pool, &lang, &id, &session).await?;
     let row = player::detail(&routes.pool, owner, id)
         .await
         .map_err(|e| Failure::Sanction(locale, e))?;
@@ -383,7 +393,7 @@ async fn submit(
     source: ClientSource,
     form: Result<Form<SanctionAction>, FormRejection>,
 ) -> Result<Redirect, Failure> {
-    let target = target(&lang, &id, &session).await?;
+    let target = target(&routes.pool, &lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     let action = match &form.action {
         SubmittedAction::Acknowledge => PlayerAction::Acknowledge,
@@ -408,7 +418,7 @@ async fn acknowledge(
     source: ClientSource,
     form: Result<Form<Acknowledgment>, FormRejection>,
 ) -> Result<Redirect, Failure> {
-    let target = target(&lang, &id, &session).await?;
+    let target = target(&routes.pool, &lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     change(
         &routes,
@@ -429,7 +439,7 @@ async fn appeal(
     source: ClientSource,
     form: Result<Form<Appeal>, FormRejection>,
 ) -> Result<Redirect, Failure> {
-    let target = target(&lang, &id, &session).await?;
+    let target = target(&routes.pool, &lang, &id, &session).await?;
     let Form(form) = form.map_err(|error| Failure::Form(target.0, error.status()))?;
     change(
         &routes,
@@ -467,7 +477,81 @@ async fn change(
         .await
         .map_err(|e| match e {
             Error::Conflict => Failure::Stale(locale, id),
+            Error::SessionRevoked => Failure::Login(locale),
             _ => Failure::Sanction(locale, e),
         })?;
     Ok(Redirect::to(&format!("{}/{id}", locale.base())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::Request, middleware::Next};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn postgres_sanction_history_requires_current_browser_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let (root, pool, schema) = player::tests::test_database(&url).await?;
+        let account = Uuid::now_v7();
+        let bearer = oteryn_identity::mfa::random_token()?;
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+            .bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation)
+                     SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','fixture',$2,native_security_generation
+                     FROM accounts WHERE id=$3")
+            .bind(oteryn_identity::mfa::digest(&bearer)).bind("a".repeat(64)).bind(account).execute(&pool).await?;
+        let revoke = {
+            let pool = pool.clone();
+            move |request: Request, next: Next| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+                        .bind(account)
+                        .execute(&pool)
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    Ok::<_, StatusCode>(next.run(request).await)
+                }
+            }
+        };
+        let with_session = |routes: Router<AppealRoutes>| {
+            routes
+                .route_layer(middleware::from_fn_with_state(
+                    SessionLayer::new(pool.clone()),
+                    oteryn_web::session::middleware,
+                ))
+                .with_state(AppealRoutes {
+                    pool: pool.clone(),
+                    appeals_enabled: true,
+                })
+        };
+        let routes = Router::new().route("/{lang}/account/sanctions", get(history));
+        let send = |app: Router, path: &str| {
+            let request = Request::get(path)
+                .header("cookie", format!("__Host-oteryn_session={bearer}"))
+                .body(Body::empty());
+            async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+        };
+        let path = "/en/account/sanctions";
+        let live = with_session(routes.clone());
+        assert_eq!(send(live.clone(), path).await?.status(), StatusCode::OK);
+        assert_eq!(
+            send(live, "/en/account/sanctions?page=0").await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = send(
+            with_session(routes.route_layer(middleware::from_fn(revoke))),
+            path,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], "/en/login");
+
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        Ok(())
+    }
 }

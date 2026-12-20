@@ -45,6 +45,10 @@ struct Fake {
     snapshot: Option<Snapshot>,
 }
 impl Backend for Fake {
+    fn approval_review(&self) -> bool {
+        true
+    }
+
     async fn permitted(&self, _: CheckContext, _: &'static str) -> bool {
         self.allowed
     }
@@ -83,12 +87,16 @@ impl Backend for Fake {
                 query_id: snapshot.request_id,
                 observed_at: snapshot.observed_at.clone(),
                 partial: false,
+                next_cursor: None,
                 rows: vec![super::super::audit::LedgerRow {
                     request_id: snapshot.request_id,
                     ledger_id: "test-ledger".into(),
                     admin: actor.account.to_string(),
                     operation: "player.character.get".into(),
-                    target: Some("c-1".into()),
+                    target: super::super::audit::LedgerTarget {
+                        character: Some("c-1".into()),
+                        ..Default::default()
+                    },
                     status: "succeeded".into(),
                     observed_at: snapshot.observed_at.clone(),
                 }],
