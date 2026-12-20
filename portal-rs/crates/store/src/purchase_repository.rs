@@ -462,24 +462,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             tx.commit().await?;
             return Ok(answer);
         }
-        // A committed decision needs no live roster. Only a fresh browser
-        // decision reaches the ownership check under the request lock.
-        if let PurchaseChannel::Browser { access, .. } = channel {
-            if !self.settings.browser_delivery_available {
-                return Err(Error::Unavailable.into());
-            }
-            let target = access
-                .target(
-                    &mut tx,
-                    account,
-                    uuid(&request.character_id)?,
-                    uuid(&request.world_id)?,
-                )
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            if !target {
-                return Err(Error::Unauthorized.into());
-            }
+        // A committed decision needs no live roster.
+        if matches!(channel, PurchaseChannel::Browser { .. })
+            && !self.settings.browser_delivery_available
+        {
+            return Err(Error::Unavailable.into());
         }
         // The wire switch and active capability control first effects. A
         // committed decision above still requires its exact authenticated proof.
@@ -511,6 +498,21 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .bind(account).execute(&mut *tx).await?;
         }
         let restricted = self.accounts.state(&mut tx, account).await? != AccountState::Active;
+        // Only a fresh browser decision reaches the ownership check. It takes the
+        // roster fence after the identity locks, in the same order as closure.
+        if let PurchaseChannel::Browser { access, .. } = channel
+            && !access
+                .target(
+                    &mut tx,
+                    account,
+                    uuid(&request.character_id)?,
+                    uuid(&request.world_id)?,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+        {
+            return Err(Error::Unauthorized.into());
+        }
         if let Some(proof) = native
             && !proof.check(&mut tx, false).await.map_err(Error::from)?
         {

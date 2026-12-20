@@ -456,6 +456,65 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
     Ok(())
 }
 
+/// A saved checkout page is replayed after sign-in only by an instance that
+/// serves checkout; elsewhere the return is consumed and the account goes home.
+#[tokio::test]
+async fn postgres_saved_checkout_return_follows_checkout_availability() -> TestResult {
+    let database = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = database.pool.clone();
+    let email = format!("checkout-{}@example.test", uuid::Uuid::now_v7());
+    let hash = oteryn_identity::password::hash("test password")?;
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id").bind(&email).bind(hash).fetch_one(&pool).await?;
+    let store = "UPDATE web_sessions SET data=data||jsonb_build_object('oauth_return',$1::text)";
+    let stored = "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1";
+    for (lang, enabled) in [("en", false), ("pl", false), ("en", true), ("pl", true)] {
+        let app = router(pool.clone(), true, SessionLayer::new(pool.clone()))
+            .layer(Extension(CheckoutAvailability(enabled)));
+        let target = format!(
+            "{}?lang={lang}&stripe_return=cancel",
+            oteryn_payments::coin::checkout_path(uuid::Uuid::now_v7())
+        );
+        let home = format!("/{lang}/");
+        let expected = if enabled { &target } else { &home };
+        let path = format!("/{lang}/login");
+        let response = app.clone().oneshot(request("GET", &path, "", "")?).await?;
+        let guest = cookie(&response)?;
+        let token = csrf(&body(response).await?)?.to_owned();
+        sqlx::query(store).bind(&target).execute(&pool).await?;
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                &path,
+                &guest,
+                &format!("_csrf={token}&email={email}&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], expected.as_str());
+        let signed_in = cookie(&response)?;
+        let left: Option<String> = sqlx::query_scalar(stored).bind(id).fetch_one(&pool).await?;
+        assert_eq!(left, None);
+        // A signed-in visit to the login page consumes a later saved checkout the same way.
+        sqlx::query(store).bind(&target).execute(&pool).await?;
+        let response = app
+            .clone()
+            .oneshot(request("GET", &path, &signed_in, "")?)
+            .await?;
+        assert_eq!(response.headers()[header::LOCATION], expected.as_str());
+        let left: Option<String> = sqlx::query_scalar(stored).bind(id).fetch_one(&pool).await?;
+        assert_eq!(left, None);
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await?;
+    }
+    database.close().await?;
+    Ok(())
+}
+
 /// A session created before tab-specific OAuth returns still resumes
 /// its stored native challenge path and query through a real login rotation.
 #[tokio::test]
@@ -570,7 +629,15 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, None, None).await
+                    establish(
+                        &pool,
+                        Language::En,
+                        &session,
+                        proof,
+                        None,
+                        (None, CheckoutAvailability::default()),
+                    )
+                    .await
                 }
             }),
         )
@@ -1043,7 +1110,8 @@ async fn native_login_attempts_child() -> TestResult {
         true,
         SessionLayer::new(db.pool.clone()),
     ))
-    .layer(Extension(oteryn_web::register::SignupAvailable(true)));
+    .layer(Extension(oteryn_web::register::SignupAvailable(true)))
+    .layer(Extension(CheckoutAvailability(true)));
     let first_page = app
         .clone()
         .oneshot(request("GET", "/en/login", "", "")?)

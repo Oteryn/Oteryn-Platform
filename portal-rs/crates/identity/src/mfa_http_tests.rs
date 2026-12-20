@@ -2241,7 +2241,8 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         mfa,
         SessionLayer::new(db.pool.clone()),
         true,
-    );
+    )
+    .layer(Extension(CheckoutAvailability(true)));
     let raw = "a".repeat(64);
     let csrf = "b".repeat(64);
     let selected = uuid::Uuid::now_v7();

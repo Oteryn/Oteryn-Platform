@@ -2741,6 +2741,7 @@ dependencies = [
  "oteryn-characters",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-identity",
  "oteryn-internal-api",
  "oteryn-ui",
  "oteryn-wallet",

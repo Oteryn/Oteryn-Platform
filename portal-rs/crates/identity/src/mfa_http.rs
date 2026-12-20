@@ -1,4 +1,5 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
+use crate::coin_purchases::CheckoutAvailability;
 use crate::login_http::{
     AdmittedTurnstileForm, LoginAttempt, LoginSurface, RecoveryLinks, TurnstileForm,
     record_password_submission, submission_source,
@@ -519,7 +520,11 @@ fn login_query(
     query
 }
 async fn show_login(
-    (State(context), Extension(language)): (State<Context>, Extension<Language>),
+    (State(context), Extension(language), checkout): (
+        State<Context>,
+        Extension<Language>,
+        CheckoutAvailability,
+    ),
     Extension(session): Extension<BrowserSession>,
     (OriginalUri(uri), headers): (OriginalUri, HeaderMap),
     (links, flags): (
@@ -555,6 +560,7 @@ async fn show_login(
             native
                 .map(|attempt| attempt.target)
                 .or_else(|| shared_target.map(str::to_owned)),
+            checkout,
         )
         .await;
     }
@@ -774,7 +780,7 @@ type ChallengeSurface = (
 );
 
 async fn show_challenge(
-    State(context): State<Context>,
+    (State(context), checkout): (State<Context>, CheckoutAvailability),
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     (staff, shared_host): ChallengeSurface,
@@ -784,7 +790,7 @@ async fn show_challenge(
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let Some((_, _, step_up)) = pending(&context, &session, staff.is_some()).await? else {
         if let Some(account) = session.account_id().await {
-            return signed_in_challenge(language, &session, attempt, account).await;
+            return signed_in_challenge(language, &session, attempt, (account, checkout)).await;
         }
         return retry_challenge_login(language, &session, shared_host.is_some()).await;
     };
@@ -832,10 +838,12 @@ async fn signed_in_challenge(
     language: Language,
     session: &BrowserSession,
     attempt: LoginAttempt,
-    account: uuid::Uuid,
+    (account, checkout): (uuid::Uuid, CheckoutAvailability),
 ) -> Result<Response, StatusCode> {
     match challenge_target(attempt, session, Some(account)).await? {
-        Some(target) => crate::login_http::signed_in_return(language, session, Some(target)).await,
+        Some(target) => {
+            crate::login_http::signed_in_return(language, session, Some(target), checkout).await
+        }
         None => Ok(redirect(language, "/")),
     }
 }
@@ -1047,7 +1055,7 @@ async fn establish(
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
     challenge: &str,
     auth: Authenticated,
-    (staff, shared_host, selected): (bool, bool, Option<String>),
+    (staff, shared_host, selected, checkout): (bool, bool, Option<String>, CheckoutAvailability),
 ) -> Result<Response, StatusCode> {
     let (rotation, data) =
         session::finish_mfa_in(session, &mut tx, auth.account, challenge, &auth.grant)
@@ -1064,7 +1072,7 @@ async fn establish(
         let (target, key) = match selected {
             // The tab's own selection wins over slots another tab may have replaced.
             Some(selected) => (Some(selected), None),
-            None => crate::login_http::mfa_return(&data),
+            None => crate::login_http::mfa_return(&data, checkout),
         };
         if let Some(key) = key {
             rotation
@@ -1139,7 +1147,7 @@ type LoginRequest = (
     crate::login_http::RecoverySurface,
 );
 async fn login(
-    State(context): State<Context>,
+    (State(context), checkout): (State<Context>, CheckoutAvailability),
     (Extension(language), shared): (Extension<Language>, Option<Extension<SharedStaffReturn>>),
     Extension(session): Extension<BrowserSession>,
     (supplied, peer, headers, uri, (links, flags)): LoginRequest,
@@ -1149,7 +1157,7 @@ async fn login(
 ) -> Result<Response, StatusCode> {
     if turnstile.2.is_some() {
         return show_login(
-            (State(context), Extension(language)),
+            (State(context), Extension(language), checkout),
             Extension(session),
             (uri, headers),
             (links, flags),
@@ -1203,6 +1211,7 @@ async fn login(
             language,
             &session,
             native_target.or_else(|| shared_target.map(str::to_owned)),
+            checkout,
         )
         .await;
     }
@@ -1230,7 +1239,7 @@ async fn login(
     // Read guest state before MFA waits for the account lock: a concurrent
     // email verification can retire the guest row during that wait.
     let guest_return = match (&staff, &native_target, shared_target) {
-        (None, None, None) => crate::login_http::pending_return(&session)
+        (None, None, None) => crate::login_http::pending_return(&session, checkout)
             .await
             .map_err(unavailable)?,
         _ => (None, None),
@@ -1306,7 +1315,7 @@ async fn login(
                     tx,
                     &challenge.token,
                     auth,
-                    (staff.is_some(), shared.is_some(), None),
+                    (staff.is_some(), shared.is_some(), None, checkout),
                 )
                 .await;
             }
@@ -1348,6 +1357,7 @@ async fn login(
             language,
             &session,
             native_target.or_else(|| shared_target.map(str::to_owned)),
+            checkout,
         )
         .await;
     }
@@ -1363,7 +1373,7 @@ struct Input {
     step_up: String,
 }
 async fn challenge(
-    State(context): State<Context>,
+    (State(context), checkout): (State<Context>, CheckoutAvailability),
     (supplied, peer): (
         Option<Extension<RateLimiter>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -1379,7 +1389,7 @@ async fn challenge(
         if session.get(STEP_UP_COMPLETED).await.map_err(unavailable)? == Some(true) {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
-        return signed_in_challenge(language, &session, attempt, account).await;
+        return signed_in_challenge(language, &session, attempt, (account, checkout)).await;
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -1449,7 +1459,7 @@ async fn challenge(
             tx,
             &token,
             auth,
-            (staff.is_some(), shared_host.is_some(), selected),
+            (staff.is_some(), shared_host.is_some(), selected, checkout),
         )
         .await;
     }

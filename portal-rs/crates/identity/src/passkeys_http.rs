@@ -1,4 +1,5 @@
 //! Browser composition adapter; identity does not depend on the web crate.
+use crate::coin_purchases::CheckoutAvailability;
 use axum::{
     Extension, Form, Json, Router,
     extract::{ConnectInfo, FromRequest, Path, Request, State},
@@ -293,14 +294,14 @@ async fn confirm(
 }
 // Each endpoint charges the shared limiter before credential verification.
 macro_rules! endpoint {
-    ($name:ident, $body:ident, $payload:ty) => {
+    ($name:ident, $body:ident, $payload:ty $(, $extra:ident: $extractor:ty)?) => {
         async fn $name(
             State(service): State<Passkeys>,
             Path(path): Path<std::collections::HashMap<String, String>>,
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            (headers, uri): (HeaderMap, Uri),
+            (headers, uri, $($extra,)?): (HeaderMap, Uri, $($extractor,)?),
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -313,7 +314,7 @@ macro_rules! endpoint {
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
                 let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path, &uri).await
+                $body(&service, &session, &binding, input, &path, &uri $(, $extra)?).await
             }
             .await;
             refused(&service, &session, result).await
@@ -423,6 +424,7 @@ async fn end_authenticate(
     input: Completion,
     _: &std::collections::HashMap<String, String>,
     uri: &Uri,
+    checkout: CheckoutAvailability,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -478,7 +480,7 @@ async fn end_authenticate(
     tx.commit().await?;
     session::apply_rotation(session, rotation).await;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::selected_return(session, target).await? {
+    if let Some(target) = crate::login_http::selected_return(session, target, checkout).await? {
         result["location"] = target.into();
     }
     Ok(result)
@@ -548,7 +550,7 @@ async fn remove(
 endpoint!(register_start, begin_register, Password);
 endpoint!(register_finish, end_register, Completion);
 endpoint!(authenticate_start, begin_authenticate, Empty);
-endpoint!(authenticate_finish, end_authenticate, Completion);
+endpoint!(authenticate_finish, end_authenticate, Completion, checkout: CheckoutAvailability);
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;
