@@ -301,6 +301,20 @@ struct RetainedSnapshot {
     capabilities: Vec<String>,
 }
 
+#[derive(PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct RollbackTarget {
+    pub snapshot_id: String,
+    pub restores_configured: bool,
+    pub rollback_token: Option<Uuid>,
+}
+
+impl RollbackTarget {
+    pub fn form_token(&self) -> String {
+        self.rollback_token
+            .map_or_else(|| "absent".into(), |token| token.to_string())
+    }
+}
+
 /// Source-bound public reader. A missing/invalid configuration never falls back
 /// to another revision or to the legacy world pointer.
 #[derive(Debug, Clone)]
@@ -336,9 +350,10 @@ impl CatalogStore {
         db: impl PgExecutor<'e>,
         source: &Source,
         version: Uuid,
-    ) -> Result<Option<String>> {
-        sqlx::query_scalar(
-            "SELECT c.snapshot_id FROM world_catalog_versions v
+    ) -> Result<Option<RollbackTarget>> {
+        sqlx::query_as(
+            "SELECT c.snapshot_id, c.snapshot_id=pinned.snapshot_id AS restores_configured,
+                    p.rollback_token FROM world_catalog_versions v
              JOIN world_versions w ON w.id=v.version_id
              JOIN world_catalog_candidates c USING(snapshot_id)
              JOIN world_catalog_publication p ON p.singleton
@@ -346,7 +361,8 @@ impl CatalogStore {
                ON pinned.snapshot_id=COALESCE(p.configured_snapshot_id,p.snapshot_id)
              WHERE pinned.snapshot_id=$1 AND pinned.artifact_sha256=$2 AND pinned.source_revision=$3
                AND pinned.authority_epoch=$4 AND pinned.ruleset_id=$5 AND pinned.content_profile_id=$6
-               AND v.version_id=$7 AND w.status='ready' AND c.snapshot_id<>p.snapshot_id
+               AND v.version_id=$7 AND w.status='ready' AND p.snapshot_id IS NOT NULL
+               AND (c.snapshot_id<>p.snapshot_id OR (p.rollback_selected AND c.snapshot_id=pinned.snapshot_id))
                AND (p.rollback_selected OR p.snapshot_id=pinned.snapshot_id)
                AND c.authority_epoch=p.authority_epoch
                AND (c.authority_epoch,c.ruleset_id,c.content_profile_id)

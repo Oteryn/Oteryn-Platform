@@ -2536,9 +2536,20 @@ mod flag_boundary {
         },
         RoutePrerequisites {
             flags: WORLD_FLAGS,
-            paths: &["/{lang}/atlas", "/atlas/tiles", "/{lang}/atlas/delivery"],
+            paths: &[
+                "/{lang}/atlas",
+                "/{lang}/atlas/{floor}/{x}/{y}",
+                "/atlas/tiles",
+                "/atlas/delivery.css",
+            ],
+            registration_removed: true,
+            disabled_status: Some(404),
+        },
+        RoutePrerequisites {
+            flags: WORLD_FLAGS,
+            paths: &["/{lang}/atlas/delivery"],
             registration_removed: false,
-            disabled_status: Some(503),
+            disabled_status: Some(404),
         },
         RoutePrerequisites {
             flags: &["OTERYN_ATLAS_ENABLED", "OTERYN_ATLAS_SPAWNS_ENABLED"],
@@ -2667,10 +2678,7 @@ mod flag_boundary {
                         continue;
                     }
                     // The atlas page shares its prefix with independent features.
-                    if *path == "/{lang}/atlas"
-                        && route != path
-                        && route != "/{lang}/atlas/delivery"
-                    {
+                    if *path == "/{lang}/atlas" && route != path {
                         continue;
                     }
                     let registered = disabled.contains(&(*listener, *method, route.clone()));

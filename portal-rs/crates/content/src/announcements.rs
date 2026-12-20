@@ -176,6 +176,7 @@ impl Announcements {
         change: Edit<(Input, i64), i64>,
         request_key: Option<Uuid>,
     ) -> Result<Uuid, Error> {
+        let permissions = [Permission::Access, Permission::ManagePortalAnnouncements];
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -193,7 +194,7 @@ impl Announcements {
             },
             auth,
             context,
-            &[Permission::Access, Permission::ManagePortalAnnouncements],
+            &permissions,
         )
         .await?;
         auth.check_in(&mut tx, context, Permission::Access).await?;
@@ -233,7 +234,11 @@ impl Announcements {
                 create_receipt::Error::Storage(error) => error.into(),
             })? {
                 Receipt::Fresh(id) => id,
-                Receipt::Replay(id) => return Ok(id),
+                Receipt::Replay(id) => {
+                    crate::revalidate(auth, &mut tx, context, &permissions).await?;
+                    tx.commit().await?;
+                    return Ok(id);
+                }
             }
         };
         let target = Target::Announcement(id);
@@ -295,13 +300,7 @@ impl Announcements {
             },
         )
         .await?;
-        crate::revalidate(
-            auth,
-            &mut tx,
-            context,
-            &[Permission::Access, Permission::ManagePortalAnnouncements],
-        )
-        .await?;
+        crate::revalidate(auth, &mut tx, context, &permissions).await?;
         tx.commit().await?;
         Ok(id)
     }

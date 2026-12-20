@@ -50,6 +50,11 @@ pub fn configured_world_enabled() -> bool {
 }
 
 /// Resolve world reads with the same rules using a supplied configuration source.
-pub fn configured_world_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
-    oteryn_core::world_enabled_from(lookup)
+pub fn configured_world_enabled_from<T: AsRef<std::ffi::OsStr>>(
+    lookup: &dyn Fn(&str) -> Option<T>,
+) -> bool {
+    // A non-UTF-8 value stays present but never equals an enabling value.
+    oteryn_core::world_enabled_from(&|key| {
+        lookup(key).map(|value| value.as_ref().to_string_lossy().into_owned())
+    })
 }

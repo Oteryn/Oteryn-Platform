@@ -355,13 +355,18 @@ impl EntityState {
 impl oteryn_atlas::web::WikiLinks for EntityState {
     fn visible_keys<'a>(
         &'a self,
+        lang: &'a str,
+        version: uuid::Uuid,
         kind: &'a str,
         keys: &'a [&'a str],
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::collections::HashSet<String>> + Send + 'a>,
     > {
         Box::pin(async move {
-            if !self.enabled || !KINDS.contains(&kind) {
+            if !self.enabled
+                || !matches!(lang, "en" | "pl")
+                || !matches!(kind, "npcs" | "creatures")
+            {
                 return Default::default();
             }
             let keys: Vec<_> = keys
@@ -372,16 +377,41 @@ impl oteryn_atlas::web::WikiLinks for EntityState {
             if keys.is_empty() {
                 return Default::default();
             }
-            let kind = world_kind(kind);
             let entities = match &self.catalog {
-                Some(c) => c.get_entities(kind, &keys).await.unwrap_or_default(),
+                Some(c) => c
+                    .get_entities(world_kind(kind), &keys)
+                    .await
+                    .unwrap_or_default(),
                 None => self
                     .world
-                    .get_entities(kind, &keys)
+                    .get_entities(world_kind(kind), &keys)
                     .await
                     .unwrap_or_default(),
             };
-            entities.into_iter().map(|entity| entity.key).collect()
+            let bindings: Vec<_> = entities
+                .iter()
+                .filter(|entity| entity.version_id == version)
+                .map(|entity| format!("{kind}:{}", entity.key))
+                .collect();
+            if bindings.is_empty() {
+                return Default::default();
+            }
+            let Ok(editorials) = entity_editorials(&self.pool, &bindings, lang, false).await else {
+                return Default::default();
+            };
+            if self.active_version_id().await != Ok(Some(version)) {
+                return Default::default();
+            }
+            let ambiguous: std::collections::HashSet<_> = editorials
+                .iter()
+                .filter(|(_, count, _)| *count > 1)
+                .map(|(binding, _, _)| binding.as_str())
+                .collect();
+            bindings
+                .iter()
+                .filter(|binding| !ambiguous.contains(binding.as_str()))
+                .filter_map(|binding| binding.split_once(':').map(|(_, key)| key.to_owned()))
+                .collect()
         })
     }
 }
@@ -1001,7 +1031,7 @@ struct Detail {
     facts: Vec<(String, String)>,
     editorial: String,
     route: String,
-    suffix: &'static str,
+    suffix: String,
 }
 impl Detail {
     fn t(&self, key: &str) -> String {
@@ -1016,6 +1046,40 @@ impl Detail {
         })
     }
 }
+async fn entity_editorials(
+    pool: &PgPool,
+    bindings: &[String],
+    lang: &str,
+    include_markdown: bool,
+) -> Result<Vec<(String, i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT binding, matches, markdown
+         FROM unnest($1::text[]) AS bindings(binding)
+         CROSS JOIN LATERAL (
+             SELECT COUNT(*) AS matches, MIN(markdown) AS markdown
+             FROM (
+                 SELECT CASE WHEN $3 THEN r.markdown END AS markdown
+                 FROM wiki_guides g
+                 JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
+                 WHERE COALESCE(g.entity_key_extended,g.entity_key)=binding
+                   AND g.status='published' AND g.published_at<=now() AND r.locale=$2
+                 LIMIT 2
+             ) AS published
+         ) AS editorial
+         WHERE matches>0",
+    )
+    .bind(bindings)
+    .bind(lang)
+    .bind(include_markdown)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Deserialize)]
+struct DetailQuery {
+    version: Option<uuid::Uuid>,
+}
+
 async fn detail(
     State(state): State<EntityState>,
     OriginalUri(uri): OriginalUri,
@@ -1034,9 +1098,12 @@ async fn detail(
     if !KINDS.contains(&kind) || !domain::world_key(key) || matches!(key, "." | "..") {
         return error(StatusCode::NOT_FOUND, lang);
     }
+    let Ok(Query(query)) = Query::<DetailQuery>::try_from_uri(&uri) else {
+        return error(StatusCode::NOT_FOUND, lang);
+    };
     let entity = match state.get_entity(world_kind(kind), key).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return error(StatusCode::NOT_FOUND, lang),
+        Ok(Some(v)) if query.version.is_none_or(|version| version == v.version_id) => v,
+        Ok(_) => return error(StatusCode::NOT_FOUND, lang),
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let mut facts = Vec::new();
@@ -1075,22 +1142,13 @@ async fn detail(
             facts.push((t(lang, field), value.to_string()));
         }
     }
-    // Resolve only the current published revision. Older publications may
-    // contain ambiguous bindings, so reject them without editorial prose.
-    let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
-        "SELECT r.markdown FROM wiki_guides g
-         JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
-         WHERE COALESCE(g.entity_key_extended,g.entity_key)=$1 AND g.status='published'
-           AND g.published_at<=now() AND r.locale=$2 LIMIT 2",
-    )
-    .bind(format!("{kind}:{key}"))
-    .bind(lang)
-    .fetch_all(&state.pool)
-    .await;
+    // A publication-pinned link requires a resolvable editorial binding.
+    let markdown = entity_editorials(&state.pool, &[format!("{kind}:{key}")], lang, true).await;
     let editorial = match markdown.as_deref() {
-        Ok([source]) => domain::render(source),
+        Ok([(_, 1, Some(source))]) => domain::render(source),
         Ok([]) => String::new(),
-        Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        Ok(_) if query.version.is_none() => String::new(),
+        _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
     let mut card = row(&entity, lang);
@@ -1103,13 +1161,16 @@ async fn detail(
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, lang),
+        Ok(_) if query.version.is_some() => return error(StatusCode::NOT_FOUND, lang),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     }
     render(Detail {
         title: card.title.clone(),
         entity: card,
         route: format!("/wiki/{kind}/{}", segment(key)),
-        suffix: "",
+        suffix: query
+            .version
+            .map_or_else(String::new, |version| format!("?version={version}")),
         lang,
         kind: kind.into(),
         key: key.into(),

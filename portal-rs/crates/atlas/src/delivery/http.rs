@@ -1,17 +1,16 @@
 use super::*;
 use crate::web;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
-use oteryn_world::{WorldOptions, WorldStore, catalog::CatalogStore};
+use oteryn_world::{WorldOptions, WorldStore};
 use sqlx::PgPool;
 use std::{
-    collections::HashSet,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
 };
@@ -21,21 +20,10 @@ struct Service {
     store: WorldStore,
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
-    wiki_creatures: WikiCreatures,
     options: Options,
     computation: std::sync::Arc<tokio::sync::Semaphore>,
 }
-#[derive(Debug, Clone)]
-pub(super) enum WikiCreatures {
-    Disabled,
-    Legacy,
-    Catalog(Arc<CatalogStore>),
-}
-pub fn configured_router(
-    pool: PgPool,
-    wiki_entities: bool,
-    wiki_catalog: Option<CatalogStore>,
-) -> Router {
+pub fn configured_router(pool: PgPool) -> Router {
     let flags = crate::config::Flags::configured();
     with_static(
         pool,
@@ -47,24 +35,12 @@ pub fn configured_router(
         },
         std::env::var_os("OTERYN_STATIC_DIR").map_or_else(|| "static".into(), Into::into),
         std::env::var_os("OTERYN_ATLAS_DIRECTORY")
-            .filter(|directory| flags.viewer && !directory.is_empty())
+            .filter(|directory| flags.viewer_enabled() && !directory.is_empty())
             .map(PathBuf::from),
-        match (wiki_entities, wiki_catalog) {
-            (false, _) => WikiCreatures::Disabled,
-            (true, None) => WikiCreatures::Legacy,
-            (true, Some(catalog)) => WikiCreatures::Catalog(Arc::new(catalog)),
-        },
     )
 }
 pub fn router(pool: PgPool, options: Options, world: WorldOptions) -> Router {
-    with_static(
-        pool,
-        options,
-        world,
-        "static".into(),
-        None,
-        WikiCreatures::Disabled,
-    )
+    with_static(pool, options, world, "static".into(), None)
 }
 pub(super) fn with_static(
     pool: PgPool,
@@ -72,8 +48,10 @@ pub(super) fn with_static(
     world: WorldOptions,
     static_dir: PathBuf,
     atlas_directory: Option<PathBuf>,
-    wiki_creatures: WikiCreatures,
 ) -> Router {
+    let options = Options {
+        enabled: options.enabled && world.enabled,
+    };
     let mut app = Router::new().route("/{lang}/atlas/delivery", get(page));
     if options.enabled {
         app = app.route("/atlas/delivery.css", get(css));
@@ -82,7 +60,6 @@ pub(super) fn with_static(
         store: WorldStore::new(pool, world),
         static_dir,
         atlas_directory,
-        wiki_creatures,
         options,
         computation: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
     })
@@ -204,6 +181,7 @@ impl Messages {
 }
 async fn page(
     State(service): State<Service>,
+    wiki: Option<Extension<Arc<dyn web::WikiLinks>>>,
     Path(lang): Path<String>,
     query: Result<Query<Filters>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
@@ -509,34 +487,26 @@ async fn page(
         if data.sources.is_empty() {
             body += &format!("<p>{}</p>", t.text("unavailable"));
         }
-        let wiki_keys: HashSet<String> = match &service.wiki_creatures {
-            WikiCreatures::Catalog(catalog) => {
-                let keys: Vec<_> = data.sources.iter().map(|s| s.creature.as_str()).collect();
-                catalog
-                    .visible_keys("Creature", &keys)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
-            }
-            WikiCreatures::Legacy if !data.sources.is_empty() => {
-                // Check the active version and current approvals in the same read.
-                match service.store.public_snapshot(&["Creature"]).await {
-                    Ok(Some((version, creatures))) if version == data.version => {
-                        creatures.into_iter().map(|creature| creature.key).collect()
-                    }
-                    _ => HashSet::new(),
-                }
-            }
-            _ => HashSet::new(),
+        let keys: Vec<_> = data
+            .sources
+            .iter()
+            .map(|source| source.creature.as_str())
+            .collect();
+        let wiki_keys = if let Some(Extension(wiki)) = &wiki {
+            wiki.visible_keys(&lang, data.version, "creatures", &keys)
+                .await
+        } else {
+            Default::default()
         };
         for s in data.sources {
             let name = escape(&s.creature);
-            let creature = if wiki_keys.contains(&s.creature) {
-                format!(
-                    "<a href=\"/{lang}/wiki/creatures/{}\">{name}</a>",
-                    encode(&s.creature)
-                )
+            let routable = !s.creature.is_empty()
+                && s.creature.len() <= 512
+                && !s.creature.chars().any(char::is_control)
+                && !matches!(s.creature.as_str(), "." | "..");
+            let creature = if routable && wiki_keys.contains(&s.creature) {
+                let href = web::wiki_entity_href(&lang, "creatures", &s.creature, data.version);
+                format!("<a href=\"{}\">{name}</a>", escape(&href))
             } else {
                 name
             };
@@ -608,7 +578,6 @@ mod computation_tests {
             computation: computation.clone(),
             static_dir: "static".into(),
             atlas_directory: None,
-            wiki_creatures: WikiCreatures::Disabled,
         };
         let app = Router::new()
             .route("/{lang}/atlas/delivery", get(page))

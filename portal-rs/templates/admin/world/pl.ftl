@@ -59,3 +59,5 @@ record_change_limit = Wyświetlono pierwsze 50 zmian rekordów.
 candidate_retired = Ta migawka lub epoka jej źródła została wycofana.
 candidate_authorized = Zatwierdzono do następnego odświeżenia.
 authorize_candidate = Zatwierdź publikację
+
+restore_configured = Przywróć skonfigurowany katalog

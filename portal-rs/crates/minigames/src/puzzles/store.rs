@@ -50,29 +50,25 @@ impl Puzzles {
     async fn sources_visible(
         &self,
         definition: &Definition,
-        mut connection: Option<&mut PgConnection>,
+        connection: Option<&mut PgConnection>,
     ) -> Result<bool, Error> {
         definition.validate()?;
-        // Released definitions keep their original version. Resolve every source
-        // in the same current public catalogue, even if that version has rotated.
-        let mut active_version = None;
-        for choice in &definition.choices {
-            let kind = &choice.source.kind;
-            let key = &choice.source.key;
-            let Some(entity) = (match connection.as_deref_mut() {
-                Some(connection) => self.world.get_entity_using(connection, kind, key).await,
-                None => self.world.get_entity(kind, key).await,
-            })
-            .map_err(|_| Error::Unavailable)?
-            else {
-                return Ok(false);
-            };
-            if active_version.is_some_and(|version| version != entity.version_id) {
-                return Ok(false);
+        // Released definitions keep their original version. Resolve all sources
+        // together against the current public catalogue.
+        let sources: Vec<_> = definition
+            .choices
+            .iter()
+            .map(|choice| (choice.source.kind.as_str(), choice.source.key.as_str()))
+            .collect();
+        match connection {
+            Some(connection) => {
+                self.world
+                    .all_entities_visible_using(connection, &sources)
+                    .await
             }
-            active_version = Some(entity.version_id);
+            None => self.world.all_entities_visible(&sources).await,
         }
-        Ok(true)
+        .map_err(|_| Error::Unavailable)
     }
     async fn visible_locked(
         &self,

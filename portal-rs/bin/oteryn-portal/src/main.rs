@@ -477,7 +477,6 @@ async fn run_configured(
             let wiki_entities =
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
             let wiki_entities_enabled = wiki_entities.enabled();
-            let wiki_catalog = wiki_entities.catalog().cloned();
             let wiki_links: std::sync::Arc<dyn oteryn_atlas::web::WikiLinks> =
                 std::sync::Arc::new(wiki_entities.clone());
             let app = app.merge(
@@ -619,7 +618,7 @@ async fn run_configured(
             let app = app.merge(support_routes(db.clone(), &origin, profiles)?);
             let app = app.merge(
                 oteryn_atlas::spawns::configured_router(db.clone(), wiki_entities_enabled)
-                    .layer(axum::Extension(wiki_links)),
+                    .layer(axum::Extension(wiki_links.clone())),
             );
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
@@ -700,11 +699,10 @@ async fn run_configured(
                 None => tokio::net::TcpListener::bind(config.bind).await?,
             };
             tracing::info!(bind = %listener.local_addr()?, environment = ?config.environment, "serving");
-            let app = app.merge(oteryn_atlas::delivery::configured_router(
-                db.clone(),
-                wiki_entities_enabled,
-                wiki_catalog,
-            ));
+            let app = app.merge(
+                oteryn_atlas::delivery::configured_router(db.clone())
+                    .layer(axum::Extension(wiki_links)),
+            );
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();
             let login = oteryn_identity::login::enabled();

@@ -3680,6 +3680,7 @@
     "fields": [
       "_csrf",
       "action",
+      "expected_rollback_token",
       "version"
     ],
     "buttons": [
@@ -3729,7 +3730,7 @@
   },
   {
     "template": "templates/admin/world/review.html",
-    "line": 39,
+    "line": 40,
     "action": "/admin/world/catalog/authorize",
     "method": "POST",
     "route_pattern": "/admin/world/catalog/authorize",

@@ -15,6 +15,7 @@ use oteryn_web::{
 };
 use oteryn_world::{WorldOptions, WorldStore};
 use sqlx::PgPool;
+use std::ffi::{OsStr, OsString};
 
 #[derive(Debug, Clone)]
 struct HttpState {
@@ -56,12 +57,12 @@ fn browser_router(
         .with_state(state)
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    configured_router_from(pool, &|key| std::env::var(key).ok())
+    configured_router_from(pool, &|key| std::env::var_os(key))
 }
 
 pub(crate) fn configured_router_from(
     pool: PgPool,
-    lookup: &dyn Fn(&str) -> Option<String>,
+    lookup: &dyn Fn(&str) -> Option<OsString>,
 ) -> Router {
     let flags = Flags {
         daily_puzzles: puzzles_requested(lookup),
@@ -69,23 +70,29 @@ pub(crate) fn configured_router_from(
     let world_enabled = oteryn_world::configured_world_enabled_from(lookup);
     let world = configured_world(pool.clone(), world_enabled);
     let csrf = CsrfConfig {
-        trusted_origins: lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect(),
+        trusted_origins: lookup("OTERYN_PUBLIC_ORIGIN")
+            .and_then(|origin| origin.into_string().ok())
+            .into_iter()
+            .collect(),
         ..CsrfConfig::default()
     };
     browser_router(pool, world, flags, csrf, world_enabled)
 }
 pub fn configured_flags() -> Flags {
-    configured_flags_from(&|key| std::env::var(key).ok())
+    configured_flags_from(&|key| std::env::var_os(key))
 }
 
-fn puzzles_requested(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
-    lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
+fn puzzles_requested<T: AsRef<OsStr>>(lookup: &dyn Fn(&str) -> Option<T>) -> bool {
+    lookup("OTERYN_DAILY_PUZZLES_ENABLED").is_some_and(|value| value.as_ref() == "true")
 }
 
 /// Navigation and publication require both the puzzle flag and effective World reads.
-pub fn configured_flags_from(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
+pub fn configured_flags_from<T: AsRef<OsStr>>(lookup: &dyn Fn(&str) -> Option<T>) -> Flags {
     Flags {
-        daily_puzzles: oteryn_core::daily_puzzles_enabled_from(lookup),
+        // A non-UTF-8 value stays present but never equals an enabling value.
+        daily_puzzles: oteryn_core::daily_puzzles_enabled_from(&|key| {
+            lookup(key).map(|value| value.as_ref().to_string_lossy().into_owned())
+        }),
     }
 }
 
