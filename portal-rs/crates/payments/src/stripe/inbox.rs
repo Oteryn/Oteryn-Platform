@@ -436,6 +436,26 @@ impl Service {
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
                   AND (outcome='pending' OR (
+                       -- An unpaid expiry kept in review can close its aged
+                       -- creation-key review once the order is cancellable.
+                       outcome='review' AND e.kind='checkout.session.expired' AND EXISTS (
+                         SELECT FROM stripe_checkout_requests r
+                         JOIN stripe_checkouts s USING(order_id)
+                         JOIN coin_purchase_orders o ON o.id=r.order_id
+                         WHERE r.order_id::text=e.effect->'action'->'Checkout'->>'order'
+                           AND r.environment=e.environment AND r.merchant=e.merchant
+                           AND r.status='review' AND s.session_id IS NULL AND s.captured_at IS NULL
+                           AND o.environment=r.environment AND o.payment_intent_id=r.request_key
+                           AND o.minor_units=r.minor_units AND o.currency=r.currency
+                           AND o.stripe_checkout_started_at IS NOT NULL AND o.receipt_id IS NULL
+                           AND o.state='processing' AND o.review_required AND o.code=$4
+                           AND o.created_at <= clock_timestamp() - interval '24 hours'
+                           AND EXISTS (
+                               SELECT FROM audit_log a WHERE a.action='stripe.payment_review'
+                                 AND a.target=r.order_id::text
+                                 AND a.after->>'reason'='provider_key_expiring'
+                           )
+                       )) OR (
                        outcome='review' AND EXISTS (
                          SELECT FROM stripe_checkout_requests r
                          JOIN stripe_checkouts s USING(order_id)
@@ -501,6 +521,7 @@ impl Service {
         )
         .bind(&self.provider.environment).bind(merchant)
         .bind(self.provider.dispute_reinstatement_enabled)
+        .bind(crate::coin::REVIEW_CODE)
         .fetch_optional(&self.provider.pool).await?;
         if let Some(event) = event {
             let binding = self.recover_binding(merchant, &event);
