@@ -595,6 +595,12 @@ impl CoinPurchases {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_maturity_flag(mut self, enabled: bool) -> Self {
+        self.coin_maturity = enabled;
+        self
+    }
+
     pub(super) fn maturity_enabled(&self) -> bool {
         self.coin_maturity
     }
@@ -798,17 +804,32 @@ impl CoinPurchases {
         &self.settings.packages
     }
 
-    pub(crate) async fn browser_orders(&self, payer: Uuid) -> Result<Vec<CoinOrder>, CoinError> {
+    /// Read one page of the payer's orders, newest first, independently of
+    /// quote issuance. Returns the cursor for the next page, if any.
+    pub(crate) async fn order_history(
+        &self,
+        payer: Uuid,
+        account_only: bool,
+        after: Option<Uuid>,
+    ) -> Result<(Vec<CoinOrder>, Option<Uuid>), CoinError> {
         self.enabled()?;
         let mut connection = self.pool.acquire().await?;
-        self.recent_orders(&mut connection, payer, true).await
-    }
-
-    /// Read the payer's recent orders independently of quote issuance.
-    pub(crate) async fn native_orders(&self, payer: Uuid) -> Result<Vec<CoinOrder>, CoinError> {
-        self.enabled()?;
-        let mut connection = self.pool.acquire().await?;
-        self.recent_orders(&mut connection, payer, false).await
+        let mut orders = self
+            .recent_orders(
+                &mut connection,
+                payer,
+                account_only,
+                after,
+                MAX_RECENT_ORDERS + 1,
+            )
+            .await?;
+        let next = if i64::try_from(orders.len()).ok() == Some(MAX_RECENT_ORDERS + 1) {
+            orders.pop();
+            orders.last().map(|order| order.order_id)
+        } else {
+            None
+        };
+        Ok((orders, next))
     }
 
     pub(crate) async fn browser_quote(
@@ -897,8 +918,7 @@ impl CoinPurchases {
         }
         sqlx::query("DELETE FROM coin_purchase_quotes WHERE id IN (SELECT q.id FROM coin_purchase_quotes q WHERE q.payer_account_id=$1 AND q.consumed_at IS NULL AND q.expires_at<=clock_timestamp() AND q.created_at<=clock_timestamp()-interval '1 hour' AND NOT EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=q.id) ORDER BY q.created_at,q.id LIMIT $2 FOR UPDATE OF q)")
             .bind(payer).bind(QUOTE_PRUNE_BATCH).execute(&mut *tx).await?;
-        let mut outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_quotes WHERE payer_account_id=$1 AND (consumed_at IS NULL OR created_at>clock_timestamp()-interval '1 hour' OR EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=coin_purchase_quotes.id AND o.state IN ('awaiting_payment','processing'))) LIMIT $2) q")
-            .bind(payer).bind(MAX_OUTSTANDING_QUOTES).fetch_one(&mut *tx).await?;
+        let mut outstanding = self.capacity_used(&mut tx, payer, true).await?;
         // A refused catalogue retains cleanup but issues no partial catalogue.
         sqlx::query("SAVEPOINT quote_issuance")
             .execute(&mut *tx)
@@ -961,7 +981,8 @@ impl CoinPurchases {
             });
         }
         let recent_orders = if browser_package.is_none() {
-            self.recent_orders(&mut tx, payer, false).await?
+            self.recent_orders(&mut tx, payer, false, None, MAX_RECENT_ORDERS)
+                .await?
         } else {
             vec![]
         };
@@ -980,11 +1001,57 @@ impl CoinPurchases {
         })
     }
 
+    /// Both budgets share one definition of unpaid exposure in the active
+    /// provider environment (and merchant under maturity). Orders of another
+    /// environment stay replayable without counting here. A verified full
+    /// reversal before delivery keeps the order in review but frees its slot.
+    async fn capacity_used(
+        &self,
+        tx: &mut PgConnection,
+        payer: Uuid,
+        include_unused_and_recent: bool,
+    ) -> Result<i64, CoinError> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                SELECT 1
+                FROM coin_purchase_quotes q
+                LEFT JOIN coin_purchase_orders o ON o.quote_id=q.id
+                WHERE q.payer_account_id=$1 AND q.environment=$2
+                  AND (NOT $4 OR (q.maturity_policy->>'stripe_merchant') IS NOT DISTINCT FROM $3)
+                  AND (NOT $4 OR q.maturity_policy IS NOT NULL OR
+                    (o.id IS NOT NULL AND
+                     (o.state <> 'awaiting_payment' OR o.review_required
+                      OR o.sandbox_captured_at IS NOT NULL
+                      OR o.stripe_checkout_started_at IS NOT NULL)))
+                  AND (
+                    ($5 AND (q.consumed_at IS NULL OR q.created_at>clock_timestamp()-interval '1 hour'))
+                    OR (o.state IN ('awaiting_payment','processing') AND NOT EXISTS (
+                        SELECT FROM coin_purchase_reversals r
+                        JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider=r.provider
+                        WHERE r.order_id=o.id AND r.outcome='fenced' AND NOT r.partial
+                          AND i.state IN ('refunded','chargeback')
+                    ))
+                  )
+                LIMIT $6
+             ) eligible",
+        )
+        .bind(payer)
+        .bind(&self.settings.environment)
+        .bind(self.provider.merchant())
+        .bind(self.coin_maturity)
+        .bind(include_unused_and_recent)
+        .bind(MAX_OUTSTANDING_QUOTES)
+        .fetch_one(tx)
+        .await?)
+    }
+
     async fn recent_orders(
         &self,
         connection: &mut PgConnection,
         payer: Uuid,
         account_only: bool,
+        after: Option<Uuid>,
+        limit: i64,
     ) -> Result<Vec<CoinOrder>, CoinError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
@@ -995,11 +1062,18 @@ impl CoinPurchases {
                 crate::refund_policy::refund_delivery_exhausted!("coin_purchase_orders"),
                 " THEN 'COIN_ORDER_REFUND_EXHAUSTED' ELSE code END AS code"
             )),
-            " FROM coin_purchase_orders WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL) ORDER BY created_at DESC, id DESC LIMIT $2"
+            " FROM coin_purchase_orders
+              WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL)
+                AND ($4::uuid IS NULL OR (created_at,id) < (
+                    SELECT created_at,id FROM coin_purchase_orders
+                    WHERE payer_account_id=$1 AND id=$4 AND (NOT $3 OR character_id IS NULL)
+                ))
+              ORDER BY created_at DESC, id DESC LIMIT $2"
         ))
         .bind(payer)
-        .bind(MAX_RECENT_ORDERS)
+        .bind(limit)
         .bind(account_only)
+        .bind(after)
         .fetch_all(connection)
         .await?;
         rows.iter()
@@ -1368,7 +1442,7 @@ impl CoinPurchases {
             return Err(CoinError::Conflict);
         }
         self.issuance_enabled()?;
-        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,
+        let quote = sqlx::query("SELECT payer_account_id,character_id,package_id,coins,minor_units,currency,exponent,environment,maturity_policy IS NOT NULL AS has_policy,maturity_policy::text AS maturity_policy,
                 maturity_policy->>'stripe_merchant' AS stripe_merchant,consumed_at IS NOT NULL AS consumed FROM coin_purchase_quotes WHERE id=$1 FOR UPDATE")
             .bind(request.quote_id).fetch_optional(&mut *tx).await?.ok_or(CoinError::Conflict)?;
         if quote.try_get::<bool, _>("consumed")? {
@@ -1379,6 +1453,7 @@ impl CoinPurchases {
                 None => Err(CoinError::Conflict),
             };
         }
+        let policy: Option<String> = quote.try_get("maturity_policy")?;
         if quote.try_get::<Uuid, _>("payer_account_id")? != payer
             || quote.try_get::<Option<Uuid>, _>("character_id")? != request.character_id
             || quote.try_get::<Uuid, _>("package_id")? != request.package_id
@@ -1391,6 +1466,12 @@ impl CoinPurchases {
                     .try_get::<Option<String>, _>("stripe_merchant")?
                     .as_deref()
                     != self.provider.merchant())
+            // A Stripe order needs the same valid policy the checkout requires.
+            || self.provider.merchant().is_some_and(|merchant| {
+                !policy
+                    .as_deref()
+                    .is_some_and(|policy| MaturityQuote::matches_stripe(policy, merchant))
+            })
         {
             return Err(CoinError::Conflict);
         }
@@ -1406,9 +1487,7 @@ impl CoinPurchases {
         if !live {
             return Err(CoinError::Conflict);
         }
-        let unpaid: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_orders WHERE payer_account_id=$1 AND state IN ('awaiting_payment','processing') LIMIT $2) o")
-            .bind(payer).bind(MAX_OUTSTANDING_QUOTES).fetch_one(&mut *tx).await?;
-        if unpaid >= MAX_OUTSTANDING_QUOTES {
+        if self.capacity_used(&mut tx, payer, false).await? >= MAX_OUTSTANDING_QUOTES {
             return Err(CoinError::Unavailable);
         }
         let id = oteryn_core::new_id();
@@ -3664,6 +3743,218 @@ pub(super) mod cutover_tests {
         fixture.close().await
     }
 
+    fn sandbox_app(db: &Fixture, maturity: bool) -> TestResult<axum::Router> {
+        let service = crate::coin_store::CoinPurchases::new(
+            db.pool.clone(),
+            db.service.settings.clone(),
+            TestProvider::new(&[9; 32])?,
+            Arc::new(Host(db.pool.clone())),
+        );
+        let service = if maturity {
+            service.with_test_maturity()
+        } else {
+            service
+        };
+        Ok(crate::coin_http::router(
+            db.pool.clone(),
+            Some(Arc::new(service)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn sandbox_history_pages_account_orders_in_both_locales() -> TestResult {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use tower::ServiceExt;
+
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = false;
+        let oldest = db
+            .service
+            .create_order(db.payer, &db.request().await?)
+            .await?;
+        for _ in 0..MAX_RECENT_ORDERS {
+            db.service
+                .create_order(db.payer, &db.request().await?)
+                .await?;
+        }
+        let character = db
+            .service
+            .create_order(db.payer, &db.request().await?)
+            .await?;
+        sqlx::query("UPDATE coin_purchase_orders SET character_id=uuidv7() WHERE id=$1")
+            .bind(character.order_id)
+            .execute(&db.pool)
+            .await?;
+        let session = checkout_session(&db.pool, db.payer).await?;
+        let app = sandbox_app(&db, false)?;
+        for (locale, label) in [("pl", "Następna strona"), ("en", "Next page")] {
+            let page = format!("/{locale}/panel/payments/coin-checkout");
+            let oldest_link = format!(
+                "{}?lang={locale}",
+                crate::coin::checkout_path(oldest.order_id)
+            );
+            let read = |path: &str| {
+                Request::get(path)
+                    .header(header::COOKIE, &session.0)
+                    .body(Body::empty())
+            };
+            let response = app.clone().oneshot(read(&page)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(label));
+            assert!(!html.contains(&oldest_link));
+            assert!(!html.contains(&character.order_id.to_string()));
+            let next = html
+                .split_once("rel=\"next\" href=\"")
+                .ok_or("missing next link")?
+                .1
+                .split_once('"')
+                .ok_or("unterminated link")?
+                .0;
+            assert!(next.starts_with(&format!("{page}?after=")));
+            let response = app.clone().oneshot(read(next)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&oldest_link));
+            assert!(!html.contains("rel=\"next\""));
+            let response = app.clone().oneshot(read(&oldest_link)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = app
+                .clone()
+                .oneshot(read(&format!("{page}?after=bad"))?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let response = app
+                .clone()
+                .oneshot(read(&format!("{page}?after={}", character.order_id))?)
+                .await?;
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(!html.contains(&oldest_link));
+            assert_eq!(
+                crate::coin_http::router(db.pool.clone(), None)
+                    .oneshot(read(next)?)
+                    .await?
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        db.close().await
+    }
+
+    #[tokio::test]
+    async fn sandbox_cutover_replaces_a_full_budget_of_unpayable_orders() -> TestResult {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode, header},
+        };
+        use tower::ServiceExt;
+
+        let mut db = Fixture::open().await?;
+        db.service.coin_maturity = false;
+        let legacy = db.request().await?;
+        let order = db.service.create_order(db.payer, &legacy).await?;
+        for _ in 1..MAX_OUTSTANDING_QUOTES {
+            db.service
+                .create_order(db.payer, &db.request().await?)
+                .await?;
+        }
+        assert!(matches!(
+            db.service.catalogue(db.payer, None).await,
+            Err(CoinError::Unavailable)
+        ));
+        let session = checkout_session(&db.pool, db.payer).await?;
+        let origin = &db.service.settings.origin;
+        let qualified = sandbox_app(&db, true)?;
+        for locale in ["pl", "en"] {
+            let submit = |path, fields: String| {
+                Request::post(path)
+                    .header(header::COOKIE, &session.0)
+                    .header(header::ORIGIN, origin)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .extension(oteryn_web::csrf::CsrfConfig {
+                        trusted_origins: vec![origin.clone()],
+                        ..Default::default()
+                    })
+                    .body(Body::from(fields))
+            };
+            let page = format!("/{locale}/panel/payments/coin-checkout");
+            let path = format!(
+                "{}?lang={locale}",
+                crate::coin::checkout_path(order.order_id)
+            );
+            let fields = format!("action=quote&package={}", legacy.package_id);
+            assert_eq!(
+                qualified
+                    .clone()
+                    .oneshot(submit(&page, fields.clone())?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            for action in ["pay", "fail"] {
+                assert_eq!(
+                    qualified
+                        .clone()
+                        .oneshot(submit(
+                            &path,
+                            format!("_csrf={}&action={action}", session.1)
+                        )?)
+                        .await?
+                        .status(),
+                    StatusCode::CONFLICT
+                );
+            }
+            let response = qualified
+                .clone()
+                .oneshot(submit(&page, format!("_csrf={}&{fields}", session.1))?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            let value = |field: &str| -> TestResult<String> {
+                let (_, after) = html
+                    .split_once(&format!("name=\"{field}\" value=\""))
+                    .ok_or("form field missing")?;
+                Ok(after
+                    .split_once('"')
+                    .ok_or("unterminated value")?
+                    .0
+                    .to_owned())
+            };
+            let replacement = value("quote")?;
+            let request = value("request")?;
+            assert_ne!(replacement, legacy.quote_id.to_string());
+            let response = qualified
+                .clone()
+                .oneshot(submit(
+                    &page,
+                    format!(
+                        "_csrf={}&action=order&package={}&quote={replacement}&request={request}",
+                        session.1, legacy.package_id,
+                    ),
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let persisted: (Uuid, String) = sqlx::query_as(
+                "SELECT o.quote_id,o.state FROM coin_purchase_orders o JOIN coin_purchase_quotes q ON q.id=o.quote_id
+                 WHERE o.request_id=$1 AND q.maturity_policy IS NOT NULL AND q.consumed_at IS NOT NULL",
+            ).bind(Uuid::parse_str(&request)?).fetch_one(&db.pool).await?;
+            assert_eq!(
+                persisted,
+                (Uuid::parse_str(&replacement)?, "awaiting_payment".into())
+            );
+        }
+        let replay = db.service.create_order(db.payer, &legacy).await?;
+        assert_eq!(replay.order_id, order.order_id);
+        assert_eq!(replay.revision, order.revision);
+        assert!(matches!(
+            db.service.catalogue(db.payer, None).await,
+            Err(CoinError::Unavailable)
+        ));
+        db.close().await
+    }
     #[tokio::test]
     async fn cutover_requotes_at_the_limit_and_refuses_stale_checkout() -> TestResult {
         let mut db = Fixture::open().await?;

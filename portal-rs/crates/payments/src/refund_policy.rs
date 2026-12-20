@@ -82,6 +82,7 @@ pub(crate) fn booking_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
 
 pub const JOB_KIND: &str = "payments.coin_refund";
 pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
+const PAYOUT_VERIFIED: &str = "coin_purchase.refund_payout_verified";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
 pub(crate) const REFUSED_CODE: &str = "COIN_ORDER_REFUND_REFUSED";
 pub(crate) const PARTIAL_CODE: &str = "COIN_ORDER_PARTIALLY_REFUNDED";
@@ -665,6 +666,12 @@ impl Dispatch {
                     )
                     .await
                 {
+                    Ok(RefundOutcome::Paid(reference)) if stripe.merchant().is_some() => {
+                        if !self.record_verified_payout(refund, &reference).await? {
+                            return Ok(());
+                        }
+                        RefundOutcome::Paid(reference)
+                    }
                     Ok(outcome) => outcome,
                     Err(error) => {
                         return self
@@ -686,6 +693,49 @@ impl Dispatch {
             None => return Err(Error::IllegalTransition),
         };
         self.finish(refund, outcome).await
+    }
+
+    /// Commit the payout ID returned by the authenticated POST before
+    /// settlement, so a later readback can attribute it by ID even if the
+    /// refund's metadata changes. Returns false when the booking is settled.
+    async fn record_verified_payout(
+        &self,
+        refund: &Refund,
+        reference: &str,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        lock_delivery_in(
+            &mut tx,
+            refund,
+            &self.environment,
+            Some(self.provider_name()),
+        )
+        .await?;
+        if payout_in(&mut tx, refund.order, refund.request_id)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        match verified_payout_in(&mut tx, refund.order, refund.request_id).await? {
+            Some(existing) if existing != reference => return Err(Error::Unavailable),
+            Some(_) => (),
+            None => {
+                audit_order(
+                    &mut tx,
+                    None,
+                    PAYOUT_VERIFIED,
+                    &refund.order.to_string(),
+                    refund.request_id,
+                    Value::Null,
+                    json!({"provider_reference": reference}),
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn recover_stripe(
@@ -1049,6 +1099,7 @@ async fn settle_pre_credit_in(
     refund: &Refund,
     outcome: RefundOutcome,
 ) -> Result<(), Error> {
+    ensure_verified_payout_in(tx, refund, &outcome).await?;
     let (reference, disposition, action) = match outcome {
         RefundOutcome::Paid(reference) => (reference, "paid", "coin_purchase.refund_dispatched"),
         RefundOutcome::Refused(reference) => (reference, "refused", "coin_purchase.refund_refused"),
@@ -1165,12 +1216,44 @@ async fn payout_in(
     .await
 }
 
+pub(crate) async fn verified_payout_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+    request: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT after->>'provider_reference' FROM audit_log
+         WHERE request_id=$1 AND target=$2 AND action=$3",
+    )
+    .bind(request)
+    .bind(order.to_string())
+    .bind(PAYOUT_VERIFIED)
+    .fetch_optional(tx)
+    .await
+}
+
+/// A readback fetched before the payout proof committed can be stale.
+/// Recheck under the intent lock before settling a disposition.
+async fn ensure_verified_payout_in(
+    tx: &mut PgConnection,
+    refund: &Refund,
+    outcome: &RefundOutcome,
+) -> Result<(), Error> {
+    match verified_payout_in(tx, refund.order, refund.request_id).await? {
+        Some(expected) if !matches!(outcome, RefundOutcome::Paid(reference) if *reference == expected) => {
+            Err(Error::Unavailable)
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn settle_in(
     tx: &mut Transaction<'_, Postgres>,
     purchase: &Purchase,
     refund: &Refund,
     outcome: RefundOutcome,
 ) -> Result<(), Error> {
+    ensure_verified_payout_in(tx, refund, &outcome).await?;
     let (reference, action, restore) = match outcome {
         RefundOutcome::Paid(reference) => (reference, "coin_purchase.refund_dispatched", false),
         RefundOutcome::Refused(reference) => (reference, "coin_purchase.refund_refused", true),

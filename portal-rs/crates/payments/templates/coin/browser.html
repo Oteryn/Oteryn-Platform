@@ -65,6 +65,9 @@
       {% if order.review_required %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
     </article>
     {% endfor %}
+    {% if let Some(cursor) = next %}
+    <a rel="next" href="/{{ locale.0 }}/panel/payments/coin-checkout?after={{ cursor }}">{{ locale.text("next") }}</a>
+    {% endif %}
   </section>
 </main>
 </body>
