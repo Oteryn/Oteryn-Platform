@@ -246,16 +246,18 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let projection = Projection::parse(&raw)?;
+        let cut =
+            ProofCut::load(tx, current, &receipt, historical, work.resolution.is_none()).await?;
         require_matching_projection(
             &projection,
             &wm,
             &receipt,
             result,
             &retained.receipt_sha256,
-            historical,
+            &cut,
         )?;
         if work.resolution.is_none() {
-            self.require_detached_portfolio(tx, work.account_id, &receipt, result, now, historical)
+            self.require_detached_portfolio(tx, work.account_id, result, now, &cut)
                 .await?;
         }
         Ok(json!({
@@ -318,15 +320,16 @@ pub(super) fn require_matching_projection(
     receipt: &Receipt,
     result: &wire::ClosureResult,
     receipt_hash: &[u8],
-    historical: bool,
+    cut: &ProofCut,
 ) -> Result<()> {
     let record = projection.closures.first().ok_or(Error::UnknownState)?;
-    let observed = wire::number(&projection.source_observed_at, false)?;
+    let observed = wire::time(&projection.source_observed_at)?;
     if projection.account_id != result.account_id
         || projection.source_authority != wm.source_authority
         || projection.projection_epoch != wm.projection_epoch
-        || observed > wire::number(&wm.complete_through, false)?
-        || observed < wire::number(&receipt.decided_at, false)?
+        || observed > wire::time(&wm.complete_through)?
+        || observed < cut.decided_at
+        || cut.restore_floor.is_some_and(|floor| observed < floor)
         || record.termination_id != result.termination_id
         || record.operation_id != receipt.operation_id
         || record.lifecycle_generation != result.lifecycle_generation
@@ -334,7 +337,7 @@ pub(super) fn require_matching_projection(
         || record.receipt_digest != wire::hex(receipt_hash)
         || record.proof_sha256 != result.proof_sha256
         // A new epoch must independently attest the surviving receipt.
-        || (historical
+        || (cut.historical
             && wire::number(&projection.projection_epoch, true)?
                 <= wire::number(&result.projection_epoch, true)?)
     {

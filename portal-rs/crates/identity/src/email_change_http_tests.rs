@@ -1115,3 +1115,295 @@ async fn suspended_owner_link(locale: &str, applied: bool) -> TestResult {
     assert_eq!(change["reverted_at"].is_string(), applied);
     db.close().await
 }
+
+async fn email_owner(
+    pool: &PgPool,
+    email: &str,
+    session_token: char,
+) -> Result<(Uuid, String, String, String), Box<dyn std::error::Error>> {
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'active','en',now()) RETURNING id",
+    )
+    .bind(email)
+    .bind(oteryn_identity::password::hash("test-password")?)
+    .fetch_one(pool)
+    .await?;
+    let mfa = oteryn_identity::mfa::Mfa::new(pool.clone(), [9; 32]);
+    let enrollment = mfa
+        .enroll(account, "test-password")
+        .await?
+        .ok_or("enroll refused")?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
+        .build()?;
+    mfa.confirm(
+        account,
+        "test-password",
+        &totp.generate(now - totp.step()).to_string(),
+    )
+    .await?
+    .ok_or("confirm refused")?;
+    let token = session_token.to_string().repeat(64);
+    let csrf = if session_token == 'a' { "c" } else { "d" }.repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT sha256($1::bytea),id,$3,'fixture',now()+interval '1 hour',now()+interval '2 hours',native_security_generation FROM accounts WHERE id=$2")
+        .bind(token.as_bytes()).bind(account).bind(&csrf).execute(pool).await?;
+    Ok((
+        account,
+        format!("{}={token}", session::COOKIE_NAME),
+        csrf,
+        totp.generate(now).to_string(),
+    ))
+}
+
+async fn legacy_pending(
+    pool: &PgPool,
+    account: Uuid,
+    old: &str,
+    new: &str,
+    kind: &str,
+) -> Result<(Uuid, String), sqlx::Error> {
+    let confirm = format!("{:064x}", Uuid::now_v7().as_u128());
+    let change = sqlx::query_scalar(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+           revert_hash,immediate,confirmed_at,apply_after,expires_at,revert_until)
+         VALUES($1,$2,$3,$4,sha256($5::bytea),sha256($6::bytea),false,
+                CASE WHEN $2='primary' THEN now() ELSE NULL END,
+                now()+interval '6 days',now()+interval '7 days',now()+interval '29 days')
+         RETURNING id",
+    )
+    .bind(account)
+    .bind(kind)
+    .bind(old)
+    .bind(new)
+    .bind(confirm.as_bytes())
+    .bind(Uuid::now_v7().as_bytes().as_slice())
+    .fetch_one(pool)
+    .await?;
+    Ok((change, confirm))
+}
+
+fn owner_action(
+    csrf: &str,
+    action: &str,
+    target: &str,
+    proof: &str,
+) -> Result<String, serde_urlencoded::ser::Error> {
+    serde_urlencoded::to_string([
+        ("_csrf", csrf),
+        ("action", action),
+        ("target", target),
+        ("current_password", "test-password"),
+        ("proof", proof),
+    ])
+}
+
+#[tokio::test]
+async fn postgres_owner_cancels_confirmed_pending_change_with_csrf_and_fresh_proof() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, cookie, csrf, proof) =
+        email_owner(&db.pool, "owner@example.invalid", 'a').await?;
+    let (other, staff_cookie, staff_csrf, staff_proof) =
+        email_owner(&db.pool, "staff@example.invalid", 'b').await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(other).execute(&db.pool).await?;
+    let (change, _) = legacy_pending(
+        &db.pool,
+        account,
+        "owner@example.invalid",
+        "blocked@example.invalid",
+        "primary",
+    )
+    .await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            db.pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let app = test_router(service.clone(), SessionLayer::new(db.pool.clone()), false);
+    let page = "/en/account/security/email";
+    let path = "/en/account/security/email/manage";
+    let html = |r: Response| async move {
+        Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+            to_bytes(r.into_body(), 100_000).await?.to_vec(),
+        )?)
+    };
+    let owner = html(app.clone().oneshot(req("GET", page, &cookie, "")?).await?).await?;
+    assert!(owner.contains("blocked@example.invalid"));
+    assert!(owner.contains("Confirmed. Waiting for the change to take effect."));
+    assert!(owner.contains("Cancel this change"));
+    let staff = html(
+        app.clone()
+            .oneshot(req("GET", page, &staff_cookie, "")?)
+            .await?,
+    )
+    .await?;
+    assert!(!staff.contains("blocked@example.invalid"));
+
+    let change = change.to_string();
+    let rightful = owner_action(&csrf, "cancel", &change, &proof)?;
+    assert_eq!(
+        app.clone()
+            .oneshot(req("POST", path, &cookie, "action=cancel")?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let cancelled = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT cancelled_at IS NOT NULL FROM account_email_changes WHERE id=$1::uuid",
+        )
+        .bind(&change)
+        .fetch_one(&db.pool)
+    };
+    for (cookie, form) in [
+        (
+            &staff_cookie,
+            owner_action(&staff_csrf, "cancel", &change, &staff_proof)?,
+        ),
+        (
+            &cookie,
+            owner_action(&csrf, "cancel", &change, "bad-proof")?,
+        ),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(req("POST", path, cookie, &form)?)
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        assert!(!cancelled().await?);
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(req("POST", path, &cookie, &rightful)?)
+            .await?
+            .headers()[header::LOCATION],
+        page
+    );
+    assert!(cancelled().await?);
+    app.clone()
+        .oneshot(req("POST", path, &cookie, &rightful)?)
+        .await?;
+    assert!(
+        !html(app.oneshot(req("GET", page, &cookie, "")?).await?)
+            .await?
+            .contains("blocked@example.invalid")
+    );
+    sqlx::query("UPDATE account_email_changes SET apply_after=now()")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(service.apply_due().await?, 0);
+    let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action='identity.email_change_cancelled'")
+        .bind(account).fetch_one(&db.pool).await?;
+    assert_eq!(audit, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_owner_removes_expired_backup_and_invalidates_pending_backup_link_in_polish()
+-> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (account, cookie, csrf, proof) = email_owner(&db.pool, "old@example.invalid", 'a').await?;
+    let (old_change, _) = legacy_pending(
+        &db.pool,
+        account,
+        "old@example.invalid",
+        "verified@example.invalid",
+        "backup",
+    )
+    .await?;
+    sqlx::query(
+        "WITH c AS (UPDATE account_email_changes SET revert_until=now()-interval '1 day',
+               applied_at=now()-interval '31 days',previous_backup_email='historical@example.invalid',
+               previous_backup_verified_at=now()-interval '32 days' WHERE id=$1 RETURNING *)
+         INSERT INTO account_backup_emails(account_id,email,verified_at)
+         SELECT account_id,new_email,applied_at FROM c",
+    )
+    .bind(old_change)
+    .execute(&db.pool)
+    .await?;
+    let (_, confirm) = legacy_pending(
+        &db.pool,
+        account,
+        "old@example.invalid",
+        "next-backup@example.invalid",
+        "backup",
+    )
+    .await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(TransactionalSecurity(oteryn_identity::mfa::Mfa::new(
+            db.pool.clone(),
+            [9; 32],
+        ))),
+    };
+    let app = test_router(service.clone(), SessionLayer::new(db.pool.clone()), false);
+    let page = "/pl/account/security/email";
+    let path = "/pl/account/security/email/manage";
+    let response = app.clone().oneshot(req("GET", page, &cookie, "")?).await?;
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("verified@example.invalid"));
+    assert!(html.contains("Usuń zapasowy adres e-mail"));
+    let version: String = sqlx::query_scalar(
+        "SELECT extract(epoch FROM verified_at)::text FROM account_backup_emails WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    for (target, proof) in [
+        ("stale-version", proof.as_str()),
+        (version.as_str(), "bad-proof"),
+    ] {
+        app.clone()
+            .oneshot(req(
+                "POST",
+                path,
+                &cookie,
+                &owner_action(&csrf, "remove_backup", target, proof)?,
+            )?)
+            .await?;
+        assert!(oteryn_identity::email_change::confirmed_backup(&db.pool, account).await?);
+    }
+    let form = owner_action(&csrf, "remove_backup", &version, &proof)?;
+    let response = app
+        .clone()
+        .oneshot(req("POST", path, &cookie, &form)?)
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], page);
+    assert!(!oteryn_identity::email_change::confirmed_backup(&db.pool, account).await?);
+    let response = app.clone().oneshot(req("GET", page, &cookie, "")?).await?;
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("Zapasowy adres e-mail został usunięty."));
+    assert!(!html.contains("verified@example.invalid"));
+    let response = app
+        .oneshot(req(
+            "POST",
+            &format!("/pl/email-change/confirm/{confirm}"),
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )?)
+        .await?;
+    assert_ne!(response.headers()[header::LOCATION], page);
+    let (backup, history, audit): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM account_backup_emails WHERE account_id=$1),
+                (SELECT count(*) FROM account_email_changes WHERE account_id=$1 AND previous_backup_email IS NOT NULL),
+                (SELECT count(*) FROM audit_log WHERE actor=$1 AND action='identity.backup_email_removed')",
+    ).bind(account).fetch_one(&db.pool).await?;
+    assert_eq!((backup, history, audit), (0, 0, 1));
+    db.close().await
+}

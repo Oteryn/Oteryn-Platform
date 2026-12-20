@@ -887,14 +887,7 @@ impl GameBoundary {
         if wire::number(&generation, true)? >= current {
             return Ok(None);
         }
-        Ok(sqlx::query_scalar(
-            "SELECT floor(extract(epoch FROM acknowledged_at))::bigint + 6
-             FROM character_restore_notices
-             WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL",
-        )
-        .bind(format!("{current:020}"))
-        .fetch_optional(&mut *tx)
-        .await?)
+        acknowledged_restore_floor(&mut tx, current).await
     }
 
     async fn proof(
@@ -930,33 +923,26 @@ impl GameBoundary {
         if invalid {
             return Err(Error::UnknownState);
         }
+        let cut = ProofCut::load(tx, current, &receipt, historical, true).await?;
         reconcile::require_matching_projection(
             &projection,
             &wm,
             &receipt,
             result,
             &retained.receipt_sha256,
-            historical,
+            &cut,
         )?;
-        self.require_detached_portfolio(
-            tx,
-            termination.account_id,
-            &receipt,
-            result,
-            now,
-            historical,
-        )
-        .await
+        self.require_detached_portfolio(tx, termination.account_id, result, now, &cut)
+            .await
     }
 
     async fn require_detached_portfolio(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         account: AccountId,
-        receipt: &Receipt,
         result: &wire::ClosureResult,
         now: u64,
-        historical: bool,
+        cut: &ProofCut,
     ) -> Result<()> {
         if self.portfolio_authority.is_empty() {
             return Err(Error::UnknownState);
@@ -984,6 +970,7 @@ impl GameBoundary {
                              ELSE f.highest_epoch=$2 AND s.projection_revision=$3 END
                     AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid
                     AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5
+                    AND ($9::bigint IS NULL OR s.source_observed_at >= $9)
                     AND f.complete_through <= $6+1 AND f.observed_at <= $6+1
                     AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7
              ) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)",
@@ -992,10 +979,11 @@ impl GameBoundary {
         .bind(&result.projection_epoch)
         .bind(&result.projection_revision)
         .bind(&self.portfolio_authority)
-        .bind(wire::time(&receipt.decided_at)?)
+        .bind(cut.decided_at)
         .bind(i64::try_from(now).map_err(|_| Error::UnknownState)?)
         .bind(i64::try_from(self.limits.stale_seconds).map_err(|_| Error::InvalidInput)?)
-        .bind(historical)
+        .bind(cut.historical)
+        .bind(cut.restore_floor)
         .fetch_one(&mut **tx)
         .await?;
         if !valid {
@@ -1005,6 +993,47 @@ impl GameBoundary {
         Ok(())
     }
 }
+struct ProofCut {
+    decided_at: i64,
+    historical: bool,
+    restore_floor: Option<i64>,
+}
+
+impl ProofCut {
+    async fn load(
+        tx: &mut Transaction<'_, Postgres>,
+        current: u64,
+        receipt: &Receipt,
+        historical: bool,
+        closing: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            decided_at: wire::time(&receipt.decided_at)?,
+            historical,
+            restore_floor: if historical && closing {
+                acknowledged_restore_floor(tx, current).await?
+            } else {
+                None
+            },
+        })
+    }
+}
+
+async fn acknowledged_restore_floor(
+    tx: &mut Transaction<'_, Postgres>,
+    current: u64,
+) -> Result<Option<i64>> {
+    // Round past the five-second source clock allowance to a whole wire second.
+    Ok(sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM max(acknowledged_at)))::bigint + 6
+             FROM character_restore_notices
+             WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL",
+    )
+    .bind(format!("{current:020}"))
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 impl Boundary for GameBoundary {
     fn reconcile<'a>(&'a self, pool: &'a PgPool, limit: i64) -> BoundaryFuture<'a> {
         Box::pin(async move { self.reconcile_resolutions(pool, limit).await })

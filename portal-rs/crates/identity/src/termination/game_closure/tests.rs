@@ -3997,3 +3997,75 @@ async fn restore_migration_repairs_only_proven_cross_generation_quarantines() ->
     assert_eq!(&conflict, refusal);
     db.close().await
 }
+
+#[tokio::test]
+async fn delayed_close_waits_for_both_snapshots_after_restore_acknowledgement() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let boundary = boundary(settings(), recovery.clone());
+    let worker = service(&db, boundary.clone());
+    let account = db.account().await?;
+    let (_, intent) = issue(&db, &worker, account).await;
+    let early: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let fresh = early + 1;
+    let (receipt, mut projection, mut watermark) =
+        publications(&intent, early, &boundary.authority);
+    publish_empty_portfolio(&db, &boundary, &intent, early).await;
+    sqlx::query(
+        r#"INSERT INTO character_restore_notices
+             (restore_event_id,notice_json,new_recovery_generation,received_at,acknowledged_at)
+         VALUES ($1,'{"restored_generation":"4"}',$2,to_timestamp($3),to_timestamp($3))"#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("{:020}", 5))
+    .bind(fresh - 6)
+    .execute(&db.pool)
+    .await?;
+    recovery.0.store(5, Ordering::SeqCst);
+    boundary
+        .ingest_receipt(&db.pool, &receipt, &seed().sign(&receipt).to_bytes())
+        .await?;
+
+    projection.projection_epoch = "4".into();
+    watermark.projection_epoch = "4".into();
+    let snapshot = serde_json::to_vec(&projection)?;
+    boundary
+        .ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    let raw = serde_json::to_vec(&watermark)?;
+    boundary
+        .ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(fresh).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(fresh).execute(&db.pool).await?;
+    assert_eq!(worker.run_worker(100).await?.blocked, 1);
+
+    sqlx::query("UPDATE account_character_snapshots SET source_observed_at=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(early)
+        .execute(&db.pool)
+        .await?;
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    projection.source_observed_at = fresh.to_string();
+    let snapshot = serde_json::to_vec(&projection)?;
+    boundary
+        .ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    watermark.complete_through = fresh.to_string();
+    watermark.observed_at = fresh.to_string();
+    let raw = serde_json::to_vec(&watermark)?;
+    boundary
+        .ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    assert_eq!(worker.run_worker(100).await?.blocked, 1);
+
+    sqlx::query("UPDATE account_character_snapshots SET projection_revision='2',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(fresh).execute(&db.pool).await?;
+    assert_eq!(worker.run_worker(100).await?.finalized, 1);
+    db.close().await
+}

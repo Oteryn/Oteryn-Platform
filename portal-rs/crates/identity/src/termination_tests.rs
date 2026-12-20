@@ -77,9 +77,20 @@ struct BoundaryFixture {
     authorized: AtomicBool,
     blocked: AtomicBool,
     fail_revoke: AtomicBool,
+    fail_reconcile: bool,
     finalization_gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 }
 impl Boundary for BoundaryFixture {
+    fn reconcile<'a>(&'a self, _: &'a PgPool, _: i64) -> BoundaryFuture<'a> {
+        Box::pin(async move {
+            if self.fail_reconcile {
+                Err(Error::UnknownState)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn authorize<'a>(
         &'a self,
         _: &'a mut Transaction<'_, Postgres>,
@@ -2738,5 +2749,29 @@ async fn postgres_legacy_staff_invitation_disposal_waits_for_delivery_lease() ->
     assert_eq!(ids().await?, remaining);
     retention.run(10).await?;
     assert_eq!(ids().await?, remaining);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_due_worker_runs_due_work_when_reconciliation_fails() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let boundary = Arc::new(BoundaryFixture {
+        fail_reconcile: true,
+        ..BoundaryFixture::default()
+    });
+    let worker = service(&db, boundary)?;
+    let account = db.account().await?;
+    let pending = request(&worker, account).await?;
+    db.due(pending.id).await?;
+    assert!(matches!(
+        worker.run_worker(1).await,
+        Err(Error::UnknownState)
+    ));
+    let finalized: bool =
+        sqlx::query_scalar("SELECT finalized_at IS NOT NULL FROM account_terminations WHERE id=$1")
+            .bind(pending.id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(finalized);
     db.close().await
 }

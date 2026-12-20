@@ -3270,3 +3270,256 @@ async fn postgres_email_request_rechecks_session_after_pending_change_wait() -> 
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_recovery_renews_failed_delivery_with_original_revert_and_retry_limit()
+-> TestResult {
+    let (db, service, account, key) = start_recovery_attempt().await?;
+    let (first_confirmation, revert) = latest_tokens(&db.pool).await?;
+    let deadline: OffsetDateTime =
+        sqlx::query_scalar("SELECT revert_until FROM account_email_changes")
+            .fetch_one(&db.pool)
+            .await?;
+    for _ in 0..3 {
+        sqlx::query(
+            "UPDATE account_email_change_mail SET delivery_attempts=3
+             WHERE recipient=$1 AND delivered_at IS NULL AND body<>''",
+        )
+        .bind(RECOVERY_RETRY_TARGET)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            service
+                .recover(recovery_request(RECOVERY_RETRY_TARGET, "bad key"))
+                .await?,
+            Outcome::Refused
+        );
+        assert_eq!(
+            service
+                .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+                .await?,
+            Outcome::Requested
+        );
+        assert_eq!(
+            service
+                .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+                .await?,
+            Outcome::Refused
+        );
+    }
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp() WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+            .await?,
+        Outcome::Refused
+    );
+    let saved_deadline: OffsetDateTime = sqlx::query_scalar(
+        "SELECT revert_until FROM account_email_changes WHERE cancelled_at IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(saved_deadline, deadline);
+    assert_eq!(
+        service.confirm(&first_confirmation).await?,
+        Outcome::Refused
+    );
+    assert_eq!(service.revert(&revert).await?, Outcome::Cancelled);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_primary_revert_restores_backup_across_delayed_swap_and_replacements() -> TestResult
+{
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    let original: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at)
+         VALUES($1,'first@example.invalid',clock_timestamp()) RETURNING verified_at",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
+         VALUES($1,sha256(uuidv7()::text::bytea),now()+interval '1 hour','first@example.invalid',$2)",
+    )
+    .bind(account)
+    .bind(original)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (primary, revert) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&primary).await?, Outcome::Confirmed);
+    assert_eq!(
+        service.request(account, input(false, true)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+    sqlx::query(
+        "UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE kind='primary'",
+    )
+    .execute(&db.pool)
+    .await?;
+    age_old_address_notices(&db.pool).await?;
+    assert_eq!(service.apply_due().await?, 1);
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=clock_timestamp() WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let backup = Request {
+        email: "last@example.invalid".into(),
+        email_confirmation: "last@example.invalid".into(),
+        ..input(false, true)
+    };
+    assert_eq!(service.request(account, backup).await?, Outcome::Requested);
+    let (confirm, later_revert) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+    assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
+    let restored: (String, String, OffsetDateTime) = sqlx::query_as(
+        "SELECT a.email,b.email,b.verified_at FROM accounts a
+         JOIN account_backup_emails b ON b.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        restored,
+        (
+            "old@example.invalid".into(),
+            "first@example.invalid".into(),
+            original
+        )
+    );
+    let reset_retired: bool = sqlx::query_scalar(
+        "SELECT used_at IS NOT NULL FROM account_password_resets WHERE account_id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(reset_retired);
+    assert_eq!(service.revert(&later_revert).await?, Outcome::Refused);
+    assert_eq!(service.revert(&revert).await?, Outcome::Refused);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_signed_in_backup_recovery_resumes_only_its_original_kind() -> TestResult {
+    let (db, mut service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    service.security = Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
+        db.pool.clone(),
+        [9; 32],
+    )));
+    let (key, digest) = crate::recovery_key::Argon2Slot::acquire()
+        .await?
+        .generate_candidate()
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
+    )
+    .bind(account)
+    .bind(digest)
+    .execute(&db.pool)
+    .await?;
+    let request = |backup| Request {
+        proof: key.clone(),
+        ..input(true, backup)
+    };
+    assert_eq!(
+        service.request(account, request(true)).await?,
+        Outcome::Requested
+    );
+    let (old_confirmation, _) = latest_tokens(&db.pool).await?;
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp() WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, request(false)).await?,
+        Outcome::Refused
+    );
+    assert_eq!(
+        service.request(account, request(true)).await?,
+        Outcome::Requested
+    );
+    assert_eq!(service.confirm(&old_confirmation).await?, Outcome::Refused);
+    let (fresh_confirmation, _) = latest_tokens(&db.pool).await?;
+    assert_eq!(
+        service.confirm(&fresh_confirmation).await?,
+        Outcome::BackupConfirmed
+    );
+    assert_eq!(
+        service.confirm(&fresh_confirmation).await?,
+        Outcome::Refused
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_owner_management_with_recovery_key_fences_session_and_consumes_once() -> TestResult
+{
+    let (db, mut service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    service.security = Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
+        db.pool.clone(),
+        [9; 32],
+    )));
+    let (key, digest) = crate::recovery_key::Argon2Slot::acquire()
+        .await?
+        .generate_candidate()
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
+    )
+    .bind(account)
+    .bind(digest)
+    .execute(&db.pool)
+    .await?;
+    let version: String = sqlx::query_scalar(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at)
+         VALUES($1,'backup@example.invalid',now()) RETURNING extract(epoch FROM verified_at)::text",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    let csrf = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT sha256('owner session'::bytea),id,$2,'fixture',now()+interval '1 hour',now()+interval '2 hours',native_security_generation FROM accounts WHERE id=$1",
+    ).bind(account).bind(&csrf).execute(&db.pool).await?;
+    let manage = |binding: String| {
+        service.manage(
+            crate::mutation_actor::MutationActor::browser(account, binding),
+            ManageRequest {
+                action: ManageAction::RemoveBackup,
+                target: version.clone(),
+                current_password: "test-password".into(),
+                proof: key.clone(),
+                recovery: true,
+            },
+        )
+    };
+    assert_eq!(manage("b".repeat(64)).await?, Outcome::Refused);
+    assert!(confirmed_backup(&db.pool, account).await?);
+    assert_eq!(manage(csrf.clone()).await?, Outcome::BackupRemoved);
+    assert_eq!(manage(csrf).await?, Outcome::Refused);
+    let (sessions, uses): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM web_sessions WHERE account_id=$1),
+                (SELECT count(*) FROM account_recovery_key_events WHERE account_id=$1 AND kind='used')",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((sessions, uses), (0, 1));
+    assert!(!confirmed_backup(&db.pool, account).await?);
+    db.close().await
+}
