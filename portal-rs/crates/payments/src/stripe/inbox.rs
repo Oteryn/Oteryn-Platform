@@ -909,15 +909,19 @@ impl Service {
         }
         let reversal = matches!(state, EventState::Refunded | EventState::Chargeback);
         // Full reversals must also account for any previous incremental effects.
+        // Journal a held loss so a later win can retire its exact capture reversal.
+        let lost_dispute = matches!(&effect.action, Action::Dispute(d) if d.status == "lost");
         let incremental = reversal
             && (effect.amount.minor_units != binding.minor_units
                 || binding.delivered
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT o.receipt_id IS NOT NULL OR EXISTS (
                          SELECT FROM coin_capture_reversals WHERE order_id=o.id
-                     ) FROM coin_purchase_orders o WHERE o.id=$1",
+                     ) OR ($2 AND o.state='processing' AND o.review_required)
+                     FROM coin_purchase_orders o WHERE o.id=$1",
                 )
                 .bind(binding.order_id)
+                .bind(lost_dispute)
                 .fetch_one(&mut **tx)
                 .await?);
         let coin_event = CoinEvent {
