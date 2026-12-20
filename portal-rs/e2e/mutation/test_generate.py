@@ -179,6 +179,10 @@ print(perf_counter() - started)
         for path, actions in expected.items():
             self.assertEqual({op for op, form in by_action.items() if form["actionVariants"] == [path]}, actions)
         self.assertIn({"name": "status", "value": "closed"}, by_action["moderate"]["submits"])
+        self.assertEqual(
+            [item["value"] for item in by_action["appeal"]["submits"] if item.get("name") == "appeal_status"],
+            ["reviewing", "accepted", "rejected"],
+        )
         self.assertIn("character_id", by_action["character_sanction"]["fields"])
         self.assertIn("duration_hours", by_action["apply_sanction"]["fields"])
         self.assertIn("target", by_action["apply_sanction"]["fields"])
