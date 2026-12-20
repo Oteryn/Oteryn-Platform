@@ -911,17 +911,45 @@ impl Service {
         }
         let reversal = matches!(state, EventState::Refunded | EventState::Chargeback);
         // Full reversals must also account for any previous incremental effects.
+        // Journal a held loss so a later win can retire its exact capture reversal.
+        let lost_dispute = matches!(&effect.action, Action::Dispute(d) if d.status == "lost");
         let incremental = reversal
             && (effect.amount.minor_units != binding.minor_units
                 || binding.delivered
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT o.receipt_id IS NOT NULL OR EXISTS (
                          SELECT FROM coin_capture_reversals WHERE order_id=o.id
-                     ) FROM coin_purchase_orders o WHERE o.id=$1",
+                     ) OR ($2 AND o.state='processing' AND o.review_required)
+                     FROM coin_purchase_orders o WHERE o.id=$1",
                 )
                 .bind(binding.order_id)
+                .bind(lost_dispute)
                 .fetch_one(&mut **tx)
                 .await?);
+        // A signed full refund while a full held loss alone closes the order is
+        // a duplicate reversal, as it was before such losses were journaled: it
+        // is ignored, and the win that retires the loss requeues it. Booked
+        // refund readbacks keep the journal path that settles their payout.
+        if incremental
+            && matches!(&effect.action, Action::Refund { payout: None, .. })
+            && effect.amount.minor_units == binding.minor_units
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT o.receipt_id IS NULL AND o.state='chargeback'
+                     AND o.code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'
+                     AND NOT EXISTS (
+                         SELECT FROM coin_capture_reversals r WHERE r.order_id=o.id
+                           AND (r.phase<>'lost' OR r.minor_units<>$2 OR r.coins<>0
+                                OR EXISTS (SELECT FROM stripe_dispute_reinstatements w
+                                           WHERE w.order_id=r.order_id AND w.reversal_id=r.id)))
+                 FROM coin_purchase_orders o WHERE o.id=$1",
+            )
+            .bind(binding.order_id)
+            .bind(binding.minor_units)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            return Ok((Some(Outcome::Ignored), false));
+        }
         let coin_event = CoinEvent {
             event_id: scoped_event_id(environment, merchant, &event.event_id)?,
             intent_id: binding.intent,
