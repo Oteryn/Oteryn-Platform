@@ -3198,7 +3198,7 @@
       ]
     },
     {
-      "source": "templates/playerdata/places.html:16",
+      "source": "templates/playerdata/places.html:17",
       "ordinal": 1,
       "action": "/{{ lang }}/atlas/places/participation",
       "actionVariants": [],
@@ -3220,7 +3220,7 @@
       ]
     },
     {
-      "source": "templates/playerdata/reports/email_settings.html:4",
+      "source": "templates/playerdata/reports/email_settings.html:5",
       "ordinal": 1,
       "action": "reports/email",
       "actionVariants": [],
@@ -5131,7 +5131,7 @@
       ]
     },
     {
-      "source": "crates/playerdata/src/reports/render.rs:153",
+      "source": "crates/playerdata/src/reports/render.rs:159",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -7336,7 +7336,7 @@
       "route": "/{lang}/account/journal/reports/email",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:486",
+          "source": "crates/playerdata/src/reports/http.rs:513",
           "handler": "preference"
         }
       ]
@@ -7346,7 +7346,7 @@
       "route": "/{lang}/account/journal/reports/notes",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:478",
+          "source": "crates/playerdata/src/reports/http.rs:505",
           "handler": "save_note"
         }
       ]
@@ -7356,7 +7356,7 @@
       "route": "/{lang}/account/journal/reports/weekly-note",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:487",
+          "source": "crates/playerdata/src/reports/http.rs:514",
           "handler": "save_weekly_note"
         }
       ]

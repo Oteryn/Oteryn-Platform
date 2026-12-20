@@ -3,6 +3,7 @@
 //! The source rechecks privacy, retention, ownership, restore and completeness
 //! on every call. Weekly reports require authoritative interval coverage.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
 use time::OffsetDateTime;
@@ -62,6 +63,7 @@ pub(crate) struct EmailPreference {
     enabled: bool,
     revision: i64,
     news_enabled: bool,
+    journal_opted_out: bool,
 }
 
 /// UTC Monday 00:00 inclusive to next Monday exclusive, only completed weeks.
@@ -221,14 +223,11 @@ fn session_experience(value: &str) -> Result<u128> {
     Ok(amount)
 }
 fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
-    if data.account_id != account
-        || !data.complete
-        || data.covered_start > week.start
-        || data.covered_end < week.end
-        || data.sessions.len() > 10000
-        || data.drops.len() > 50000
-    {
+    if data.account_id != account || data.sessions.len() > 10000 || data.drops.len() > 50000 {
         return Err(Error::Denied);
+    }
+    if !data.complete || data.covered_start > week.start || data.covered_end < week.end {
+        return Err(Error::Unavailable);
     }
     let mut times = std::collections::HashMap::new();
     let mut duration = 0_u128;
@@ -397,7 +396,7 @@ impl Reports {
         target.validate()?;
         let mut tx = self.pool.begin().await?;
         let since = self.source.authorize(&mut tx, account, target).await?;
-        let edit = sqlx::query_as(
+        let (revision, body) = sqlx::query_as(
             "SELECT a.pd_report_note_revision,n.body FROM accounts a
              LEFT JOIN pd_report_notes n ON n.account_id=a.id AND n.target_kind=$2
                AND n.target_id=$3 AND n.updated_at >= $4
@@ -411,7 +410,7 @@ impl Reports {
         .await?
         .ok_or(Error::Denied)?;
         tx.commit().await?;
-        Ok(edit)
+        Ok((note_form_revision(account, target, since, revision), body))
     }
 
     /// Empty text deletes a note. No markup is interpreted, no copied game text.
@@ -438,7 +437,27 @@ impl Reports {
         target.validate()?;
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
-        self.source.authorize(&mut tx, account, target).await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let since = self.source.authorize(&mut tx, account, target).await?;
+        if revision < 0 {
+            return Err(Error::Invalid);
+        }
+        let revision = if session_hash.is_some() {
+            let current = sqlx::query_scalar(
+                "SELECT pd_report_note_revision FROM accounts
+                 WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND NOT journal_opted_out",
+            )
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::Denied)?;
+            if revision != note_form_revision(account, target, since, current) {
+                return Err(Error::Conflict);
+            }
+            current
+        } else {
+            revision
+        };
         EditScope::ReportNote
             .advance(&mut tx, account, revision)
             .await?;
@@ -458,9 +477,10 @@ impl Reports {
         Ok(())
     }
     async fn email_state(&self, account: Uuid) -> Result<EmailPreference> {
-        let (enabled, revision, news_enabled) = sqlx::query_as(
-            "SELECT COALESCE(r.email_enabled,false), a.pd_report_email_revision,
-                    COALESCE(n.email_enabled,false)
+        let (enabled, revision, news_enabled, journal_opted_out) = sqlx::query_as(
+            "SELECT COALESCE(r.email_enabled,false) AND NOT a.journal_opted_out,
+                    a.pd_report_email_revision,
+                    COALESCE(n.email_enabled,false), a.journal_opted_out
              FROM accounts a LEFT JOIN pd_report_preferences r ON r.account_id=a.id
              LEFT JOIN account_notification_prefs n ON n.account_id=a.id AND n.category='news'
              WHERE a.id=$1",
@@ -472,6 +492,7 @@ impl Reports {
             enabled,
             revision,
             news_enabled,
+            journal_opted_out,
         })
     }
 
@@ -510,6 +531,14 @@ impl Reports {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         EditScope::Email.advance(&mut tx, account, revision).await?;
+        if enabled
+            && sqlx::query_scalar::<_, bool>("SELECT journal_opted_out FROM accounts WHERE id=$1")
+                .bind(account)
+                .fetch_one(&mut *tx)
+                .await?
+        {
+            return Err(Error::Denied);
+        }
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,revision=pd_report_preferences.revision+1,updated_at=now()")
             .bind(account).bind(enabled).execute(&mut *tx).await?;
         if let Some(hash) = session_hash
@@ -573,7 +602,7 @@ impl Reports {
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Denied)?;
         let mut tx = self.pool.begin().await?;
-        let current: Option<(String, String)> = sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE")
+        let current: Option<(String, String)> = sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND NOT journal_opted_out FOR SHARE")
             .bind(account).fetch_optional(&mut *tx).await?;
         let locale_code = match prepared.locale {
             oteryn_notify::Locale::Pl => "pl",
@@ -632,6 +661,20 @@ impl Reports {
         Ok(true)
     }
 }
+// Include the target and authorization cut in the browser's edit revision.
+fn note_form_revision(account: Uuid, target: Target, since: OffsetDateTime, revision: i64) -> i64 {
+    let digest = Sha256::new()
+        .chain_update(account.as_bytes())
+        .chain_update(target.id.as_bytes())
+        .chain_update(target.kind().as_bytes())
+        .chain_update(since.unix_timestamp_nanos().to_be_bytes())
+        .chain_update(revision.to_be_bytes())
+        .finalize();
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(bytes) & i64::MAX
+}
+
 fn validate_note_body(body: &str) -> Result<()> {
     if body.len() > 4000
         || body
