@@ -1992,10 +1992,6 @@ async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
             StatusCode::NOT_FOUND,
         )
         .await?;
-        let foreign_cursor =
-            format!("/admin/pages/{slug}/{other_locale}/revisions?before={baseline}");
-        let html = revision_get(&app, &foreign_cursor, StatusCode::OK).await?;
-        assert_revision_list(&html, []);
         revision_get(&forbidden, &history, StatusCode::FORBIDDEN).await?;
         revision_get(&disabled, &editor, StatusCode::NOT_FOUND).await?;
         revision_get(&disabled, &history, StatusCode::NOT_FOUND).await?;
@@ -2028,6 +2024,28 @@ async fn pre_backfill_staff_edits_preserve_the_seed_snapshot()
         assert_eq!(page_hidden(&older, "to")?.parse::<i64>()?, tied[9]);
         assert!(older.contains(&format!("href=\"{history}\"")));
         assert!(!older.contains("rel=\"next\""));
+        let end = revision_get(
+            &app,
+            &format!("{history}?before={baseline}"),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_revision_list(&end, []);
+        let foreign_cursor =
+            format!("/admin/pages/{slug}/{other_locale}/revisions?before={baseline}");
+        revision_get(&app, &foreign_cursor, StatusCode::NOT_FOUND).await?;
+        revision_get(
+            &app,
+            &format!("{history}?before={}", i64::MAX),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+        revision_get(
+            &app,
+            &format!("{history}?before=0"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
     }
     let still_live: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM editorial_pages e JOIN pages p ON e.page_id=p.id
@@ -2364,10 +2382,17 @@ async fn ticket_links_follow_availability_in_both_locales() -> Result<(), Box<dy
     let (root, pool, schema) = pages_database()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
-    for published in [true, false] {
+    for (published, expired) in [(true, false), (false, false), (false, true)] {
         if !published {
-            sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))")
-                .execute(&pool).await?;
+            sqlx::query(
+                "UPDATE editorial_pages
+                 SET published_at=CASE WHEN $1 THEN now()-interval '2 days' END,
+                     expires_at=CASE WHEN $1 THEN now()-interval '1 day' END
+                 WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))",
+            )
+            .bind(expired)
+            .execute(&pool)
+            .await?;
         }
         for tickets_enabled in [false, true] {
             let app = router_with_actions(
@@ -2402,6 +2427,11 @@ async fn ticket_links_follow_availability_in_both_locales() -> Result<(), Box<dy
                             }
                         )),
                         tickets_enabled,
+                        "{lang}/{route}, published={published}",
+                    );
+                    assert_eq!(
+                        html.contains(&text(lang, "faq-tickets-unavailable")),
+                        published && !tickets_enabled,
                         "{lang}/{route}, published={published}",
                     );
                     if matches!(*route, "help" | "support") || !published {

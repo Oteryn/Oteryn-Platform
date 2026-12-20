@@ -59,10 +59,11 @@ impl TestDb {
 
 // Session/grant rows are retained FOR UPDATE by authorization, so arrange a
 // database-clock grant deadline before starting, then observe it elapse while
-// the real mutation is blocked on this backend's audit table lock.
-async fn audit_wait<F, T>(
+// the operation is blocked on this backend's table lock.
+async fn grant_expiry_during_wait<F, T>(
     pool: &PgPool,
     context: CheckContext,
+    lock: &'static str,
     operation: F,
 ) -> Result<T, Box<dyn std::error::Error + Send + Sync>>
 where
@@ -70,9 +71,7 @@ where
     T: Send + 'static,
 {
     let mut blocker = pool.begin().await?;
-    sqlx::query("LOCK TABLE audit_log IN SHARE MODE")
-        .execute(&mut *blocker)
-        .await?;
+    sqlx::query(lock).execute(&mut *blocker).await?;
     let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
@@ -92,7 +91,7 @@ where
             tokio::task::yield_now().await;
         }
         Ok::<(), sqlx::Error>(())
-    }).await.map_err(|_| "mutation must reach audit wait and grant expiry within two seconds")??;
+    }).await.map_err(|_| "operation must reach the lock wait and grant expiry within two seconds")??;
     blocker.rollback().await?;
     Ok(tokio::time::timeout(std::time::Duration::from_secs(2), task).await??)
 }
@@ -103,7 +102,8 @@ async fn postgres_last_wait_grant_expiry_rolls_back_content() -> TestResult {
     let db = TestDb::open().await?;
     let pool = db.pool.clone();
     let context = db.context;
-    let result = audit_wait(&db.pool, context, async move {
+    let lock = "LOCK TABLE audit_log IN SHARE MODE";
+    let result = grant_expiry_during_wait(&db.pool, context, lock, async move {
         let auth = Authorizer::new(
             pool.clone(),
             oteryn_admin::web::PortalIdentity::configured(pool.clone()),
@@ -149,5 +149,66 @@ async fn postgres_last_wait_grant_expiry_rolls_back_content() -> TestResult {
             .await?,
         0
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_announcement_replay_rechecks_grant_after_receipt_wait() -> TestResult {
+    use crate::announcements::{Announcements, Error, Input};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = TestDb::open().await?;
+    let context = db.context;
+    let auth = Authorizer::new(
+        db.pool.clone(),
+        oteryn_admin::web::PortalIdentity::configured(db.pool.clone()),
+    );
+    let service = Announcements::new(db.pool.clone());
+    let key = uuid::Uuid::now_v7();
+    let input = Input {
+        publication_state: "draft".into(),
+        severity: "info".into(),
+        starts_at: time::OffsetDateTime::now_utc(),
+        ends_at: None,
+        title: "Receipt wait".into(),
+        body: "Body".into(),
+        action_label: None,
+        action_url: None,
+        title_pl: None,
+        body_pl: None,
+        action_label_pl: None,
+        translation_published_at: None,
+    };
+    let id = service
+        .save_with_key(&auth, context, None, input.clone(), Some(key))
+        .await?;
+    assert_eq!(
+        service
+            .save_with_key(&auth, context, None, input.clone(), Some(key))
+            .await?,
+        id
+    );
+    assert!(matches!(
+        service
+            .save_with_key(&auth, context, None, input.clone(), Some(Uuid::nil()))
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    let replay = grant_expiry_during_wait(
+        &db.pool,
+        context,
+        "LOCK TABLE staff_create_receipts IN SHARE MODE",
+        async move {
+            service
+                .save_with_key(&auth, context, None, input, Some(key))
+                .await
+        },
+    )
+    .await?;
+    assert!(matches!(
+        replay,
+        Err(Error::Authorization(oteryn_admin::rbac::Error::Denied))
+    ));
     db.close().await
 }

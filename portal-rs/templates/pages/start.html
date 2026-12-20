@@ -4,6 +4,7 @@
 {% block content %}
 <section class="op-panel op-stack">
   <h1>{{ title }}</h1>
+  {% if !ticket_notice.is_empty() %}<p role="status">{{ ticket_notice }}</p>{% endif %}
   <article class="op-stack">{{ body|safe }}</article>
 </section>
 {% let standalone_guide = false %}
