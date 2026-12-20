@@ -1543,6 +1543,26 @@ async fn postgres_pagination_language_and_caps() {
     sqlx::query("INSERT INTO news(slug,title,body,published_at) SELECT 'pagination-'||n,'English news','English body',now() FROM generate_series(1,26) n").execute(&pool).await.unwrap();
     let app =
         public_router(pool.clone()).layer(Extension(axum::extract::ConnectInfo(news_test_peer())));
+    for (path, lang) in [("/news", "en"), ("/news?lang=pl", "pl")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("accept-language", "en")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-language"], lang);
+        let body = to_bytes(response.into_body(), 100000).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains(&format!("lang=\"{lang}\""))
+        );
+    }
     let response = app
         .clone()
         .oneshot(Request::get("/news?lang=en").body(Body::empty()).unwrap())

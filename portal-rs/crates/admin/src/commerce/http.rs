@@ -398,25 +398,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     if !s.flags.payments && (intent.is_some() || event.is_some()) {
         return failure(locale, Error::Disabled);
     }
-    let qualification = if s.flags.payments {
-        match s.authorize(context, &Command::Reconcile).await {
-            Ok(()) => {
-                match qualification::Qualification::load(&s.pool, locale, intent, event).await {
-                    Ok(value) => Some(value),
-                    Err(error) => return failure(locale, error),
-                }
-            }
-            Err(Error::Denied) if intent.is_none() && event.is_none() => None,
-            Err(error) => return failure(locale, error),
-        }
-    } else {
-        None
-    };
-    let refund_providers = s.effects.refund_providers();
-    let mut refund_queue = false;
-    let mut refund_provider_unavailable = false;
-    let mut actions = vec![];
-    for (key, command) in [
+    let commands: Vec<_> = [
         ("grant", Command::Grant { days: 1 }),
         ("revoke", Command::Revoke),
         ("adjust", Command::Adjust { amount: 1 }),
@@ -430,31 +412,56 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ("reverse-transfer", Command::ReverseTransfer),
         ("refund", Command::Refund),
         ("refund-coins", Command::RefundCoins { coins: 1 }),
-    ] {
-        if command.validate(s.flags).is_err() {
+    ]
+    .into_iter()
+    .filter(|(_, command)| command.validate(s.flags).is_ok())
+    .collect();
+    let permissions = commands
+        .iter()
+        .map(|(_, command)| command.permission())
+        .chain(s.flags.payments.then(|| Command::Reconcile.permission()))
+        .collect();
+    let granted = match s.page_permissions(context, permissions).await {
+        Ok(granted) => granted,
+        Err(Error::Denied) => Default::default(),
+        Err(error) => return failure(locale, error),
+    };
+    let qualification = if s.flags.payments {
+        match granted.contains(&Command::Reconcile.permission()) {
+            true => {
+                match qualification::Qualification::load(&s.pool, locale, intent, event).await {
+                    Ok(value) => Some(value),
+                    Err(error) => return failure(locale, error),
+                }
+            }
+            false if intent.is_none() && event.is_none() => None,
+            false => return failure(locale, Error::Denied),
+        }
+    } else {
+        None
+    };
+    let refund_providers = s.effects.refund_providers();
+    let mut refund_queue = false;
+    let mut refund_provider_unavailable = false;
+    let mut actions = vec![];
+    for (key, command) in commands {
+        if !granted.contains(&command.permission()) {
             continue;
         }
-        match s.authorize(context, &command).await {
-            // Without a configured provider the request could never be
-            // approved, so only the queue of earlier requests stays visible.
-            Ok(()) if !refund_providers.can_submit(&command) => {
-                refund_queue |= key == "refund";
-                refund_provider_unavailable = true;
-            }
-            Ok(()) => {
-                refund_queue |= key == "refund";
-                actions.push(Action {
-                    key,
-                    title: locale.text(key),
-                    days: key == "grant",
-                    amount: key == "adjust",
-
-                    request: Uuid::now_v7(),
-                });
-            }
-            Err(Error::Denied) => (),
-            Err(error) => return failure(locale, error),
+        // Without a configured provider the request could never be approved.
+        // Keep the queue of earlier requests visible.
+        refund_queue |= key == "refund";
+        if !refund_providers.can_submit(&command) {
+            refund_provider_unavailable = true;
+            continue;
         }
+        actions.push(Action {
+            key,
+            title: locale.text(key),
+            days: key == "grant",
+            amount: key == "adjust",
+            request: Uuid::now_v7(),
+        });
     }
     let wallet_lookup = actions.iter().any(|action| action.key == "freeze-outgoing");
     let premium_lookup = actions.iter().any(|action| action.key == "grant");
