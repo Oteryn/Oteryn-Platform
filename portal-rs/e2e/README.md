@@ -535,6 +535,11 @@ explicit probe for every registered method in the local profile.
 `navigation.spec.mjs` checks every registered destination, exact group links and labels, the current
 section and keyboard and touch activation. The summary verifies the actor,
 method, status and profile from the executed probes in every project.
+Route expectations with a `spec` and `case` require that owning journey to
+pass once per project and attach matching `journey-route-responses` from the
+ledger recorder. For redirects, an expected destination distinguishes responses
+with the same status. The attachment contains route patterns and role names
+without request URLs, headers or form values.
 The local profile probes reminder routes for 404 because it supplies no Web Push
 transport. `content.spec.mjs` additionally publishes bilingual news,
 events and Wiki articles and exercises media upload/read/delete. `oauth.spec.mjs`

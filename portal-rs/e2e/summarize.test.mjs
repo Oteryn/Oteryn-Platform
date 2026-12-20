@@ -30,10 +30,14 @@ test('summarizer publishes only evidence from the matching clean capture', async
   writeFileSync(join(cwd, '.gitignore'), 'test-results/\n');
   write('ledger/forms.json', []);
   write('mutation/forms.json', { routes: [] });
-  const route = { crate: 'web', route: '/{lang}/example', flags: [] };
+  const route = { crate: 'web', route: '/{lang}/example', flags: [], methods: ['GET', 'POST'] };
   const inventory = { routes: [route], sections: [{ section: 'example', path: route.route, crate: route.crate }] };
   write('inventory.json', inventory);
-  write('route-expectations.json', [{ ...route, method: 'GET', status: 200, actor: 'anonymous' }]);
+  const writeProbe = {
+    ...route, method: 'POST', status: 302, actor: 'player', outcome: 'successful write',
+    redirect: '/{lang}/done', spec: 'specs/example.spec.mjs', case: 'submits the example',
+  };
+  write('route-expectations.json', [{ ...route, method: 'GET', status: 200, actor: 'anonymous' }, writeProbe]);
   const evidenceFiles = ['qualification.json', 'COVERAGE.md', 'REPORT.md'];
   for (const file of evidenceFiles) write(file, 'previous evidence');
   git('init', '-q');
@@ -44,23 +48,27 @@ test('summarizer publishes only evidence from the matching clean capture', async
   const capture = beginCapture();
   const projects = ['pl-1440', 'pl-390', 'en-1440', 'en-390'];
   const cases = (name, evidence) => {
-    const body = Buffer.from(JSON.stringify({ profile: 'local', ...evidence })).toString('base64');
+    const body = Buffer.from(JSON.stringify(evidence)).toString('base64');
     return projects.map(projectName => ({
       projectName, expectedStatus: 'passed',
       results: [{ status: 'passed', duration: 1, attachments: [{ name, body }] }],
     }));
   };
-  const save = ledger => write('test-results/results.json', {
+  const save = (ledger, redirect = writeProbe.redirect) => write('test-results/results.json', {
     config: { metadata: { ledger }, projects: projects.map(name => ({ name })) },
     stats: { startTime: '2026-12-01T00:00:00.000Z', duration: 8 },
     suites: [{ specs: [
       {
         title: 'route web /{lang}/example [GET anonymous]', file: 'routes.spec.mjs',
-        tests: cases('route-coverage', { ...route, actor: 'anonymous', method: 'GET', status: 200 }),
+        tests: cases('route-coverage', { ...route, profile: 'local', actor: 'anonymous', method: 'GET', status: 200 }),
+      },
+      {
+        title: writeProbe.case, file: writeProbe.spec,
+        tests: cases('journey-route-responses', [{ ...writeProbe, profile: 'local', redirect }]),
       },
       {
         title: 'registry example: destination and shared shell', file: 'navigation.spec.mjs',
-        tests: cases('navigation-coverage', { section: 'example', actor: 'player' }),
+        tests: cases('navigation-coverage', { profile: 'local', section: 'example', actor: 'player' }),
       },
     ] }],
   });
@@ -83,7 +91,12 @@ test('summarizer publishes only evidence from the matching clean capture', async
   assert.equal(qualification.sourceTreeSha256, sourceHash.digest('hex'));
   assert.equal(qualification.status, 'PASS');
   assert.deepEqual(Object.keys(qualification.projects), projects);
-  assert.match(published[1], /Routes covered: 1;.*Registry sections covered: 1\/1/);
+  assert.match(published[1], /Routes covered: 2;.*Registry sections covered: 1\/1/);
+  save(capture, '/{lang}/example');
+  assert.equal(summarize().status, 1);
+  assert.deepEqual(JSON.parse(read('qualification.json')).routes.map(row => row.result), ['PASS', 'UNCOVERED']);
+  save(capture);
+  publish();
   const refuse = (message, ...args) => {
     const previous = evidenceFiles.map(read);
     const result = summarize(...args);
