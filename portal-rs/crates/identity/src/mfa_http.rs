@@ -38,6 +38,7 @@ const CHALLENGE_RETURN_KEY: &str = "mfa_return";
 const STEP_UP_PENDING: SessionKey<String> = SessionKey::new("mfa_step_up_pending");
 const STEP_UP_COMPLETED: SessionKey<bool> = SessionKey::new("mfa_step_up_completed");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
+const STAFF_RETURN: SessionKey<String> = SessionKey::new("identity.staff_return");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
 const CHALLENGE_PATH: &str = "/mfa/challenge";
@@ -678,6 +679,31 @@ async fn pending(
         .map_err(unavailable)?
         .map(|_| (token, step_up.is_some())))
 }
+/// A lapsed challenge restarts at its sign-in form. Only an issued challenge
+/// carries its validated staff destination back into that form.
+async fn restart_login(
+    language: Language,
+    session: &BrowserSession,
+) -> Result<Response, StatusCode> {
+    let issued = session
+        .get(PENDING)
+        .await
+        .map_err(unavailable)?
+        .is_some_and(|token| !token.is_empty());
+    let destination = if issued {
+        session
+            .get(STAFF_RETURN)
+            .await
+            .map_err(unavailable)?
+            .filter(|target| staff_host::shared_return_path(target).is_some())
+    } else {
+        None
+    };
+    let query = destination
+        .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
+        .map_or_else(String::new, |query| format!("?{query}"));
+    Ok(redirect(language, &format!("/login{query}")))
+}
 async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
@@ -690,7 +716,7 @@ async fn show_challenge(
         if let Some(account) = session.account_id().await {
             return signed_in_challenge(language, &session, attempt, account).await;
         }
-        return Ok(redirect(language, "/login"));
+        return restart_login(language, &session).await;
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
@@ -1254,7 +1280,7 @@ async fn challenge(
         return Ok(*r);
     }
     let Some((token, step_up)) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+        return restart_login(language, &session).await;
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
