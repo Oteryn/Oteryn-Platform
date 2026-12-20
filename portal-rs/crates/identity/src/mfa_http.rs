@@ -8,7 +8,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{ConnectInfo, OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -39,6 +39,7 @@ const STAFF_CHALLENGE_RETURN: SessionKey<String> = SessionKey::new(STAFF_CHALLEN
 const SHARED_CHALLENGE_RETURN_KEY: &str = "identity.shared_staff_challenge_return";
 const SHARED_CHALLENGE_RETURN: SessionKey<String> = SessionKey::new(SHARED_CHALLENGE_RETURN_KEY);
 const CHALLENGE_RETURN_KEY: &str = "mfa_return";
+const STAFF_RETURN: SessionKey<String> = SessionKey::new("identity.staff_return");
 const STEP_UP_PENDING: SessionKey<String> = SessionKey::new("mfa_step_up_pending");
 const STEP_UP_COMPLETED: SessionKey<bool> = SessionKey::new("mfa_step_up_completed");
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
@@ -296,11 +297,44 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
             *request.uri_mut() = uri;
         }
     }
+    let staff = request.extensions().get::<StaffHost>();
+    let staff_page = staff.is_some();
+    let default_staff_destination = staff.and_then(StaffHost::destination) == Some("/admin");
+    let staff_query = staff_login_query(staff, request.extensions().get::<SharedStaffReturn>());
+    let language = Language::for_request(&request);
+    let post = request.method() == Method::POST;
     let mut response = if recovery_off {
         StatusCode::NOT_FOUND.into_response()
     } else {
         next.run(request).await
     };
+    if !staff_query.is_empty() {
+        if post
+            && matches!(
+                response.status(),
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+            )
+        {
+            response = oteryn_web::render_form_refusal(
+                response.status(),
+                &Page {
+                    login_query: staff_query,
+                    ..Page::new(language, "restart", staff_page)
+                },
+            );
+        } else if response.status() == StatusCode::FOUND
+            && let Some(location) = response.headers_mut().get_mut(header::LOCATION)
+            && let Ok(path) = location.to_str()
+            && matches!(
+                path,
+                "/en/login" | "/pl/login" | "/en/mfa/challenge" | "/pl/mfa/challenge"
+            )
+            && !(default_staff_destination && path.ends_with(CHALLENGE_PATH))
+            && let Ok(target) = HeaderValue::from_str(&format!("{path}{staff_query}"))
+        {
+            *location = target;
+        }
+    }
     if security_request {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
@@ -386,6 +420,7 @@ impl Page {
     fn title(&self) -> String {
         match self.mode {
             "login" | "challenge" if self.staff => staff_host::title(self.language),
+            "restart" => self.text("mfa-restart-title"),
             "login" => self.text("shell-login"),
             "disable" => self.text("mfa-disable-title"),
             _ => self.text("mfa-title"),
@@ -455,6 +490,17 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
     }
     Ok(response)
 }
+fn staff_login_query(staff: Option<&StaffHost>, shared: Option<&SharedStaffReturn>) -> String {
+    staff.map_or_else(
+        || {
+            shared
+                .and_then(SharedStaffReturn::login_query)
+                .unwrap_or_default()
+        },
+        StaffHost::login_query,
+    )
+}
+
 /// The native selection or the staff destination this sign-in form submits with.
 fn login_query(
     attempt: LoginAttempt,
@@ -729,6 +775,7 @@ async fn show_challenge(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     (staff, shared_host): ChallengeSurface,
+    shared: Option<Extension<SharedStaffReturn>>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
@@ -741,10 +788,27 @@ async fn show_challenge(
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
+    let native_query = attempt.query();
+    let mut login_query = String::new();
+    if native_query.is_empty() && (staff.is_some() || shared.is_some()) {
+        login_query = staff_login_query(staff.as_deref(), shared.as_deref());
+        if login_query.is_empty() {
+            login_query = session
+                                .get(if staff.is_some() { STAFF_CHALLENGE_RETURN } else { SHARED_CHALLENGE_RETURN })
+                .await
+                .map_err(unavailable)?
+                .as_deref()
+                .and_then(staff_host::shared_return_path)
+                .filter(|target| staff.is_none() || *target != "/admin")
+                .and_then(staff_host::return_query)
+                .unwrap_or_default();
+        }
+    }
     render_page(
         Page {
             step_up,
-            native_query: attempt.query(),
+            native_query,
+            login_query,
             ..Page::new(language, "challenge", staff.is_some())
         },
         &session,
@@ -1014,7 +1078,7 @@ async fn establish(
             .as_str()
             .and_then(staff_host::shared_return_path)
             .map(str::to_owned);
-        let legacy_staff = data["identity.staff_return"]
+        let legacy_staff = data[STAFF_RETURN.name()]
             .as_str()
             .filter(|_| shared_host)
             .and_then(staff_host::shared_return_path)

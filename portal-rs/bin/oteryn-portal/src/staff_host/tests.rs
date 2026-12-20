@@ -285,13 +285,15 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
 #[tokio::test]
 async fn staff_host_admits_the_season_pass_operator_page() -> TestResult {
     let routes = Router::new().route(
-        "/{lang}/pass/operator",
+        "/{lang}/admin/pass/operator",
         axum::routing::get(|| async { StatusCode::OK }),
     );
     let app = layer(routes, panel(true), None);
     for (path, status) in [
-        ("/en/pass/operator", StatusCode::OK),
-        ("/pl/pass/operator", StatusCode::OK),
+        ("/en/admin/pass/operator", StatusCode::OK),
+        ("/en/pass/operator", StatusCode::NOT_FOUND),
+        ("/pl/admin/pass/operator", StatusCode::OK),
+        ("/pl/pass/operator", StatusCode::NOT_FOUND),
         ("/pass/operator", StatusCode::NOT_FOUND),
         ("/en/pass/operator/extra", StatusCode::NOT_FOUND),
         ("/en/pass", StatusCode::NOT_FOUND),
@@ -629,7 +631,14 @@ async fn finish_mfa(
     ])?;
     let response = app.clone().oneshot(post(action, &cookie, form)?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let challenge = response.headers()[header::LOCATION].to_str()?.to_owned();
+    let suffix = action.split_once('?').map_or("", |(_, query)| query);
+    let expected = if suffix.starts_with("next=") && (host == PUBLIC || suffix != "next=%2Fadmin") {
+        format!("/en/mfa/challenge?{suffix}")
+    } else {
+        "/en/mfa/challenge".to_owned()
+    };
+    assert_eq!(challenge, expected);
     let pending_cookie = session_cookie(&response)?;
     assert_ne!(pending_cookie, cookie);
     if host != PUBLIC {
@@ -651,7 +660,7 @@ async fn finish_mfa(
     let response = app
         .clone()
         .oneshot(
-            browser_request("/en/mfa/challenge", host)
+            browser_request(&challenge, host)
                 .header(header::COOKIE, &pending_cookie)
                 .body(Body::empty())?,
         )
@@ -680,7 +689,7 @@ async fn finish_mfa(
     let data = serde_urlencoded::to_string([("_csrf", csrf), ("code", recovery_code)])?;
     let response = app
         .clone()
-        .oneshot(post("/en/mfa/challenge", &pending_cookie, data)?)
+        .oneshot(post(&challenge, &pending_cookie, data)?)
         .await?;
     assert_eq!(
         response.status(),
@@ -860,6 +869,58 @@ async fn postgres_shared_host_sign_in_returns_to_admin_destinations() -> TestRes
         finish_mfa(&app, pool, PUBLIC, &sign_in, email, code, "/en/").await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_mfa_restart_preserves_only_admin_destinations() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    let app = layer(
+        crate::mfa_http::compose(
+            public_routes(pool.clone()),
+            pool.clone(),
+            Mfa::new(pool.clone(), [7; 32]),
+            SessionLayer::new(pool),
+            false,
+        ),
+        panel(true),
+        None,
+    );
+    for (target, expected) in [
+        (
+            "%2Fen%2Fadmin%2Froles%2Fconfirm",
+            "/en/login?next=%2Fen%2Fadmin%2Froles%2Fconfirm",
+        ),
+        ("%2F%2Fexternal.example", "/en/login"),
+    ] {
+        let path = format!("/en/mfa/challenge?next={target}");
+        let response = app
+            .clone()
+            .oneshot(browser_request(&path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], expected);
+        let rejected = app
+            .clone()
+            .oneshot(
+                browser_request(&path, STAFF)
+                    .method(Method::POST)
+                    .header(header::ORIGIN, format!("https://{STAFF}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("_csrf=expired&code=invalid"))?,
+            )
+            .await?;
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        let html = String::from_utf8(to_bytes(rejected.into_body(), 64 * 1024).await?.to_vec())?;
+        if expected.contains('?') {
+            assert!(html.contains(&format!("href=\"{expected}\"")));
+        } else {
+            assert!(!html.contains("external.example"));
+        }
+    }
+    db.close().await
 }
 
 #[tokio::test]
@@ -1492,19 +1553,25 @@ async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
         ("email", email),
         ("password", "test password"),
     ])?;
+    let post = |path: &str, cookie: &str, data: String| {
+        browser_request(path, STAFF)
+            .method(Method::POST)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, format!("https://{STAFF}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(data))
+    };
     let response = app
         .clone()
-        .oneshot(
-            browser_request(sign_in, STAFF)
-                .method(Method::POST)
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, format!("https://{STAFF}"))
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(form))?,
-        )
+        .oneshot(post(sign_in, &cookie, form.clone())?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    let challenge = response.headers()[header::LOCATION].to_str()?.to_owned();
+    assert_eq!(challenge, "/en/mfa/challenge?next=%2Fadmin%2Froles");
+    let refused = app.clone().oneshot(post(sign_in, &cookie, form)?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let html = String::from_utf8(to_bytes(refused.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!("href=\"{sign_in}\"")));
     let pending = session_cookie(&response)?;
     assert_ne!(pending, cookie);
     let response = app
@@ -1514,20 +1581,21 @@ async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
     let data = serde_urlencoded::to_string([("_csrf", csrf_token(&html)?), ("code", &codes[1])])?;
+    assert!(html.contains(&format!("action=\"{challenge}\"")));
     let response = app
         .clone()
-        .oneshot(
-            browser_request("/en/mfa/challenge", STAFF)
-                .method(Method::POST)
-                .header(header::COOKIE, &pending)
-                .header(header::ORIGIN, format!("https://{STAFF}"))
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(Body::from(data))?,
-        )
+        .oneshot(post(&challenge, &pending, data.clone())?)
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()[header::LOCATION], "/admin/roles");
     let fresh = session_cookie(&response)?;
+    let refused = app
+        .clone()
+        .oneshot(post(&challenge, &pending, data)?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let html = String::from_utf8(to_bytes(refused.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!("href=\"{sign_in}\"")));
     let panel = app.clone().oneshot(get("/admin/roles", &fresh)?).await?;
     assert_eq!(panel.status(), StatusCode::OK);
     let stale = app.clone().oneshot(get("/admin/roles", &cookie)?).await?;
@@ -1562,7 +1630,10 @@ async fn postgres_staff_host_reauth_replaces_a_stale_proof() -> TestResult {
         )
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/en/mfa/challenge");
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "/en/mfa/challenge?next=%2Fadmin%2Froles"
+    );
     db.close().await?;
     Ok(())
 }
@@ -2292,4 +2363,312 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
         .await?;
     }
     Ok(())
+}
+
+async fn pass_publication_app(pool: PgPool) -> TestResult<Router> {
+    let (admin, pass) = crate::admin_and_pass_routes(pool.clone())?;
+    let app = public_routes(pool.clone())
+        .merge(admin)
+        .merge(crate::login_http::configured_router(pool.clone()));
+    let app = crate::mfa_http::configured(app, pool.clone(), None)
+        .await?
+        .merge(pass);
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool),
+        },
+        shell,
+    ));
+    let app = oteryn_minigames::with_browser_deadlines(oteryn_web::register::configured(app));
+    configured(app)
+}
+
+#[tokio::test]
+async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
+    const PROFILE: &str = "STAFF_PASS_PUBLICATION_TEST_PROFILE";
+    let Ok(profile) = std::env::var(PROFILE) else {
+        for (profile, pass, panel) in [
+            ("enabled", "true", "true"),
+            ("pass-off", "false", "true"),
+            ("panel-off", "true", "false"),
+        ] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "staff_host::tests::postgres_staff_pass_publication_from_dashboard",
+                    "--nocapture",
+                ])
+                .env(PROFILE, profile)
+                .env("OTERYN_SEASON_PASS_ENABLED", pass)
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", STAFF)
+                .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_MFA", "true")
+                .env("OTERYN_MFA_KEY", "07".repeat(32))
+                .status()?;
+            assert!(result.success(), "profile {profile}");
+        }
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let mut app = pass_publication_app(pool.clone()).await?;
+    let enabled = profile == "enabled";
+    let panel_enabled = profile != "panel-off";
+    let email = "pass-operator@example.test";
+    let (account, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let cookie = if panel_enabled {
+        finish_mfa(&app, STAFF, "/en/login", email, &codes[0], "/admin").await?
+    } else {
+        String::new()
+    };
+    let older = if enabled {
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "INSERT INTO pass_seasons (id, starts_at, ends_at, price)
+             VALUES (uuidv7(), now()+interval '150 days', now()+interval '192 days', 50)
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await?
+        .to_string()
+    } else {
+        String::new()
+    };
+    let mut published: Vec<uuid::Uuid> = Vec::new();
+    for (lang, days) in [("en", 45), ("pl", 100)] {
+        let path = format!("/{lang}/admin/pass/operator");
+        let legacy = format!("/{lang}/pass/operator");
+        let get_staff = |path: &str| {
+            browser_request(path, STAFF)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+        };
+        let dashboard = app
+            .clone()
+            .oneshot(get_staff(&format!("/admin?lang={lang}"))?)
+            .await?;
+        if panel_enabled {
+            assert_eq!(dashboard.status(), StatusCode::OK);
+            let dashboard = to_bytes(dashboard.into_body(), 128 * 1024).await?;
+            assert_eq!(
+                String::from_utf8(dashboard.to_vec())?.contains(&format!("href=\"{path}\"")),
+                enabled,
+                "staff dashboard publication link for {lang}",
+            );
+        } else {
+            assert_eq!(dashboard.status(), StatusCode::NOT_FOUND);
+        }
+
+        for (host, target) in [(PUBLIC, path.as_str()), (PUBLIC, &legacy), (STAFF, &legacy)] {
+            for method in [Method::GET, Method::POST] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        browser_request(target, host)
+                            .method(method)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{host}{target}");
+            }
+        }
+        if panel_enabled {
+            let response = app
+                .clone()
+                .oneshot(get_staff(&format!("/{lang}/pass"))?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        let page = app.clone().oneshot(get_staff(&path)?).await?;
+        if !enabled {
+            assert_eq!(page.status(), StatusCode::NOT_FOUND);
+            let response = app
+                .clone()
+                .oneshot(
+                    browser_request(&path, STAFF)
+                        .method(Method::POST)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            // Anonymous GETs redirect to sign-in before route dispatch.
+            let response = app
+                .clone()
+                .oneshot(
+                    browser_request(&format!("/{lang}/pass"), PUBLIC)
+                        .method(Method::HEAD)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                response.status(),
+                if panel_enabled {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::UNAUTHORIZED
+                },
+            );
+            continue;
+        }
+        assert_eq!(page.status(), StatusCode::OK);
+        let page = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(page.contains(&format!("<html lang=\"{lang}\"")));
+        assert!(page.contains(&format!("action=\"{path}\"")));
+        assert!(page.contains(&format!("href=\"/admin?lang={lang}\"")));
+        assert!(page.contains(&older));
+        for season in &published {
+            assert!(page.contains(&season.to_string()));
+        }
+        let csrf = csrf_token(&page)?;
+        let season = uuid::Uuid::now_v7();
+        let start = time::OffsetDateTime::now_utc() + time::Duration::days(days);
+        let format = &time::format_description::well_known::Rfc3339;
+        let definition = serde_json::json!({
+            "id": season,
+            "starts_at": start.format(format)?,
+            "ends_at": (start + time::Duration::days(42)).format(format)?,
+            "price": 50,
+            "challenges": [{
+                "id": uuid::Uuid::now_v7(), "source": "portal",
+                "metric": "daily_puzzles.solved", "target": 3, "xp": 5,
+            }],
+            "rewards": [{
+                "id": uuid::Uuid::now_v7(), "paid": false,
+                "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+            }],
+        })
+        .to_string();
+        let staff_origin = format!("https://{STAFF}");
+        let public_origin = format!("https://{PUBLIC}");
+        let post = |origin: &str, token: &str, definition: &str| -> TestResult<_> {
+            let body = serde_urlencoded::to_string([("_csrf", token), ("definition", definition)])?;
+            Ok(browser_request(&path, STAFF)
+                .method(Method::POST)
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))?)
+        };
+        for (origin, token, input, expected) in [
+            (
+                public_origin.as_str(),
+                csrf,
+                definition.as_str(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                &staff_origin,
+                "bad-token",
+                &definition,
+                StatusCode::FORBIDDEN,
+            ),
+            (&staff_origin, csrf, "{}", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let response = app.clone().oneshot(post(origin, token, input)?).await?;
+            assert_eq!(response.status(), expected, "{path}");
+        }
+        let response = app
+            .clone()
+            .oneshot(post(&staff_origin, csrf, &definition)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response.headers()[header::LOCATION].to_str()?;
+        assert_eq!(location, path);
+
+        // Rebuild the application against the same database before following the redirect and retrying.
+        app = pass_publication_app(pool.clone()).await?;
+        let response = app.clone().oneshot(get_staff(location)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let schedule =
+            String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        let season_text = season.to_string();
+        assert!(schedule.contains(&season_text));
+        let replay = app
+            .clone()
+            .oneshot(post(&staff_origin, csrf, &definition)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM pass_seasons WHERE id=$1),
+                    (SELECT count(*) FROM pass_challenges WHERE season_id=$1),
+                    (SELECT count(*) FROM pass_rewards WHERE season_id=$1),
+                    (SELECT count(*) FROM audit_log WHERE actor=$2
+                         AND action='pass.season.published' AND target=CAST($1 AS uuid)::text)",
+        )
+        .bind(season)
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(counts, (1, 1, 1, 1));
+        published.push(season);
+    }
+    if enabled {
+        // Move the first season into its active window to exercise the player reader.
+        sqlx::query(
+            "UPDATE pass_seasons SET starts_at=starts_at-interval '46 days',
+                 ends_at=ends_at-interval '46 days' WHERE id=$1",
+        )
+        .bind(published[0])
+        .execute(pool)
+        .await?;
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    browser_request(&format!("/{lang}/pass"), PUBLIC)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let page =
+                String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+            assert!(page.contains(&format!("/{lang}/pass/{}/progress", published[0])));
+            assert!(page.contains("test.frame"));
+            assert!(!page.contains("/pass/operator"));
+        }
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE permission='events.publish' AND role_id IN
+                 (SELECT role_id FROM account_roles WHERE account_id=$1)",
+        )
+        .bind(account)
+        .execute(pool)
+        .await?;
+        for lang in ["en", "pl"] {
+            let path = format!("/{lang}/admin/pass/operator");
+            let dashboard = app
+                .clone()
+                .oneshot(
+                    browser_request(&format!("/admin?lang={lang}"), STAFF)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(dashboard.status(), StatusCode::OK);
+            let dashboard =
+                String::from_utf8(to_bytes(dashboard.into_body(), 128 * 1024).await?.to_vec())?;
+            assert!(!dashboard.contains(&path));
+            let response = app
+                .clone()
+                .oneshot(
+                    browser_request(&path, STAFF)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    let totals: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM pass_seasons),
+                (SELECT count(*) FROM audit_log WHERE action='pass.season.published')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(totals, if enabled { (3, 2) } else { (0, 0) });
+    db.close().await
 }

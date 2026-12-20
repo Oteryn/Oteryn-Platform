@@ -725,3 +725,4 @@ economy-state-incomplete = Niekompletne
 economy-state-suppressed = Ukryte
 economy-coverage-gap = Gra nie dostarczyła jeszcze danych dla klucza { $key }
 character-service-operations = Operacje usług postaci
+season-pass-operations = Obsługa przepustki sezonowej

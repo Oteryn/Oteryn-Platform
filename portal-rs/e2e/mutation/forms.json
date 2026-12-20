@@ -3099,7 +3099,7 @@
     {
       "source": "templates/pass/operator.html:43",
       "ordinal": 1,
-      "action": "/{{ lang }}/pass/operator",
+      "action": "/{{ lang }}/admin/pass/operator",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -8125,7 +8125,7 @@
     },
     {
       "method": "POST",
-      "route": "/{lang}/pass/operator",
+      "route": "/{lang}/admin/pass/operator",
       "sources": [
         {
           "source": "crates/minigames/src/pass/operator.rs:49",

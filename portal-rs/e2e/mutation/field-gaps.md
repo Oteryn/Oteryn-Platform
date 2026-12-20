@@ -367,7 +367,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/collection/pvp.html:161` · `POST /{lang}/collection-pvp` · `id`, `op`
 - `templates/collection/pvp.html:205` · `POST /{lang}/collection-pvp` · `id`, `op`, `price`, `request`, `version`
 - `templates/minigames/league.html:38` · `POST /{lang}/league/prediction` · `choice`, `epoch`, `event`, `generation`, `revision`, `world`
-- `templates/pass/operator.html:43` · `POST /{lang}/pass/operator` · `definition`
+- `templates/pass/operator.html:43` · `POST /{lang}/admin/pass/operator` · `definition`
 - `templates/pass/page.html:25` · `POST /{lang}/pass/{season}/buy` · `operation`
 - `templates/pass/page.html:44` · `POST /{lang}/pass/{season}/progress` · `challenge`
 - `templates/pass/page.html:74` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`

@@ -647,7 +647,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (route === '/mfa/oauth') status = 400;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
-  if (route === '/pass/operator' && actor !== 'staff') status = 403;
+  if (route === '/admin/pass/operator' && actor !== 'staff') status = 403;
   let pathname = target;
   if (target === '/') pathname = `/${locale}/`;
   if (target === '/forgot-password') pathname = `/${locale}${target}`;
@@ -668,7 +668,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (route === `/download/${missingSampleId}` || route === '/download/missing-e2e') status = 404;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
-    if (!unmounted && ((signInRequired.test(route) && route !== '/pass/operator') || route === '/password/change')) {
+    if (!unmounted && ((signInRequired.test(route) && route !== '/admin/pass/operator') || route === '/password/change')) {
       return { status: 200, pathname: route === '/password/change' ? '/login' : `/${lang}/login`, document: true };
     }
     if (route === '/atlas/private-markers' || route.startsWith('/atlas/bestiary/')) status = 401;

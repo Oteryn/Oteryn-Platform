@@ -4,7 +4,7 @@ use crate::{
 };
 use oteryn_identity::{
     accounts::{address_available, normalize_email},
-    email_change::text,
+    email_change::{readiness, text},
     reset::valid_email,
     verify::token_hash,
 };
@@ -222,7 +222,12 @@ impl Edit {
                 address,
                 origin,
             } => {
-                if protected || actor == target || !verified || status != "active" {
+                if protected
+                    || actor == target
+                    || !verified
+                    || status != "active"
+                    || !readiness::agreed(&mut *db, &origin).await?
+                {
                     return Err(Error::Forbidden);
                 }
                 let Some(request) =

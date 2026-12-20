@@ -725,3 +725,4 @@ economy-state-incomplete = incomplete
 economy-state-suppressed = suppressed
 economy-coverage-gap = { $key } source coverage not yet delivered by Game
 character-service-operations = Character service operations
+season-pass-operations = Season pass operations

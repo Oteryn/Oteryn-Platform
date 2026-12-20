@@ -238,7 +238,7 @@ async fn staff_duplicate_create_requests_return_one_receipt() -> TestResult {
         .account("manager@example.invalid", Some("platform_admin"))
         .await?;
     let target = db.account(RECIPIENT, None).await?;
-    let app = db.compose(configured_router(db.pool.clone())?);
+    let app = db.compose(configured_router(db.pool.clone(), false)?);
 
     let path = "/admin/newsletter";
     let key = actor.hidden(&app, path, "request_key").await?;
@@ -328,7 +328,7 @@ async fn staff_collision_retries_recover_world_and_invitation_receipts() -> Test
     let other = db
         .account("another@example.invalid", Some("platform_admin"))
         .await?;
-    let app = db.compose(configured_router(db.pool.clone())?);
+    let app = db.compose(configured_router(db.pool.clone(), false)?);
 
     let world: Uuid = sqlx::query_scalar(
         "INSERT INTO world_status(id,name) VALUES(uuidv7(),'World') RETURNING id",
@@ -419,7 +419,7 @@ async fn legacy_invite_redemption_waits_for_panel_reenable() -> TestResult {
         .await?;
     let recipient = db.account(RECIPIENT, None).await?;
     let outsider = db.account("outsider@example.invalid", None).await?;
-    let enabled = db.compose(configured_router(db.pool.clone())?);
+    let enabled = db.compose(configured_router(db.pool.clone(), false)?);
     let off = db.compose(invitations::acceptance_router(
         db.pool.clone(),
         panel_config(false),
@@ -516,7 +516,7 @@ async fn character_service_counts_require_staff_host_panel_and_mfa() -> TestResu
         .account("operator@example.invalid", Some("game_master_senior"))
         .await?;
     let other = db.account("player@example.invalid", None).await?;
-    let enabled = configured_router(db.pool.clone())?;
+    let enabled = configured_router(db.pool.clone(), false)?;
     let off = character_services_router(db.pool.clone(), panel_config(false));
     for lang in ["en", "pl"] {
         let path = format!("/{lang}/admin/character-services");

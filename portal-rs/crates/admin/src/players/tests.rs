@@ -2461,10 +2461,20 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
     );
 }
 
+async fn email_change_presence(pool: &PgPool, origin: &str) -> (PgConnection, PgConnection) {
+    use oteryn_identity::email_change::readiness::{Role, advertise};
+
+    (
+        advertise(pool, Role::Web, origin).await.unwrap(),
+        advertise(pool, Role::Worker, origin).await.unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn postgres_http_staff_assisted_email_change() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let _presence = email_change_presence(&db.pool, "https://portal.example.invalid").await;
     sqlx::query(
         "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
          VALUES($1,'staff@example.invalid','synthetic-hash','active','en',now())",
@@ -2679,6 +2689,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
             ("missing-smtp", None),
             ("invalid-tls", None),
             ("invalid-origin", None),
+            ("worker-absent", None),
             ("disabled", None),
             ("split-host", Some("https://localhost:18443")),
             ("matched-worker", Some(ORIGIN)),
@@ -2743,6 +2754,11 @@ async fn postgres_staff_email_requires_worker_delivery() {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active',$3,now())")
             .bind(id).bind(email).bind(locale).execute(&db.pool).await.unwrap();
     }
+    let _presence = if matches!(case.as_str(), "ready" | "matched-worker") {
+        Some(email_change_presence(&db.pool, ORIGIN).await)
+    } else {
+        None
+    };
     let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let app = http::configured_router(db.pool.clone(), false).unwrap();
     let path = format!("/admin/players/{}", db.target);
@@ -2895,6 +2911,7 @@ async fn postgres_staff_email_replay_preserves_password_reset_cancellation() {
     const ORIGIN: &str = "https://portal.example.invalid";
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let _presence = email_change_presence(&db.pool, ORIGIN).await;
     for (id, email) in [
         (db.approver, "admin@example.invalid"),
         (db.target, OWNER_EMAIL),

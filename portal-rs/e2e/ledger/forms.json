@@ -5972,9 +5972,9 @@
   {
     "template": "templates/pass/operator.html",
     "line": 43,
-    "action": "/{lang}/pass/operator",
+    "action": "/{lang}/admin/pass/operator",
     "method": "POST",
-    "route_pattern": "/{lang}/pass/operator",
+    "route_pattern": "/{lang}/admin/pass/operator",
     "crate": "minigames",
     "fields": [
       "_csrf",

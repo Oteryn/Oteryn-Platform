@@ -232,6 +232,7 @@ impl Cleanup for EnforcementExpiry {
 #[derive(Debug)]
 pub struct Registry {
     disabled: Vec<String>,
+    email_change_origin: Option<String>,
     coin_refunds: Option<Arc<oteryn_payments::refund_policy::Dispatch>>,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     schedules: BTreeMap<String, i32>,
@@ -250,6 +251,7 @@ impl Default for Registry {
                 oteryn_admin::rbac::staff::MAIL_JOB.into(),
                 "cleanup.staff-invite-rollback".into(),
             ],
+            email_change_origin: None,
             coin_refunds: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
@@ -498,6 +500,10 @@ async fn run_until(
     progress_interval: Duration,
     on_drain: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::email_change::readiness;
+    let _email_presence = registry.email_change_origin.as_ref().map(|origin| {
+        readiness::Presence::start(pool.clone(), readiness::Role::Worker, origin.clone())
+    });
     let recovery = async {
         if let Some(cleanup) = &registry.staff_invite_recovery {
             // An older worker can discard an outbox job it doesn't recognize.
@@ -972,6 +978,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         )?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
+        if worker.service.ready() {
+            registry.email_change_origin = Some(worker.service.origin.clone());
+        }
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
     }
     let admin_control = oteryn_admin::control::Config::from_env();

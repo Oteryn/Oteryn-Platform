@@ -1058,6 +1058,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
             console_enabled: true,
             tickets_enabled: true,
             commerce_enabled: true,
+            season_pass_publication: false,
         }));
     let links = [
         ("/console/dashboard", Permission::GameOpsRead),
@@ -1130,6 +1131,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
                 console_enabled: false,
                 tickets_enabled,
                 commerce_enabled: false,
+                season_pass_publication: false,
             }));
         let response = request(
             case_panel,

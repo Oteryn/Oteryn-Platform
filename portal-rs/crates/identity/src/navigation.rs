@@ -46,10 +46,7 @@ pub fn mfa_enabled() -> bool {
 }
 
 fn email_change_enabled() -> bool {
-    enabled("OTERYN_ACCOUNT_EMAIL_CHANGE")
-        && oteryn_notify::smtp::configured_public_origin()
-            .is_some_and(|origin| crate::email_change::valid_origin(&origin))
-        && std::env::var("OTERYN_MFA_KEY").is_ok_and(|key| crate::mfa::valid_token(&key))
+    crate::email_change::readiness::configured_web_origin(|key| std::env::var(key).ok()).is_some()
 }
 
 fn action_sections(registry: &mut Registry, pending_closure: bool) {
