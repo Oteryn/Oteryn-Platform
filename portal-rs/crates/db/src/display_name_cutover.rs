@@ -5,6 +5,8 @@ use sqlx::{
 
 pub(super) const CANONICAL_DISPLAY_NAME: i64 = 20261202102900;
 const DISPLAY_NAME_REVISION: i64 = 20261207100070;
+pub(super) const DISPLAY_NAME_SYNC: i64 = 20261207100160;
+const DISPLAY_NAME_RECONCILIATION: i64 = 20261220120430;
 
 pub(super) async fn apply(
     connection: &mut PgConnection,
@@ -80,6 +82,28 @@ pub(super) async fn apply(
         .find(|migration| migration.version == DISPLAY_NAME_REVISION)
         .ok_or(MigrateError::VersionMissing(DISPLAY_NAME_REVISION))?;
     tx.apply(&migrator.table_name, revision).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn reconcile_and_install_mirror(
+    connection: &mut PgConnection,
+    migrator: &Migrator,
+) -> Result<(), MigrateError> {
+    migrator
+        .run_direct(Some(DISPLAY_NAME_SYNC - 1), connection, false)
+        .await?;
+
+    // Preserve the two inputs until reconciliation, mirroring and their
+    // receipts can commit together.
+    let mut tx = connection.begin().await?;
+    for version in [DISPLAY_NAME_RECONCILIATION, DISPLAY_NAME_SYNC] {
+        let migration = migrator
+            .iter()
+            .find(|migration| migration.version == version)
+            .ok_or(MigrateError::VersionMissing(version))?;
+        tx.apply(&migrator.table_name, migration).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
