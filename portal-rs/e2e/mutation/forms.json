@@ -7661,11 +7661,29 @@
       "sources": [
         {
           "source": "crates/identity/src/staff_confirmation_http.rs:23",
-          "handler": "sudo"
+          "handler": "sudo",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "support.enforcement.manage",
+              "game.sanction.read",
+              "game.sanction.enforce"
+            ]
+          }
         },
         {
           "source": "crates/identity/src/staff_confirmation_http.rs:27",
-          "handler": "sudo"
+          "handler": "sudo",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "support.enforcement.manage",
+              "game.sanction.read",
+              "game.sanction.enforce"
+            ]
+          }
         }
       ]
     },
@@ -7675,11 +7693,25 @@
       "sources": [
         {
           "source": "crates/identity/src/staff_confirmation_http.rs:13",
-          "handler": "sudo"
+          "handler": "sudo",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.roles.grant"
+            ]
+          }
         },
         {
           "source": "crates/identity/src/staff_confirmation_http.rs:14",
-          "handler": "sudo"
+          "handler": "sudo",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "admin.roles.grant"
+            ]
+          }
         }
       ]
     },

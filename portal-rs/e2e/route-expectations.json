@@ -4597,7 +4597,34 @@
     "actor": "anonymous",
     "method": "GET",
     "status": 404,
-    "reason": "The binary requires an available enforcement profile and exchange to mount confirmation."
+    "reason": "The binary requires an available enforcement profile and exchange to mount confirmation.",
+    "journey": {
+      "actor": "game_master_senior",
+      "spec": "specs/panels/gm-enforce.spec.mjs",
+      "case": "Staff moderation publishes a password-confirmed Game sanction once",
+      "method": "POST",
+      "status": 302,
+      "outcome": "confirmed",
+      "reason": "Valid confirmation returns staff to sanction creation and permits one durable issuance.",
+      "additionalChecks": [
+        {
+          "method": "GET",
+          "status": 200,
+          "reason": "Authorized staff opens the localized confirmation form from sanction creation."
+        },
+        {
+          "method": "POST",
+          "status": 403,
+          "reason": "The confirmation form requires CSRF."
+        },
+        {
+          "method": "POST",
+          "status": 302,
+          "outcome": "incorrect-password",
+          "reason": "An incorrect password returns to confirmation without recording it."
+        }
+      ]
+    }
   },
   {
     "crate": "minigames",
