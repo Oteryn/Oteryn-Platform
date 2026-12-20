@@ -181,22 +181,22 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/community/world_uptime.html:69` · `POST /admin/world-operations` · `summary_en`, `summary_pl`
 - `templates/status/staff.html:62` · `POST /admin/status/incidents/{id}/update` · `message_en`, `message_pl`, `publication_key`
 - `templates/status/staff.html:70` · `POST /admin/status/incidents/{id}/resolve` · `message_en`, `message_pl`, `publication_key`
-- `crates/admin/src/support_web.rs:1113` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
-- `crates/admin/src/support_web.rs:1128` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
-- `crates/admin/src/support_web.rs:1308` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
+- `crates/admin/src/support_web.rs:1117` · `POST /admin/moderation/enforcement/{id}/step-up` · `code`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/support/tickets/{id}` · `action`, `body`, `internal`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/support/tickets/{id}` · `action`, `lock_version`, `reason`, `status`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/support/tickets/{id}` · `action`, `assignee`, `lock_version`, `reason`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/reports/{id}` · `action`, `clear_moderator_notes`, `lock_version`, `moderator_notes`, `public_outcome`, `status`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `reason`, `target`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/reports/{id}` · `action`, `lock_version`, `public_outcome`, `reason`, `sanction`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `duration_hours`, `lock_version`, `moderator_notes`, `public_reason`, `target`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `category`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`, `public_reason`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `character_id`, `create`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `status`, `target`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `lock_version`
+- `crates/admin/src/support_web.rs:1132` · `POST /admin/moderation/enforcement/{id}` · `action`, `appeal_outcome`, `appeal_status`, `lock_version`
+- `crates/admin/src/support_web.rs:1312` · `POST /admin/moderation/enforcement/{id}` · `action`, `character`, `effective_at`, `expires_at`, `lock_version`, `moderator_notes`, `profile`, `public_reason`, `reason_code`, `target`
 
 ## content
 

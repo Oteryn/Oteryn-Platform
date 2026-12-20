@@ -214,6 +214,7 @@ impl Backend for TestBackend {
                 report: None,
                 appeal_status: None,
                 enforcement: Some(EnforcementDetails {
+                    account_sanction: false,
                     target: Uuid::now_v7(),
                     category: "MUTE".into(),
                     effective_at: 1900000000,

@@ -2004,6 +2004,31 @@ async fn stored_console_browser_query_verified_result_and_ownership(
                 );
             }
         }
+        sqlx::query("UPDATE admin_control_requests SET operation='world.list',status='queued',expires_at=clock_timestamp()+interval '60 seconds',target=$2,params='{}' WHERE request_id=$1")
+            .bind(request.request_id)
+            .bind(&world_target)
+            .execute(&pool)
+            .await?;
+        let prior = channel
+            .read(
+                actor,
+                "agent-a",
+                Operation::Worlds,
+                None,
+                Some(request.request_id),
+            )
+            .await?;
+        assert!(matches!(prior.status, QueryStatus::Pending));
+        let foreign = channel
+            .read(
+                Uuid::now_v7(),
+                "agent-a",
+                Operation::Worlds,
+                None,
+                Some(request.request_id),
+            )
+            .await?;
+        assert!(matches!(foreign.status, QueryStatus::Unavailable));
         sqlx::query("UPDATE admin_control_requests SET operation='world.list',status='succeeded',expires_at=clock_timestamp()+interval '60 seconds',target=$2,params=$3 WHERE request_id=$1").bind(request.request_id).bind(&world_target).bind(StoredChannel::ops_params(Operation::Worlds)).execute(&pool).await?;
     }
     let response = app

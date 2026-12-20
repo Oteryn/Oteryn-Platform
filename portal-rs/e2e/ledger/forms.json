@@ -7404,7 +7404,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1113,
+    "line": 1117,
     "action": "/admin/moderation/enforcement/{id}/step-up",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}/step-up",
@@ -7419,7 +7419,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7442,7 +7442,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7464,7 +7464,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -7486,7 +7486,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7510,7 +7510,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7532,7 +7532,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -7555,7 +7555,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7580,7 +7580,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7608,7 +7608,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7628,7 +7628,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7648,7 +7648,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7669,7 +7669,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7698,7 +7698,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7718,7 +7718,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1128,
+    "line": 1132,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -7740,7 +7740,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1308,
+    "line": 1312,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

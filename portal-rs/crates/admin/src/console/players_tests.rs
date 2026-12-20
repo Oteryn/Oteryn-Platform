@@ -20,6 +20,7 @@ fn audit_template_escapes_before_and_after_cells() -> Result<(), askama::Error> 
     page.section_with_query(
         "platform-source",
         Some(vec![SectionLine {
+            identifier: None,
             text: "Fixture".into(),
             changes: vec![Change {
                 field: "Example".into(),

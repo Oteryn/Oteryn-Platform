@@ -55,7 +55,11 @@
     <button class="op-button op-button--secondary" type="submit">{{ locale.text("coin-refund-submit") }}</button>
   </form>
   {% endif %}
-  {% if browser %}<p><a href="/{{ locale.0 }}/panel/payments/coin-checkout">{{ locale.text("sandbox-return") }}</a></p>{% endif %}
+  {% if browser %}
+  <p><a href="/{{ locale.0 }}/panel/payments/coin-checkout">{{ locale.text("sandbox-return") }}</a></p>
+  {% else if sandbox && !awaiting_payment %}
+  <p>{{ locale.text("coin-checkout-return") }}</p>
+  {% endif %}
 </main>
 </body>
 </html>

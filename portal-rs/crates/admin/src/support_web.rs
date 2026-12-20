@@ -1058,7 +1058,11 @@ async fn render_record(
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {
             let mut actions = Vec::new();
-            if character.is_none() && !retained_character {
+            let account_sanction = record
+                .enforcement
+                .as_ref()
+                .is_some_and(|details| details.account_sanction);
+            if create || (account_sanction && character.is_none() && !retained_character) {
                 if create {
                     actions.push(("apply_sanction", APPLY_SANCTION_FIELDS));
                     actions.push(("sanction", SANCTION_FIELDS));

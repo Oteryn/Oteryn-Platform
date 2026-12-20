@@ -470,7 +470,9 @@ impl Backend for StaffSupport {
             Area::Enforcement => {
                 "SELECT q.id,lock_version,public_reason,
                         CASE WHEN EXISTS (SELECT FROM sanctions s WHERE s.id=q.id AND s.withdrawn)
-                             THEN 'withdrawn' ELSE status END, appeal_status
+                             THEN 'withdrawn'
+                             WHEN q.status='active' AND q.expires_at<=extract(epoch FROM statement_timestamp())
+                             THEN 'expired' ELSE q.status END, appeal_status
                  FROM support_staff_sanction_queue q
                  ORDER BY COALESCE(appeal_status IN ('requested','reviewing'),false) DESC,created_at DESC,id DESC
                  LIMIT 30 OFFSET $1"
@@ -804,7 +806,8 @@ impl StaffSupport {
                          THEN 'expired' ELSE q.status END AS status,
                     q.message AS public_message,q.outcome AS public_outcome,
                     coalesce(d.moderator_notes,q.moderator_notes) AS private_message,
-                    q.account_id,coalesce(q.profile,q.category) AS category,q.effective_at,q.expires_at,q.appeal_status
+                    q.account_id,coalesce(q.profile,q.category) AS category,q.effective_at,q.expires_at,q.appeal_status,
+                    EXISTS (SELECT FROM sanctions s WHERE s.id=q.id AND s.enforcement_profile IS NULL) AS account_sanction
                  FROM support_staff_sanction_queue q
                  LEFT JOIN support_enforcement_decisions d ON d.id=q.id
                  WHERE q.id=$1"
@@ -852,6 +855,7 @@ impl StaffSupport {
             }
             let enforcement = if area == Area::Enforcement {
                 Some(EnforcementDetails {
+                    account_sanction: row.try_get("account_sanction")?,
                     target: row.try_get("account_id")?,
                     category: row.try_get("category")?,
                     effective_at: row.try_get("effective_at")?,
