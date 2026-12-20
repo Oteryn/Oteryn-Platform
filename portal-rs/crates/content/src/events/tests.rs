@@ -931,6 +931,10 @@ async fn public_html(app: &Router, path: &str) -> String {
         .oneshot(Request::get(path).body(Body::empty()).unwrap())
         .await
         .unwrap();
+    response_html(response, path).await
+}
+
+async fn response_html(response: axum::response::Response, path: &str) -> String {
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     String::from_utf8(
         to_bytes(response.into_body(), 2_000_000)
@@ -1784,16 +1788,20 @@ async fn postgres_event_alias_keeps_legacy_identity_across_languages() {
     db.close().await;
 }
 
-fn event_shell(pool: &PgPool) -> Router {
+fn with_portal_shell(app: Router, pool: &PgPool) -> Router {
     let mut registry = oteryn_ui::Registry::default();
     crate::navigation::register(&mut registry);
-    web::public_router(pool.clone()).layer(axum::middleware::from_fn_with_state(
+    app.layer(axum::middleware::from_fn_with_state(
         oteryn_web::chrome::Shell {
             registry,
             sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
         },
         crate::discovery::shell,
     ))
+}
+
+fn event_shell(pool: &PgPool) -> Router {
+    with_portal_shell(web::public_router(pool.clone()), pool)
 }
 
 fn footer_language_link<'a>(html: &'a str, locale: &str) -> &'a str {
@@ -1899,5 +1907,106 @@ async fn postgres_event_calendar_footer_preserves_month_and_page() {
         assert!(!target.contains("Earlier event"));
         assert!(target.contains("id=\"day-2096-04-01\""));
     }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_event_footer_switch_preserves_preview_revision_and_guard() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let (actor, auth, identity) = db.author().await;
+    let events = Events::new(db.pool.clone());
+    let mut content = draft("english-preview");
+    content.en.title = "English preview".into();
+    content.pl = Some(Translation {
+        title: "Polski podgląd".into(),
+        slug: "polski-podglad".into(),
+        summary: "Opis".into(),
+        body: "Treść".into(),
+    });
+    let id = events
+        .save(&auth, context(actor), None, content.clone())
+        .await
+        .unwrap();
+    let en = format!("/admin/events/{id}/preview/en/1");
+    let pl = format!("/admin/events/{id}/preview/pl/1");
+    let editor = format!("/admin/events/{id}/edit");
+    let app = with_portal_shell(staff(db.pool.clone(), identity.clone()), &db.pool);
+    let english = response_html(request(app.clone(), &en).await, &en).await;
+    let switched = footer_language_link(&english, "pl");
+    assert_eq!(switched, pl);
+    let polish = response_html(request(app.clone(), switched).await, switched).await;
+    assert!(polish.contains("<h1>Polski podgląd</h1>"));
+    assert_eq!(footer_language_link(&polish, "en"), en);
+    assert!(english.contains("<h1>English preview</h1>"));
+
+    let disabled = web::admin_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity.clone(),
+    );
+    let response = request(with_portal_shell(disabled, &db.pool), switched).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let denied = Identity {
+        actor: Uuid::now_v7(),
+        ..identity.clone()
+    };
+    assert_eq!(
+        request(staff(db.pool.clone(), denied), switched)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let no_mfa = Identity {
+        mfa: false,
+        ..identity
+    };
+    assert_eq!(
+        request(staff(db.pool.clone(), no_mfa), switched)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        format!("/admin/events/{id}/preview/xx/1"),
+        format!("/admin/events/{id}/preview/pl/0"),
+    ] {
+        assert_eq!(
+            request(app.clone(), &invalid).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        request(
+            web::public_router(db.pool.clone()),
+            "/pl/events/polski-podglad"
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    content.pl = None;
+    events
+        .save(&auth, context(actor), Some((id, 1)), content)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(app.clone(), switched).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let en = format!("/admin/events/{id}/preview/en/2");
+    let english = response_html(request(app.clone(), &en).await, &en).await;
+    let switched = footer_language_link(&english, "pl");
+    assert_eq!(switched, editor);
+    assert!(
+        response_html(request(app.clone(), switched).await, switched)
+            .await
+            .contains("English preview")
+    );
     db.close().await;
 }
