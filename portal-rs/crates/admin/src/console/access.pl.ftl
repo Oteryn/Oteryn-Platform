@@ -184,6 +184,7 @@ audit-value-restriction = Ograniczenie
 audit-value-suspension = Zawieszenie
 audit-target-hidden = Identyfikator strony ukryty
 audit-field-approved-by = Osoba zatwierdzająca
+audit-field-requested-by = Administrator składający wniosek
 audit-field-allowed = Dozwolone
 audit-field-confirmed = Potwierdzone
 audit-field-media-id = Identyfikator pliku

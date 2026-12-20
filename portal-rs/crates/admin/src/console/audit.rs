@@ -551,7 +551,11 @@ const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
     (&["rbac.role.created"], &["key", "permissions"]),
     (&["rbac.role.permissions_changed"], &["permissions"]),
     (
-        &["rbac.role.granted", "rbac.role.revoked"],
+        &[
+            "rbac.role.granted",
+            "rbac.role.revoked",
+            "rbac.first_admin.bootstrapped",
+        ],
         &["assigned", "role"],
     ),
     (&["players.kick"], &["native_security_generation"]),
@@ -746,7 +750,7 @@ fn display(lang: &str, action: &str, field: &str, value: &Value) -> Option<Strin
         {
             Some(workflow_label(lang, field, text))
         }
-        ("approved_by", Value::String(text)) => Uuid::parse_str(text).ok().map(|id| id.to_string()),
+        ("approved_by" | "requested_by", _) => Field::Id.value(value),
         ("locale", Value::String(text)) if matches!(text.as_str(), "en" | "pl") => {
             Some(text.clone())
         }
@@ -769,7 +773,11 @@ fn changes(lang: &str, action: &str, target: &str, before: &Value, after: &Value
     } else {
         after
     };
+    let initial_approver_requester = (action == "rbac.role.granted"
+        && after.get("bootstrap").and_then(Value::as_str) == Some("second-admin"))
+    .then_some("requested_by");
     fields(action, target)
+        .chain(initial_approver_requester)
         .filter_map(|field| {
             let previous = before.get(field).unwrap_or(&Value::Null);
             let current = after.get(field).unwrap_or(&Value::Null);
