@@ -42,7 +42,7 @@ fn verified(account: Uuid) -> CheckContext {
 
 #[test]
 fn permission_catalog_is_stable_unique_and_covered() {
-    assert_eq!(Permission::ALL.len(), 131);
+    assert_eq!(Permission::ALL.len(), 133);
     for role in BuiltInRole::ALL {
         for permission in [
             Permission::AdminAnalyticsView,
@@ -56,6 +56,8 @@ fn permission_catalog_is_stable_unique_and_covered() {
             Permission::RevokeStaffInvite,
             Permission::ViewRegistrationPolicy,
             Permission::ManageRegistrationPolicy,
+            Permission::ViewDataBrowser,
+            Permission::ManageDataBrowser,
             Permission::ViewPortalErrors,
             Permission::ResolvePortalErrors,
             Permission::IgnorePortalErrors,
