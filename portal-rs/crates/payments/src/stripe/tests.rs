@@ -8102,6 +8102,93 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_precredit_dispute_win_requeues_ignored_full_refund() -> TestResult {
+    precredit_dispute_win_requeues_ignored_full_refund(false).await
+}
+
+#[tokio::test]
+async fn postgres_historical_precredit_dispute_win_requeues_ignored_full_refund() -> TestResult {
+    precredit_dispute_win_requeues_ignored_full_refund(true).await
+}
+
+async fn precredit_dispute_win_requeues_ignored_full_refund(historical: bool) -> TestResult {
+    let schema = if historical {
+        Schema::Without(20261220120200)
+    } else {
+        Schema::Latest
+    };
+    let (mut h, mut provider) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), schema).await?;
+    if !historical {
+        h.enable_dispute_reinstatement(&mut provider)?;
+    }
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "held_refund_capture",
+            now - 10,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let loss = qualified_dispute(&order, "held_refund_loss", "lost", now - 5);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_held_refund_loss").await?, "applied");
+    let held = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(held.state, OrderState::Processing);
+    assert!(held.review_required && held.receipt_id.is_none());
+
+    let mut refund = partial_reversal(&order, "held_refund", false, now - 2, true);
+    refund["data"]["object"]["amount_refunded"] = json!(499);
+    h.deliver(&refund, StatusCode::OK).await?;
+    assert_eq!(h.journal_status("evt_held_refund").await?, "ignored");
+
+    let win = qualified_dispute(&order, "held_refund_win", "won", now - 1);
+    h.deliver(&win, StatusCode::OK).await?;
+    if historical {
+        assert_eq!(h.journal_status("evt_held_refund_win").await?, "ignored");
+        h.enable_dispute_reinstatement(&mut provider)?;
+        oteryn_db::migrate(&h.pool).await?;
+        assert_eq!(h.journal_status("evt_held_refund_win").await?, "pending");
+        h.run_recovery(&provider).await?;
+    }
+    assert_eq!(h.journal_status("evt_held_refund_win").await?, "applied");
+    assert_eq!(h.journal_status("evt_held_refund").await?, "pending");
+
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_held_refund").await?, "applied");
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.receipt_id,
+        None
+    );
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    assert_eq!(h.deliver(&refund, StatusCode::OK).await?["replay"], true);
+    h.close().await
+}
+
 fn proved_loss(order: &CoinOrder, name: &str, timestamp: i64, minor: i64) -> Value {
     let mut loss = partial_reversal(order, name, true, timestamp, true);
     loss["data"]["object"]["amount"] = json!(minor);
