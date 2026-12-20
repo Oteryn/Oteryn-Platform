@@ -1615,6 +1615,7 @@ const MERCHANT: &str = "acct_qualification";
 #[derive(Default)]
 struct QualifiedRemote {
     refuse_refund: bool,
+    refund_post_gate: Option<RefundPostGate>,
     sandbox: bool,
     merchant: Option<&'static str>,
     fail_first: Option<Timeout>,
@@ -1630,6 +1631,12 @@ struct QualifiedRemote {
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
     state: Mutex<RemoteState>,
+}
+
+#[derive(Default)]
+struct RefundPostGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[derive(Clone, Copy)]
@@ -1681,6 +1688,10 @@ impl Transport for QualifiedRemote {
                         .and_then(|value| value.to_str().ok())
                         .ok_or(Error::InvalidInput)?
                         .to_owned();
+                    if let Some(gate) = &self.refund_post_gate {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
                     state.refunds.push((key, amount));
                     state.refund_tag = form.get("metadata[oteryn_refund]").map(ToString::to_string);
@@ -12328,6 +12339,124 @@ fn pre_credit_win(order: &CoinOrder, amount: i64, timestamp: i64) -> Value {
     let mut win = qualified_dispute(order, "approved_dispute_win", "won", timestamp);
     win["data"]["object"]["amount"] = json!(amount);
     win
+}
+
+#[tokio::test]
+async fn postgres_pre_credit_refusal_preserves_full_refund_webhook() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        refuse_refund: true,
+        refund_post_gate: Some(RefundPostGate::default()),
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let now = webhook::now()?;
+    let (order, booking) = book_pre_credit_refund(&h, &provider, now - 10).await?;
+    let job = claim_refund_job(&h).await?;
+    let worker = refund_worker(&h, &provider);
+    let gate = remote
+        .refund_post_gate
+        .as_ref()
+        .ok_or("missing refund POST gate")?;
+    let mut refund = partial_reversal(&order, "full_refund_during_post", false, now, true);
+    refund["data"]["object"]["amount_refunded"] = json!(499);
+    let webhook = async {
+        gate.entered.notified().await;
+        let result = h.deliver(&refund, StatusCode::OK).await;
+        gate.release.notify_one();
+        assert_eq!(result?["outcome"], "applied");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (delivery, webhook) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(worker.deliver(&job), webhook)
+    })
+    .await?;
+    delivery?;
+    webhook?;
+
+    worker.deliver(&job).await?;
+    assert_eq!(h.deliver(&refund, StatusCode::OK).await?["replay"], true);
+    assert_pre_credit_settled(
+        &h,
+        &order,
+        &booking,
+        OrderState::Refunded,
+        "refused",
+        "coin_purchase.refund_refused",
+    )
+    .await?;
+    let closed = h.coins.order(h.payer, order.request_id).await?;
+    assert!(!closed.review_required);
+    assert_eq!(closed.checkout_url, None);
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_paused_pre_credit_refunds_recover_pending_and_expired_jobs() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    for expired in [false, true] {
+        let remote = Arc::new(QualifiedRemote::default());
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let now = webhook::now()?;
+        let (order, booking) = book_pre_credit_refund(&h, &provider, now - 10).await?;
+        let live_job = if expired {
+            Some(claim_refund_job(&h).await?)
+        } else {
+            None
+        };
+        let mut refund = partial_reversal(&order, "full_refund_while_paused", false, now, true);
+        refund["data"]["object"]["amount_refunded"] = json!(499);
+        h.deliver(&refund, StatusCode::OK).await?;
+        remote.external_refunded.store(true, Ordering::SeqCst);
+
+        let recovery = refund_worker(&h, &provider).recovery(false);
+        if let Some(job) = live_job {
+            recovery.clean().await?;
+            assert_eq!(pre_credit_outcome(&h, &booking).await?, None);
+            sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+                .bind(job.id)
+                .execute(&h.pool)
+                .await?;
+        }
+        recovery.clean().await?;
+        recovery.clean().await?;
+        assert_pre_credit_settled(
+            &h,
+            &order,
+            &booking,
+            OrderState::Refunded,
+            "superseded",
+            "coin_purchase.refund_superseded",
+        )
+        .await?;
+        let state: (String, i32) = sqlx::query_as(
+            "SELECT state,attempts FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+        )
+        .bind(crate::refund_policy::JOB_KIND)
+        .bind(order.order_id.to_string())
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(state, ("done".into(), i32::from(expired)));
+        assert!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds
+                .is_empty()
+        );
+        h.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

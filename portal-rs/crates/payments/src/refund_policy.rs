@@ -1246,7 +1246,8 @@ async fn settle_pre_credit_in(
     } else if disposition != "refused" && purchase.state != "refunded" {
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
-                 code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
+                 code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',checkout_url=NULL,
+                 revision=revision+1,updated_at=now()
              WHERE id=$1 AND state='processing' AND receipt_id IS NULL",
         )
         .bind(refund.order)
@@ -1280,15 +1281,42 @@ async fn settle_pre_credit_in(
         .execute(&mut *tx)
         .await?;
     } else if disposition == "refused" {
-        sqlx::query(
-            "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
-             WHERE id=$1 AND code=$3",
+        // The signed full refund may have fenced the purchase while the
+        // provider POST was in flight. Its refusal only settles the booking.
+        let closed = sqlx::query(
+            "UPDATE coin_purchase_orders o
+             SET state='refunded',code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',
+                 checkout_url=NULL,review_required=false,revision=revision+1,updated_at=now()
+             FROM payment_intents i
+             JOIN stripe_capture_evidence c ON c.order_id=$1
+             WHERE o.id=$1 AND c.environment=o.environment
+               AND c.minor_units=i.amount AND c.currency=i.currency AND i.id=o.payment_intent_id AND i.provider='stripe'
+               AND i.state='refunded' AND o.state='processing' AND o.receipt_id IS NULL
+               AND o.code='COIN_ORDER_REVERSAL_REVIEW_REQUIRED'
+               AND EXISTS (
+                   SELECT FROM coin_purchase_reversals r JOIN payment_events e
+                     ON e.provider=r.provider AND e.provider_event_id=r.provider_event_id
+                   WHERE r.order_id=o.id AND r.provider=i.provider AND r.kind='refund'
+                     AND r.outcome='fenced' AND NOT r.partial AND r.debited=0
+                     AND r.payer_account_id=o.payer_account_id AND r.coins=o.coins
+                     AND e.intent_id=i.id AND e.state='refunded'
+               )",
         )
         .bind(refund.order)
-        .bind(REFUSED_CODE)
-        .bind(QUEUED_CODE)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        if closed == 0 {
+            sqlx::query(
+                "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
+                 WHERE id=$1 AND code=$3",
+            )
+            .bind(refund.order)
+            .bind(REFUSED_CODE)
+            .bind(QUEUED_CODE)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     sqlx::query(
         "UPDATE stripe_pre_credit_refunds SET outcome=$3 WHERE order_id=$1 AND request_id=$2",
