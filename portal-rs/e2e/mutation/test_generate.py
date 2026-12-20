@@ -1,15 +1,57 @@
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 if __package__:
+    from . import generate
     from .generate import TAG, attributes, inventory
 else:
+    import generate
     from generate import TAG, attributes, inventory
 
 
 class InventoryTest(unittest.TestCase):
+    def test_inventory_excludes_inline_test_forms_and_routes(self):
+        with TemporaryDirectory() as temp:
+            portal = Path(temp)
+            source = portal / "crates/example/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("""\
+#[cfg(test)]
+mod fixtures {
+    fn test_only() {
+        let router = Router::new().route("/test-only", post(save));
+        let form = r#"<form method="post" action="/test-only"></form>"#;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only() {
+        let router = Router::new().route("/another-test", post(save));
+    }
+}
+
+fn production() {
+    let router = Router::new().route("/production", post(save));
+    let form = r#"<form method="post" action="/production"></form>"#;
+}
+""")
+            with patch.object(generate, "PORTAL", portal):
+                generated = inventory()
+
+        [form] = generated["forms"]
+        self.assertEqual(form["action"], "/production")
+        self.assertEqual(form["source"], "crates/example/src/lib.rs:18")
+        self.assertEqual(generated["routes"], [{
+            "method": "POST",
+            "route": "/production",
+            "sources": [{"source": "crates/example/src/lib.rs:17", "handler": "save"}],
+        }])
+
     def test_checked_in_form_inventories_match_source(self):
         for script in ("mutation/generate.py", "ledger/forms.py"):
             with self.subTest(script=script):
