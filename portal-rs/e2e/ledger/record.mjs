@@ -176,7 +176,7 @@ async function attribute(hit, headers) {
   try {
     hit.row.actor = await sessionActor(token, hit.fixtureDatabase);
   } catch {
-    hit.attempt.errors.add('session actor lookup');
+    hit.lookupFailed = true;
   }
 }
 
@@ -243,23 +243,28 @@ export async function flushRecorder(info) {
   const attempt = attempts.get(info);
   if (!attempt) return;
   await Promise.all(attempt.pages);
-  await Promise.all(attempt.hits.flatMap(hit => [hit.actor, hit.form]));
-  for (const hit of attempt.hits) {
-    if (hit.local && hit.row.status !== null && (!hit.actor || hit.missingHeaders)) {
+  // Only responses received at teardown can contribute evidence.
+  const hits = [...attempt.hits];
+  const received = new Set(hits.filter(hit => hit.row.status !== null));
+  const pending = new Map(hits.filter(hit => !received.has(hit)).map(hit => [hit, {...hit.row}]));
+  await Promise.all([...received].flatMap(hit => [hit.actor, hit.form]));
+  for (const hit of received) {
+    if (hit.lookupFailed) attempt.errors.add('session actor lookup');
+    if (hit.local && (!hit.actor || hit.missingHeaders)) {
       const { method, route_pattern, status } = hit.row;
       attempt.errors.add(`request header capture (${hit.resourceType} ${method} ${route_pattern ?? 'unmapped route'} ${status})`);
     }
   }
   const capture = info.config.metadata.ledger;
   if (capture) {
-    const lines = attempt.hits.map(hit => hit.row);
+    const lines = hits.map(hit => pending.get(hit) ?? hit.row);
     if (attempt.errors.size) lines.push({ recorder_errors: [...attempt.errors].sort() });
     mkdirSync(directory, { recursive: true });
     appendFileSync(attempt.file, lines.map(row => JSON.stringify({capture, ...row}) + '\n').join(''));
   }
   attempts.delete(info);
   if (attempt.errors.size) throw new Error(`Ledger recorder failed: ${[...attempt.errors].sort().join(', ')}`);
-  await attachJourneyResponses(info, attempt.hits);
+  await attachJourneyResponses(info, [...received]);
 }
 
 export function installRecorder() {
