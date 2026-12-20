@@ -2604,7 +2604,7 @@ async fn delayed_closure_rejections_retry_under_current_generation() -> TestResu
             let b = boundary(settings(), recovery.clone());
             let s = service(&db, b.clone());
             let account = db.account().await?;
-            let (_, close) = issue(&db, &s, account).await;
+            let (termination, close) = issue(&db, &s, account).await;
             if decision == Some("CANCEL") {
                 s.cancel(
                     account,
@@ -2653,7 +2653,37 @@ async fn delayed_closure_rejections_retry_under_current_generation() -> TestResu
                     Err(Error::UnknownState)
                 ));
             }
-            s.run_worker(100).await?;
+            let mut config = runtime_config(true);
+            config.recovery_generation = Some(4);
+            let restarted = config
+                .boundary(Arc::new(Local), true)?
+                .ok_or("closure boundary")?;
+            let worker = service(&db, restarted);
+            let command_count = "SELECT count(*) FROM plat3_closure_commands
+                                 WHERE termination_id=$1 AND command=$2";
+            let mut restore = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+                .fetch_one(&mut *restore)
+                .await?;
+            worker.run_worker(100).await?;
+            let held_count: i64 = sqlx::query_scalar(command_count)
+                .bind(termination.id)
+                .bind(&intent.command)
+                .fetch_one(&mut *restore)
+                .await?;
+            assert_eq!(held_count, 1, "the worker yielded to restore");
+            restore.commit().await?;
+
+            worker.run_worker(100).await?;
+            let retry_count: i64 = sqlx::query_scalar(command_count)
+                .bind(termination.id)
+                .bind(&intent.command)
+                .fetch_one(&db.pool)
+                .await?;
+            assert_eq!(
+                retry_count, 2,
+                "the worker committed the retry before a pending rescan"
+            );
             let pending = b.pending_intents(&db.pool, 0, 40).await?;
             let fresh = pending
                 .iter()
@@ -3518,20 +3548,29 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     let restore_actor = db.account().await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
         .bind(restore_actor).execute(&db.pool).await?;
+    let mut config = runtime_config(true);
+    config
+        .portfolio_authority
+        .clone_from(&b.portfolio_authority);
+    let current = config
+        .boundary(Arc::new(Local), true)?
+        .ok_or("closure boundary")?;
     assert!(matches!(
-        b.reconcile_quarantine(&db.pool, restore_actor, t.id, &hash)
+        current
+            .reconcile_quarantine(&db.pool, restore_actor, t.id, &hash)
             .await,
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
-        b.reconcile_quarantine(&db.pool, actor, t.id, &hash[..31])
+        current
+            .reconcile_quarantine(&db.pool, actor, t.id, &hash[..31])
             .await,
         Err(Error::InvalidInput)
     ));
     let (first, second) = during_restore(&db.pool, restore_actor, true, async {
         tokio::join!(
-            b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
-            b.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+            current.reconcile_quarantine(&db.pool, actor, t.id, &hash),
+            current.reconcile_quarantine(&db.pool, actor, t.id, &hash),
         )
     })
     .await?;
