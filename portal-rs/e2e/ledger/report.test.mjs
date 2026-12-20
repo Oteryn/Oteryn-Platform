@@ -60,10 +60,17 @@ test('coverage requires a response from the matching passing attempt', t => {
     form_action: {action: '/search', buttons: [null]},
     spec: 'specs/ledger.spec.mjs', test: 'search › submits', project: 'pl-1440', worker: 1, retry: 1,
   };
+  const confirmationRoute = '/{lang}/admin/moderation/enforcement/confirm';
+  const issuerRoles = ['game_master_senior', 'moderator'];
+  const confirmationResponses = [['GET', 200], ['POST', 302], ['POST', 403]];
   const requests = [
     hit,
     {...hit, route_pattern: '/admin/console/enforcement/step-up', method: 'POST', status: 303,
       form_action: {action: '/admin/console/enforcement/step-up', buttons: [null]}},
+    ...confirmationResponses.map(([method, status]) => ({
+      ...hit, route_pattern: confirmationRoute, method, status,
+      actor: issuerRoles, credential: 'session', form_action: null,
+    })),
     {...hit, route_pattern: '/account/recovery-key', method: 'POST', form_action: null, worker: 0, retry: 0},
     {...hit, project: 'en-390', worker: 2, retry: 0},
     {...hit, test: 'search › expected failure', retry: 0},
@@ -89,6 +96,13 @@ test('coverage requires a response from the matching passing attempt', t => {
     '/admin/pages/{slug}/{lang}',
     '/admin/pages/{slug}/{lang}/revisions/{source}/restore',
   ]);
+
+  const confirmation = rows.filter(row => row.id.startsWith('R-') && row.route === confirmationRoute);
+  assert.deepEqual(confirmation.map(row => [row.method, row.http_2xx_or_3xx, row.http_selected_4xx]).sort(),
+    [['GET', true, false], ['POST', true, true]]);
+  assert.deepEqual(confirmation.flatMap(row => row.evidence.map(({actor, credential, status}) =>
+    [row.method, status, actor, credential])).sort(), confirmationResponses.map(([method, status]) =>
+    [method, status, issuerRoles, 'session']).sort());
 
   report('--rows=F-web-26667257346850', '--gate');
   const scoped = JSON.parse(readFileSync(join(directory, 'ledger/ledger.json')));
