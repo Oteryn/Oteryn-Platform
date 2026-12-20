@@ -198,8 +198,11 @@ impl GameBoundary {
         ) {
             return Err(Error::UnknownState);
         }
-        if phase == "CLOSE" && crate::email_change::has_pending(&mut tx, account).await? {
-            return Err(Error::UnknownState);
+        if phase == "CLOSE" {
+            if crate::email_change::has_pending(&mut tx, account).await? {
+                return Err(Error::UnknownState);
+            }
+            super::super::check_role_survivors(&mut tx, account).await?;
         }
         // The finalized event and the financial disposition commit together.
         // A later verified reversal remains a reconciliation obligation, but

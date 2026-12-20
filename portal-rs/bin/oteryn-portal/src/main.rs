@@ -447,6 +447,7 @@ async fn run_configured(
             } else {
                 app
             };
+            let app = app.merge(credentials_http::configured_sanction_routes(db.clone())?);
             let app = app.merge(oteryn_admin::staff_invites::router(
                 db.clone(),
                 registration_delivery::staff_invite_key(&db),
@@ -677,7 +678,9 @@ async fn run_configured(
                 db.clone(),
             ));
             let app = app.merge(oteryn_wiki::places::configured_with_catalog(db.clone()));
-            let app = app.merge(oteryn_minigames::pass::web::configured_router(db.clone()));
+            let (pass_routes, season_pass_publisher) =
+                oteryn_minigames::pass::web::configured_router(db.clone());
+            let app = app.merge(pass_routes);
             let app = app.merge(oteryn_minigames::league::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
@@ -801,6 +804,11 @@ async fn run_configured(
                 },
                 staff_host::shell,
             ));
+            let app = if season_pass_publisher {
+                app.layer(axum::Extension(oteryn_admin::web::SeasonPassPublisher))
+            } else {
+                app
+            };
             let export_pool = db.clone();
             let app = app.layer(axum::Extension(vec![
                 oteryn_web::chrome::OwnerLink {

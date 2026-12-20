@@ -41,16 +41,15 @@ impl Operator {
     }
 
     pub(super) fn router(&self, mut csrf: CsrfConfig) -> Router {
-        csrf.trusted_origins
-            .push(format!("https://{}", self.host.to_ascii_lowercase()));
-        let mut sessions = SessionLayer::new(self.mfa.pool());
-        sessions.csrf = csrf;
+        csrf.trusted_origins = vec![format!("https://{}", self.host.to_ascii_lowercase())];
+        let sessions = SessionLayer::new(self.mfa.pool());
         Router::new()
             .route("/{lang}/pass/operator", get(status).post(publish))
             .layer(axum::middleware::from_fn_with_state(
                 sessions,
                 oteryn_web::session::middleware,
             ))
+            .layer(Extension(csrf))
             .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
             .layer(tower_http::limit::RequestBodyLimitLayer::new(
                 MAX_FORM_BYTES,
@@ -407,7 +406,12 @@ mod tests {
                 ..Flags::default()
             },
         };
-        let app = operator.router(CsrfConfig::default());
+        let app = operator
+            .router(CsrfConfig::default())
+            .layer(Extension(CsrfConfig {
+                trusted_origins: vec!["https://public.example.invalid".into()],
+                ..CsrfConfig::default()
+            }));
         let path = "/en/pass/operator";
         let season = Uuid::now_v7();
         let start = OffsetDateTime::now_utc() + Duration::days(45);
@@ -425,20 +429,22 @@ mod tests {
                 "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
             }],
         });
-        let post = |definition: &str| -> std::result::Result<_, axum::http::Error> {
-            let body = format!(
-                "_csrf={csrf}&definition={}",
-                definition.replace('+', "%2B").replace('&', "%26")
-            );
-            Ok(app.clone().oneshot(
-                Request::post(path)
-                    .header(header::HOST, &operator.host)
-                    .header(header::ORIGIN, "https://staff.example.invalid")
-                    .header(header::COOKIE, &cookie)
-                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(body))?,
-            ))
-        };
+        let post_from =
+            |definition: &str, origin: &str| -> std::result::Result<_, axum::http::Error> {
+                let body = format!(
+                    "_csrf={csrf}&definition={}",
+                    definition.replace('+', "%2B").replace('&', "%26")
+                );
+                Ok(app.clone().oneshot(
+                    Request::post(path)
+                        .header(header::HOST, &operator.host)
+                        .header(header::ORIGIN, origin)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))?,
+                ))
+            };
+        let post = |definition: &str| post_from(definition, "https://staff.example.invalid");
         let definition = definition.to_string();
         assert_eq!(post(&definition)?.await?.status(), StatusCode::FORBIDDEN);
         let role: Uuid = sqlx::query_scalar(
@@ -461,6 +467,12 @@ mod tests {
         assert_eq!(
             post("{}")?.await?.status(),
             StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_from(&definition, "https://public.example.invalid")?
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
         );
         assert_eq!(post(&definition)?.await?.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&definition)?.await?.status(), StatusCode::CONFLICT);

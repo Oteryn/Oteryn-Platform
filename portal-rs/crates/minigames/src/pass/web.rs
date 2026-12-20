@@ -164,7 +164,7 @@ pub fn router<A: Authority + 'static, P: Payment + 'static, R: Rewards + 'static
 }
 /// Platform progress uses the account authority. Spending stays testing-only,
 /// and Game delivery stays unavailable until the Store adapter is qualified.
-pub fn configured_router(pool: PgPool) -> Router {
+pub fn configured_router(pool: PgPool) -> (Router, bool) {
     let enabled = std::env::var("OTERYN_SEASON_PASS_ENABLED").as_deref() == Ok("true");
     let testing = std::env::var("OTERYN_ENV").as_deref() == Ok("testing");
     let flags = Flags {
@@ -193,9 +193,9 @@ pub fn configured_router(pool: PgPool) -> Router {
     let player = router(pool, passes, flags, csrf.clone());
     if let Some(operator) = operator {
         let staff = operator.router(csrf);
-        player.layer(Extension(operator)).merge(staff)
+        (player.layer(Extension(operator)).merge(staff), true)
     } else {
-        player
+        (player, false)
     }
 }
 pub(super) async fn response_policy(

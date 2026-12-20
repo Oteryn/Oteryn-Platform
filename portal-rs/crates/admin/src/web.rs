@@ -345,6 +345,10 @@ const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
 /// Successful editorial uploads allowed per editor in a rolling minute.
 pub const EDITORIAL_MEDIA_UPLOAD_QUOTA: (&str, i64) = ("editorial-media-upload", 10);
 
+/// The portal mounted the season pass publication route.
+#[derive(Clone, Copy, Debug)]
+pub struct SeasonPassPublisher;
+
 /// Bound the preliminary session check for a native media form. The normal
 /// staff guard still validates the full CSRF token and audits rejected writes.
 #[derive(Clone)]
@@ -460,8 +464,10 @@ fn configured_guard_with_permissions(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
         crate::rbac::GamePermissionFlags {
-            enabled: (permissions == [Permission::GameWorldRead]
-                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
+            enabled: (matches!(
+                permissions,
+                [Permission::GameWorldRead | Permission::GameSanctionRead]
+            ) && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
                 || (permissions == GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS
                     && lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true")),
             deploy: false,
@@ -1240,6 +1246,7 @@ struct Page {
     reason_assignment: String,
     step_up_label: String,
     navigation: Vec<panels::Link>,
+    season_pass_publisher: Option<String>,
     revoke: String,
     csrf: String,
     roles: Vec<(Uuid, String)>,
@@ -1357,7 +1364,10 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
-    navigation: Option<Extension<PortalNavigation>>,
+    (navigation, season_pass): (
+        Option<Extension<PortalNavigation>>,
+        Option<Extension<SeasonPassPublisher>>,
+    ),
     (account_reads, grant_flag): (
         Option<Extension<AccountReadStatus>>,
         Option<Extension<PrivilegedGrantsEnabled>>,
@@ -1690,6 +1700,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     let can_grant = s.grant_confirmation
         && manage
         && s.auth.check(context, Permission::GrantRoles).await.is_ok();
+    let can_publish_seasons = season_pass.is_some()
+        && s.auth
+            .check(context, Permission::PublishEvents)
+            .await
+            .is_ok();
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1719,6 +1734,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         reason_assignment: tr("role-reason-assignment"),
         reason_label: tr("role-reason"),
         step_up_label: tr("role-step-up"),
+        season_pass_publisher: can_publish_seasons.then(|| tr("season-pass-publisher")),
         navigation: registry
             .links(PanelKind::Admin, lang, |_| true)
             .into_iter()

@@ -31,6 +31,27 @@ pub fn enforcement_routes(pool: PgPool) -> Router {
     )
 }
 
+/// Mount only when the sanction review console is enabled.
+pub fn configured_sanction_routes(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() != Ok("true")
+        || std::env::var("OTERYN_ADMIN_PANEL").as_deref() != Ok("true")
+    {
+        return Ok(Router::new());
+    }
+    let routes = confirmation_routes(
+        pool.clone(),
+        Router::new().route(
+            oteryn_identity::navigation::SANCTION_CONFIRMATION_PATH,
+            get(show_sudo).post(sudo),
+        ),
+    );
+    oteryn_admin::web::configured_guard(
+        routes,
+        pool,
+        oteryn_admin::rbac::Permission::GameSanctionRead,
+    )
+}
+
 fn confirmation_routes(pool: PgPool, routes: Router<Credentials>) -> Router {
     let Some(service) = configured_service(pool) else {
         return Router::new();
