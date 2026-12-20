@@ -381,7 +381,7 @@ async fn postgres_round_three_stripe_pause_keeps_native_status_and_reconcile_mou
             Arc::new(lcfa::DenyAccounts),
         ),
     };
-    let app = configured_router_with(db.pool.clone(), lookup, Arc::new(host));
+    let (app, _) = configured_router_with(db.pool.clone(), lookup, Arc::new(host));
     let id = Uuid::now_v7();
     sqlx::query(
         "WITH quote AS (
@@ -530,6 +530,7 @@ async fn postgres_sandbox_sales_keep_existing_stripe_webhook_settlement() -> Tes
             },
             Arc::new(host),
         )
+        .0
     };
     let id = Uuid::now_v7();
     // The Session was bound before enabling sandbox sales.
