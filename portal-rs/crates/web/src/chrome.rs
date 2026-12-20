@@ -227,9 +227,15 @@ fn anonymous_gate(
         let chrome = shell
             .registry
             .chrome(lang, path, oteryn_ui::Account::Anonymous);
-        let target = ReportReturn::parse(request.uri().path_and_query()?.as_str(), &chrome)?;
-        let mut response =
-            axum::response::Redirect::to(&format!("{login}{}", target.query())).into_response();
+        let target = request
+            .uri()
+            .path_and_query()
+            .and_then(|uri| ReportReturn::parse(uri.as_str(), &chrome));
+        let destination = match target {
+            Some(target) => format!("{login}{}", target.query()),
+            None => login,
+        };
+        let mut response = axum::response::Redirect::to(&destination).into_response();
         ensure_no_store(response.headers_mut());
         return Some(response);
     }

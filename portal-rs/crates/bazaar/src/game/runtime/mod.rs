@@ -4,6 +4,14 @@ mod browser;
 pub(crate) use browser::translated as browser_text;
 pub(crate) mod characters;
 mod config;
+
+/// True only where the Bazaar runtime itself may run (flag on in testing or preprod).
+pub fn enabled_from_env() -> bool {
+    config::qualification_enabled(
+        std::env::var(ENABLED).ok().as_deref(),
+        std::env::var("OTERYN_ENV").ok().as_deref(),
+    )
+}
 mod funding;
 pub(super) use funding::funding_reversal_resolved;
 pub(crate) mod gold;

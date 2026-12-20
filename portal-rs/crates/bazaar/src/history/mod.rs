@@ -24,7 +24,7 @@ use crate::Error;
 use store::{Account, Change, Filters, MAX_PAGE, PAGE_SIZE, Price, Sale};
 
 pub fn router(pool: PgPool, origin: &str) -> Router {
-    let enabled = std::env::var(crate::game::runtime::ENABLED).as_deref() == Ok("true");
+    let enabled = crate::game::runtime::enabled_from_env();
     router_with_valuation(pool, origin, enabled)
 }
 
@@ -136,7 +136,7 @@ impl<'a> History<'a> {
     }
 
     fn stats_enabled(&self) -> bool {
-        std::env::var(crate::game::runtime::ENABLED).as_deref() == Ok("true")
+        crate::game::runtime::enabled_from_env()
     }
 
     fn path(&self) -> String {

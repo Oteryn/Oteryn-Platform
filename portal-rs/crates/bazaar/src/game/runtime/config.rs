@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 pub const ENABLED: &str = "OTERYN_BAZAAR_ENABLED";
 
-fn qualification_enabled(flag: Option<&str>, environment: Option<&str>) -> bool {
+pub(super) fn qualification_enabled(flag: Option<&str>, environment: Option<&str>) -> bool {
     flag == Some("true") && matches!(environment, Some("testing" | "preprod"))
 }
 
