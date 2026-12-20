@@ -30,7 +30,9 @@ pub fn configured_router(pool: PgPool) -> Router {
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
-    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST") {
+    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
+        && !staff_host::shares_configured_public_host(&host)
+    {
         let origin = oteryn_admin::web::PanelConfig {
             admin_panel: true,
             host,

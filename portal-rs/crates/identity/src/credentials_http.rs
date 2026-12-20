@@ -150,6 +150,7 @@ pub(crate) fn router(service: Credentials, closure_intake: bool, login_enabled: 
         .into_iter()
         .collect();
     if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
+        && !crate::staff_host::shares_configured_public_host(&host)
         && let Some(authority) = oteryn_web::staff_host::canonical_authority(&host)
     {
         sessions
