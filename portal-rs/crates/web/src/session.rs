@@ -796,6 +796,12 @@ pub struct CommittedRotation {
     account: Option<Uuid>,
 }
 impl CommittedRotation {
+    /// The CSRF token of the rotated session, for a response that continues
+    /// a browser ceremony on it.
+    pub fn csrf(&self) -> &str {
+        &self.csrf
+    }
+
     pub fn identity_hash(&self) -> Vec<u8> {
         hash(&self.id)
     }
@@ -1004,6 +1010,69 @@ impl BrowserSession {
             .record
             .as_ref()
             .map(|record| hash(&record.id))
+    }
+
+    /// Lock this request's anonymous session row and return when it stops
+    /// being usable. `None` when the row is signed in, expired or replaced.
+    pub async fn anonymous_deadline_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+        let Some(hash) = self.identity_hash().await else {
+            return Ok(None);
+        };
+        sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (
+                SELECT least(idle_expires_at,absolute_expires_at) AS deadline, account_id
+                FROM web_sessions WHERE id_hash=$1 FOR UPDATE
+             )
+             SELECT deadline FROM locked
+             WHERE account_id IS NULL AND deadline>clock_timestamp()",
+        )
+        .bind(hash)
+        .fetch_optional(connection)
+        .await
+    }
+
+    /// Give a live anonymous session a new identifier, CSRF token and full
+    /// lifetime, keeping its data. Apply the rotation after the commit.
+    pub async fn renew_anonymous_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<Option<(CommittedRotation, OffsetDateTime)>, sqlx::Error> {
+        let Some(previous) = self.identity_hash().await else {
+            return Ok(None);
+        };
+        let id = random_token()?;
+        let csrf = random_token()?;
+        let row: Option<(Uuid, OffsetDateTime)> = sqlx::query_as(
+            "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,updated_at=clock_timestamp(),
+                idle_expires_at=clock_timestamp()+make_interval(secs=>$4),
+                absolute_expires_at=clock_timestamp()+make_interval(secs=>$5)
+             WHERE id_hash=$1 AND account_id IS NULL
+                AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+             RETURNING session_id,least(idle_expires_at,absolute_expires_at)",
+        )
+        .bind(previous)
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(f64::from(
+            self.config.idle_seconds.min(self.config.absolute_seconds),
+        ))
+        .bind(f64::from(self.config.absolute_seconds))
+        .fetch_optional(connection)
+        .await?;
+        Ok(row.map(|(session_id, deadline)| {
+            (
+                CommittedRotation {
+                    session_id,
+                    id,
+                    csrf,
+                    account: None,
+                },
+                deadline,
+            )
+        }))
     }
 }
 /// Clear request-local identity after the caller has durably revoked its session.

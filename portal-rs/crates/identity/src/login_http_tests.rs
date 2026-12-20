@@ -649,6 +649,7 @@ async fn stale_logout_response_order(logout_first: bool) -> TestResult {
             },
             false,
             true,
+            false,
         ),
     );
     let old_cookie = format!("{}={raw}", session::COOKIE_NAME);

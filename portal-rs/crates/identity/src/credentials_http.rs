@@ -1,8 +1,9 @@
 //! Binary composition adapter; identity does not depend on the web router.
+use super::account_lifecycle_http::ClosureActions;
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, Request, State},
+    extract::{OriginalUri, Query, Request, State, rejection::FormRejection},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -77,7 +78,12 @@ pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> (Router, b
     let credentials_enabled = oteryn_identity::navigation::sudo_enabled();
     service.enabled = credentials_enabled;
     (
-        router(service, closure_intake, oteryn_identity::login::enabled()),
+        router(
+            service,
+            closure_intake,
+            oteryn_identity::login::enabled(),
+            oteryn_identity::navigation::game_closure_enabled(),
+        ),
         credentials_enabled,
     )
 }
@@ -105,46 +111,29 @@ pub use staff_confirmation_http::{
     enforcement_routes as enforcement_confirmation_routes, routes as staff_confirmation_routes,
 };
 
-#[derive(Clone, Copy)]
-struct ClosureOnly {
-    intake_enabled: bool,
+/// Without general credentials, sudo exists only for a closure action that
+/// is available to the signed-in owner now.
+async fn closure_only_guard(
+    State((pool, closure)): State<(sqlx::PgPool, ClosureActions)>,
+    Extension(session): Extension<BrowserSession>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let (return_to, _, _) = sudo_target(request.uri())?;
+    if !matches!(return_to, SudoReturn::Closure) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
+    closure.authorize_sudo(&pool, account).await?;
+    Ok(next.run(request).await)
 }
 
-impl ClosureOnly {
-    async fn guard(
-        State((pool, closure)): State<(sqlx::PgPool, Self)>,
-        Extension(session): Extension<BrowserSession>,
-        request: Request,
-        next: Next,
-    ) -> Result<Response, StatusCode> {
-        let (return_to, _, _) = sudo_target(request.uri())?;
-        let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
-        closure.authorize(&pool, return_to, account).await?;
-        Ok(next.run(request).await)
-    }
-
-    async fn authorize<'a>(
-        self,
-        db: impl sqlx::PgExecutor<'a>,
-        target: SudoReturn,
-        account: uuid::Uuid,
-    ) -> Result<(), StatusCode> {
-        if !matches!(target, SudoReturn::Closure) {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        if self.intake_enabled
-            || oteryn_identity::termination::pending_closure(db, account)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        {
-            Ok(())
-        } else {
-            Err(StatusCode::NOT_FOUND)
-        }
-    }
-}
-
-pub(crate) fn router(service: Credentials, closure_intake: bool, login_enabled: bool) -> Router {
+pub(crate) fn router(
+    service: Credentials,
+    closure_intake: bool,
+    login_enabled: bool,
+    game_enabled: bool,
+) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
@@ -182,17 +171,14 @@ pub(crate) fn router(service: Credentials, closure_intake: bool, login_enabled: 
                 ),
             );
     }
+    let closure = ClosureActions::new(closure_intake, game_enabled);
     if !service.enabled {
-        let closure = ClosureOnly {
-            intake_enabled: closure_intake,
-        };
-        routes = routes
-            .route_layer(middleware::from_fn_with_state(
-                (service.pool.clone(), closure),
-                ClosureOnly::guard,
-            ))
-            .layer(Extension(closure));
+        routes = routes.route_layer(middleware::from_fn_with_state(
+            (service.pool.clone(), closure),
+            closure_only_guard,
+        ));
     }
+    let routes = routes.layer(Extension(closure));
     rate_limited(
         routes
             .layer(Extension(BrowserLogin(login_enabled)))
@@ -464,6 +450,7 @@ impl SudoQuery {
 async fn show_sudo(
     Extension(login): Extension<BrowserLogin>,
     State(service): State<Credentials>,
+    Extension(closure): Extension<ClosureActions>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
@@ -472,6 +459,9 @@ async fn show_sudo(
     let Some(account) = session.account_id().await else {
         return signed_out(lang, login.0, false);
     };
+    if matches!(return_to, SudoReturn::Closure) {
+        closure.authorize_sudo(&service.pool, account).await?;
+    }
     let requires_totp = mfa::confirmed(&service.pool, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -647,13 +637,29 @@ async fn change(
 async fn sudo(
     Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
-    closure: Option<Extension<ClosureOnly>>,
+    Extension(closure): Extension<ClosureActions>,
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
-    Form(input): Form<SudoInput>,
+    input: Result<Form<SudoInput>, FormRejection>,
 ) -> Result<Response, StatusCode> {
-    let (return_to, query, reference) = sudo_target(&parts.uri)?;
+    let target = sudo_target(&parts.uri);
+    if !matches!(target, Ok((SudoReturn::Closure, _, _)))
+        && let Err(rejection) = input
+    {
+        return Ok(rejection.into_response());
+    }
+    let (return_to, query, reference) = target?;
+    let for_closure = matches!(return_to, SudoReturn::Closure);
+    // An unavailable closure action is absent before input or quota is used.
+    if for_closure {
+        let account = session.account_id().await.ok_or(StatusCode::UNAUTHORIZED)?;
+        closure.authorize_sudo(&service.pool, account).await?;
+    }
+    let Form(input) = match input {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if let Err(response) = check(
         &limiter,
         &session,
@@ -680,10 +686,11 @@ async fn sudo(
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if !service.enabled {
-        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
-        // Recheck at the write boundary in case the pending closure changed.
-        closure.authorize(&mut *tx, return_to, id).await?;
+    if for_closure {
+        // A worker or cancellation may have changed availability meanwhile.
+        closure.authorize_sudo(&mut *tx, id).await?;
+    } else if !service.enabled {
+        return Err(StatusCode::NOT_FOUND);
     }
     if credentials::verify_sudo(
         &service.pool,

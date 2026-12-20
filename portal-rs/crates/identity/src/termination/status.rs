@@ -43,6 +43,14 @@ pub struct ClosureStatus {
 }
 
 impl ClosureStatus {
+    /// The owner's latest closure, read on the caller's connection or transaction.
+    pub async fn for_owner<'a>(
+        db: impl sqlx::PgExecutor<'a>,
+        owner: AccountId,
+    ) -> Result<Option<Self>> {
+        read(db, Some(owner), None).await
+    }
+
     pub fn game_message(&self) -> Option<&'static str> {
         match (self.platform, self.game) {
             (_, GameState::NotRequired) => None,
@@ -141,8 +149,8 @@ pub async fn operator_status(pool: &PgPool, reference: &str) -> Result<Option<Cl
     read(pool, None, Some(id)).await
 }
 
-async fn read(
-    pool: &PgPool,
+async fn read<'a>(
+    db: impl sqlx::PgExecutor<'a>,
     owner: Option<AccountId>,
     reference: Option<Uuid>,
 ) -> Result<Option<ClosureStatus>> {
@@ -192,7 +200,7 @@ async fn read(
     )
     .bind(owner)
     .bind(reference)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     Ok(evidence.map(Into::into))
 }

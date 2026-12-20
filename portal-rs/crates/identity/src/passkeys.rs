@@ -289,6 +289,45 @@ impl Passkeys {
         self.audit(None, "passkey.challenge").await?;
         Ok(challenge)
     }
+    /// Start a sign-in ceremony on the caller's transaction, ending no later
+    /// than the browser session it is bound to.
+    pub async fn begin_authentication_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        binding: &str,
+        browser_deadline: OffsetDateTime,
+    ) -> Result<Challenge, Error> {
+        if binding.len() != 64 {
+            return Err(Error::Refused);
+        }
+        let (options, state) = self
+            .webauthn
+            .start_discoverable_authentication()
+            .map_err(|_| Error::Refused)?;
+        let token = token()?;
+        let remaining_ms: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO passkey_ceremonies (token_hash,session_hash,purpose,state,expires_at)
+             SELECT $1,$2,'authenticate',$3,least($4,clock_timestamp()+interval '5 minutes')
+             WHERE $4>clock_timestamp()
+             ON CONFLICT (session_hash,purpose) DO UPDATE SET
+                token_hash=EXCLUDED.token_hash,account_id=NULL,state=EXCLUDED.state,
+                expires_at=EXCLUDED.expires_at,updated_at=clock_timestamp()
+             RETURNING greatest(1,floor(extract(epoch FROM expires_at-clock_timestamp())*1000))::bigint",
+        )
+        .bind(hash(&token))
+        .bind(hash(binding))
+        .bind(encode(&state)?)
+        .bind(browser_deadline)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let remaining_ms = remaining_ms.ok_or(Error::Refused)?;
+        audit_tx(tx, None, "passkey.challenge").await?;
+        let mut options = encode(&options)?;
+        if let Some(timeout) = options["publicKey"]["timeout"].as_i64() {
+            options["publicKey"]["timeout"] = timeout.min(remaining_ms).into();
+        }
+        Ok(Challenge { token, options })
+    }
     pub async fn finish_authentication(
         &self,
         binding: &str,
