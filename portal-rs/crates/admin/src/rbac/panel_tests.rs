@@ -2599,6 +2599,13 @@ async fn widening_an_assigned_role_requires_the_direct_grant_controls() -> TestR
 #[tokio::test]
 async fn narrowing_a_held_role_commits_before_revoking_the_staff_session() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    for reason in ["", "&reason=role_assignment"] {
+        assert_held_role_narrowing(reason).await?;
+    }
+    Ok(())
+}
+
+async fn assert_held_role_narrowing(reason: &str) -> TestResult {
     let db = Fixture::open(3).await?;
     insert_account(&db, db.actor.account, "active").await?;
     let role: Uuid =
@@ -2626,7 +2633,7 @@ async fn narrowing_a_held_role_commits_before_revoking_the_staff_session() -> Te
             &db,
             &cookie,
             &csrf,
-            format!("action=set-permissions&role={role}&permissions=&reason=role_assignment")
+            format!("action=set-permissions&role={role}&permissions={reason}")
         )
         .await?,
         StatusCode::SEE_OTHER

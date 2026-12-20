@@ -1044,6 +1044,7 @@ async fn browser_lifecycle(pool: &PgPool) {
     assert!(read(pool, id, false, false).await.is_ok());
 
     let response = app
+        .clone()
         .oneshot(
             Request::post(format!("/admin/media/{id}/delete?lang=en"))
                 .header("host", "staff.test")
@@ -1060,6 +1061,26 @@ async fn browser_lifecycle(pool: &PgPool) {
     assert_eq!(response.headers()[header::LOCATION], "/admin/media?lang=en");
     assert_eq!(
         read(pool, id, false, false).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+
+    let response = app
+        .oneshot(
+            Request::delete(format!("/admin/media/{header_id}?lang=en"))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("reason=Review+media+change"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin/media?lang=en");
+    assert_eq!(
+        read(pool, header_id, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
 

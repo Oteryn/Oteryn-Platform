@@ -1478,6 +1478,21 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     let response = app
         .clone()
         .oneshot(
+            Request::get("/admin/moderation/enforcement")
+                .header("host", &host)
+                .header("accept-language", "en")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&format!(
+        "/admin/moderation/enforcement/{lapsed}\">Lapsed sanction</a> <span>(Expired)</span>"
+    )));
+    let response = app
+        .clone()
+        .oneshot(
             Request::get(format!("/admin/moderation/enforcement/{lapsed}"))
                 .header("host", &host)
                 .header("accept-language", "en")
