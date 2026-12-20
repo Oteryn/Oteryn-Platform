@@ -5,7 +5,7 @@ use axum::{
     extract::{MatchedPath, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -1494,6 +1494,52 @@ pub(crate) fn session_changed(english: bool) -> Response {
         .into_response()
 }
 
+const RESTART_SESSION_QUERY: &str = "restart_session=1";
+
+fn login_navigation(path: &str) -> bool {
+    matches!(
+        path,
+        "/login" | "/pl/login" | "/en/login" | "/mfa/login" | "/pl/mfa/login" | "/en/mfa/login"
+    )
+}
+
+/// A superseded cookie on a sign-in page keeps the browser's cookie and offers
+/// an explicit restart. Only that same-origin GET continues with an empty session.
+fn superseded_login(request: &Request) -> Option<Response> {
+    let mut sites = request.headers().get_all("sec-fetch-site").iter();
+    if request.method() == Method::GET
+        && request.uri().query() == Some(RESTART_SESSION_QUERY)
+        && sites.next().is_some_and(|site| site == "same-origin")
+        && sites.next().is_none()
+    {
+        return None;
+    }
+    let path = request.uri().path();
+    let language = crate::surface::path_language(path)
+        .unwrap_or_else(|| crate::surface::negotiate(request.headers()));
+    let (message, link) = match language {
+        crate::Language::En => ("Your session changed.", "Start a new sign-in"),
+        crate::Language::Pl => ("Sesja się zmieniła.", "Rozpocznij logowanie od nowa"),
+    };
+    let lang = language.code();
+    let page = Html(format!(
+        "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">\
+         <title>{message}</title></head><body><main><h1>{message}</h1>\
+         <p><a href=\"?{RESTART_SESSION_QUERY}\">{link}</a></p></main></body></html>"
+    ));
+    Some(
+        (
+            StatusCode::CONFLICT,
+            [
+                (header::CACHE_CONTROL, "private, no-store"),
+                (header::CONTENT_LANGUAGE, lang),
+            ],
+            page,
+        )
+            .into_response(),
+    )
+}
+
 async fn with_session(
     layer: SessionLayer,
     mut request: Request,
@@ -1551,6 +1597,12 @@ async fn with_session(
                     match session.superseded().await {
                         Ok(true) if crate::verify::is_verification_path(request.uri().path()) => {
                             request.extensions_mut().insert(SupersededVerification);
+                            None
+                        }
+                        Ok(true) if login_navigation(request.uri().path()) => {
+                            if let Some(conflict) = superseded_login(&request) {
+                                return conflict;
+                            }
                             None
                         }
                         Ok(true) => Some(StatusCode::CONFLICT),
