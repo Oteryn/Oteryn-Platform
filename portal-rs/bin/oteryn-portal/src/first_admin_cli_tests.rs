@@ -126,6 +126,47 @@ fn initial_approval_requires_a_v7_request_and_explicit_target() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn create_account_parses_localized_operator_input() {
+    assert!(matches!(
+        create_account_args(&["create-account", "--email", "Operator@Example.Test", "--locale", "pl"]),
+        Some(Command::CreateAccount { email, locale: "pl" }) if email == "operator@example.test"
+    ));
+    assert!(
+        create_account_args(&[
+            "create-account",
+            "--email",
+            "operator@example.test",
+            "--locale",
+            "fr"
+        ])
+        .is_none()
+    );
+    assert!(
+        create_account_args(&[
+            "create-account",
+            "--email",
+            "Name <operator@example.test>",
+            "--locale",
+            "en"
+        ])
+        .is_none()
+    );
+}
+
+#[test]
+fn create_account_password_input_is_bounded_and_preserves_spaces() -> TestResult {
+    assert_eq!(
+        read_password("  test password  \r\n".as_bytes())?,
+        "  test password  "
+    );
+    assert!(read_password("  test\npassword  ".as_bytes()).is_err());
+    assert!(read_password("ć".repeat(128).as_bytes()).is_ok());
+    assert!(read_password("ć".repeat(129).as_bytes()).is_err());
+    assert!(read_password(&[0xff][..]).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_bootstraps_commit_one_grant_and_system_audit() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
