@@ -982,8 +982,10 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         unavailable: false.into(),
     });
     let qualified = http::router(qualified);
+    let session_id = id(3).to_string();
     for (format, expected) in [
         ("html", None),
+        ("csv", Some(session_id.as_str())),
         ("csv&dataset=drops", Some("item:ruby")),
         ("json", Some("\"experience_gained\":\"100\"")),
     ] {
@@ -994,6 +996,11 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
             assert!(body.contains(expected));
         }
     }
+    let polish_report = report.replacen("/en/", "/pl/", 1);
+    let (status, html) = journal_request(&qualified, &polish_report, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("lang=\"pl\""));
+
     let (status, foreign) =
         journal_request(&qualified, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
@@ -1084,7 +1091,13 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     };
     for note in [&session_note, &character_note] {
         let (_, editor) = journal_request(&app, note, "a", None).await?;
-        let form = form(form_revision(&editor)?);
+        let revision = form_revision(&editor)?;
+        let invalid = format!("_csrf=wrong&revision={revision}&body=refused");
+        assert_eq!(
+            journal_request(&app, note, "a", Some(&invalid)).await?.0,
+            StatusCode::FORBIDDEN
+        );
+        let form = form(revision);
         assert_eq!(
             journal_request(&app, note, "a", Some(&form)).await?.0,
             StatusCode::NO_CONTENT
@@ -2309,17 +2322,26 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
             Err(Error::Invalid)
         ));
     }
-    let worker = weekly::WeeklyEmail::new(
-        service,
-        sender.clone(),
-        Unsubscribe::new(
-            vec![7; 32],
-            "https://portal.example.invalid/unsubscribe".into(),
+    let unsubscribe = Unsubscribe::new(
+        vec![7; 32],
+        "https://portal.example.invalid/unsubscribe".into(),
+    )
+    .map_err(|e| e.to_string())?;
+    let make_worker = |reports| {
+        weekly::WeeklyEmail::new(
+            reports,
+            sender.clone(),
+            unsubscribe.clone(),
+            "https://portal.example.invalid".into(),
         )
-        .map_err(|e| e.to_string())?,
-        "https://portal.example.invalid".into(),
-    )?;
-    worker.clean().await?;
+    };
+    let mut disabled = service.clone();
+    disabled.flags.weekly_email = false;
+    let disabled = make_worker(disabled)?;
+    disabled.clean().await?;
+    assert!(outbox::claim(&db.pool, 1, 60).await?.is_empty());
+
+    make_worker(service.clone())?.clean().await?;
     let (job_id, max_attempts): (Uuid, i32) =
         sqlx::query_as("SELECT id,max_attempts FROM outbox WHERE kind=$1")
             .bind(weekly::DELIVERY_JOB)
@@ -2333,6 +2355,36 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
     };
     assert_eq!(job.id, job_id);
     assert_eq!(job.attempts, 1);
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(job_id)
+        .execute(&db.pool)
+        .await?;
+    let restarted = PgPool::connect_with(
+        db.pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", &db.schema)]),
+    )
+    .await?;
+    let jobs = outbox::claim(&restarted, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected one reclaimed weekly email".into());
+    };
+    assert_eq!((job.id, job.attempts), (job_id, 2));
+    assert_eq!(disabled.deliver(job).await?, weekly::Delivery::Complete);
+    assert!(
+        sender
+            .0
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+
+    let worker = make_worker(Reports {
+        pool: restarted.clone(),
+        ..service
+    })?;
     source.unavailable.store(true, Ordering::SeqCst);
     // The worker test covers acknowledging and reclaiming deferred deliveries.
     for _ in 0..max_attempts {
@@ -2422,6 +2474,7 @@ async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_loc
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(state, "dead");
+    restarted.close().await;
     db.close().await
 }
 
