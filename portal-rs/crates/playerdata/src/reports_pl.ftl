@@ -24,3 +24,7 @@ invalid-preference = Sprawdź ustawienie wiadomości e-mail i spróbuj ponownie.
 email-withdraw = Wycofaj zgodę na e-maile tygodniowe
 email-unavailable = Wysyłka raportów tygodniowych jest niedostępna.
 email-news-required = Włącz e-maile z aktualnościami w ustawieniach powiadomień, aby otrzymywać raporty tygodniowe.
+email-delivery-sent = Serwer pocztowy przyjął e-mail za ten tydzień.
+email-delivery-unconfirmed = Serwer pocztowy nie potwierdził przyjęcia e-maila za ten tydzień.
+email-delivery-queued = E-mail za ten tydzień oczekuje na wysłanie.
+email-delivery-skipped = E-mail za ten tydzień nie został wysłany.
