@@ -2370,11 +2370,21 @@ async fn postgres_configured_puzzle_reads_honor_world_flags() -> TestResult {
     const MODE: &str = "PORTAL_TEST_PUZZLE_WORLD_MODE";
     const TEST: &str = "puzzles::tests::postgres_configured_puzzle_reads_honor_world_flags";
     let Ok(mode) = std::env::var(MODE) else {
+        use std::ffi::OsStr;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt;
+
         for (name, primary, legacy) in [
             ("primary", Some("true"), None),
-            ("legacy", None, Some("1")),
-            ("legacy-veto", Some("true"), Some("0")),
-            ("primary-veto", Some("false"), Some("1")),
+            ("legacy", None, Some(OsStr::new("1"))),
+            ("legacy-veto", Some("true"), Some(OsStr::new("0"))),
+            ("primary-veto", Some("false"), Some(OsStr::new("1"))),
+            #[cfg(unix)]
+            (
+                "invalid-legacy",
+                Some("true"),
+                Some(OsStr::from_bytes(b"\xff")),
+            ),
         ] {
             let mut command = std::process::Command::new(std::env::current_exe()?);
             command

@@ -2,7 +2,7 @@ use oteryn_admin::{audit, rbac};
 use oteryn_minigames::puzzles::{CliPublication, Error, Puzzles, configured_flags};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde_json::{Value, json};
-use std::{path::Path, process::ExitCode};
+use std::{ffi::OsString, path::Path, process::ExitCode};
 use uuid::Uuid;
 
 const USAGE: &str = "Usage: oteryn-portal admin-cli puzzles publish <file> --actor <uuid>";
@@ -39,22 +39,19 @@ async fn require_operator<'e>(
     Ok(())
 }
 
-async fn run(args: &[String]) -> Result<Value, &'static str> {
-    let [group, command, file, flag, actor] = args else {
+async fn run(args: &[OsString]) -> Result<Value, &'static str> {
+    let [command, file, flag, actor] = args else {
         return Err(USAGE);
     };
-    if group != "puzzles" || command != "publish" || flag != "--actor" {
+    if command != "publish" || flag != "--actor" {
         return Err(USAGE);
     }
-    let actor: Uuid = actor.parse().map_err(|_| "Denied")?;
+    let actor = Uuid::parse_str(actor.to_str().ok_or("Denied")?).map_err(|_| "Denied")?;
     if actor.is_nil() {
         return Err("Denied");
     }
     let flags = configured_flags();
-    let world_options = WorldOptions {
-        enabled: oteryn_world::configured_world_enabled(),
-    };
-    if !flags.daily_puzzles || !world_options.enabled {
+    if !flags.daily_puzzles {
         return Err("Disabled");
     }
     let config = oteryn_core::Config::from_env().map_err(|_| "Configuration")?;
@@ -64,7 +61,7 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
     let publication = CliPublication::read(file).map_err(publication_error)?;
     let id = publication.publication_id;
     let root = file.parent().ok_or("InvalidDocument")?;
-    let world = WorldStore::new(pool.clone(), world_options);
+    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
     let service = Puzzles::new(pool.clone(), world, flags);
     let prepared = service
         .prepare_publication(publication, root)
@@ -106,8 +103,7 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
     Ok(json!({"publicationId": id, "replayed": replayed}))
 }
 
-pub async fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args().skip(2).collect();
+pub async fn main(args: Vec<OsString>) -> ExitCode {
     match run(&args).await {
         Ok(result) => {
             println!("{result}");

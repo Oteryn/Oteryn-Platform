@@ -85,7 +85,7 @@ pub(crate) fn mount_configured(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
-    let puzzle_flags = puzzles::configured_flags_from(lookup);
+    let puzzle_flags = puzzles::configured_flags_from(lookup_os);
     let puzzles = puzzle_flags.daily_puzzles.then(|| {
         let world = oteryn_world::WorldStore::new(
             pool.clone(),
