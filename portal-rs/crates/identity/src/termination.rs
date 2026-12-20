@@ -473,7 +473,7 @@ impl Terminations {
         if !(1..=1000).contains(&limit) {
             return Err(Error::InvalidInput);
         }
-        self.boundary.reconcile(&self.pool, limit).await?;
+        let reconciliation = self.boundary.reconcile(&self.pool, limit).await;
         let accounts: Vec<AccountId> = sqlx::query_scalar("SELECT t.account_id FROM account_terminations t JOIN accounts a ON a.id=t.account_id WHERE t.cancelled_at IS NULL AND t.finalized_at IS NULL AND t.scheduled_for<=now() ORDER BY t.updated_at,t.account_id LIMIT $1 FOR UPDATE OF a,t SKIP LOCKED")
             .bind(limit).fetch_all(&self.pool).await?;
         let mut result = WorkerResult::default();
@@ -504,6 +504,7 @@ impl Terminations {
                 }
             }
         }
+        reconciliation?;
         Ok(result)
     }
 }

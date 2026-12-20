@@ -935,14 +935,14 @@ impl GameBoundary {
         // Allow five seconds of source clock uncertainty and round up
         // to the next whole wire second after the acknowledgement.
         Ok(sqlx::query_scalar(
-            "SELECT floor(extract(epoch FROM acknowledged_at))::bigint + 6
+            "SELECT floor(extract(epoch FROM max(acknowledged_at)))::bigint + 6
              FROM character_restore_notices
              WHERE new_recovery_generation=$1 AND acknowledged_at IS NOT NULL
                AND notice_json::jsonb->>'source_authority'=$2",
         )
         .bind(format!("{current:020}"))
         .bind(&self.authority)
-        .fetch_optional(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?)
     }
 
