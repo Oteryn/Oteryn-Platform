@@ -1208,8 +1208,9 @@ async fn render_record(
                 ));
             } else if *field == "appeal_outcome" {
                 body.push_str(&format!(
-                    "<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"{MAX_APPEAL_OUTCOME_LENGTH}\"></textarea></label></p>",
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"{MAX_APPEAL_OUTCOME_LENGTH}\" aria-describedby=\"appeal-outcome-hint\"></textarea></label><br><span id=\"appeal-outcome-hint\">{}</span></p>",
                     text(lang, field),
+                    text(lang, "appeal_outcome_hint"),
                 ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
@@ -1479,6 +1480,15 @@ async fn change<A: AccountStateReader, B: Backend>(
         {
             let code = status(error, lang).status();
             appeal_refusal(lang, &destination, code, "appeal-accept-refused")
+        }
+        Err(Error::Conflict) if matches!(input.command, Command::Appeal { .. }) => {
+            let body = format!(
+                "<p>{}</p><a href=\"{}\">{}</a>",
+                escape(&text(lang, "error-conflict")),
+                escape(&destination),
+                escape(&text(lang, "appeal_return"))
+            );
+            (StatusCode::CONFLICT, shell(lang, body)).into_response()
         }
         // 2300d357: invalid submissions answer with the localized form message.
         Err(Error::Invalid) => invalid_mutation(&headers),

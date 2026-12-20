@@ -13,6 +13,7 @@ clear_moderator_notes = Clear existing private notes
 appeal_status = Appeal status
 choose_decision = Choose a decision
 appeal_outcome = Public appeal outcome
+appeal_outcome_hint = Enter an outcome for Accepted or Rejected. An outcome is optional for Under review.
 reply = Add reply or note
 ticket_status = Change ticket status
 moderate = Moderate report
@@ -46,7 +47,7 @@ appeal-reviewing = Appeal under review
 appeal-accepted = Appeal accepted
 appeal-rejected = Appeal rejected
 forum-post = View forum post
-appeal_invalid = Choose whether to uphold or overturn the sanction and enter a non-blank decision reason of up to 4,000 characters.
+appeal_invalid = Choose a decision and use at most 4,000 characters for the outcome. For Accepted or Rejected, enter a non-blank decision reason.
 appeal_return = Back to appeal
 
 enforcement = Platform sanctions

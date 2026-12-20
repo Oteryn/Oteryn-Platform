@@ -2682,6 +2682,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
             ("disabled", None),
             ("split-host", Some("https://localhost:18443")),
             ("matched-worker", Some(ORIGIN)),
+            ("invalid-worker-origin", Some("")),
             ("ready", None),
         ] {
             let mut test = std::process::Command::new(std::env::current_exe().unwrap());

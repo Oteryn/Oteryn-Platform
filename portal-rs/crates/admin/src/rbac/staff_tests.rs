@@ -117,6 +117,142 @@ async fn operator_grant_checks_account_and_role_and_audits_once() {
 }
 
 #[tokio::test]
+async fn postgres_legacy_issuance_replays_completed_submissions() {
+    use crate::rbac::Authorizer;
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let pool = &db.pool;
+    let issuer = account(pool, "issuer@example.invalid", "active", true).await;
+    let recipient = account(pool, "recipient@example.invalid", "active", true).await;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(issuer)
+        .bind(db.role("platform_admin").await)
+        .execute(pool)
+        .await
+        .unwrap();
+    let auth = MutationAuthorization::new(Arc::new(Authorizer::new(
+        pool.clone(),
+        PortalIdentity::configured(pool.clone()),
+    )));
+    let mut actor = verified(issuer);
+    actor.session_proof = Some(crate::test_staff::proof(pool, issuer).await.unwrap());
+    let mut other = verified(recipient);
+    other.session_proof = Some(crate::test_staff::proof(pool, recipient).await.unwrap());
+    let key = InvitationKey::from_secret(&"12".repeat(32)).unwrap();
+    let role = db.role("support").await;
+    let request_key = Uuid::now_v7();
+    let input = |locale| NewInvitation {
+        request_key: Some(request_key),
+        email: "recipient@example.invalid",
+        role,
+        days: 7,
+        locale,
+    };
+
+    let id = staff::create(pool, &auth, actor, &key, input("en"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        staff::create(pool, &auth, actor, &key, input("en"))
+            .await
+            .unwrap(),
+        Some(id)
+    );
+    assert!(matches!(
+        staff::create(pool, &auth, other, &key, input("en")).await,
+        Err(InviteError::Rbac(Error::Denied))
+    ));
+    staff::revoke(pool, &auth, actor, id).await.unwrap();
+    assert_eq!(
+        staff::create(pool, &auth, actor, &key, input("pl"))
+            .await
+            .unwrap(),
+        Some(id)
+    );
+    for invalid in [
+        NewInvitation {
+            days: 1,
+            ..input("pl")
+        },
+        NewInvitation {
+            request_key: Some(Uuid::nil()),
+            ..input("en")
+        },
+    ] {
+        assert!(matches!(
+            staff::create(pool, &auth, actor, &key, invalid).await,
+            Err(InviteError::Rbac(Error::InvalidInput))
+        ));
+    }
+
+    let dispose = |account_id| async move {
+        sqlx::query("UPDATE accounts SET email=$2,status='closed' WHERE id=$1")
+            .bind(account_id)
+            .bind(format!("{account_id}@closed.invalid"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+             VALUES($1,now()-interval '60 days',now()-interval '32 days',now()-interval '31 days')",
+        )
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        oteryn_identity::termination::retention::Retention(pool.clone())
+            .run(10)
+            .await
+            .unwrap();
+    };
+    // The invitation predates the finalized closure used by the disposal sweep.
+    sqlx::query(
+        "UPDATE staff_invitations SET created_at=created_at-interval '1000 hours',
+                                      expires_at=expires_at-interval '1000 hours' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    dispose(recipient).await;
+    assert_eq!(
+        staff::create(pool, &auth, actor, &key, input("pl"))
+            .await
+            .unwrap(),
+        None
+    );
+    let state: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM staff_invitations WHERE inviter=$1),
+                (SELECT count(*) FROM outbox WHERE kind='email.staff_invitation'),
+                (SELECT count(*) FROM audit_log WHERE actor=$1 AND action='rbac.invitation.created')",
+    )
+    .bind(issuer)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(state, (0, 1, 1));
+    assert!(
+        staff::mail(pool, &key, id, "https://portal.example.invalid")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    dispose(issuer).await;
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM staff_create_receipts WHERE operation='staff_invitation' AND actor=$1",
+    )
+    .bind(issuer)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts, 0);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn invites_validate_scope_lifetime_and_recipient() {
     use crate::rbac::Authorizer;
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -214,6 +350,7 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         input("recipient@example.invalid", support, 7),
     )
     .await
+    .unwrap()
     .unwrap();
     let replay = staff::create(
         pool,
@@ -400,6 +537,7 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         input("foreign@example.invalid", support, 1),
     )
     .await
+    .unwrap()
     .unwrap();
     assert!(matches!(
         staff::revoke(pool, &auth, lower_actor, revoked).await,
@@ -443,6 +581,7 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         input("foreign@example.invalid", support, 1),
     )
     .await
+    .unwrap()
     .unwrap();
     sqlx::query("UPDATE staff_invitations SET created_at=now()-interval '2 days',expires_at=now()-interval '1 day' WHERE id=$1")
         .bind(expired).execute(pool).await.unwrap();
