@@ -345,9 +345,55 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "floor": 7, "text": text
         });
         let payload = input.to_string();
-        let first = call(&app, "POST", path, Some(&other), Some(&csrf), &payload).await?;
+        let mut bad = input.clone();
+        bad["operation_id"] = serde_json::json!(Uuid::nil());
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                path,
+                Some(&other),
+                Some(&csrf),
+                &bad.to_string()
+            )
+            .await?
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let (first, duplicate) = tokio::try_join!(
+            call(&app, "POST", path, Some(&other), Some(&csrf), &payload),
+            call(&app, "POST", path, Some(&other), Some(&csrf), &payload),
+        )?;
         assert_eq!(first.status(), StatusCode::CREATED);
+        assert_eq!(duplicate.status(), StatusCode::CREATED);
         let first = axum::body::to_bytes(first.into_body(), 8192).await?;
+        assert_eq!(
+            axum::body::to_bytes(duplicate.into_body(), 8192).await?,
+            first
+        );
+        if path == "/atlas/private-markers" {
+            let saved: serde_json::Value = serde_json::from_slice(&first)?;
+            let id = saved["id"].as_str().ok_or("missing marker id")?;
+            assert_eq!(
+                call(
+                    &app,
+                    "DELETE",
+                    &format!("{path}/{id}"),
+                    Some(&other),
+                    Some(&csrf),
+                    ""
+                )
+                .await?
+                .status(),
+                StatusCode::NO_CONTENT
+            );
+        } else {
+            sqlx::query("UPDATE atlas_map_reports SET status='rejected' WHERE account_id=$1 AND operation_id=$2")
+                .bind(second)
+                .bind(operation)
+                .execute(&pool)
+                .await?;
+        }
         let replacement = publish_test_map(&pool, directory.path()).await?;
         assert_ne!(replacement, version);
         let replay = call(&app, "POST", path, Some(&other), Some(&csrf), &payload).await?;
@@ -392,11 +438,13 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     .bind(second)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(rows, (1, 1));
-    sqlx::query("DELETE FROM atlas_private_markers WHERE account_id=$1")
-        .bind(second)
-        .execute(&pool)
-        .await?;
+    assert_eq!(rows, (0, 1));
+    let report_status: String =
+        sqlx::query_scalar("SELECT status FROM atlas_map_reports WHERE account_id=$1")
+            .bind(second)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(report_status, "rejected");
     sqlx::query("DELETE FROM atlas_map_reports WHERE account_id=$1")
         .bind(second)
         .execute(&pool)
@@ -711,6 +759,31 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         call(&app, "GET", &path, None, None, "").await?.status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let receipts = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM atlas_removed_marker_receipts WHERE account_id=$1",
+        )
+        .bind(second)
+        .fetch_one(&pool)
+    };
+    assert_eq!(receipts().await?, 1);
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(second)
+        .execute(&pool)
+        .await?;
+    let closure: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_terminations(account_id,created_at,scheduled_for,finalized_at)
+         VALUES ($1,now()-interval '40 days',now()-interval '39 days',now()-interval '35 days') RETURNING id",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await?;
+    let disposed: bool = sqlx::query_scalar("SELECT platform_dispose_account_private_records($1)")
+        .bind(closure)
+        .fetch_one(&pool)
+        .await?;
+    assert!(disposed);
+    assert_eq!(receipts().await?, 0);
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
     admin.close().await;

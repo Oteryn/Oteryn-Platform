@@ -50,7 +50,7 @@ pub struct WikiEntityLinks(pub bool);
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
     let flags = crate::config::Flags::configured();
     router(Viewer {
-        enabled: flags.viewer,
+        enabled: flags.viewer_enabled(),
         directory: configured_directory(),
         world: WorldStore::new(
             pool,
@@ -69,7 +69,7 @@ pub(crate) fn configured_directory() -> PathBuf {
 
 pub fn configured_viewer_mounted() -> bool {
     viewer_mounted(
-        crate::config::Flags::configured().viewer,
+        crate::config::Flags::configured().viewer_enabled(),
         &configured_directory(),
     )
 }
@@ -159,7 +159,7 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
 /// immutable after installation, so verification can finish before World locks its pointer.
 pub fn configured_publication_check() -> Option<oteryn_world::admin::PublicationArtifacts> {
     let flags = crate::config::Flags::configured();
-    (flags.world && viewer_mounted(flags.viewer, &configured_directory())).then_some(
+    (viewer_mounted(flags.viewer_enabled(), &configured_directory())).then_some(
         oteryn_world::admin::PublicationArtifacts(|version| {
             Box::pin(async move { release_available(&configured_directory(), &version).await })
         }),
