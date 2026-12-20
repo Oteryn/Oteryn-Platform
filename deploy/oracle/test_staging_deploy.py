@@ -654,6 +654,31 @@ class StagingDeploy(unittest.TestCase):
                     code = error.code
                 self.assertEqual(code, 3)
 
+    def test_sha_only_ssh_reads_require_a_bound_attempt(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        attempt = '1' * 32
+        staging.attempt_directory(directory, attempt).mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed', {'attempt': attempt, 'mode': 'deploy-only'})
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), self.serving():
+                self.assertEqual(self.cli([command, SHA]).returncode, 0)
+                self.assertEqual(self.cli([command], ssh=True).returncode, 0)
+                self.assertEqual(self.cli([command, f'{SHA}.{attempt}'], ssh=True).returncode, 0)
+                missing = self.cli([command, SHA], ssh=True)
+                self.assertEqual(missing.returncode, 2)
+                self.assertNotIn('passed', missing.stdout)
+                marker = directory / 'ssh-attempt'
+                marker.write_text('../current\n')
+                with patch('sys.stderr', new=io.StringIO()) as error:
+                    self.assertEqual(self.cli([command, SHA], ssh=True).returncode, 1)
+                    self.assertIn('invalid staging attempt pointer', error.getvalue())
+                marker.write_text('2' * 32 + '\n')
+                self.assertEqual(self.cli([command, SHA], ssh=True).returncode, 3)
+                marker.unlink()
+
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
         listing = f'{"b" * 40}\trefs/heads/codex/other\n{SHA}\trefs/heads/staging/portal\n'
@@ -824,6 +849,21 @@ class StagingDeploy(unittest.TestCase):
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
         builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
         self.assertIn(f'COPY --from=architecture {spec} /docs/architecture/{spec}', builder)
+
+    def test_build_context_refuses_unapproved_cargo_sources(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        portal = checkout / 'portal-rs'
+        portal.mkdir(parents=True)
+        lock = portal / 'Cargo.lock'
+        for name, source in (
+            ('askama', staging.ASKAMA_PATCH_SOURCE.replace(staging.ASKAMA_PATCH_REV, 'a' * 40)),
+            ('other-crate', staging.ASKAMA_PATCH_SOURCE),
+        ):
+            with self.subTest(name=name, source=source):
+                lock.write_text(f'[[package]]\nname = "{name}"\nsource = "{source}"\n')
+                with self.assertRaisesRegex(staging.Refusal, 'staging Cargo dependencies must use crates.io'):
+                    staging.build_context(checkout, browser=False)
 
     def test_pg_context_refuses_missing_or_symlinked_bazaar_lifecycle_table(self):
         staging = self.staging
@@ -1137,8 +1177,10 @@ class StagingDeploy(unittest.TestCase):
         with patch.object(staging, 'test_accounts', return_value={}), \
                 patch.object(staging.secrets, 'token_urlsafe', return_value='fixed'):
             staging.configure(self.root, SHA)
-        digest = hashlib.sha256((self.root / 'portal.env').read_bytes()).hexdigest()
-        self.assertEqual(digest, '78604078120172ff9f8990ffb59e09d7d97fe07d5817017bdd9d8394a2835c92')
+        portal = (self.root / 'portal.env').read_bytes()
+        self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
+        digest = hashlib.sha256(portal).hexdigest()
+        self.assertEqual(digest, '928e6123e6e9f7d34de437201cf0b3b5bc2c9e8c9d087445ce8354927e0e9a4d')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):
@@ -1347,6 +1389,24 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaises(OSError):
             staging.test_accounts()
         self.assertTrue(path.is_symlink())
+
+    def test_staff_email_guard_uses_the_deployed_worker_origin(self):
+        staging = self.staging
+        guard = 'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'
+        setting = 'OTERYN_PUBLIC_ORIGIN'
+        for origin in (staging.ORIGIN, 'https://staging.example.com'):
+            with self.subTest(origin=origin):
+                if origin != staging.ORIGIN:
+                    (self.root / 'public-origin').write_text(origin + '\n')
+                with patch.object(staging, 'env_file') as write_env, \
+                        patch.object(staging, 'test_accounts', return_value={}):
+                    staging.configure(self.root, SHA)
+                settings = {args[1]: args[2] for args, _ in write_env.call_args_list}
+                self.assertEqual(settings['worker.env'][setting], origin)
+                self.assertEqual(settings['portal.env'][setting], staging.ORIGIN)
+                self.assertEqual(settings['portal.env'][guard], origin)
+                self.assertEqual(settings['public.env'].get(guard, settings['portal.env'][guard]), origin)
+                self.assertEqual(settings['public.env'][setting], origin)
 
     def test_worker_email_links_use_public_origin(self):
         staging = self.staging
@@ -1633,10 +1693,13 @@ class StagingDeploy(unittest.TestCase):
             return ''
 
         def run(args, **kwargs):
+            nonlocal started
             if args[:3] == ['docker', 'exec', connector]:
                 self.assertEqual(args[3:], ['cloudflared', 'tunnel', '--metrics',
                                             '127.0.0.1:20241', 'ready'])
-                if state != 'connected':
+                if state == 'worker restarts':
+                    started = '2026-11-29T00:00:01Z'
+                elif state != 'connected':
                     raise subprocess.CalledProcessError(1, args)
             if args[:2] == ['docker', 'inspect']:
                 return started
@@ -1656,6 +1719,10 @@ class StagingDeploy(unittest.TestCase):
             state = 'connected'
             with patch('sys.stdout', new=io.StringIO()):
                 self.assertEqual(staging.observe('status', SHA), 0)
+            state = 'worker restarts'
+            with patch('sys.stdout', new=io.StringIO()) as out:
+                self.assertEqual(staging.observe('status', SHA), 1)
+                self.assertIn('"ready": false', out.getvalue())
             # The origin wait runs before the connector is published.
             state = 'missing'
             self.assertTrue(staging.ready(directory, tunnel=False))

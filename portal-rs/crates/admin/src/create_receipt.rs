@@ -29,6 +29,17 @@ pub async fn reserve(
     key: Option<Uuid>,
     input: serde_json::Value,
 ) -> Result<Receipt, Error> {
+    reserve_with_alternative(connection, operation, actor, key, input, None).await
+}
+
+pub(crate) async fn reserve_with_alternative(
+    connection: &mut PgConnection,
+    operation: &str,
+    actor: Uuid,
+    key: Option<Uuid>,
+    input: serde_json::Value,
+    alternative: Option<serde_json::Value>,
+) -> Result<Receipt, Error> {
     let id = Uuid::now_v7();
     let Some(key) = key else {
         return Ok(Receipt::Fresh(id));
@@ -36,10 +47,13 @@ pub async fn reserve(
     if key.is_nil() {
         return Err(Error::Invalid);
     }
-    let mut hash = Sha256::new();
-    hash.update(key.as_bytes());
-    hash.update(input.to_string());
-    let hash = hash.finalize().to_vec();
+    let fingerprint = |input: &serde_json::Value| {
+        let mut hash = Sha256::new();
+        hash.update(key.as_bytes());
+        hash.update(input.to_string());
+        hash.finalize().to_vec()
+    };
+    let hash = fingerprint(&input);
     let created = sqlx::query(
         "INSERT INTO staff_create_receipts(operation,actor,request_key,input_sha256,result_id)
          VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
@@ -63,7 +77,11 @@ pub async fn reserve(
     .bind(key)
     .fetch_one(connection)
     .await?;
-    if original_hash == hash {
+    // Disposed invitations retain only the successful submission outcome.
+    if original_hash == hash
+        || alternative.is_some_and(|input| original_hash == fingerprint(&input))
+        || (operation == "staff_invitation" && original_id.is_nil())
+    {
         Ok(Receipt::Replay(original_id))
     } else {
         Err(Error::Conflict)

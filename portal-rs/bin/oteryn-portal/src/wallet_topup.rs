@@ -35,7 +35,7 @@ impl Handler for Delivery {
         Box::pin(async move {
             match self.deliver(job).await? {
                 DeliveryOutcome::Complete => Ok(()),
-                DeliveryOutcome::Deferred => Err("top-up temporarily restricted".into()),
+                DeliveryOutcome::Deferred(_) => Err("top-up temporarily restricted".into()),
             }
         })
     }
@@ -262,7 +262,7 @@ impl Delivery {
                 tx.rollback()
                     .await
                     .map_err(|_| "top-up rollback unavailable")?;
-                return Ok(DeliveryOutcome::Deferred);
+                return Ok(DeliveryOutcome::Deferred(None));
             }
         }
         credit.map_err(|_| "top-up wallet refused")?;

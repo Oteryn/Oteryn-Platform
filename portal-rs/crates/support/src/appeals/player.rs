@@ -1,5 +1,5 @@
 //! Owner-scoped history for confirmed Platform sanctions and typed decisions.
-use super::{Action, Appeals, Error, Status};
+use super::{Action, Appeals, Error, Status, browser_session_expiry};
 use crate::sanctions::valid_id;
 use oteryn_web::session::BrowserSession;
 use sqlx::{PgConnection, PgPool};
@@ -160,6 +160,15 @@ pub(super) async fn change(
     oteryn_db::mutation_budget(&mut tx).await?;
     // Use the same account, sanction, workflow lock order as staff enforcement.
     require_account(&mut tx, owner).await?;
+    let session_hash = if let Some(session) = session {
+        if !session.live_in(&mut tx).await? {
+            return Err(Error::SessionRevoked);
+        }
+        Some(session.identity_hash().await.ok_or(Error::SessionRevoked)?)
+    } else {
+        None
+    };
+    oteryn_db::mutation_budget(&mut tx).await?;
     let admission: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
         "SELECT acknowledged_at FROM sanctions
          WHERE id = $1 AND account_id = $2 AND status <> 'pending'
@@ -241,10 +250,14 @@ pub(super) async fn change(
             },
         )
         .await?;
-    if let Some(session) = session
-        && !session.live_in(&mut tx).await?
-    {
-        return Err(Error::NotFound);
+    if let Some(hash) = session_hash {
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let expiry = browser_session_expiry(&mut *tx, owner, &hash)
+            .await?
+            .ok_or(Error::SessionRevoked)?;
+        if !oteryn_db::transaction::arm_commit(&mut tx, Some(expiry)).await? {
+            return Err(Error::Deadline);
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -264,4 +277,4 @@ async fn require_account(db: &mut PgConnection, owner: Uuid) -> Result<(), Error
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

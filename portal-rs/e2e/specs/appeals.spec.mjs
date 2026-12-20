@@ -177,6 +177,10 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const outcomeField = form.locator('[name=appeal_outcome]');
       await expect(outcomeField).toHaveJSProperty('required', false);
       await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(outcomeField).toHaveAttribute('aria-describedby', 'appeal-outcome-hint');
+      await expect(staff.page.locator('#appeal-outcome-hint')).toContainText(
+        lang === 'pl' ? 'W trakcie rozpatrywania uzasadnienie jest opcjonalne.' : 'An outcome is optional for Under review.',
+      );
       await expect(selector).toHaveJSProperty('required', true);
       await expect(selector.locator('option[value=reviewing]')).toHaveCount(1);
       await expect(selector).toHaveValue('');
@@ -241,9 +245,11 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
           : 'The appeal could not be accepted. Return to the appeal for its current status and requirements.';
         expect(await repeated.text()).toContain(`<p>${refused}</p><a href="${staffPath}">`);
       } else {
-        expect(await repeated.text()).toBe(lang === 'pl'
+        const refusal = lang === 'pl'
           ? 'Rekord się zmienił lub ta czynność jest już niedostępna. Odśwież stronę i spróbuj ponownie.'
-          : 'The record changed or this action is no longer available. Reload the record and try again.');
+          : 'The record changed or this action is no longer available. Reload the record and try again.';
+        const back = lang === 'pl' ? 'Wróć do odwołania' : 'Back to appeal';
+        expect(await repeated.text()).toContain(`<p>${refusal}</p><a href="${staffPath}">${back}</a>`);
       }
       const decisionLabel = decision === 'accepted'
         ? (lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted')
@@ -340,6 +346,23 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
     } finally {
       await expiryTab.close();
     }
+    const [{ id: kickTarget }] = await query(
+      `INSERT INTO sanctions (account_id, category, status, public_reason, effective_at, expires_at, created_by)
+       SELECT $1, 'restriction', 'active', $2, clock_timestamp() - interval '1 minute',
+              clock_timestamp() + interval '1 hour', id FROM accounts WHERE email = $3 RETURNING id`,
+      [owner.id, unique(), staff.account.email],
+    );
+    const sanctions = `/${lang}/account/sanctions`;
+    const sanctionPath = `${sanctions}/${kickTarget}`;
+    expect((await page.goto(sanctionPath)).status()).toBe(200);
+    const oldForm = page.locator('form:has(input[value=submit])');
+    const legacyAppeal = {
+      _csrf: await oldForm.locator('[name=_csrf]').inputValue(),
+      version: await oldForm.locator('[name=version]').inputValue(),
+      action: 'submit',
+      message: 'Appeal from a revoked session',
+    };
+    const origin = new URL(page.url()).origin;
     const playerAdmin = `/admin/players/${owner.id}`;
     expect((await staff.page.goto(playerAdmin)).status()).toBe(200);
     await action(staff.page, 'form:has(button[value=kick])', { reason: 'Close game sessions' }, 'kick');
@@ -352,6 +375,19 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       );
       await expect(page.locator('main form')).toHaveCount(0);
     }
+    for (const path of [sanctions, sanctionPath]) {
+      const response = await page.request.get(path, { maxRedirects: 0 });
+      expect(response.status()).toBe(303);
+      expect(response.headers().location).toBe(`/${lang}/login`);
+    }
+    const refused = await page.request.post(sanctionPath, {
+      form: legacyAppeal,
+      headers: { origin },
+      maxRedirects: 0,
+    });
+    expect(refused.status()).toBe(303);
+    expect(refused.headers().location).toBe(`/${lang}/login`);
+    expect(await query('SELECT status FROM support_appeal_workflows WHERE sanction_id=$1', [kickTarget])).toEqual([]);
   } finally {
     await staff.context.close();
   }

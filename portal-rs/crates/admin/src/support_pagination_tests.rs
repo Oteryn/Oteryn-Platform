@@ -544,7 +544,9 @@ async fn browser_takes_appeal_under_review(
         .and_then(|form| form.rsplit_once("<form "))
         .ok_or("missing appeal form")?;
     assert!(form.contains("<option value=\"reviewing\">Under review</option>"));
-    assert!(form.contains("name=\"appeal_outcome\""));
+    assert!(form.contains("maxlength=\"4000\" aria-describedby=\"appeal-outcome-hint\""));
+    assert!(form.contains("An outcome is optional for Under review."));
+    assert!(form.contains("Choose a decision"));
     let field = |name: &str| {
         form.split_once(&format!("name=\"{name}\" value=\""))
             .and_then(|(_, value)| value.split_once('"'))
@@ -553,26 +555,52 @@ async fn browser_takes_appeal_under_review(
     };
     let csrf = field("_csrf")?;
     let version = field("lock_version")?;
-    let post = |csrf: &str, status: &str| {
+    let post = |csrf: &str, status: &str, outcome: &str, language: &str| {
         Request::post(&path)
             .header("host", "staff.test")
             .header("origin", "https://staff.test")
             .header("cookie", &cookie)
+            .header("accept-language", language)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "_csrf={csrf}&lock_version={version}&action=appeal&appeal_status={status}&appeal_outcome="
+                "_csrf={csrf}&lock_version={version}&action=appeal&appeal_status={status}&appeal_outcome={outcome}"
             )))
     };
-    for (token, status, expected) in [
-        ("bad-token", "reviewing", StatusCode::FORBIDDEN),
-        (csrf, "requested", StatusCode::UNPROCESSABLE_ENTITY),
+    let oversized = "x".repeat(4001);
+    for (token, status, outcome, expected) in [
+        ("bad-token", "reviewing", "", StatusCode::FORBIDDEN),
+        (csrf, "requested", "", StatusCode::UNPROCESSABLE_ENTITY),
+        (csrf, "accepted", "+", StatusCode::UNPROCESSABLE_ENTITY),
+        (csrf, "rejected", "+", StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            csrf,
+            "reviewing",
+            &oversized,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
-        let refused = app.clone().oneshot(post(token, status)?).await?;
+        let refused = app
+            .clone()
+            .oneshot(post(token, status, outcome, "en")?)
+            .await?;
         assert_eq!(refused.status(), expected);
+        if expected == StatusCode::UNPROCESSABLE_ENTITY {
+            let body = axum::body::to_bytes(refused.into_body(), 100_000).await?;
+            assert!(std::str::from_utf8(&body)?.contains("non-blank decision reason"));
+        }
     }
-    let response = app.oneshot(post(csrf, "reviewing")?).await?;
+    let response = app
+        .clone()
+        .oneshot(post(csrf, "reviewing", "", "en")?)
+        .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()["location"], path);
+    let replay = app.oneshot(post(csrf, "reviewing", "", "pl")?).await?;
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(replay.into_body(), 100_000).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains("Rekord się zmienił"));
+    assert!(html.contains(&format!("<a href=\"{path}\">Wróć do odwołania</a>")));
     let workflow: (String, Option<String>, i64) = sqlx::query_as(
         "SELECT status,outcome,version FROM support_appeal_workflows WHERE sanction_id=$1",
     )

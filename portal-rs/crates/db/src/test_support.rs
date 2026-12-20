@@ -10,6 +10,52 @@ use tokio::sync::{Mutex, MutexGuard};
 
 static GLOBAL_LOCK_TEST: Mutex<()> = Mutex::const_new(());
 
+/// Reproduce the claim transition in upgrade fixtures predating mail claim accounting.
+pub async fn claim_pre_mail_accounting(
+    pool: &PgPool,
+    batch: i64,
+    lease_seconds: i32,
+) -> Result<Vec<crate::outbox::Job>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "WITH exhausted AS (
+            SELECT id FROM outbox WHERE state='running' AND leased_until<=now()
+              AND attempts>=max_attempts ORDER BY leased_until FOR UPDATE SKIP LOCKED LIMIT $1
+         )
+         UPDATE outbox o SET state='dead', leased_until=NULL,
+            last_error='lease expired on final attempt', updated_at=now()
+         FROM exhausted WHERE o.id=exhausted.id",
+    )
+    .bind(batch)
+    .execute(&mut *tx)
+    .await?;
+    let rows: Vec<(sqlx::types::Uuid, String, String, i32)> = sqlx::query_as(
+        "WITH due AS (
+            SELECT id FROM outbox
+            WHERE (state='pending' AND run_after<=now())
+               OR (state='running' AND leased_until<=now() AND attempts<max_attempts)
+            ORDER BY run_after,id FOR UPDATE SKIP LOCKED LIMIT $1
+         )
+         UPDATE outbox o SET state='running', attempts=attempts+1,
+            leased_until=now()+make_interval(secs => $2), updated_at=now()
+         FROM due WHERE o.id=due.id RETURNING o.id,o.kind,o.payload::text,o.attempts",
+    )
+    .bind(batch)
+    .bind(f64::from(lease_seconds))
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, payload, attempts)| crate::outbox::Job {
+            id,
+            kind,
+            payload,
+            attempts,
+        })
+        .collect())
+}
+
 /// Wait for headroom before exercising a live PostgreSQL fixed-window budget.
 pub async fn wait_for_rate_window(
     pool: &PgPool,

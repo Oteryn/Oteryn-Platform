@@ -176,6 +176,12 @@ impl<A: AccountStateReader> Authorizer<A> {
             Change::Grant { account, .. } | Change::Revoke { account, .. } => vec![*account],
             Change::CreateRole { .. } => Vec::new(),
         };
+        let revocation = matches!(change, Change::Revoke { .. });
+        let permissions: &[_] = if revocation {
+            &[Permission::ManageRoles, Permission::GrantRoles]
+        } else {
+            &[Permission::ManageRoles]
+        };
         super::authorize_mutation_with_resources(
             &mut tx,
             &members,
@@ -189,7 +195,7 @@ impl<A: AccountStateReader> Authorizer<A> {
             },
             self,
             context,
-            &[Permission::ManageRoles],
+            permissions,
         )
         .await?;
         if let Change::SetPermissions { role, .. } = &change
@@ -365,6 +371,12 @@ impl<A: AccountStateReader> Authorizer<A> {
             .await?;
         if panel {
             self.check_in(&mut tx, context, Permission::Access).await?;
+        }
+        if revocation
+            && !matches!(change, Change::Revoke { account, .. } if account == context.account)
+        {
+            self.check_in(&mut tx, context, Permission::GrantRoles)
+                .await?;
         }
         if require_recent {
             self.check_in(&mut tx, context, Permission::GrantRoles)

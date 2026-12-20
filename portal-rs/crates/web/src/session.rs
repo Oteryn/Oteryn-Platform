@@ -841,7 +841,9 @@ pub async fn finish_mfa_in(
          )
          UPDATE web_sessions SET id_hash=$3, csrf_token=$4, account_id=$5,
              authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$5),
-             sudo_until=NULL, data=(previous.data-'mfa_pending'-'mfa_step_up_pending'-'identity.staff_return'-'mfa_native_return'-'mfa_return'-'mfa_return_source')
+             sudo_until=NULL, data=(previous.data-'mfa_pending'-'mfa_step_up_pending'-'identity.staff_return'
+                 -'identity.staff_challenge_return'-'identity.shared_staff_challenge_return'
+                 -'mfa_native_return'-'mfa_return'-'mfa_return_source')
                  || jsonb_build_object('mfa_grant',$6::text)
                  || CASE WHEN previous.data->>'mfa_step_up_pending'=$2
                          THEN jsonb_build_object('mfa_step_up_completed',true) ELSE '{}'::jsonb END,

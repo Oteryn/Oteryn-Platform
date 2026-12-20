@@ -18,7 +18,7 @@ test('summarizer publishes only evidence from the matching clean capture', async
 
   for (const file of [
     'summarize.mjs', 'matrix.mjs', 'ledger/capture.mjs', 'inventory.py',
-    'mutation/generate.py', 'mutation/field_coverage.py',
+    'mutation/generate.py', 'mutation/field_coverage.py', 'staff_confirmation.py',
   ]) {
     mkdirSync(dirname(join(cwd, file)), { recursive: true });
     copyFileSync(new URL(file, import.meta.url), join(cwd, file));

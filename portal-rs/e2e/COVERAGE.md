@@ -408,7 +408,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/collection-pvp` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_COLLECTION_PVP_ENABLED, OTERYN_COLLECTION_SETS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/league` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/league/prediction` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/pass/operator` | minigames | OTERYN_ADMIN_PANEL | anonymous/player | pending | NOT_RUN |
+| `/{lang}/admin/pass/operator` | minigames | OTERYN_ADMIN_PANEL | anonymous/player | pending | NOT_RUN |
 | `/{lang}/pass` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/pass/{season}/buy` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/pass/{season}/claim` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |

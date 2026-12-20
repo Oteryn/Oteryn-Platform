@@ -6,10 +6,13 @@ use oteryn_admin::{
     rbac::staff::{self, InvitationKey, InvitationMail, InvitationMailError},
     staff_invites,
 };
+use oteryn_db::outbox::{self, Job};
 use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
 use oteryn_notify::smtp::AccountMail;
 use sqlx::PgPool;
 use std::sync::Arc;
+
+const INVITATION_KEY_MISMATCH: &str = "staff invitation signing key does not match";
 
 struct Mailer {
     pool: PgPool,
@@ -113,8 +116,9 @@ impl Handler for StaffInviteMailer {
                         expires_at,
                     } => (email, locale, token, expires_at),
                     DeliveryDecision::AwaitingApproval
-                    | DeliveryDecision::AwaitingIssuerAuthority => {
-                        return Ok(DeliveryOutcome::Deferred);
+                    | DeliveryDecision::AwaitingIssuerAuthority
+                    | DeliveryDecision::KeyUnavailable => {
+                        return Ok(DeliveryOutcome::Deferred(None));
                     }
                     DeliveryDecision::Closed => return Ok(DeliveryOutcome::Complete),
                 };
@@ -130,23 +134,31 @@ impl Handler for StaffInviteMailer {
                     self.mailer.origin
                 ))
                 .map_err(|_| "invalid staff invite message")?;
-            self.mailer
-                .smtp
-                .send(message)
-                .await
-                .map_err(|_| "staff invite delivery failed")?;
-            Ok(DeliveryOutcome::Complete)
+            self.mailer.send_invitation(job, message).await
         })
     }
 }
 
-impl Cleanup for StaffInviteMailer {
+#[derive(Debug)]
+struct InviteRecovery {
+    mailer: Arc<Mailer>,
+    staff_key: Option<DeliveryKey>,
+}
+
+impl Cleanup for InviteRecovery {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move {
-            staff_invites::recover_rollback_mail(&self.mailer.pool, &self.key)
-                .await
-                .map(|_| ())
-                .map_err(|_| "staff invite rollback recovery failed".into())
+            if let Some(key) = &self.staff_key {
+                staff_invites::recover_rollback_mail(&self.mailer.pool, key)
+                    .await
+                    .map_err(|_| "staff invite recovery failed")?;
+            }
+            if let Some(key) = &self.mailer.invitation_key {
+                staff::recover_mail(&self.mailer.pool, key)
+                    .await
+                    .map_err(|_| "role invitation recovery failed")?;
+            }
+            Ok(())
         })
     }
 }
@@ -186,26 +198,28 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     let Some(MailTransport { smtp, from, origin }) = mail_transport()? else {
         return Ok(());
     };
+    let panel_enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
     let mailer = Arc::new(Mailer {
         pool,
         smtp,
         from,
         origin,
         login_enabled: oteryn_identity::login::enabled(),
-        invitation_key: if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true") {
-            InvitationKey::configured()
-        } else {
-            None
-        },
+        invitation_key: panel_enabled.then(InvitationKey::configured).flatten(),
     });
-    let panel_enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
-    if let Some(key) = staff_invite_key_from(panel_enabled, true, invite_key_env) {
+    let staff_key = staff_invite_key_from(panel_enabled, true, invite_key_env);
+    if let Some(key) = staff_key.clone() {
         let invite_mailer = Arc::new(StaffInviteMailer {
             mailer: mailer.clone(),
             key,
         });
-        registry.register(staff_invites::MAIL_KIND, invite_mailer.clone())?;
-        registry.enable_staff_invite_recovery(invite_mailer)?;
+        registry.register(staff_invites::MAIL_KIND, invite_mailer)?;
+    }
+    if staff_key.is_some() || mailer.invitation_key.is_some() {
+        registry.enable_staff_invite_recovery(Arc::new(InviteRecovery {
+            mailer: mailer.clone(),
+            staff_key,
+        }))?;
     }
     registry.register("email.verify", mailer.clone())?;
     if mailer.invitation_key.is_some() {
@@ -232,6 +246,24 @@ struct InvitationPayload {
 }
 
 impl Mailer {
+    async fn send_invitation(
+        &self,
+        job: &Job,
+        message: Message,
+    ) -> Result<DeliveryOutcome, String> {
+        if !outbox::start_invitation_delivery(&self.pool, job)
+            .await
+            .map_err(|_| "invitation claim unavailable")?
+        {
+            return Err("invitation lease lost".into());
+        }
+        self.smtp
+            .send(message)
+            .await
+            .map_err(|_| "staff invite delivery failed")?;
+        Ok(DeliveryOutcome::Complete)
+    }
+
     fn invitation_message(&self, mail: InvitationMail) -> Result<Message, String> {
         Message::builder()
             .from(self.from.clone())
@@ -316,7 +348,9 @@ impl Handler for Mailer {
         Box::pin(async move {
             match self.deliver(job).await? {
                 DeliveryOutcome::Complete => Ok(()),
-                DeliveryOutcome::Deferred => Err("invitation signing key does not match".into()),
+                DeliveryOutcome::Deferred(reason) => {
+                    Err(reason.unwrap_or("delivery deferred").into())
+                }
             }
         })
     }
@@ -339,7 +373,7 @@ impl Handler for Mailer {
                     Ok(None) => None,
                     Err(InvitationMailError::KeyMismatch) => {
                         tracing::warn!(id = %job.id, "staff invitation signing key does not match; delivery deferred");
-                        return Ok(DeliveryOutcome::Deferred);
+                        return Ok(DeliveryOutcome::Deferred(Some(INVITATION_KEY_MISMATCH)));
                     }
                     Err(InvitationMailError::Database(_)) => {
                         return Err("invitation delivery unavailable".into());
@@ -353,6 +387,9 @@ impl Handler for Mailer {
             let Some(message) = message else {
                 return Ok(DeliveryOutcome::Complete);
             };
+            if job.kind == staff::MAIL_JOB {
+                return self.send_invitation(job, message).await;
+            }
             self.smtp
                 .send(message)
                 .await
@@ -366,6 +403,66 @@ impl Handler for Mailer {
 mod tests {
     use super::*;
     use crate::reset_http::tests::db;
+
+    #[tokio::test]
+    async fn registration_worker_admits_only_valid_mail_configuration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CASE: &str = "TEST_REGISTRATION_WORKER_MAIL_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
+            let mut registry = Registry::default();
+            assert_eq!(ready(), case == "valid");
+            assert_eq!(
+                register(&mut registry, pool).is_ok(),
+                matches!(case.as_str(), "valid" | "off")
+            );
+            assert_eq!(registry.handles("email.verify"), case == "valid");
+            return Ok(());
+        }
+
+        for (case, setting, value) in [
+            ("off", "OTERYN_PUBLIC_ORIGIN", "https://portal.test/"),
+            (
+                "origin-port",
+                "OTERYN_PUBLIC_ORIGIN",
+                "https://portal.test:0",
+            ),
+            ("tls", "OTERYN_SMTP_TLS_MODE", "plain"),
+            (
+                "fragment",
+                "OTERYN_PUBLIC_ORIGIN",
+                "https://portal.test/#fragment",
+            ),
+            ("credentials", "OTERYN_SMTP_PASSWORD", ""),
+            ("valid", "OTERYN_PUBLIC_ORIGIN", "https://portal.test:8443/"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", "registration_delivery::tests::registration_worker_admits_only_valid_mail_configuration", "--nocapture"])
+                .env(CASE, case)
+                .env_remove("OTERYN_SMTP_FROM")
+                .env_remove("OTERYN_SMTP_TLS_MODE")
+                .env_remove("OTERYN_SMTP_PORT")
+                .env_remove("OTERYN_SMTP_HOST")
+                .env_remove("OTERYN_SMTP_USERNAME")
+                .env_remove("OTERYN_SMTP_PASSWORD")
+                .env_remove("OTERYN_MAIL_FROM")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test/")
+                .env("OTERYN_MFA_KEY", "ab".repeat(32));
+            if case != "off" {
+                command.envs([
+                    ("OTERYN_SMTP_HOST", "smtp.example.test"),
+                    ("OTERYN_SMTP_USERNAME", "test-user"),
+                    ("OTERYN_SMTP_PASSWORD", "test-password"),
+                    ("OTERYN_MAIL_FROM", "portal@example.test"),
+                ]);
+            }
+            let status = command.env(setting, value).status()?;
+            assert!(status.success(), "registration worker mail case {case}");
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn r2_mail_admission_requires_the_worker_security_sender()

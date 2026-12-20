@@ -3,6 +3,10 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import staff_confirmation
 
 if __package__:
     from .field_coverage import artifacts
@@ -555,6 +559,9 @@ def registrations(source):
 
 def inventory():
     sources = {file.relative_to(PORTAL).as_posix(): read_source(file) for file in source_files()}
+    # Only a tree with the staff confirmation routes needs the RBAC catalog.
+    permissions = (staff_confirmation.permission_catalog(sources[staff_confirmation.RBAC])
+                   if staff_confirmation.CONFIRMATION in sources else None)
     routes = {}
     form_rows = []
     for path, source in sources.items():
@@ -591,6 +598,9 @@ def inventory():
                     key = method.upper(), canonical(endpoint)
                     route_row = routes.setdefault(key, dict(method=key[0], route=key[1], sources=[]))
                     registration = dict(source=location(path, source, offset), handler=handler if handler != "|" else "inline closure")
+                    if path == staff_confirmation.CONFIRMATION:
+                        suffix = key[1].removeprefix("/{lang}")
+                        registration["guard"] = staff_confirmation.guard(sources, suffix, permissions)
                     if registration not in route_row["sources"]:
                         route_row["sources"].append(registration)
     return dict(forms=form_rows, routes=[routes[key] for key in sorted(routes)])

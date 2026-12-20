@@ -152,7 +152,7 @@ pub(crate) async fn operation_deadline(
     let module = segments.next();
     if localized
         && matches!(*req.method(), Method::GET | Method::HEAD)
-        && segments.next().is_none()
+        && segments.clone().next().is_none()
         && let Some(slots) = read_slots.for_module(module)
     {
         let deadline = landing_deadline();
@@ -178,11 +178,16 @@ pub(crate) async fn operation_deadline(
             _ => unavailable(),
         };
     }
+    let pass_publication = module == Some("admin")
+        && segments.next() == Some("pass")
+        && segments.next() == Some("operator")
+        && segments.next().is_none();
     if localized
-        && matches!(
-            module,
-            Some("puzzles" | "collection" | "collection-pvp" | "pass" | "league")
-        )
+        && (pass_publication
+            || matches!(
+                module,
+                Some("puzzles" | "collection" | "collection-pvp" | "pass" | "league")
+            ))
     {
         deadline(req, next).await
     } else {
@@ -241,13 +246,20 @@ mod tests {
             .route("/{lang}/puzzles", get(|| async { StatusCode::OK }))
             .route("/{lang}/league", get(|| async { StatusCode::OK }))
             .route("/{lang}/league/standings", get(|| async { StatusCode::OK }))
+            .route(
+                "/{lang}/admin/pass/operator",
+                get(|| async { StatusCode::OK }),
+            )
             .layer(axum::middleware::from_fn(
                 |request: axum::extract::Request, next: axum::middleware::Next| async {
                     // A stalled shared session/presentation dependency, outside the
                     // module router's own deadline, must still return a refusal.
                     if matches!(
                         request.uri().path(),
-                        "/invalid/puzzles" | "/en/league" | "/en/league/standings"
+                        "/invalid/puzzles"
+                            | "/en/league"
+                            | "/en/league/standings"
+                            | "/pl/admin/pass/operator"
                     ) {
                         std::future::pending::<axum::response::Response>().await
                     } else {
@@ -264,12 +276,13 @@ mod tests {
         let second = blocked("/invalid/puzzles")?;
         let league = blocked("/en/league")?;
         let standings = blocked("/en/league/standings")?;
-        let (first, second, league, standings) =
+        let pass = blocked("/pl/admin/pass/operator")?;
+        let (first, second, league, standings, pass) =
             tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                tokio::try_join!(first, second, league, standings)
+                tokio::try_join!(first, second, league, standings, pass)
             })
             .await??;
-        for response in [first, second, league, standings] {
+        for response in [first, second, league, standings, pass] {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response.headers()["cache-control"], "no-store");
         }
