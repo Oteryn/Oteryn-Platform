@@ -122,6 +122,13 @@ pub struct Dispatch {
     post_enabled: bool,
 }
 
+/// A deferred delivery waits for a verified merchant key without spending an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Complete,
+    Deferred,
+}
+
 const DISPUTE_PAYOUT_EVIDENCE: &str = "coin_purchase.dispute_refund_readback";
 
 enum StripePosting {
@@ -487,6 +494,9 @@ impl Dispatch {
                     && state == "succeeded"
                     && verified_pre_credit(tx, &purchase, merchant).await?))
         {
+            if pre_credit_request.is_none() {
+                self.verify_booking_merchant().await?;
+            }
             return Ok(Refund {
                 request_id,
                 intent,
@@ -515,6 +525,7 @@ impl Dispatch {
                 {
                     return Err(Refusal::UnavailablePurchase);
                 }
+                self.verify_booking_merchant().await?;
                 false
             }
         };
@@ -545,11 +556,57 @@ impl Dispatch {
     }
 
     pub async fn deliver(&self, job: &Job) -> Result<(), Error> {
+        match self.deliver_job(job).await? {
+            Delivery::Complete => Ok(()),
+            Delivery::Deferred => Err(Error::Unavailable),
+        }
+    }
+
+    /// Defer delivery while the configured key cannot be verified for the
+    /// configured merchant, before any attempt is recorded or posted.
+    pub async fn deliver_job(&self, job: &Job) -> Result<Delivery, Error> {
         if job.kind != JOB_KIND {
             return Err(Error::InvalidInput);
         }
         let refund = Refund::from_payload(&job.payload)?;
-        self.deliver_refund(&refund, StripePosting::Retry).await
+        if let Some(stripe) = &self.stripe
+            && stripe.verify_refund_merchant().await.is_err()
+        {
+            return Ok(Delivery::Deferred);
+        }
+        self.deliver_refund(&refund, StripePosting::Retry).await?;
+        Ok(Delivery::Complete)
+    }
+
+    /// Bound orders are offered for refund only while the configured key
+    /// belongs to the configured merchant.
+    pub(crate) async fn offerable_orders(&self, orders: &[Uuid]) -> Result<Vec<Uuid>, sqlx::Error> {
+        if orders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bound = self.bound_orders(&self.pool, orders).await?;
+        if bound.is_empty() {
+            return Ok(bound);
+        }
+        if let Some(stripe) = &self.stripe
+            && stripe.verify_refund_merchant().await.is_err()
+        {
+            return Ok(Vec::new());
+        }
+        Ok(bound)
+    }
+
+    async fn verify_booking_merchant(&self) -> Result<(), Refusal> {
+        if let Some(stripe) = &self.stripe {
+            stripe
+                .verify_refund_merchant()
+                .await
+                .map_err(|error| match error {
+                    Error::InvalidInput => Refusal::UnavailablePurchase,
+                    _ => Refusal::Unavailable,
+                })?;
+        }
+        Ok(())
     }
 
     async fn deliver_refund(&self, refund: &Refund, posting: StripePosting) -> Result<(), Error> {
@@ -1059,8 +1116,19 @@ async fn settle_pre_credit_in(
     if disposition != "refused" && purchase.receipt_id.is_some() {
         return Err(Error::IllegalTransition);
     }
-    // A signed reversal can close the order before the booking's payout is known.
-    if disposition != "refused" && purchase.state != "refunded" {
+    // A signed reversal or a dispute loss can close the order before the
+    // booking's payout is known. The reversal journal keeps the closed state.
+    if disposition != "refused" && purchase.state == "chargeback" {
+        let closed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM payment_intents WHERE id=$1 AND state='chargeback')",
+        )
+        .bind(refund.intent)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !closed {
+            return Err(Error::IllegalTransition);
+        }
+    } else if disposition != "refused" && purchase.state != "refunded" {
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
                  code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()

@@ -218,7 +218,7 @@ impl CoinPurchases {
         let Some(refunds) = &self.refunds else {
             return Ok(0);
         };
-        if refunds.bound_orders(&self.pool, &[order]).await?.is_empty() {
+        if refunds.offerable_orders(&[order]).await?.is_empty() {
             return Ok(0);
         }
         let environment = refunds.claim_scope().environment;

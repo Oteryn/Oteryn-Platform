@@ -733,7 +733,7 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,method,market,authentication,minor_units,currency)
          SELECT order_id,environment,merchant,'ch_fixture','pi_history_fixture',now(),'card','PL','authenticated',minor_units,currency FROM binding",
     ).bind(order).execute(&*pool).await?;
-    let stripe = crate::stripe::tests::provider_for_offer_fixture(pool.pool.clone());
+    let stripe = crate::stripe::tests::provider_for_refund_offer_fixture(pool.pool.clone());
     let dispatch = |environment: &str, stripe| {
         crate::refund_policy::Dispatch::for_checkout(pool.pool.clone(), environment.into(), stripe)
     };
