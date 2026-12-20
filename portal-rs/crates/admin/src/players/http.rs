@@ -11,6 +11,7 @@ use axum::{
     routing::get,
 };
 use oteryn_identity::{
+    email_change::readiness,
     security_revocations::{RecentRevocation, export_available},
     staff_account::Field,
 };
@@ -26,12 +27,7 @@ pub fn configured_router(
         pool,
         internal_listener_configured,
         &|key| std::env::var(key).ok(),
-        |pool| {
-            let worker = oteryn_identity::email_change::Worker::configured(pool)
-                .ok()
-                .flatten()?;
-            worker.service.ready().then_some(worker.service.origin)
-        },
+        |_| readiness::configured_web_origin(|key| std::env::var(key).ok()),
     )
 }
 
@@ -475,6 +471,11 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     if page.flag_edit {
         page.needs_review = edits::needs_review(&mut *s.pool.acquire().await?, id).await?;
+    }
+    if page.email_edit
+        && let Some(origin) = &s.edits.email_origin
+    {
+        page.email_edit = readiness::agreed(&s.pool, origin).await.unwrap_or(false);
     }
     if page.email_edit {
         page.pending_email = sqlx::query_scalar(

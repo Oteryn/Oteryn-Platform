@@ -31,6 +31,11 @@ PROJECT = 'oteryn-staging'
 REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
 PLAYWRIGHT_VERSION = '1.58.2'
+CARGO_REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
+# Match the temporary upstream TOML parser fix pinned in portal-rs/Cargo.toml.
+ASKAMA_PATCH_REV = '3863808cf594054f7644979ed92caaafc878f378'
+ASKAMA_PATCH_SOURCE = f'git+https://github.com/askama-rs/askama?rev={ASKAMA_PATCH_REV}#{ASKAMA_PATCH_REV}'
+ASKAMA_PATCH_PACKAGES = {'askama', 'askama_derive', 'askama_macros', 'askama_parser'}
 HUNT_JOURNAL_CONTRACT = 'OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md'
 STAGING_PORTAL = '/usr/local/bin/staging-portal'
 SHA_RE = re.compile(r'[0-9a-f]{40}')
@@ -414,10 +419,13 @@ def build_context(directory, pg=False, browser=True):
         if any(not package.get('resolved', '').startswith('https://registry.npmjs.org/')
                for name, package in packages.items() if name):
             raise Refusal('staging npm dependencies must use the public npm registry')
-    if any(package.get('source', 'registry+https://github.com/rust-lang/crates.io-index')
-           != 'registry+https://github.com/rust-lang/crates.io-index'
-           for package in tomllib.loads(cargo_lock.read_text())['package']):
-        raise Refusal('staging Cargo dependencies must use crates.io')
+    for package in tomllib.loads(cargo_lock.read_text())['package']:
+        source = package.get('source', CARGO_REGISTRY)
+        if source == CARGO_REGISTRY:
+            continue
+        if source == ASKAMA_PATCH_SOURCE and package.get('name') in ASKAMA_PATCH_PACKAGES:
+            continue
+        raise Refusal('staging Cargo dependencies must use crates.io or the pinned Askama patch')
 
 
 def require_capacity():
@@ -815,8 +823,9 @@ def configure(directory, sha):
     portal.update(character)
     if listener.get('x-game-lcfa'):
         portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'] = character['OTERYN_LCFA_SOURCE_AUTHORITY']
-    env_file(directory, 'portal.env', portal)
     origin = public_origin()
+    portal['OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'] = origin
+    env_file(directory, 'portal.env', portal)
     host = origin.split('://', 1)[1]
     admin = admin_origin(origin)
     # Override the loopback staff settings inherited from portal.env: staff only

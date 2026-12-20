@@ -1182,3 +1182,33 @@ async fn backup_reissue_restarts_in_the_same_browser_until_confirmed()
     ));
     db.close().await
 }
+
+#[test]
+fn staff_invite_proof_binds_recipient_roles_locale_and_issuer()
+-> Result<(), Box<dyn std::error::Error>> {
+    use uuid::Uuid;
+
+    let key = DeliveryKey::parse(&"5a".repeat(32)).ok_or("test delivery key")?;
+    let other_key = DeliveryKey::parse(&"6a".repeat(32)).ok_or("alternate test delivery key")?;
+    let issuer = Uuid::now_v7();
+    let request = Uuid::now_v7();
+    let role = Uuid::now_v7();
+    let different = Uuid::now_v7();
+    let address = "recipient@example.invalid";
+    let proof = |key: &DeliveryKey, issuer, request, email, role, locale| {
+        key.staff_invite_request_proof(issuer, request, email, &[role], locale)
+    };
+    let original = proof(&key, issuer, request, address, role, "en")?;
+    assert_eq!(original, proof(&key, issuer, request, address, role, "en")?);
+    for changed in [
+        proof(&other_key, issuer, request, address, role, "en")?,
+        proof(&key, different, request, address, role, "en")?,
+        proof(&key, issuer, different, address, role, "en")?,
+        proof(&key, issuer, request, "other@example.invalid", role, "en")?,
+        proof(&key, issuer, request, address, different, "en")?,
+        proof(&key, issuer, request, address, role, "pl")?,
+    ] {
+        assert_ne!(original, changed);
+    }
+    Ok(())
+}

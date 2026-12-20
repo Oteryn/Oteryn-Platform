@@ -51,9 +51,5 @@ pub fn configured_world_enabled() -> bool {
 
 /// Resolve world reads with the same rules using a supplied configuration source.
 pub fn configured_world_enabled_from(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
-    let primary = lookup("OTERYN_WORLD_ENABLED");
-    let legacy = lookup("PORTAL_WORLD_ENABLED");
-    (primary.is_some() || legacy.is_some())
-        && primary.as_deref().is_none_or(|v| v == "true")
-        && legacy.as_deref().is_none_or(|v| v == "1")
+    oteryn_core::world_enabled_from(lookup)
 }

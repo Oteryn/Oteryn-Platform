@@ -219,18 +219,27 @@ pub(super) fn compose_support_router(
     lookup: &dyn Fn(&str) -> Option<String>,
     profiles: Option<crate::sanctions::enforcement::Profiles>,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
+    let mut settings = crate::sanctions::enforcement::Settings::from_lookup(lookup);
+    let qualified = if settings.reader_enabled && settings.results_enabled {
+        settings.profiles.intersection(profiles.unwrap_or_default())
+    } else {
+        Default::default()
+    };
+    settings.profiles = qualified;
+
     let mut staff = StaffSupport::configured_from(pool.clone(), lookup)?;
-    staff.issuer =
-        profiles
-            .zip(staff.notifications.clone())
-            .and_then(|(profiles, notifications)| {
-                crate::sanctions::enforcement::StaffIssuer::configured_from(
-                    pool.clone(),
-                    profiles,
-                    notifications,
-                    lookup,
-                )
-            });
+    staff.sanctions = staff
+        .sanctions
+        .with_enforcement_profiles(qualified)
+        .with_staff_enforcement(settings);
+    staff.issuer = staff.notifications.clone().and_then(|notifications| {
+        crate::sanctions::enforcement::StaffIssuer::configured_from(
+            pool.clone(),
+            qualified,
+            notifications,
+            lookup,
+        )
+    });
     let submissions = staff.available(Area::Enforcement).is_ok()
         && oteryn_identity::mfa::challenge_enabled(lookup)
         && oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup).is_ok();

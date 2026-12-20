@@ -26,3 +26,5 @@ mfa-disable-key = Account recovery key
 mfa-disable-error = Two-factor authentication could not be disabled. Check your email address and recovery key.
 mfa-step-up = Account recovery key
 mfa-step-up-help = Needed when your account has a confirmed recovery key. A code sent by email is not accepted.
+mfa-restart-title = Sign-in could not continue
+mfa-restart-link = Start sign-in again
