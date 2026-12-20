@@ -1748,6 +1748,9 @@ async fn postgres_journal_opt_out_preserves_owner_notes_and_goals() -> TestResul
 
 #[tokio::test]
 async fn postgres_ordinary_expiry_removes_session_note_and_keeps_character_note() -> TestResult {
+    use crate::authority::tests::across_restore;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -1767,8 +1770,24 @@ async fn postgres_ordinary_expiry_removes_session_note_and_keeps_character_note(
         "/en/account/journal/reports/notes?kind=character&id={}",
         id(5)
     );
+    assert_eq!(
+        journal_request(&app, &session_note, "b", None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        journal_request(
+            &app,
+            "/en/account/journal/reports/notes?kind=session&id=invalid",
+            "a",
+            None
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     for (path, body) in [(&session_note, "session"), (&character_note, "character")] {
-        let (status, page) = journal_request(&app, path, "a", None).await?;
+        let (status, page) =
+            across_restore(&db.pool, id(1), journal_request(&app, path, "a", None)).await?;
         assert_eq!(status, StatusCode::OK);
         let form = format!(
             "_csrf={}&revision={}&body={body}",
@@ -1776,7 +1795,13 @@ async fn postgres_ordinary_expiry_removes_session_note_and_keeps_character_note(
             form_revision(&page)?
         );
         assert_eq!(
-            journal_request(&app, path, "a", Some(&form)).await?.0,
+            across_restore(
+                &db.pool,
+                id(1),
+                journal_request(&app, path, "a", Some(&form))
+            )
+            .await?
+            .0,
             StatusCode::NO_CONTENT
         );
     }
