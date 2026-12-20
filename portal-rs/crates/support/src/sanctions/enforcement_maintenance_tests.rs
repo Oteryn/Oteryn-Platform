@@ -391,15 +391,12 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     )
     .execute(&db.pool)
     .await?;
-    sqlx::query(
-        "ALTER TABLE support_enforcement_commands
-                 ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
-    )
-    .execute(&db.pool)
-    .await?;
     db.migrate(&[INITIAL_MAINTENANCE]).await?;
     let settled = timed(Profile::Mute);
-    db.record(&settled).await?;
+    let recorded = db.record(&settled).await?;
+    // The subject's receipt is in a newer generation than the settled history.
+    let (receipt, body) = applied_receipt(&settled, &recorded.command_digest, 2)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
     // Append after the backfilled history and settle only the new batch.
     sqlx::query(
         "INSERT INTO support_enforcement_commands
@@ -424,58 +421,68 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     )
     .execute(&db.pool)
     .await?;
-    let pool = &db.pool;
-    let reopened = |generation: i64| {
+    // The original receipt can still be replayed before the restore.
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+
+    let reopen = async |restored, generation| -> TestResult<OffsetDateTime> {
         let event = Uuid::now_v7();
-        let stamp = format!("{generation:020}");
-        let operation = settled.operation_id;
-        async move {
-            let mut tx = pool.begin().await?;
-            sqlx::query(
-                "INSERT INTO character_restore_notices
-                    (restore_event_id, notice_json, new_recovery_generation, reopened_count, received_at)
-                 VALUES ($1, '{}', $2, 1, clock_timestamp() - CASE WHEN $3 = 2 THEN interval '5 minutes' ELSE interval '0' END)",
-            )
-            .bind(event)
-            .bind(stamp)
-            .bind(generation)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("INSERT INTO support_enforcement_restore_events VALUES ($1,$2,$3)")
-                .bind(event)
-                .bind(generation - 1)
-                .bind(generation)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT INTO support_enforcement_reopens VALUES ($1,$2)")
-                .bind(operation)
-                .bind(generation)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await
-        }
+        let mut tx = db.pool.begin().await?;
+        let due_at = sqlx::query_scalar(
+            "INSERT INTO character_restore_notices
+                 (restore_event_id, notice_json, new_recovery_generation, reopened_count)
+             VALUES ($1, '{}', $2, 1)
+             RETURNING received_at + interval '5 minutes'",
+        )
+        .bind(event)
+        .bind(format!("{generation:020}"))
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(
+            enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
+            1
+        );
+        tx.commit().await?;
+        Ok(due_at)
     };
-    // A pre-existing reopen must be backfilled even though its original receipt
-    // preceded deployment. Leave all other settled history out of the scan.
-    reopened(2).await?;
+    // Backfill a reopen recorded before the alarm upgrade.
+    let restored_due_at = reopen(2, 3).await?;
     db.migrate(&[ALARM_EPOCHS]).await?;
     db.migrate(&MAINTENANCE_UPGRADES).await?;
     db.finalize_alarm_windows().await?;
     let scan = Scan::new(db.pool.clone());
-    assert_eq!(scan.overdue().await?, [settled.operation_id]);
+    assert!(
+        scan.overdue_at(Some(restored_due_at - Duration::microseconds(1)))
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        scan.overdue_at(Some(restored_due_at)).await?,
+        [settled.operation_id]
+    );
 
-    reopened(3).await?;
-    sqlx::query(
-        r#"INSERT INTO support_enforcement_replacement_results
-          (operation_id, receipt_revision, state, terminal, result, result_digest, result_epoch)
-          VALUES ($1, 1, 'APPLIED', true, convert_to('{"recovery_generation":3}', 'UTF8'),
-                  repeat('a', 64), 3)"#,
+    let replacement_due_at = reopen(3, 4).await?;
+    assert!(matches!(
+        enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await,
+        Err(enforcement::Error::Conflict)
+    ));
+    let (receipt, body) = applied_receipt(&settled, &recorded.command_digest, 4)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM support_enforcement_result_candidates
+                        WHERE operation_id = $1)",
     )
     .bind(settled.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!pending);
+    assert!(scan.overdue_at(Some(replacement_due_at)).await?.is_empty());
+
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+                 ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
+    )
     .execute(&db.pool)
     .await?;
-    assert!(scan.overdue().await?.is_empty());
-
     let old = timed(Profile::Mute);
     db.record(&old).await?;
     sqlx::query(
@@ -495,14 +502,17 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     assert_eq!(emitted, [old.operation_id]);
     assert!(Scan::new(db.pool.clone()).overdue().await?.is_empty());
 
-    let alarms: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT request_id, target FROM audit_log WHERE action='support.enforcement_result_overdue' ORDER BY (after->>'result_epoch')::int",
-    ).fetch_all(&db.pool).await?;
+    let alarms: Vec<(Uuid, String, i32)> = sqlx::query_as(
+        "SELECT request_id, target, (after->>'result_epoch')::int AS epoch
+         FROM audit_log WHERE action = 'support.enforcement_result_overdue' ORDER BY epoch",
+    )
+    .fetch_all(&db.pool)
+    .await?;
     assert_eq!(
         alarms,
         [
-            (old.operation_id, old.operation_id.to_string()),
-            (settled.operation_id, settled.operation_id.to_string())
+            (old.operation_id, old.operation_id.to_string(), 0),
+            (settled.operation_id, settled.operation_id.to_string(), 3)
         ]
     );
     let due_at: OffsetDateTime = sqlx::query_scalar(
