@@ -26,7 +26,7 @@ use oteryn_identity::{
 };
 use oteryn_web::{
     Language,
-    chrome::TurnstileCsp,
+    chrome::{ReportReturn, TurnstileCsp},
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionKey, SessionLayer},
 };
@@ -378,6 +378,7 @@ struct Page {
     failed: bool,
     recovery_notice: String,
     native_query: String,
+    report_query: String,
     login_query: String,
     oauth_query: String,
     step_up: bool,
@@ -403,6 +404,7 @@ impl Page {
             failed: false,
             recovery_notice: String::new(),
             native_query: String::new(),
+            report_query: String::new(),
             login_query: String::new(),
             oauth_query: String::new(),
             step_up: false,
@@ -502,6 +504,11 @@ fn staff_login_query(staff: Option<&StaffHost>, shared: Option<&SharedStaffRetur
     )
 }
 
+type LoginContinuation = (
+    Option<Extension<SharedStaffReturn>>,
+    Option<Extension<ReportReturn>>,
+);
+
 /// The native selection or the staff destination this sign-in form submits with.
 fn login_query(
     attempt: LoginAttempt,
@@ -530,7 +537,7 @@ async fn show_login(
     ),
     (Extension(nonce), verifier, rejection): TurnstileForm,
     (staff, signup): LoginSurface,
-    shared: Option<Extension<SharedStaffReturn>>,
+    (shared, report): LoginContinuation,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
     let native = attempt.resolve(&session).await?;
@@ -550,13 +557,18 @@ async fn show_login(
         }
     }
     let shared_target = shared.as_deref().and_then(SharedStaffReturn::destination);
+    let report = report
+        .as_deref()
+        .filter(|_| staff.is_none() && shared_target.is_none());
+    let report_query = crate::login_http::report_query(report);
     if staff.is_none() && step_up.is_none() && current.is_some() {
         return crate::login_http::signed_in_return(
             language,
             &session,
             native
                 .map(|attempt| attempt.target)
-                .or_else(|| shared_target.map(str::to_owned)),
+                .or_else(|| shared_target.map(str::to_owned))
+                .or_else(|| report.map(|report| report.path().to_owned())),
             checkout,
         )
         .await;
@@ -571,12 +583,12 @@ async fn show_login(
     }
     if !rejected && staff.is_none() && step_up.is_none() {
         crate::login_http::remember_character_create(language, &session, &uri).await?;
-        crate::login_http::remember_weekly_report(&session, &uri).await?;
     }
     render_page(
         Page {
             native_query: crate::login_http::form_query(attempt, staff.as_deref()),
             login_query: login_query(attempt, staff.as_deref(), shared.as_deref()),
+            report_query,
             registration_available: signup.is_some_and(|Extension(signup)| signup.0),
             step_up: step_up.is_some(),
             passkeys_enabled: staff.is_none()
@@ -599,8 +611,8 @@ async fn show_login(
 
 /// The challenge keeps the native selection of the tab that started it, so a
 /// second tab's sign-in cannot redirect this tab to the other authorization.
-fn challenge_path(attempt: LoginAttempt) -> String {
-    format!("{CHALLENGE_PATH}{}", attempt.query())
+fn challenge_path(attempt: LoginAttempt, report_query: &str) -> String {
+    format!("{CHALLENGE_PATH}{}{report_query}", attempt.query())
 }
 /// The selected native authorization this challenge completes for `account`.
 /// A selection this browser can no longer prove falls back to the stored return.
@@ -747,6 +759,7 @@ async fn retry_challenge_login(
     language: Language,
     session: &BrowserSession,
     shared_host: bool,
+    report: Option<&ReportReturn>,
 ) -> Result<Response, StatusCode> {
     let query = if shared_host
         && session
@@ -767,7 +780,10 @@ async fn retry_challenge_login(
     };
     Ok(redirect(
         language,
-        &format!("/login{}", query.unwrap_or_default()),
+        &format!(
+            "/login{}",
+            query.unwrap_or_else(|| crate::login_http::report_query(report))
+        ),
     ))
 }
 
@@ -781,15 +797,19 @@ async fn show_challenge(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     (staff, shared_host): ChallengeSurface,
-    shared: Option<Extension<SharedStaffReturn>>,
+    (shared, report): LoginContinuation,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
+    let report = report
+        .as_deref()
+        .filter(|_| staff.is_none() && shared.is_none());
     let Some((_, _, step_up)) = pending(&context, &session, staff.is_some()).await? else {
         if let Some(account) = session.account_id().await {
-            return signed_in_challenge(language, &session, attempt, (account, checkout)).await;
+            return signed_in_challenge(language, &session, attempt, (account, checkout), report)
+                .await;
         }
-        return retry_challenge_login(language, &session, shared_host.is_some()).await;
+        return retry_challenge_login(language, &session, shared_host.is_some(), report).await;
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
@@ -823,6 +843,7 @@ async fn show_challenge(
             step_up,
             native_query,
             login_query,
+            report_query: crate::login_http::report_query(report),
             ..Page::new(language, "challenge", staff.is_some())
         },
         &session,
@@ -836,8 +857,12 @@ async fn signed_in_challenge(
     session: &BrowserSession,
     attempt: LoginAttempt,
     (account, checkout): (uuid::Uuid, CheckoutAvailability),
+    report: Option<&ReportReturn>,
 ) -> Result<Response, StatusCode> {
-    match challenge_target(attempt, session, Some(account)).await? {
+    match challenge_target(attempt, session, Some(account))
+        .await?
+        .or_else(|| report.map(|report| report.path().to_owned()))
+    {
         Some(target) => {
             crate::login_http::signed_in_return(language, session, Some(target), checkout).await
         }
@@ -1145,7 +1170,7 @@ type LoginRequest = (
 );
 async fn login(
     (State(context), checkout): (State<Context>, CheckoutAvailability),
-    (Extension(language), shared): (Extension<Language>, Option<Extension<SharedStaffReturn>>),
+    (Extension(language), (shared, report)): (Extension<Language>, LoginContinuation),
     Extension(session): Extension<BrowserSession>,
     (supplied, peer, headers, uri, (links, flags)): LoginRequest,
     (turnstile, admitted): AdmittedTurnstileForm,
@@ -1160,15 +1185,11 @@ async fn login(
             (links, flags),
             turnstile,
             (staff, signup),
-            shared,
+            (shared, report),
         )
         .await;
     }
     let attempt = LoginAttempt::parse(&uri.0, staff.is_some())?;
-    let retry = format!(
-        "/login{}",
-        login_query(attempt, staff.as_deref(), shared.as_deref())
-    );
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
@@ -1190,6 +1211,14 @@ async fn login(
     let step_up = oauth_step_up_target(native.as_ref())?;
     let native_target = native.map(|attempt| attempt.target);
     let shared_target = shared.as_deref().and_then(SharedStaffReturn::destination);
+    let report = report
+        .as_deref()
+        .filter(|_| staff.is_none() && shared_target.is_none());
+    let report_query = crate::login_http::report_query(report);
+    let retry = format!(
+        "/login{}{report_query}",
+        login_query(attempt, staff.as_deref(), shared.as_deref())
+    );
     let current = session.account_id().await;
     // A stale staff session is replaced by the new sign-in, never used as its actor.
     let staff_current = match (&staff, current) {
@@ -1207,7 +1236,9 @@ async fn login(
         return crate::login_http::signed_in_return(
             language,
             &session,
-            native_target.or_else(|| shared_target.map(str::to_owned)),
+            native_target
+                .or_else(|| shared_target.map(str::to_owned))
+                .or_else(|| report.map(|report| report.path().to_owned())),
             checkout,
         )
         .await;
@@ -1235,8 +1266,9 @@ async fn login(
     };
     // Read guest state before MFA waits for the account lock: a concurrent
     // email verification can retire the guest row during that wait.
-    let guest_return = match (&staff, &native_target, shared_target) {
-        (None, None, None) => crate::login_http::pending_return(&session, checkout)
+    let guest_return = match (&staff, &native_target, shared_target, report) {
+        (None, None, None, Some(report)) => (Some(report.path().to_owned()), None),
+        (None, None, None, None) => crate::login_http::pending_return(&session, checkout)
             .await
             .map_err(unavailable)?,
         _ => (None, None),
@@ -1318,7 +1350,7 @@ async fn login(
             }
             tx.commit().await.map_err(unavailable)?;
         }
-        return Ok(redirect(language, &challenge_path(attempt)));
+        return Ok(redirect(language, &challenge_path(attempt, &report_query)));
     }
     if step_up.is_some() {
         return refusal(language, &session, &retry).await;
@@ -1353,7 +1385,9 @@ async fn login(
         return crate::login_http::complete_return(
             language,
             &session,
-            native_target.or_else(|| shared_target.map(str::to_owned)),
+            native_target
+                .or_else(|| shared_target.map(str::to_owned))
+                .or_else(|| report.map(|report| report.path().to_owned())),
             checkout,
         )
         .await;
@@ -1378,15 +1412,17 @@ async fn challenge(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     (staff, shared_host): ChallengeSurface,
-    (headers, OriginalUri(uri)): (HeaderMap, OriginalUri),
+    (headers, OriginalUri(uri), report): (HeaderMap, OriginalUri, Option<Extension<ReportReturn>>),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
+    let report = report.as_deref().filter(|_| staff.is_none());
+    let report_query = crate::login_http::report_query(report);
     if let Some(account) = session.account_id().await {
         if session.get(STEP_UP_COMPLETED).await.map_err(unavailable)? == Some(true) {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
-        return signed_in_challenge(language, &session, attempt, (account, checkout)).await;
+        return signed_in_challenge(language, &session, attempt, (account, checkout), report).await;
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -1404,7 +1440,7 @@ async fn challenge(
         return Ok(*r);
     }
     let Some((token, id, step_up)) = pending(&context, &session, staff.is_some()).await? else {
-        return retry_challenge_login(language, &session, shared_host.is_some()).await;
+        return retry_challenge_login(language, &session, shared_host.is_some(), report).await;
     };
     if step_up && staff.is_some() {
         return Err(StatusCode::NOT_FOUND);
@@ -1478,7 +1514,7 @@ async fn challenge(
         }
         return Ok(response);
     }
-    refusal(language, &session, &challenge_path(attempt)).await
+    refusal(language, &session, &challenge_path(attempt, &report_query)).await
 }
 async fn settings_mode(mfa: &Mfa, id: uuid::Uuid) -> Result<&'static str, StatusCode> {
     Ok(if mfa.enrolled(id).await.map_err(unavailable)? {

@@ -5,9 +5,16 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, header},
 };
+use oteryn_playerdata::reports::{
+    Error as ReportError, Flags as ReportFlags, JournalSource, Reports, Session as ReportSession,
+    Snapshot, SourceFuture, Target, Week, http as reports_http,
+};
+use std::sync::Arc;
+use time::OffsetDateTime;
 use tower::ServiceExt;
+use uuid::Uuid;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-fn request(
+pub(crate) fn request(
     method: &str,
     path: &str,
     cookie: &str,
@@ -23,7 +30,7 @@ fn request(
         .insert(ConnectInfo("192.0.2.44:1234".parse::<SocketAddr>()?));
     Ok(req)
 }
-fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) fn cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(response
         .headers()
         .get(header::SET_COOKIE)
@@ -46,12 +53,12 @@ fn native_proof(response: &Response) -> Result<String, Box<dyn std::error::Error
         .ok_or("missing native proof cookie")?
         .to_owned())
 }
-async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) async fn body(response: Response) -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(
         to_bytes(response.into_body(), 100_000).await?.to_vec(),
     )?)
 }
-fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
+pub(crate) fn csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
     html.split("name=\"_csrf\" value=\"")
         .nth(1)
         .and_then(|v| v.split('"').next())
@@ -635,7 +642,7 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                         &session,
                         proof,
                         None,
-                        (None, CheckoutAvailability::default()),
+                        (None, CheckoutAvailability::default(), None),
                     )
                     .await
                 }
@@ -1699,6 +1706,14 @@ async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> T
     // Sign-in is mounted, as the shell registry records in production.
     let mut registry = oteryn_ui::Registry::default();
     registry.login = true;
+    registry.section(
+        true,
+        "reports",
+        "shell-reports",
+        "account/journal/reports",
+        oteryn_ui::Group::Account,
+        false,
+    );
     let app = router(pool, true, sessions.clone())
         .merge(oteryn_playerdata::reports::http::router(reports))
         .layer(axum::middleware::from_fn_with_state(
@@ -1734,11 +1749,21 @@ async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> T
         };
         let response = app.clone().oneshot(request("GET", &login, "", "")?).await?;
         let guest = cookie(&response)?;
-        let token = csrf(&body(response).await?)?.to_owned();
+        let html = body(response).await?;
+        let token = csrf(&html)?;
+        let action = attribute(&html, "action=\"")?;
+        assert_eq!(
+            action,
+            if supplied == expected {
+                login
+            } else {
+                format!("/{lang}/login")
+            }
+        );
         let form = format!("_csrf={token}&email={email}&password=test+password");
         let response = app
             .clone()
-            .oneshot(request("POST", &format!("/{lang}/login"), &guest, &form)?)
+            .oneshot(request("POST", action, &guest, &form)?)
             .await?;
         assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(response.headers()[header::LOCATION], expected);
@@ -1761,4 +1786,308 @@ async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> T
     }
     database.close().await?;
     Ok(())
+}
+
+#[derive(Debug)]
+struct OwnerReport(Uuid);
+
+impl JournalSource for OwnerReport {
+    fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
+        Box::pin(async move {
+            if account != self.0 {
+                return Err(ReportError::Denied);
+            }
+            Ok(Snapshot {
+                account_id: account,
+                covered_start: week.start,
+                covered_end: week.end,
+                complete: true,
+                sessions: vec![ReportSession {
+                    id: account,
+                    character_id: account,
+                    character_revision: 1,
+                    started_at: week.start,
+                    ended_at: week.start + 60,
+                    duration_seconds: 60,
+                    experience_gained: "12345".into(),
+                    experience_lost: "0".into(),
+                }],
+                drops: Vec::new(),
+            })
+        })
+    }
+
+    fn authorize<'a>(
+        &'a self,
+        _: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account: Uuid,
+        target: Target,
+    ) -> SourceFuture<'a, OffsetDateTime> {
+        Box::pin(async move {
+            if account == self.0 && target.id == self.0 {
+                Ok(OffsetDateTime::UNIX_EPOCH)
+            } else {
+                Err(ReportError::Denied)
+            }
+        })
+    }
+}
+
+pub(crate) fn earlier_report_week() -> i64 {
+    let monday = 4 * 86400;
+    let week = 7 * 86400;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    now - (now - monday).rem_euclid(week) - 2 * week
+}
+
+fn reports(pool: &PgPool, owner: Uuid, enabled: bool) -> Reports {
+    Reports {
+        pool: pool.clone(),
+        flags: ReportFlags {
+            enabled,
+            weekly_email: enabled,
+        },
+        source: Arc::new(OwnerReport(owner)),
+    }
+}
+
+pub(crate) fn with_report_routes(app: Router, pool: &PgPool, owner: Uuid, enabled: bool) -> Router {
+    use oteryn_ui::{Group, Registry};
+    let mut navigation = Registry::default();
+    navigation.login = true;
+    navigation.section(
+        enabled,
+        "reports",
+        "shell-reports",
+        "account/journal/reports",
+        Group::Account,
+        false,
+    );
+    navigation.section(
+        true,
+        "weekly-notes",
+        "shell-weekly-notes",
+        "account/journal/reports/weekly-note",
+        Group::Account,
+        false,
+    );
+    app.merge(reports_http::router(reports(pool, owner, enabled)))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: navigation,
+                sessions: SessionLayer::new(pool.clone()),
+            },
+            crate::staff_host::shell,
+        ))
+}
+
+pub(crate) fn location(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(response
+        .headers()
+        .get(header::LOCATION)
+        .ok_or("missing Location")?
+        .to_str()?
+        .to_owned())
+}
+
+pub(crate) fn attribute<'a>(
+    html: &'a str,
+    marker: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    html.split_once(marker)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(value, _)| value)
+        .ok_or_else(|| format!("missing {marker}").into())
+}
+
+pub(crate) async fn assert_report(
+    app: &Router,
+    path: &str,
+    authenticated: &str,
+    week: i64,
+) -> TestResult {
+    let report = app
+        .clone()
+        .oneshot(request("GET", path, authenticated, "")?)
+        .await?;
+    assert_eq!(report.status(), StatusCode::OK);
+    let html = body(report).await?;
+    assert!(html.contains(&format!("reports/weekly-note?week={week}")));
+    assert!(html.contains("12345"));
+    Ok(())
+}
+
+async fn verified_account(
+    pool: &PgPool,
+    email: &str,
+    locale: &str,
+) -> Result<Uuid, Box<dyn std::error::Error>> {
+    let id = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES($1,$2,'active',$3,now()) RETURNING id",
+    )
+    .bind(email)
+    .bind(oteryn_identity::password::hash("test password")?)
+    .bind(locale)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+#[tokio::test]
+async fn postgres_report_continuation_preserves_exports_and_enforces_actor_and_flags() -> TestResult
+{
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let owner = verified_account(pool, "report-owner@example.test", "en").await?;
+    let other = verified_account(pool, "report-other@example.test", "en").await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(other).execute(pool).await?;
+    let login = || router(pool.clone(), true, SessionLayer::new(pool.clone()));
+    let app = with_report_routes(login(), pool, owner, true);
+    let week = earlier_report_week();
+    let report = format!("/en/account/journal/reports?week={week}");
+    let disabled = with_report_routes(login(), pool, owner, false);
+    assert_eq!(
+        disabled
+            .clone()
+            .oneshot(request("GET", &report, "", "")?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let sign_in = location(
+        &app.clone()
+            .oneshot(request("GET", &report, "", "")?)
+            .await?,
+    )?;
+    let html = body(
+        disabled
+            .clone()
+            .oneshot(request("GET", &sign_in, "", "")?)
+            .await?,
+    )
+    .await?;
+    assert!(!html.contains("report="));
+    assert!(!html.contains("href=\"/en/account/journal/reports\""));
+
+    // An arbitrary auth query cannot introduce a cross-origin redirect.
+    let malicious = "/en/login?report=%2F%2Fevil.example%2Fen%2Faccount%2Fjournal%2Freports";
+    let response = app
+        .clone()
+        .oneshot(request("GET", malicious, "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let html = body(response).await?;
+    assert_eq!(attribute(&html, "action=\"")?, "/en/login");
+    let token = csrf(&html)?;
+    let signed_in = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            malicious,
+            &guest,
+            &format!("_csrf={token}&email=report-owner@example.test&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(location(&signed_in)?, "/en/");
+    let authenticated = cookie(&signed_in)?;
+    assert_eq!(
+        disabled
+            .oneshot(request("GET", &report, &authenticated, "")?)
+            .await?
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let bad_week = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/en/account/journal/reports?week=bad",
+            &authenticated,
+            "",
+        )?)
+        .await?;
+    assert_eq!(bad_week.status(), StatusCode::BAD_REQUEST);
+
+    for (suffix, reader) in [
+        (
+            format!("?week={week}&format=json&dataset=drops"),
+            "journal.json",
+        ),
+        (
+            format!("?week={week}&format=csv&dataset=drops"),
+            "drops.csv",
+        ),
+        (format!("/notes?kind=character&id={owner}"), ""),
+        ("/notes/export".into(), "journal-notes.json"),
+        (format!("/weekly-note?week={week}"), ""),
+        (
+            "/weekly-note/export?format=json".into(),
+            "weekly-journal-notes.json",
+        ),
+    ] {
+        let target = format!("/en/account/journal/reports{suffix}");
+        let guest_redirect = app
+            .clone()
+            .oneshot(request("GET", &target, "", "")?)
+            .await?;
+        let sign_in = location(&guest_redirect)?;
+        let logged_in_redirect = app
+            .clone()
+            .oneshot(request("GET", &sign_in, &authenticated, "")?)
+            .await?;
+        assert_eq!(location(&logged_in_redirect)?, target);
+        let reader = if reader.is_empty() {
+            None
+        } else {
+            Some(reader)
+        };
+        let content = app
+            .clone()
+            .oneshot(request("GET", &target, &authenticated, "")?)
+            .await?;
+        assert_eq!(content.status(), StatusCode::OK, "{target}");
+        if let Some(filename) = reader {
+            assert!(
+                content.headers()[header::CONTENT_DISPOSITION]
+                    .to_str()?
+                    .contains(filename)
+            );
+        }
+    }
+
+    let export = format!("{report}&format=csv&dataset=drops");
+    let sign_in = location(
+        &app.clone()
+            .oneshot(request("GET", &export, "", "")?)
+            .await?,
+    )?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", &sign_in, "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let html = body(response).await?;
+    let token = csrf(&html)?;
+    assert_eq!(attribute(&html, "action=\"")?, sign_in);
+    let signed_in = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &sign_in,
+            &guest,
+            &format!("_csrf={token}&email=report-other@example.test&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(location(&signed_in)?, export);
+    assert_eq!(
+        app.oneshot(request("GET", &export, &cookie(&signed_in)?, "")?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await
 }

@@ -365,6 +365,7 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
 async fn finish_browser_login(
     db: &database::Database,
     native_checkout: Option<&str>,
+    report: Option<&str>,
 ) -> (Uuid, serde_json::Value, String) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
@@ -397,7 +398,26 @@ async fn finish_browser_login(
     .execute(&db.pool)
     .await
     .unwrap();
-    let app = app(db, None).await;
+    let mut app = app(db, None).await;
+    if report.is_some() {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = true;
+        registry.section(
+            true,
+            "reports",
+            "shell-reports",
+            "account/journal/reports",
+            oteryn_ui::Group::Account,
+            false,
+        );
+        app = app.layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: SessionLayer::new(db.pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+    }
     let attempt = Uuid::now_v7();
     let data = json!({
         "oauth_return": native_checkout.unwrap_or(RETURN_TARGET),
@@ -446,6 +466,23 @@ async fn finish_browser_login(
     }
     let uri = if native_checkout.is_some() {
         format!("authenticate/finish?native_login={attempt}")
+    } else if let Some(report) = report {
+        let query = serde_urlencoded::to_string([("report", report)]).unwrap();
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/passkeys?{query}"))
+                    .header(header::COOKIE, format!("{}={COOKIE}", session::COOKIE_NAME))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = crate::login_http::tests::body(page).await.unwrap();
+        let selector = crate::login_http::tests::attribute(&html, "data-login-query=\"").unwrap();
+        assert!(selector.starts_with("?report="));
+        format!("authenticate/finish{selector}")
     } else {
         "authenticate/finish".into()
     };
@@ -472,6 +509,24 @@ async fn finish_browser_login(
     )
 }
 
+#[tokio::test]
+async fn postgres_passkey_login_returns_to_selected_report() {
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let report = "/en/account/journal/reports?week=1794787200&format=csv&dataset=drops";
+    let (account, result, _) = finish_browser_login(&db, None, Some(report)).await;
+    assert_eq!(result["location"], report);
+    let actor: Uuid =
+        sqlx::query_scalar("SELECT account_id FROM web_sessions WHERE account_id IS NOT NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(actor, account);
+    db.close().await.unwrap();
+}
+
 const RETURN_TARGET: &str = "/oauth/authorize?response_type=code&client_id=c&state=s";
 
 #[tokio::test]
@@ -480,7 +535,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _, _) = finish_browser_login(&db, None).await;
+    let (account, _, _) = finish_browser_login(&db, None, None).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -502,7 +557,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result, _) = finish_browser_login(&db, None).await;
+    let (account, result, _) = finish_browser_login(&db, None, None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -521,7 +576,7 @@ async fn native_passkey_login_preserves_checkout_return() {
         .unwrap()
         .expect("PostgreSQL required");
     let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
-    let (account, result, _) = finish_browser_login(&db, Some(&checkout)).await;
+    let (account, result, _) = finish_browser_login(&db, Some(&checkout), None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: String =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -760,7 +815,7 @@ async fn postgres_passkey_session_can_sign_out_with_password_login_off()
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let (account, _, cookie) = finish_browser_login(&db, None).await;
+    let (account, _, cookie) = finish_browser_login(&db, None, None).await;
     let app = crate::login_http::router(db.pool.clone(), false, SessionLayer::new(db.pool.clone()));
     for (lang, account_menu) in [("en", false), ("pl", true)] {
         let mut registry = oteryn_ui::Registry::default();
