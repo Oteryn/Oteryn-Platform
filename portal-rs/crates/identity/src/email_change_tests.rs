@@ -2930,6 +2930,18 @@ async fn backup_rollback_restores_only_an_available_predecessor() -> TestResult 
         assert_eq!(service.request(id, backup).await?, Outcome::Requested);
         let (confirm, revert) = latest_tokens(&db.pool).await?;
         assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+        if !primary && !claimed {
+            let mut held = db.pool.begin().await?;
+            crate::accounts::claim_lock(&mut held, prior).await?;
+            assert_eq!(service.revert(&revert).await?, Outcome::Refused);
+            let current: String =
+                sqlx::query_scalar("SELECT email FROM account_backup_emails WHERE account_id=$1")
+                    .bind(id)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(current, "replacement@example.invalid");
+            held.rollback().await?;
+        }
         if claimed {
             let mut tx = db.pool.begin().await?;
             assert!(
@@ -3196,7 +3208,20 @@ async fn contested_email_application_preserves_later_application_and_mail_delive
         .fetch_one(&db.pool).await?;
     assert!(delivered);
     lock.rollback().await?;
-    assert_eq!(service.apply_due().await?, 1);
+    let restarted = Worker {
+        service,
+        sender: Arc::new(RejectOld),
+    };
+    restarted.tick().await?;
+    let applied: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM account_email_changes WHERE applied_at IS NOT NULL ORDER BY account_id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let mut expected = [first, second];
+    expected.sort();
+    assert_eq!(applied, expected);
+    assert_eq!(restarted.service.apply_due().await?, 0);
     db.close().await
 }
 
@@ -3507,6 +3532,36 @@ async fn postgres_signed_in_backup_recovery_resumes_only_its_original_kind() -> 
 }
 
 #[tokio::test]
+async fn superseded_confirmation_is_refused_after_waiting_for_address_claim() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    assert_eq!(
+        service.request(account, input(false, true)).await?,
+        Outcome::Requested
+    );
+    let (stale, _) = latest_tokens(&db.pool).await?;
+    let fresh = random_token()?;
+    let mut held = db.pool.begin().await?;
+    crate::accounts::claim_lock(&mut held, "new@example.invalid").await?;
+    let holder = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await?;
+    let waiting_service = service.clone();
+    let waiting = tokio::spawn(async move { waiting_service.confirm(&stale).await });
+    wait_for_claim(&db.pool, holder).await?;
+
+    // Replay the hash replacement made by an in-place recovery retry.
+    sqlx::query("UPDATE account_email_changes SET confirmation_hash=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(token_hash(&fresh))
+        .execute(&mut *held)
+        .await?;
+    held.commit().await?;
+    assert_eq!(waiting.await??, Outcome::Refused);
+    assert_eq!(service.confirm(&fresh).await?, Outcome::BackupConfirmed);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_owner_management_with_recovery_key_fences_session_and_consumes_once() -> TestResult
 {
     let (db, mut service, account) = setup().await?.ok_or("PostgreSQL required")?;
@@ -3761,5 +3816,198 @@ async fn legacy_email_recovery_retries_original_target_and_preserves_fences() ->
         Outcome::Refused
     );
     drop(presence);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_recovery_key_rotation_fences_old_email_attempt_and_allows_new_proof() -> TestResult
+{
+    let (db, mut service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    service.security = Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
+        db.pool.clone(),
+        [9; 32],
+    )));
+    let mut keys = crate::recovery_key::RecoveryKeys::new(db.pool.clone());
+    keys.enabled = crate::recovery_key::Enabled(true);
+    let generate = || async {
+        let key = keys.generate(account, "test-password").await?;
+        keys.confirm(account, "test-password", &key).await?;
+        Ok::<_, crate::recovery_key::Error>(key)
+    };
+    let request = |key, address: &str| {
+        service.recover(RecoveryRequest {
+            current_email: "old@example.invalid".into(),
+            email: address.into(),
+            email_confirmation: address.into(),
+            proof: key,
+        })
+    };
+    let first = generate().await?;
+    assert_eq!(
+        request(first.clone(), "first@example.invalid").await?,
+        Outcome::Requested
+    );
+    let (old_token, _) = latest_tokens(&db.pool).await?;
+    let new_key = generate().await?;
+    assert_eq!(service.confirm(&old_token).await?, Outcome::Refused);
+    sqlx::query(
+        "UPDATE account_email_changes SET expires_at=clock_timestamp()-interval '1 second'",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        request(first, "second@example.invalid").await?,
+        Outcome::Refused
+    );
+    assert_eq!(
+        request(new_key, "second@example.invalid").await?,
+        Outcome::Requested
+    );
+    let state: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE cancelled_at IS NULL) FROM account_email_changes",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, (2, 1));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_restoring_backup_does_not_reactivate_its_old_password_reset_link() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    let backup = "verified@example.invalid";
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+    )
+    .bind(account)
+    .bind(backup)
+    .execute(&db.pool)
+    .await?;
+    let key = crate::reset::DeliveryKey::parse(&"11".repeat(32)).ok_or("missing delivery key")?;
+    let issue_reset = || async {
+        crate::reset::request(&db.pool, backup, &key).await?;
+        let bytes: serde_json::Value = sqlx::query_scalar(
+            "SELECT payload FROM outbox WHERE kind='email.password-reset' ORDER BY created_at DESC LIMIT 1",
+        ).fetch_one(&db.pool).await?;
+        key.open(&serde_json::from_value::<Vec<u8>>(
+            bytes["ciphertext"].clone(),
+        )?)
+        .ok_or_else(|| Box::<dyn std::error::Error>::from("missing token"))
+    };
+    let old = issue_reset().await?;
+    let replacement = "replacement@example.invalid";
+    let request = Request {
+        email: replacement.into(),
+        email_confirmation: replacement.into(),
+        ..input(false, true)
+    };
+    assert_eq!(service.request(account, request).await?, Outcome::Requested);
+    let (confirm, revert) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+    assert_eq!(service.revert(&revert).await?, Outcome::BackupRestored);
+    crate::breach::tests::allow(&db.pool, "new secure password").await?;
+    let complete = |token| {
+        crate::reset::complete(
+            &db.pool,
+            crate::reset::Input {
+                email: backup.into(),
+                token,
+                password: "new secure password".into(),
+                password_confirmation: "new secure password".into(),
+            },
+        )
+    };
+    assert_eq!(complete(old).await?, crate::reset::Completion::Refused);
+    sqlx::query("UPDATE account_password_resets SET created_at=now()-interval '61 seconds'")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        complete(issue_reset().await?).await?,
+        crate::reset::Completion::Completed
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_migration_recovers_proven_legacy_backup_predecessors_only() -> TestResult {
+    let db = database::Database::before_email_retry().await?;
+    let mut fixtures = Vec::new();
+    for ambiguous in [false, true] {
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES($1,'!fixture','active','en',now()) RETURNING id",
+        )
+        .bind(format!("owner-{ambiguous}@example.invalid"))
+        .fetch_one(&db.pool)
+        .await?;
+        let original = format!("original-{ambiguous}@example.invalid");
+        let replacement = format!("replacement-{ambiguous}@example.invalid");
+        let token = format!("{:064x}", Uuid::now_v7().as_u128());
+        let (earlier, later): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+            "WITH old_backup AS (
+                INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,revert_hash,
+                    immediate,confirmed_at,applied_at,apply_after,expires_at,revert_until)
+                SELECT id,'backup',email,$3,sha256(id::text::bytea),
+                    sha256((id::text||'-original')::bytea),true,now()-interval '3 days',
+                    now()-interval '3 days',now()-interval '3 days',now()+interval '1 day',now()+interval '20 days'
+                FROM accounts WHERE id=$1 RETURNING applied_at
+             ), replacement AS (
+                INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,revert_hash,
+                    immediate,confirmed_at,applied_at,apply_after,expires_at,revert_until)
+                SELECT id,'backup',email,$4,sha256((id::text||'-later')::bytea),
+                    $2,true,now()-interval '1 day',now()-interval '1 day',now()-interval '1 day',
+                    now()+interval '1 day',now()+interval '29 days'
+                FROM accounts WHERE id=$1 RETURNING applied_at
+             ) SELECT old_backup.applied_at,replacement.applied_at FROM old_backup,replacement",
+        )
+        .bind(account)
+        .bind(token_hash(&token))
+        .bind(&original)
+        .bind(&replacement)
+        .fetch_one(&db.pool)
+        .await?;
+        if ambiguous {
+            sqlx::query(
+                "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+                    revert_hash,immediate,confirmed_at,applied_at,apply_after,expires_at,revert_until)
+                 SELECT id,'primary','previous@example.invalid',email,sha256((id::text||'-primary')::bytea),
+                    sha256((id::text||'-previous')::bytea),true,now()-interval '2 days',now()-interval '2 days',
+                    now()-interval '2 days',now()+interval '1 day',now()+interval '28 days'
+                 FROM accounts WHERE id=$1",
+            ).bind(account).execute(&db.pool).await?;
+        }
+        sqlx::query(
+            "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,$3)",
+        )
+        .bind(account)
+        .bind(replacement)
+        .bind(later)
+        .execute(&db.pool)
+        .await?;
+        fixtures.push((account, token, original, earlier, ambiguous));
+    }
+    oteryn_db::migrate(&db.pool).await?;
+    let service = Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(Authority),
+    };
+    for (account, token, original, earlier, ambiguous) in fixtures {
+        let outcome = service.revert(&token).await?;
+        let backup: Option<(String, OffsetDateTime)> = sqlx::query_as(
+            "SELECT email,verified_at FROM account_backup_emails WHERE account_id=$1",
+        )
+        .bind(account)
+        .fetch_optional(&db.pool)
+        .await?;
+        if ambiguous {
+            assert_eq!(outcome, Outcome::BackupRemoved);
+            assert_eq!(backup, None);
+        } else {
+            assert_eq!(outcome, Outcome::BackupRestored);
+            assert_eq!(backup, Some((original, earlier)));
+        }
+    }
     db.close().await
 }
