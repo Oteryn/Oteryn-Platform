@@ -402,7 +402,7 @@ struct Harness {
 enum Schema {
     Latest,
     Through(i64),
-    Without(i64),
+    Without(&'static [i64]),
 }
 
 impl Harness {
@@ -439,13 +439,13 @@ impl Harness {
         match migrations {
             Schema::Latest => oteryn_db::migrate(&pool).await?,
             Schema::Through(version) => oteryn_db::MIGRATOR.run_to(version, &pool).await?,
-            // Exercise current code with only the historical repair pending.
-            Schema::Without(version) => {
+            // Exercise current code with only the historical repairs pending.
+            Schema::Without(pending) => {
                 let migrator = sqlx::migrate::Migrator {
                     migrations: std::borrow::Cow::Owned(
                         oteryn_db::MIGRATOR
                             .iter()
-                            .filter(|migration| migration.version != version)
+                            .filter(|migration| !pending.contains(&migration.version))
                             .cloned()
                             .collect(),
                     ),
@@ -3869,7 +3869,7 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
         ..QualifiedRemote::default()
     });
     let (h, mut worker) =
-        Harness::qualified_at(remote.clone(), Schema::Without(20261201020000)).await?;
+        Harness::qualified_at(remote.clone(), Schema::Without(&[20261201020000])).await?;
     let order = h.new_order().await?;
     assert!(matches!(
         h.coins.checkout(h.payer, order.order_id).await,
@@ -8210,6 +8210,20 @@ async fn postgres_expired_creation_key_closes_original_session_from_signed_expir
     h.close().await
 }
 
+/// A journaled full loss closes the held order before credit, as in
+/// postgres_full_stripe_loss_closes_held_capture_until_won; a partial one
+/// leaves it in review.
+async fn assert_held_loss(h: &Harness, order: &CoinOrder, full: bool) -> TestResult {
+    if !full {
+        return h.assert_state(order, OrderState::Processing, 0).await;
+    }
+    h.assert_state(order, OrderState::Chargeback, 0).await?;
+    let closed = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(closed.code, "COIN_ORDER_CHARGEBACK_BEFORE_CREDIT");
+    assert!(!closed.review_required && closed.receipt_id.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss() -> TestResult {
     for (minor, deliver_before_win) in [(499, false), (125, false), (125, true)] {
@@ -8242,7 +8256,8 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
         h.deliver(&loss, StatusCode::ACCEPTED).await?;
         h.run_recovery(&provider).await?;
         assert_eq!(h.journal_status("evt_held_dispute_lost").await?, "applied");
-        h.assert_state(&order, OrderState::Processing, 0).await?;
+        let full = minor == order.price.minor_units;
+        assert_held_loss(&h, &order, full).await?;
 
         if deliver_before_win {
             assert_eq!(
@@ -8263,10 +8278,11 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
         if deliver_before_win {
             h.assert_state(&order, OrderState::Paid, 75).await?;
         } else {
-            h.assert_state(&order, OrderState::Processing, 0).await?;
+            assert_held_loss(&h, &order, full).await?;
         }
 
-        if deliver_before_win {
+        // A win over a journaled loss waits for recovery.
+        if deliver_before_win || full {
             h.deliver(&win, StatusCode::ACCEPTED).await?;
             assert_eq!(h.journal_status("evt_held_dispute_won").await?, "pending");
             h.run_recovery(&provider).await?;
@@ -8296,8 +8312,10 @@ async fn postgres_historical_precredit_dispute_win_requeues_ignored_full_refund(
 }
 
 async fn precredit_dispute_win_requeues_ignored_full_refund(historical: bool) -> TestResult {
+    // The historical database predates both data repairs: the retry of
+    // pre-credit wins (20261220120200) and the held-loss journal (20261220214832).
     let schema = if historical {
-        Schema::Without(20261220120200)
+        Schema::Without(&[20261220120200, 20261220214832])
     } else {
         Schema::Latest
     };
@@ -8326,11 +8344,25 @@ async fn precredit_dispute_win_requeues_ignored_full_refund(historical: bool) ->
     .await?;
     let loss = qualified_dispute(&order, "held_refund_loss", "lost", now - 5);
     h.deliver(&loss, StatusCode::ACCEPTED).await?;
-    h.run_recovery(&provider).await?;
+    if historical {
+        // Earlier releases fenced the held loss as a native chargeback
+        // reversal and kept the order in review.
+        record_native_held_loss(&h, &order, "evt_held_refund_loss").await?;
+    } else {
+        h.run_recovery(&provider).await?;
+    }
     assert_eq!(h.journal_status("evt_held_refund_loss").await?, "applied");
     let held = h.coins.order(h.payer, order.request_id).await?;
-    assert_eq!(held.state, OrderState::Processing);
-    assert!(held.review_required && held.receipt_id.is_none());
+    if historical {
+        assert_eq!(held.state, OrderState::Processing);
+        assert!(held.review_required && held.receipt_id.is_none());
+    } else {
+        // The journaled full loss closes the held order before credit, as in
+        // postgres_full_stripe_loss_closes_held_capture_until_won.
+        assert_eq!(held.state, OrderState::Chargeback);
+        assert_eq!(held.code, "COIN_ORDER_CHARGEBACK_BEFORE_CREDIT");
+        assert!(!held.review_required && held.receipt_id.is_none());
+    }
 
     let mut refund = partial_reversal(&order, "held_refund", false, now - 2, true);
     refund["data"]["object"]["amount_refunded"] = json!(499);
@@ -8338,14 +8370,17 @@ async fn precredit_dispute_win_requeues_ignored_full_refund(historical: bool) ->
     assert_eq!(h.journal_status("evt_held_refund").await?, "ignored");
 
     let win = qualified_dispute(&order, "held_refund_win", "won", now - 1);
-    h.deliver(&win, StatusCode::OK).await?;
     if historical {
+        h.deliver(&win, StatusCode::OK).await?;
         assert_eq!(h.journal_status("evt_held_refund_win").await?, "ignored");
         h.enable_dispute_reinstatement(&mut provider)?;
         oteryn_db::migrate(&h.pool).await?;
         assert_eq!(h.journal_status("evt_held_refund_win").await?, "pending");
-        h.run_recovery(&provider).await?;
+    } else {
+        // A win over a journaled loss waits for recovery.
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
     }
+    h.run_recovery(&provider).await?;
     assert_eq!(h.journal_status("evt_held_refund_win").await?, "applied");
     assert_eq!(h.journal_status("evt_held_refund").await?, "pending");
 
@@ -8601,7 +8636,7 @@ async fn postgres_combined_precredit_losses_terminalize_payment_intent() -> Test
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let (h, _) = Harness::qualified_at(
         Arc::new(QualifiedRemote::default()),
-        Schema::Without(20261202160900),
+        Schema::Without(&[20261202160900]),
     )
     .await?;
     let order = h.new_order().await?;
@@ -9109,7 +9144,7 @@ async fn postgres_refund_retries_dead_job_inside_the_original_stripe_key_window(
 #[tokio::test]
 async fn postgres_full_capture_refund_combines_prior_clawback_and_exact_lot_payout() -> TestResult {
     let (h, provider) =
-        Harness::qualified_at(Arc::default(), Schema::Without(20261202162108)).await?;
+        Harness::qualified_at(Arc::default(), Schema::Without(&[20261202162108])).await?;
     let order = capture_refund_order(&h).await?;
     let timestamp = webhook::now()?;
     let notice = |id, cumulative| {
@@ -10207,7 +10242,7 @@ async fn postgres_pending_earlier_loss_holds_recovered_capture_credit() -> TestR
 
 #[tokio::test]
 async fn postgres_reviewed_earlier_dispute_downgrades_game_quotes_after_migration() -> TestResult {
-    let (h, provider, _) = trusted_stripe_payer("pl", Schema::Without(20261218160020)).await?;
+    let (h, provider, _) = trusted_stripe_payer("pl", Schema::Without(&[20261218160020])).await?;
     let previous = h.new_order().await?;
     let prior = h.coins.catalogue(h.payer, None).await?;
     let package = prior.packages.first().ok_or("package fixture")?;
@@ -13047,4 +13082,199 @@ impl crate::coin_store::CoinHost for NativeRetryHost {
     {
         self.0.wallet(payer)
     }
+}
+
+/// Records a verified loss the way releases before the held-loss journal did:
+/// a native chargeback intent with a fenced, undebited chargeback reversal.
+async fn record_native_held_loss(h: &Harness, order: &CoinOrder, event_id: &str) -> TestResult {
+    sqlx::query(
+        "WITH intent AS (
+             UPDATE payment_intents SET state='chargeback'
+             WHERE id=(SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1)
+             RETURNING id
+         ), event AS (
+             UPDATE stripe_verified_events SET outcome='applied'
+             WHERE event_id=$2
+             RETURNING 'stripe:' || encode(sha256(convert_to(
+                 format('[%s,%s,%s]',to_json(environment),to_json(merchant),to_json(event_id)),
+                 'UTF8')),'hex') AS scoped_id
+         ), payment AS (
+             INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+             SELECT uuidv7(),'stripe',event.scoped_id,intent.id,'chargeback' FROM event,intent
+             RETURNING provider_event_id
+         )
+         INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,
+             provider_event_id,coins,debited,outcome)
+         SELECT uuidv7(),o.id,o.payer_account_id,'chargeback','stripe',p.provider_event_id,o.coins,0,'fenced'
+         FROM coin_purchase_orders o CROSS JOIN payment p WHERE o.id=$1",
+    )
+    .bind(order.order_id)
+    .bind(event_id)
+    .execute(&h.pool)
+    .await?;
+    sqlx::query(
+        "UPDATE coin_purchase_orders SET code='COIN_ORDER_REVERSAL_REVIEW_REQUIRED' WHERE id=$1",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    Ok(())
+}
+
+async fn held_stripe_order(h: &Harness, capture_id: &str) -> TestResult<CoinOrder> {
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(&order, capture_id, now - 5, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    Ok(order)
+}
+
+#[tokio::test]
+async fn postgres_full_stripe_loss_closes_held_capture_until_won() -> TestResult {
+    let (mut h, mut provider) = Harness::qualified(Arc::default()).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
+    let order = held_stripe_order(&h, "full_held_loss_capture").await?;
+    let now = webhook::now()?;
+    let loss = qualified_dispute(&order, "full_held_loss", "lost", now - 3);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let closed = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(closed.code, "COIN_ORDER_CHARGEBACK_BEFORE_CREDIT");
+    assert!(!closed.review_required && closed.receipt_id.is_none());
+    assert_eq!(h.deliver(&loss, StatusCode::OK).await?["replay"], true);
+
+    let win = qualified_dispute(&order, "full_held_win", "won", now - 1);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_full_held_win").await?, "applied");
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_legacy_held_stripe_loss_is_journaled_and_ignored_win_recovers() -> TestResult {
+    let (mut h, mut provider) = Harness::qualified_at(
+        Arc::new(QualifiedRemote::default()),
+        Schema::Without(&[20261220214832]),
+    )
+    .await?;
+    let order = held_stripe_order(&h, "legacy_held_capture").await?;
+    let now = webhook::now()?;
+
+    let loss = qualified_dispute(&order, "legacy_held_loss", "lost", now - 3);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    // Recreate the native pre-credit path after the verified loss revision.
+    record_native_held_loss(&h, &order, "evt_legacy_held_loss").await?;
+    let win = qualified_dispute(&order, "legacy_held_win", "won", now - 1);
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["outcome"], "ignored");
+    h.enable_dispute_reinstatement(&mut provider)?;
+
+    oteryn_db::migrate(&h.pool).await?;
+    oteryn_db::migrate(&h.pool).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let journaled: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT minor_units,coins,allocated,debited FROM coin_capture_reversals
+         WHERE order_id=$1 AND phase='lost'",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(journaled, (499, 0, 0, 0));
+
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_legacy_held_win").await?, "applied");
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    h.coins.reconcile(h.payer, order.request_id).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_refused_staff_refund_preserves_independent_full_refund() -> TestResult {
+    struct DelayedRefusal {
+        remote: Arc<QualifiedRemote>,
+        requested: tokio::sync::Notify,
+        respond: tokio::sync::Notify,
+    }
+
+    impl Transport for DelayedRefusal {
+        fn send(&self, request: Request<String>) -> Reply<'_> {
+            Box::pin(async move {
+                if request.method() == "POST" && request.uri().path() == "/v1/refunds" {
+                    self.requested.notify_one();
+                    self.respond.notified().await;
+                }
+                self.remote.send(request).await
+            })
+        }
+    }
+
+    let remote = Arc::new(QualifiedRemote {
+        refuse_refund: true,
+        ..Default::default()
+    });
+    let (h, mut provider) = Harness::qualified(remote.clone()).await?;
+    let delayed = Arc::new(DelayedRefusal {
+        remote: remote.clone(),
+        requested: tokio::sync::Notify::new(),
+        respond: tokio::sync::Notify::new(),
+    });
+    provider.transport = delayed.clone();
+    let timestamp = webhook::now()?;
+    let (order, booking) = book_pre_credit_refund(&h, &provider, timestamp).await?;
+    let dispatch = refund_worker(&h, &provider);
+    let job = claim_refund_job(&h).await?;
+    let mut refund = partial_reversal(&order, "refund_before_refusal", false, timestamp, true);
+    refund["data"]["object"]["amount_refunded"] = json!(499);
+
+    let webhook = async {
+        delayed.requested.notified().await;
+        let applied = h.deliver(&refund, StatusCode::OK).await;
+        delayed.respond.notify_one();
+        assert_eq!(applied?["outcome"], "applied");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (delivery, webhook) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(dispatch.deliver(&job), webhook)
+    })
+    .await?;
+    delivery?;
+    webhook?;
+    dispatch.deliver(&job).await?;
+    assert_pre_credit_settled(
+        &h,
+        &order,
+        &booking,
+        OrderState::Refunded,
+        "refused",
+        "coin_purchase.refund_refused",
+    )
+    .await?;
+    assert_eq!(h.deliver(&refund, StatusCode::OK).await?["replay"], true);
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    h.close().await
 }

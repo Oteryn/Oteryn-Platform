@@ -1280,6 +1280,24 @@ async fn settle_pre_credit_in(
         .execute(&mut *tx)
         .await?;
     } else if disposition == "refused" {
+        // The booking can be refused after a signed full refund took the
+        // native reversal path. Close the order from the recorded intent.
+        sqlx::query(
+            "UPDATE coin_purchase_orders o
+             SET state=i.state,code=CASE WHEN i.state='chargeback' THEN 'COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'
+                                         ELSE 'COIN_ORDER_REFUNDED_BEFORE_CREDIT' END,
+                 checkout_url=NULL,review_required=false,revision=o.revision+1,updated_at=now()
+             FROM payment_intents i JOIN payment_events p ON p.intent_id=i.id AND p.provider='stripe'
+             JOIN coin_purchase_reversals r ON r.provider=p.provider AND r.provider_event_id=p.provider_event_id
+             WHERE o.id=$1 AND i.id=o.payment_intent_id AND i.provider='stripe'
+               AND i.state IN ('refunded','chargeback') AND p.state='refunded'
+               AND o.state='processing' AND o.receipt_id IS NULL AND o.code=$2
+               AND r.order_id=o.id AND r.kind='refund' AND r.outcome='fenced' AND NOT r.partial",
+        )
+        .bind(refund.order)
+        .bind(crate::coin::REVERSAL_REVIEW_CODE)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
              WHERE id=$1 AND code=$3",
