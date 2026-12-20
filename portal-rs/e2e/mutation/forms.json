@@ -4853,7 +4853,7 @@
       ]
     },
     {
-      "source": "crates/identity/src/credentials_http.rs:240",
+      "source": "crates/identity/src/credentials_http.rs:227",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -5640,7 +5640,7 @@
       "route": "/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:174",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "revoke_native_device"
         }
       ]
@@ -5680,7 +5680,7 @@
       "route": "/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:162",
+          "source": "crates/identity/src/credentials_http.rs:152",
           "handler": "sudo"
         }
       ]
@@ -6940,7 +6940,7 @@
       "route": "/login",
       "sources": [
         {
-          "source": "crates/identity/src/login_http.rs:54",
+          "source": "crates/identity/src/login_http.rs:56",
           "handler": "submit"
         }
       ]
@@ -6950,7 +6950,7 @@
       "route": "/logout",
       "sources": [
         {
-          "source": "crates/identity/src/login_http.rs:49",
+          "source": "crates/identity/src/login_http.rs:51",
           "handler": "logout"
         }
       ]
@@ -6960,7 +6960,7 @@
       "route": "/mfa/challenge",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:177",
+          "source": "crates/identity/src/mfa_http.rs:178",
           "handler": "challenge"
         }
       ]
@@ -6970,7 +6970,7 @@
       "route": "/mfa/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:187",
+          "source": "crates/identity/src/mfa_http.rs:188",
           "handler": "confirm"
         }
       ]
@@ -6980,7 +6980,7 @@
       "route": "/mfa/devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:188",
+          "source": "crates/identity/src/mfa_http.rs:189",
           "handler": "remove_device"
         }
       ]
@@ -6990,7 +6990,7 @@
       "route": "/mfa/disable",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:181",
+          "source": "crates/identity/src/mfa_http.rs:182",
           "handler": "disable"
         }
       ]
@@ -7000,7 +7000,7 @@
       "route": "/mfa/enroll",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:186",
+          "source": "crates/identity/src/mfa_http.rs:187",
           "handler": "enroll"
         }
       ]
@@ -7010,7 +7010,7 @@
       "route": "/mfa/login",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:173",
+          "source": "crates/identity/src/mfa_http.rs:174",
           "handler": "login"
         }
       ]
@@ -7020,7 +7020,7 @@
       "route": "/mfa/manage",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:189",
+          "source": "crates/identity/src/mfa_http.rs:190",
           "handler": "manage"
         }
       ]
@@ -7030,7 +7030,7 @@
       "route": "/mfa/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:195",
+          "source": "crates/identity/src/mfa_http.rs:196",
           "handler": "revoke_native"
         }
       ]
@@ -7040,7 +7040,7 @@
       "route": "/mfa/oauth",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:198",
+          "source": "crates/identity/src/mfa_http.rs:199",
           "handler": "oauth_step_up"
         }
       ]
@@ -7050,7 +7050,7 @@
       "route": "/mfa/replace/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:190",
+          "source": "crates/identity/src/mfa_http.rs:191",
           "handler": "confirm_replacement"
         }
       ]
@@ -7090,7 +7090,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:167",
+          "source": "crates/identity/src/credentials_http.rs:157",
           "handler": "change"
         }
       ]
@@ -7366,7 +7366,7 @@
       "route": "/{lang}/account/notifications",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:163",
+          "source": "crates/identity/src/account_lifecycle_http.rs:231",
           "handler": "save"
         }
       ]
@@ -7436,7 +7436,7 @@
       "route": "/{lang}/account/privacy/delete",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:171",
+          "source": "crates/identity/src/account_lifecycle_http.rs:239",
           "handler": "delete"
         }
       ]
@@ -7446,7 +7446,7 @@
       "route": "/{lang}/account/privacy/delete/cancel",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:165",
+          "source": "crates/identity/src/account_lifecycle_http.rs:233",
           "handler": "cancel"
         }
       ]
@@ -7560,7 +7560,7 @@
       "route": "/{lang}/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:174",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "revoke_native_device"
         }
       ]
@@ -7610,7 +7610,7 @@
       "route": "/{lang}/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:162",
+          "source": "crates/identity/src/credentials_http.rs:152",
           "handler": "sudo"
         }
       ]
@@ -7900,11 +7900,11 @@
       "route": "/{lang}/login",
       "sources": [
         {
-          "source": "crates/identity/src/login_http.rs:55",
+          "source": "crates/identity/src/login_http.rs:57",
           "handler": "submit"
         },
         {
-          "source": "crates/identity/src/login_http.rs:56",
+          "source": "crates/identity/src/login_http.rs:58",
           "handler": "submit"
         }
       ]
@@ -7914,11 +7914,11 @@
       "route": "/{lang}/logout",
       "sources": [
         {
-          "source": "crates/identity/src/login_http.rs:50",
+          "source": "crates/identity/src/login_http.rs:52",
           "handler": "logout"
         },
         {
-          "source": "crates/identity/src/login_http.rs:51",
+          "source": "crates/identity/src/login_http.rs:53",
           "handler": "logout"
         }
       ]
@@ -7928,7 +7928,7 @@
       "route": "/{lang}/mfa/challenge",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:177",
+          "source": "crates/identity/src/mfa_http.rs:178",
           "handler": "challenge"
         }
       ]
@@ -7938,7 +7938,7 @@
       "route": "/{lang}/mfa/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:187",
+          "source": "crates/identity/src/mfa_http.rs:188",
           "handler": "confirm"
         }
       ]
@@ -7948,7 +7948,7 @@
       "route": "/{lang}/mfa/devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:188",
+          "source": "crates/identity/src/mfa_http.rs:189",
           "handler": "remove_device"
         }
       ]
@@ -7958,7 +7958,7 @@
       "route": "/{lang}/mfa/disable",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:181",
+          "source": "crates/identity/src/mfa_http.rs:182",
           "handler": "disable"
         }
       ]
@@ -7968,7 +7968,7 @@
       "route": "/{lang}/mfa/enroll",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:186",
+          "source": "crates/identity/src/mfa_http.rs:187",
           "handler": "enroll"
         }
       ]
@@ -7978,7 +7978,7 @@
       "route": "/{lang}/mfa/login",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:173",
+          "source": "crates/identity/src/mfa_http.rs:174",
           "handler": "login"
         }
       ]
@@ -7988,7 +7988,7 @@
       "route": "/{lang}/mfa/manage",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:189",
+          "source": "crates/identity/src/mfa_http.rs:190",
           "handler": "manage"
         }
       ]
@@ -7998,7 +7998,7 @@
       "route": "/{lang}/mfa/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:195",
+          "source": "crates/identity/src/mfa_http.rs:196",
           "handler": "revoke_native"
         }
       ]
@@ -8008,7 +8008,7 @@
       "route": "/{lang}/mfa/oauth",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:198",
+          "source": "crates/identity/src/mfa_http.rs:199",
           "handler": "oauth_step_up"
         }
       ]
@@ -8018,7 +8018,7 @@
       "route": "/{lang}/mfa/replace/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/mfa_http.rs:190",
+          "source": "crates/identity/src/mfa_http.rs:191",
           "handler": "confirm_replacement"
         }
       ]
@@ -8136,7 +8136,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:167",
+          "source": "crates/identity/src/credentials_http.rs:157",
           "handler": "change"
         }
       ]
@@ -8390,7 +8390,7 @@
       "route": "/{lang}/unsubscribe",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:189",
+          "source": "crates/identity/src/account_lifecycle_http.rs:257",
           "handler": "one_click_unsubscribe"
         }
       ]
@@ -8400,7 +8400,7 @@
       "route": "/{lang}/unsubscribe/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/account_lifecycle_http.rs:179",
+          "source": "crates/identity/src/account_lifecycle_http.rs:247",
           "handler": "confirm_unsubscribe"
         }
       ]
@@ -8492,7 +8492,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:167",
+          "source": "crates/identity/src/credentials_http.rs:157",
           "handler": "change"
         }
       ]
@@ -8536,7 +8536,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:167",
+          "source": "crates/identity/src/credentials_http.rs:157",
           "handler": "change"
         }
       ]

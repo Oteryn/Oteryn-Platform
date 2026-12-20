@@ -1729,6 +1729,7 @@ async fn delayed_password_change_preserves_new_login_after_revocation() -> TestR
         },
         false,
         true,
+        false,
     );
     let signin = |browser: String, csrf: String, password: &str| {
         request(
