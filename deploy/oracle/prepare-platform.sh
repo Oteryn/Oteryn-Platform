@@ -30,6 +30,7 @@ services:
     network_mode: none
 COMPOSE
 # The worker uses the application environment and a dynamic IP.
+python3 "$SOURCE/deploy/oracle/maintenance.py" worker "${compose[@]}"
 installed=$("${compose[@]}" ps --all --quiet platform)
 preflight=check-signup-legal-upgrade
 if [[ -n "$installed" ]]; then

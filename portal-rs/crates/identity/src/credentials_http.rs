@@ -17,7 +17,7 @@ use oteryn_identity::{
     login::{BrowserLogin, recovery_completion},
     mfa,
     native_devices::{self, Device, Revocation},
-    navigation::{GAME_ENFORCEMENT_CONFIRMATION, SudoReturn},
+    navigation::{GAME_ENFORCEMENT_CONFIRMATION, StaffInviteReturn, SudoReturn},
 };
 use oteryn_web::{
     Language,
@@ -489,6 +489,19 @@ async fn show_sudo(
     .await
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StaffContinuation {
+    StaffInvites,
+}
+
+#[derive(serde::Deserialize)]
+struct StaffSudoQuery {
+    return_to: Option<StaffContinuation>,
+    approval: Option<uuid::Uuid>,
+    before: Option<uuid::Uuid>,
+}
+
 fn sudo_target(
     uri: &axum::http::Uri,
 ) -> Result<(SudoReturn, &'static str, Option<uuid::Uuid>), StatusCode> {
@@ -504,13 +517,16 @@ fn sudo_target(
         uri.path(),
         "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
     ) {
-        // The staff invites page returns to itself after the confirmation.
-        let invites = SudoReturn::StaffInvites.query();
-        return Ok(if uri.query() == invites.strip_prefix('?') {
-            (SudoReturn::StaffInvites, invites, None)
-        } else {
-            (SudoReturn::StaffRoles, "", None)
-        });
+        let Query(query) =
+            Query::<StaffSudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let destination = match query.return_to {
+            Some(StaffContinuation::StaffInvites) => SudoReturn::StaffInvites(StaffInviteReturn {
+                approval: query.approval,
+                before: query.before,
+            }),
+            None => SudoReturn::StaffRoles,
+        };
+        return Ok((destination, "", None));
     }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
         return Ok((SudoReturn::Export, "?continue=account-export", None));
@@ -722,9 +738,11 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if matches!(return_to, SudoReturn::StaffInvites(_)) {
+            return refuse_at(&session, &return_to.sudo_path(lang.code())).await;
+        }
         let mut path = match (return_to, query) {
             (SudoReturn::StaffRoles, "") => "admin/roles/confirm".into(),
-            (SudoReturn::StaffInvites, query) => format!("admin/roles/confirm{query}"),
             (SudoReturn::StaffEnforcement, _) => GAME_ENFORCEMENT_CONFIRMATION.into(),
             _ => format!("account/sudo{query}"),
         };
@@ -801,11 +819,15 @@ async fn refuse(
     session: &BrowserSession,
     path: &str,
 ) -> Result<Response, StatusCode> {
+    refuse_at(session, &format!("/{}/{path}", lang.code())).await
+}
+
+async fn refuse_at(session: &BrowserSession, path: &str) -> Result<Response, StatusCode> {
     session
         .set(FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/{path}", lang.code())))
+    Ok(redirect(path))
 }
 
 const DEVICE_REVOKED: SessionKey<bool> = SessionKey::new("native_device_revoked");

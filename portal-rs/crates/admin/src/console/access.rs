@@ -1,5 +1,6 @@
 //! Read-only console adapters. Implementations consume verified Platform channel state;
 //! they must never open a connection to Game or infer grants from role names.
+use super::stored::SnapshotScope;
 use crate::rbac::{CheckContext, Permission};
 use askama::Template;
 use axum::{
@@ -109,6 +110,11 @@ fn contact_lost(
 /// None means unavailable, never an empty successful response. No raw result JSON
 /// or unfiltered free-text secrets may be passed to these presentation types.
 pub trait Backend: Clone + Send + Sync + 'static {
+    /// The configured adapter can present request-bound approval reviews.
+    fn approval_review(&self) -> bool {
+        false
+    }
+
     fn for_session(&self, _: oteryn_web::session::BrowserSession) -> Self {
         self.clone()
     }
@@ -215,6 +221,7 @@ pub struct StoredMetadata<A> {
     pool: PgPool,
     auth: crate::rbac::Authorizer<A>,
     store: crate::control::Store,
+    approval_review: bool,
     channel: Option<super::StoredChannel>,
     character_projection: oteryn_characters::lcfa::Projection,
     session: Option<oteryn_web::session::BrowserSession>,
@@ -240,6 +247,7 @@ impl<A: crate::rbac::AccountStateReader> StoredMetadata<A> {
                 Arc::new(oteryn_characters::overview::Accounts(pool.clone())),
             ),
             store: crate::control::Store::new(pool, config),
+            approval_review: config.enabled,
             channel: None,
             session: None,
         }
@@ -286,7 +294,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
                 },
                 operation,
                 permission,
-                Some(input),
+                SnapshotScope::Player(input),
                 params,
             )
             .await
@@ -314,6 +322,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
     }
 }
 impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMetadata<A> {
+    fn approval_review(&self) -> bool {
+        self.approval_review
+    }
+
     fn for_session(&self, session: oteryn_web::session::BrowserSession) -> Self {
         let mut backend = self.clone();
         backend.session = Some(session);
@@ -384,16 +396,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             return Err(Error::Unavailable);
         };
         let lang = language(filter.lang.as_deref())?;
-        let day = time::OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
-        let timestamp = |date: time::OffsetDateTime| {
-            date.format(&time::format_description::well_known::Rfc3339)
-                .map_err(|_| Error::Unavailable)
-        };
-        let params = serde_json::json!({
-            "limit":100,"admin_id":filter.admin,"operation":filter.operation,
-            "from":timestamp(day - time::Duration::days(30))?,
-            "to":timestamp(day + time::Duration::days(1))?
-        });
+        let day = filter.game_day();
         let Some((query_id, observed_at, value)) = channel
             .snapshot(
                 actor,
@@ -403,8 +406,8 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 },
                 "admin.ledger.query",
                 "game.audit.read",
-                None,
-                params,
+                SnapshotScope::Ledger(filter.game_after),
+                filter.game_params(day)?,
             )
             .await
             .map_err(|error| Error::from_query(error, lang))?
@@ -417,6 +420,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             partial: value
                 .get("next_cursor")
                 .is_some_and(|cursor| !cursor.is_null()),
+            next_cursor: super::projection::ledger_cursor(&value, day)?,
             rows: super::projection::ledger(&value)?,
         }))
     }
@@ -476,7 +480,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 },
                 "admin.policy.get",
                 "game.ops.read",
-                None,
+                SnapshotScope::Global,
                 serde_json::json!({}),
             )
             .await
@@ -582,6 +586,9 @@ where
             "approvals",
         ),
     ] {
+        if area == "approvals" && !(flags.console && state.backend.approval_review()) {
+            continue;
+        }
         let page = match area {
             "players" => Router::new()
                 .route(
@@ -630,13 +637,12 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     let identity = crate::web::PortalIdentity::configured(pool.clone());
     let channel = super::StoredChannel::configured(pool.clone())?;
     let commands = channel.commands(flags.console);
-    let backend = StoredMetadata::new(
-        pool.clone(),
-        flags,
-        identity.clone(),
-        crate::control::Config::from_env(),
-    )
-    .with_channel(channel);
+    let control = crate::control::Config::from_env();
+    let command_review = channel.signer.is_some() && commands.enabled().is_ok();
+    let approval_review = control.enabled || command_review;
+    let mut backend =
+        StoredMetadata::new(pool.clone(), flags, identity.clone(), control).with_channel(channel);
+    backend.approval_review = approval_review;
     let mut app = router(
         pool.clone(),
         flags,
@@ -651,8 +657,11 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         backend,
     });
     let localized = super::approvals::localized_routes(state, commands.clone());
+    if command_review && !control.enabled {
+        app = app.layer(Extension(commands));
+    }
     if localized.has_routes() {
-        app = app.layer(Extension(commands)).merge(
+        app = app.merge(
             crate::web::guarded(
                 localized,
                 pool,
@@ -699,6 +708,7 @@ pub(crate) struct Page {
     pub players: String,
     pub audit: String,
     pub access: String,
+    pub staff_invites: Option<String>,
     pub invitations: Option<String>,
     pub is_access: bool,
     pub approvals: Option<String>,
@@ -760,6 +770,7 @@ impl Page {
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
+            staff_invites: None,
             invitations: None,
             is_access: title == "access",
             approvals: None,
@@ -912,12 +923,15 @@ pub(crate) async fn page<B: Backend>(
     headers: axum::http::HeaderMap,
     Query(input): Query<Locale>,
 ) -> Result<Response, Error> {
-    state.check(actor, "admin.roles.manage").await?;
+    state.check(actor, Permission::ManageRoles.as_str()).await?;
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
     let mut page = Page::new(lang, "access");
-    page.show_approvals();
+    if state.backend.approval_review() {
+        page.show_approvals();
+    }
+    page.staff_invites = Some(crate::web::text(lang, "staff-invite-title"));
     if state
         .backend
         .permitted(actor, Permission::ListStaffInvites.as_str())
@@ -927,7 +941,7 @@ pub(crate) async fn page<B: Backend>(
             .permitted(actor, Permission::CreateStaffInvite.as_str())
             .await
     {
-        page.invitations = Some(crate::web::text(lang, "invite-title"));
+        page.invitations = Some(crate::web::text(lang, "invite-legacy-link"));
     }
     page.section(
         "roles",

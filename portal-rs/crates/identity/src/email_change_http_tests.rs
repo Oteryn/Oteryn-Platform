@@ -24,8 +24,8 @@ fn req(
         .insert(ConnectInfo("192.0.2.44:1234".parse::<SocketAddr>()?));
     Ok(request)
 }
-fn test_router(service: Service, sessions: SessionLayer, mail_ready: bool) -> Router {
-    router(service, sessions, mail_ready).layer(Extension(BrowserLogin(true)))
+fn test_router(service: Service, sessions: SessionLayer) -> Router {
+    router(service, sessions).layer(Extension(BrowserLogin(true)))
 }
 
 #[tokio::test]
@@ -37,7 +37,7 @@ async fn disabled_routes_are_absent() -> TestResult {
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(DenySecurity),
     };
-    let app = test_router(service, SessionLayer::new(pool), false);
+    let app = test_router(service, SessionLayer::new(pool));
     for path in ["/en/account/security/email", "/en/email-change/recover"] {
         assert_eq!(
             app.clone()
@@ -60,7 +60,7 @@ async fn postgres_browser_token_form_csrf_refusal_and_bad_input() -> TestResult 
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(DenySecurity),
     };
-    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()));
     let path = format!("/en/email-change/revert/{}", "a".repeat(64));
     let response = app.clone().oneshot(req("GET", &path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -150,7 +150,7 @@ impl Security for Authority {
 }
 #[tokio::test]
 async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> TestResult {
-    let db = database::Database::open()
+    let db = database::Database::open_ready()
         .await?
         .ok_or("PostgreSQL required")?;
     let id = Uuid::now_v7();
@@ -161,7 +161,7 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(Authority),
     };
-    let app = test_router(service.clone(), SessionLayer::new(db.pool.clone()), true)
+    let app = test_router(service.clone(), SessionLayer::new(db.pool.clone()))
         .fallback(oteryn_web::redirects::redirect);
     let raw = "b".repeat(64);
     let csrf = "c".repeat(64);
@@ -206,7 +206,6 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
             ..service.clone()
         },
         SessionLayer::new(db.pool.clone()),
-        false,
     )
     .fallback(oteryn_web::redirects::redirect);
     for prefix in ["", "/pl", "/en"] {
@@ -228,7 +227,7 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
         StatusCode::NOT_FOUND
     );
     let path = format!("/en{mailed_path}");
-    let app = test_router(service, SessionLayer::new(db.pool.clone()), false)
+    let app = test_router(service, SessionLayer::new(db.pool.clone()))
         .fallback(oteryn_web::redirects::redirect);
     let resumed = app
         .clone()
@@ -275,7 +274,7 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
 
 #[tokio::test]
 async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait() -> TestResult {
-    let Some(db) = database::Database::open().await? else {
+    let Some(db) = database::Database::open_ready().await? else {
         return Ok(());
     };
     let account = Uuid::now_v7();
@@ -293,7 +292,7 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
             [9; 32],
         ))),
     };
-    let app = test_router(service, SessionLayer::new(db.pool.clone()), true);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()));
     let path = "/en/email-change/recover";
     let response = app.clone().oneshot(req("GET", path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -438,7 +437,7 @@ async fn backup_confirmation_and_removal_preserve_authenticated_settings_flow() 
             .await?,
         Outcome::Requested
     );
-    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()));
     let settings = "/en/account/security/email";
     let mut results = Vec::new();
     for (recipient, action, expected_backup, notice) in [
@@ -527,7 +526,7 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(TransactionalSecurity(Mfa::new(db.pool.clone(), [7; 32]))),
     };
-    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = test_router(service, SessionLayer::new(db.pool.clone()));
     let csrf = "c".repeat(64);
     let signed_in = "a".repeat(64);
     let guest = "b".repeat(64);
@@ -594,8 +593,8 @@ async fn browser_email_change_and_revert_complete_with_login_disabled() -> TestR
         )
         .await?;
     assert_eq!(outcome, Outcome::Requested);
-    let app = router(service, SessionLayer::new(db.pool.clone()), true)
-        .layer(Extension(BrowserLogin(false)));
+    let app =
+        router(service, SessionLayer::new(db.pool.clone())).layer(Extension(BrowserLogin(false)));
     for (recipient, action, message) in [
         ("new@example.invalid", "confirm", "Email updated."),
         ("old@example.invalid", "revert", "Email change reverted."),
@@ -726,7 +725,6 @@ async fn pending_email_correction_and_primary_revert_share_address_without_deadl
             ))),
         },
         SessionLayer::new(pool.clone()),
-        true,
     );
     let revert_path = format!("/en/email-change/revert/{token}");
     let mut requests = Vec::new();
@@ -941,6 +939,38 @@ async fn suspended_owner_link(locale: &str, applied: bool) -> TestResult {
         sender: sender.clone(),
     };
     worker.tick().await?;
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+    let web = readiness::advertise(&db.pool, readiness::Role::Web, &service.origin).await?;
+    let mismatched = readiness::advertise(
+        &db.pool,
+        readiness::Role::Worker,
+        "https://other.example.invalid",
+    )
+    .await?;
+    worker.tick().await?;
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+    assert!(
+        readiness::advertise(&db.pool, readiness::Role::Worker, "invalid")
+            .await
+            .is_err()
+    );
+    drop(mismatched);
+    let _worker = readiness::advertise(&db.pool, readiness::Role::Worker, &service.origin).await?;
+    assert!(readiness::agreed(&db.pool, &service.origin).await?);
+    worker.tick().await?;
+    drop(web);
     let mailed_path = |recipient: &str| -> Result<String, Box<dyn std::error::Error>> {
         let emails = sender
             .emails
@@ -958,7 +988,7 @@ async fn suspended_owner_link(locale: &str, applied: bool) -> TestResult {
     };
     let confirm = mailed_path("new@example.invalid")?;
     let revert = mailed_path("old@example.invalid")?;
-    let build_router = || test_router(build_service(), SessionLayer::new(db.pool.clone()), false);
+    let build_router = || test_router(build_service(), SessionLayer::new(db.pool.clone()));
     let app = build_router();
     let page = app.clone().oneshot(req("GET", &revert, "", "")?).await?;
     assert_eq!(page.status(), StatusCode::OK);
@@ -1144,6 +1174,8 @@ async fn postgres_localized_legacy_email_recovery_renews_and_confirms() -> TestR
     .await?;
     oteryn_db::migrate(&db.pool).await?;
     db.restart_pool().await?;
+    // Both roles advertise the mail origin, as a ready deployment does.
+    let presence = db.advertise_email_change().await?;
     let service = Service {
         pool: db.pool.clone(),
         enabled: true,
@@ -1156,8 +1188,8 @@ async fn postgres_localized_legacy_email_recovery_renews_and_confirms() -> TestR
     let sessions = SessionLayer::new(db.pool.clone());
     let mut disabled = service.clone();
     disabled.enabled = false;
-    let disabled = test_router(disabled, sessions.clone(), true);
-    let app = test_router(service, sessions, true);
+    let disabled = test_router(disabled, sessions.clone());
+    let app = test_router(service, sessions);
     for (locale, old, new) in cases {
         let path = format!("/{locale}/email-change/recover");
         for method in ["GET", "POST"] {
@@ -1237,5 +1269,6 @@ async fn postgres_localized_legacy_email_recovery_renews_and_confirms() -> TestR
         ).bind(old).bind(new).fetch_one(&db.pool).await?;
         assert!(installed);
     }
+    drop(presence);
     db.close().await
 }

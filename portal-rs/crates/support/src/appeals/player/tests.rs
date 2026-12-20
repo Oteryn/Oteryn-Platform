@@ -11,7 +11,9 @@ async fn change(
     super::change(pool, owner, id, version, action, None).await
 }
 
-async fn test_database(url: &str) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
+pub(in crate::appeals) async fn test_database(
+    url: &str,
+) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
     let root = PgPool::connect(url).await?;
     let schema = format!("player_appeal_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))

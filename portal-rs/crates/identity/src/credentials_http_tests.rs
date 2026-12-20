@@ -1196,7 +1196,7 @@ fn staff_invites_confirmation_returns_to_the_invites_page() -> Result<(), Box<dy
         Ok(sudo_destination(target, Language::Pl, reference))
     };
     assert_eq!(
-        SudoReturn::StaffInvites.sudo_path("pl"),
+        SudoReturn::StaffInvites(StaffInviteReturn::default()).sudo_path("pl"),
         "/pl/admin/roles/confirm?return_to=staff-invites"
     );
     assert_eq!(
@@ -1208,6 +1208,32 @@ fn staff_invites_confirmation_returns_to_the_invites_page() -> Result<(), Box<dy
         "/en/admin/roles/confirm?view=active",
     ] {
         assert_eq!(target(roles)?, "/admin/roles");
+    }
+    Ok(())
+}
+
+#[test]
+fn staff_invite_confirmation_preserves_validated_filters() -> Result<(), Box<dyn std::error::Error>>
+{
+    let approval = uuid::Uuid::now_v7();
+    let before = uuid::Uuid::now_v7();
+    let confirmation = format!(
+        "/pl/admin/roles/confirm?return_to=staff-invites&approval={approval}&before={before}"
+    );
+    let (target, _, reference) =
+        sudo_target(&confirmation.parse()?).map_err(|status| status.to_string())?;
+    assert_eq!(target.sudo_path("pl"), confirmation);
+    assert_eq!(
+        sudo_destination(target, Language::Pl, reference),
+        format!("/admin/staff-invites?lang=pl&approval={approval}&before={before}")
+    );
+    for query in [
+        "return_to=staff-invites&approval=invalid",
+        "return_to=staff-invites&before=invalid",
+        "return_to=https%3A%2F%2Foutside.example.test",
+    ] {
+        let uri = format!("/pl/admin/roles/confirm?{query}").parse()?;
+        assert!(matches!(sudo_target(&uri), Err(StatusCode::BAD_REQUEST)));
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ pub struct Database {
     pub pool: PgPool,
     admin: PgPool,
     pub schema: String,
+    presence: Option<(sqlx::PgConnection, sqlx::PgConnection)>,
 }
 impl Database {
     pub async fn open() -> Result<Option<Self>, Box<dyn std::error::Error>> {
@@ -38,7 +39,28 @@ impl Database {
             pool,
             admin,
             schema,
+            presence: None,
         }))
+    }
+
+    pub async fn open_ready() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let Some(mut db) = Self::open().await? else {
+            return Ok(None);
+        };
+        db.presence = Some(db.advertise_email_change().await?);
+        Ok(Some(db))
+    }
+
+    pub async fn advertise_email_change(
+        &self,
+    ) -> Result<(sqlx::PgConnection, sqlx::PgConnection), sqlx::Error> {
+        use super::readiness::{Role, advertise};
+
+        let origin = "https://portal.example.invalid";
+        Ok((
+            advertise(&self.pool, Role::Web, origin).await?,
+            advertise(&self.pool, Role::Worker, origin).await?,
+        ))
     }
 
     pub async fn connect(
@@ -62,6 +84,7 @@ impl Database {
             .await
     }
     pub async fn close(self) -> Result<(), Box<dyn std::error::Error>> {
+        drop(self.presence);
         self.pool.close().await;
         oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;

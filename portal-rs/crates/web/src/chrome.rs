@@ -395,7 +395,7 @@ pub async fn with_chrome(
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
-        if !html {
+        if !html || ticket_conflict.is_some() {
             if let Some(alternate) = response.extensions().get::<AlternateUrl>() {
                 chrome.alternate_url.clone_from(&alternate.0);
             }
@@ -404,13 +404,12 @@ pub async fn with_chrome(
                 (
                     axum::http::StatusCode::CONFLICT,
                     Some(TicketConflict::StaleVersion { recovery_path }),
-                ) => oteryn_ui::stale_form(&chrome, recovery_path),
+                ) => oteryn_ui::ticket_conflict(&chrome, Some(recovery_path)),
                 (axum::http::StatusCode::CONFLICT, Some(TicketConflict::State)) => {
-                    oteryn_ui::error_with_message(
-                        &chrome,
-                        status,
-                        &chrome.text("error-409-ticket-state-description"),
-                    )
+                    oteryn_ui::ticket_conflict(&chrome, None)
+                }
+                (axum::http::StatusCode::CONFLICT, Some(TicketConflict::Moderation)) => {
+                    oteryn_ui::moderation_conflict(&chrome)
                 }
                 (axum::http::StatusCode::FORBIDDEN, None) if ticket_refusal => {
                     oteryn_ui::error_with_message(
@@ -1652,4 +1651,5 @@ pub enum TicketConflict {
         recovery_path: String,
     },
     State,
+    Moderation,
 }

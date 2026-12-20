@@ -266,7 +266,7 @@ class LivePortalDeployment(unittest.TestCase):
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
                fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False,
                save_base=None, restore_base=None, on_migration=None, asset_status=None,
-               main_qualify=False, capacity=lambda: 60, http=None):
+               main_qualify=False, capacity=lambda: 60, http=None, resolve_worker=False):
         calls = []
         running = True
         now = 0
@@ -277,6 +277,15 @@ class LivePortalDeployment(unittest.TestCase):
         release_ready = deploy.wait_platform
         marker = state / 'edge-marker'
         compose = ['docker', 'compose', '-p', 'oteryn-portal', '-f', str(portal / 'compose.yml')]
+        worker_config = compose + ['config', '--format', 'json', 'portal-worker']
+        real_check_output = subprocess.check_output
+
+        def worker_environment(args, **kwargs):
+            calls.append((args, kwargs))
+            self.assertEqual(args, worker_config)
+            if resolve_worker:
+                return real_check_output(args, **kwargs)
+            return '{"services":{"portal-worker":{}}}'
 
         def command(args, **kwargs):
             nonlocal running
@@ -367,6 +376,7 @@ class LivePortalDeployment(unittest.TestCase):
         database.restore.side_effect = restore
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
+             patch.object(deploy.maintenance.subprocess, 'check_output', side_effect=worker_environment), \
              patch.object(deploy, 'inspect', side_effect=container), \
              patch.object(deploy, 'inspect_with_deadline', side_effect=readiness_inspect), \
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
@@ -408,6 +418,41 @@ class LivePortalDeployment(unittest.TestCase):
 
     def up(self, compose, *roles):
         return compose + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', *roles]
+
+    def test_release_checks_retained_worker_sender_before_stopping_writers(self):
+        for enabled, sender, allowed in (
+            ('true', None, False),
+            ('true', ' ', False),
+            ('true', 'security@example.invalid', True),
+            ('false', None, True),
+        ):
+            with self.subTest(enabled=enabled, sender=sender), tempfile.TemporaryDirectory() as temporary:
+                portal, state = self.host(temporary)
+                settings = f'OTERYN_ACCOUNT_EMAIL_CHANGE={enabled}\nOTERYN_MAIL_FROM=portal@example.invalid\n'
+                if sender is not None:
+                    settings += f'OTERYN_SMTP_FROM="{sender}"\n'
+                env_file = portal / 'portal.env'
+                env_file.touch(mode=0o600)
+                env_file.write_text(settings)
+                if allowed:
+                    with self.assertRaises(subprocess.CalledProcessError) as raised:
+                        self.deploy(portal, state, fail=['never', 'portal-worker'], resolve_worker=True)
+                    argv = [args for args, _ in raised.exception.calls]
+                    config = next(args for args in argv if args[-4:] ==
+                                  ['config', '--format', 'json', 'portal-worker'])
+                    self.assertLess(argv.index(config), argv.index(['edge', True]))
+                    self.assertIn(['restore', self.sha + '-platform.base.tar'], argv)
+                    worker = json.loads(subprocess.check_output(config, text=True))['services']['portal-worker']
+                    self.assertEqual(worker['image'], 'oteryn-portal:0123abcd-arm64')
+                    self.assertEqual(worker['environment'].get('OTERYN_SMTP_FROM'), sender)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'OTERYN_SMTP_FROM') as raised:
+                        self.deploy(portal, state, resolve_worker=True)
+                    self.assertFalse(any(args == ['edge', True] or 'stop' in args or 'up' in args
+                                         for args, _ in raised.exception.calls))
+                    self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+                    self.assertFalse((state / 'platform-pending.json').exists())
+                self.assertEqual(env_file.read_text(), settings)
 
     def test_release_rewrites_both_image_lines_then_migrates_and_starts_the_roles(self):
         with tempfile.TemporaryDirectory() as temporary:

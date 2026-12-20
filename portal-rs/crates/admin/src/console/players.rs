@@ -567,10 +567,11 @@ pub(crate) async fn page<B: Backend>(
                 .await
                 .label(lang);
     }
-    if state
-        .check(actor, super::approvals::PERMISSION.as_str())
-        .await
-        .is_ok()
+    if state.backend.approval_review()
+        && state
+            .check(actor, super::approvals::PERMISSION.as_str())
+            .await
+            .is_ok()
     {
         page.show_approvals();
     }

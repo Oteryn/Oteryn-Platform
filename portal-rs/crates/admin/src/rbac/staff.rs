@@ -198,7 +198,7 @@ pub(crate) async fn create(
     actor: CheckContext,
     key: &InvitationKey,
     input: NewInvitation<'_>,
-) -> Result<Uuid, InviteError> {
+) -> Result<Option<Uuid>, InviteError> {
     let email = email_address(input.email)?;
     if !(1..=7).contains(&input.days) || input.role.is_nil() || !matches!(input.locale, "pl" | "en")
     {
@@ -215,12 +215,15 @@ pub(crate) async fn create(
     if own_email == email || !can_delegate(&mut tx, actor.account, input.role).await? {
         return Err(Error::Denied.into());
     }
-    let id = match crate::create_receipt::reserve(
+    // Keep the stored fingerprint compatible with forms issued before locale-independent replay.
+    let other_locale = if input.locale == "en" { "pl" } else { "en" };
+    let id = match crate::create_receipt::reserve_with_alternative(
         &mut tx,
         "staff_invitation",
         actor.account,
         input.request_key,
         json!([email, input.role, input.days, input.locale]),
+        Some(json!([email, input.role, input.days, other_locale])),
     )
     .await
     .map_err(|error| match error {
@@ -229,8 +232,32 @@ pub(crate) async fn create(
         crate::create_receipt::Error::Storage(error) => error.into(),
     })? {
         crate::create_receipt::Receipt::Fresh(id) => id,
-        crate::create_receipt::Receipt::Replay(id) => return Ok(id),
+        crate::create_receipt::Receipt::Replay(id) => return Ok((!id.is_nil()).then_some(id)),
     };
+    if input.request_key.is_none() {
+        let previous: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, locale=$4 AND expires_at-created_at=$5::int * interval '24 hours'
+             FROM staff_invitations
+             WHERE inviter=$1 AND email=$2 AND role_id=$3 AND expires_at>clock_timestamp()
+               AND accepted_at IS NULL AND revoked_at IS NULL
+             ORDER BY created_at DESC,id DESC LIMIT 1",
+        )
+        .bind(actor.account)
+        .bind(&email)
+        .bind(input.role)
+        .bind(input.locale)
+        .bind(input.days)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, exact)) = previous {
+            if !exact {
+                return Err(InviteError::Duplicate);
+            }
+            crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite)
+                .await?;
+            return Ok(Some(id));
+        }
+    }
     let (policy, limit, window_seconds) = STAFF_INVITATION_ISSUANCE;
     let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
         count(*) FILTER (WHERE created_at>clock_timestamp()-$4::bigint*interval '1 second'),
@@ -301,7 +328,7 @@ pub(crate) async fn create(
     .await?;
     crate::rbac::MutationCheck::check(auth, &mut tx, actor, Permission::CreateStaffInvite).await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 pub(crate) type PendingInvitation = (Uuid, String, String, String);
@@ -525,4 +552,24 @@ pub async fn mail(
             crate::web::text(&locale, "invite-mail-body")
         ),
     }))
+}
+
+/// Older workers acknowledged a signing-key mismatch exactly like a send.
+/// Replay those indistinguishable legacy completions once while still live.
+pub async fn recover_mail(pool: &PgPool, key: &InvitationKey) -> Result<u64, sqlx::Error> {
+    crate::staff_invites::recover_mail(
+        pool,
+        "SELECT o.id,i.id::text,i.token_hash,i.expires_at
+         FROM outbox o JOIN staff_invitations i ON o.idempotency_key=i.id::text
+         WHERE o.kind=$1 AND o.mail_cancelled_at IS NULL
+           AND o.payload->>'invitation'=i.id::text AND ($2::uuid IS NULL OR o.id>$2)
+           AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp()
+           AND (o.state='dead' AND o.last_error='unknown job kind: email.staff_invitation'
+                OR o.mail_delivery_attempt IS DISTINCT FROM o.attempts
+                   AND (o.state='done' OR o.state='dead' AND o.last_error='lease expired on final attempt'))
+         ORDER BY o.id LIMIT 64 FOR UPDATE OF o,i SKIP LOCKED",
+        MAIL_JOB,
+        |id, expected| Uuid::parse_str(id).is_ok_and(|id| token_hash(&key.token(id)) == expected),
+    )
+    .await
 }

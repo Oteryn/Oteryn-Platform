@@ -13,7 +13,7 @@ use crate::{
     restore::Restore,
 };
 pub use browser::{SudoProof, show, submit};
-pub use operator::operator_status;
+pub use operator::{operator_status, operator_status_available};
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck, WalletFlags};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};

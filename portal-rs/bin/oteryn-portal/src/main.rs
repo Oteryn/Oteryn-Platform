@@ -468,7 +468,8 @@ async fn run_configured(
             } else {
                 app
             };
-            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let (admin, pass) = admin_and_pass_routes(db.clone())?;
+            let app = app.merge(admin);
             let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(oteryn_store::web_entitlements::mount(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
@@ -677,7 +678,7 @@ async fn run_configured(
                 db.clone(),
             ));
             let app = app.merge(oteryn_wiki::places::configured_with_catalog(db.clone()));
-            let app = app.merge(oteryn_minigames::pass::web::configured_router(db.clone()));
+            let app = app.merge(pass);
             let app = app.merge(oteryn_minigames::league::web::configured_router(db.clone()));
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
@@ -885,6 +886,7 @@ async fn run_configured(
             };
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
+            let email_readiness_pool = db.clone();
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener =
                 internal_tls::start(app, game_ingress, internal_tls_config).await?;
@@ -912,9 +914,23 @@ async fn run_configured(
                 admission_listener,
             );
             let shutdown = shutdown_signal()?;
+            use oteryn_identity::email_change::readiness as email_readiness;
+            let email_presence =
+                email_readiness::configured_web_origin(|key| std::env::var(key).ok())
+                    .filter(|_| email_change_enabled)
+                    .map(|origin| {
+                        email_readiness::Presence::start(
+                            email_readiness_pool,
+                            email_readiness::Role::Web,
+                            origin,
+                        )
+                    });
             supervise_private_listeners(private_listeners, async move {
                 axum::serve(listener, app)
-                    .with_graceful_shutdown(shutdown)
+                    .with_graceful_shutdown(async move {
+                        shutdown.await;
+                        drop(email_presence);
+                    })
                     .await
             })
             .await?;
@@ -1509,6 +1525,16 @@ mod browser_configuration_tests {
 
 #[cfg(test)]
 mod large_pages_tests;
+
+fn admin_and_pass_routes(
+    pool: sqlx::PgPool,
+) -> Result<(axum::Router, axum::Router), Box<dyn std::error::Error>> {
+    let (pass, publication_mounted) = oteryn_minigames::pass::web::configured_router(pool.clone());
+    Ok((
+        oteryn_admin::web::configured_router(pool, publication_mounted)?,
+        pass,
+    ))
+}
 
 fn support_routes(
     pool: sqlx::PgPool,
