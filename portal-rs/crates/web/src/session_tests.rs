@@ -47,7 +47,7 @@ fn superseded_login_restarts_only_for_explicit_same_origin_get() -> TestResult {
         if let Some(site) = site {
             builder = builder.header("sec-fetch-site", site);
         }
-        let response = superseded_login(&builder.body(Body::empty())?);
+        let response = superseded_login(&builder.body(Body::empty())?, None);
         assert_eq!(response.is_none(), restart, "{path} ({site:?})");
         if let Some(response) = response {
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -55,6 +55,56 @@ fn superseded_login_restarts_only_for_explicit_same_origin_get() -> TestResult {
         }
     }
     assert!(!login_navigation("/en/account/sessions"));
+    Ok(())
+}
+
+#[test]
+fn oauth_restart_requires_same_origin_get_and_keeps_the_original_authorize_query() -> TestResult {
+    let target = "/oauth/authorize?state=a%2Bb&client_id=native-test";
+    let link = oauth_restart_link(target).ok_or("missing restart link")?;
+    for (method, sites, allowed) in [
+        (Method::GET, &["same-origin"][..], true),
+        (Method::GET, &[][..], false),
+        (Method::GET, &["cross-site"][..], false),
+        (Method::GET, &["same-origin", "same-origin"][..], false),
+        (Method::HEAD, &["same-origin"][..], false),
+        (Method::POST, &["same-origin"][..], false),
+    ] {
+        let mut request = HttpRequest::builder().method(method).uri(&link);
+        for site in sites {
+            request = request.header("sec-fetch-site", *site);
+        }
+        let mut request = request.body(Body::empty())?;
+        assert_eq!(prepare_oauth_restart(&mut request), allowed);
+        if allowed {
+            assert_eq!(request.uri(), target);
+            assert_eq!(
+                request
+                    .extensions()
+                    .get::<axum::extract::OriginalUri>()
+                    .ok_or("original URI")?
+                    .0,
+                target
+            );
+        } else {
+            assert_eq!(request.uri(), link.as_str());
+        }
+    }
+    for target in [
+        "https://elsewhere.test/oauth/authorize?scope=game",
+        "/oauth/challenge?state=abc",
+        "/oauth/authorize?",
+        "/oauth/authorize?state=abc#fragment",
+        "/oauth/authorize?state=abc\\xyz",
+    ] {
+        assert!(oauth_restart_link(target).is_none(), "{target}");
+    }
+    let native = superseded_login(
+        &HttpRequest::get("/en/login?native_login=x").body(Body::empty())?,
+        Some(&link),
+    )
+    .ok_or("missing conflict")?;
+    assert_eq!(native.status(), StatusCode::CONFLICT);
     Ok(())
 }
 
