@@ -1313,7 +1313,7 @@ async fn production_staff_invitation_delivers_localized_links() -> Result {
     assert!(rotated.success());
     let deferred: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM outbox WHERE kind='email.staff_invitation' AND state='pending'
-         AND attempts=0 AND leased_until IS NULL
+         AND attempts=1 AND mail_attempts_credited=1 AND leased_until IS NULL
          AND last_error='staff invitation signing key does not match'",
     )
     .fetch_one(pool)
@@ -1325,8 +1325,8 @@ async fn production_staff_invitation_delivers_localized_links() -> Result {
     .execute(pool)
     .await?;
     drain(pool).await?;
-    let states: Vec<(String, String, i32)> = sqlx::query_as(
-        "SELECT i.locale,o.state,o.attempts FROM staff_invitations i JOIN outbox o
+    let states: Vec<(String, String, i32, i32)> = sqlx::query_as(
+        "SELECT i.locale,o.state,o.attempts,o.mail_attempts_credited FROM staff_invitations i JOIN outbox o
          ON o.idempotency_key=i.id::text WHERE o.kind='email.staff_invitation' AND o.last_error IS NULL
          ORDER BY i.locale",
     )
@@ -1335,8 +1335,8 @@ async fn production_staff_invitation_delivers_localized_links() -> Result {
     assert_eq!(
         states,
         [
-            ("en".into(), "done".into(), 1),
-            ("pl".into(), "done".into(), 1)
+            ("en".into(), "done".into(), 2, 1),
+            ("pl".into(), "done".into(), 2, 1)
         ]
     );
     let mut tx = pool.begin().await?;
