@@ -4008,6 +4008,15 @@ async fn restore_migration_repairs_only_proven_cross_generation_quarantines() ->
     }
 
     oteryn_db::migrate(&db.pool).await?;
+    // Later migrations add columns to tables the predecessor fixtures already
+    // read with `SELECT *`; drop those prepared plans on every connection.
+    let mut connections = Vec::new();
+    for _ in 0..db.pool.options().get_max_connections() {
+        let mut connection = db.pool.acquire().await?;
+        sqlx::Connection::clear_cached_statements(&mut *connection).await?;
+        connections.push(connection);
+    }
+    drop(connections);
     let mut config = runtime_config(true);
     config.recovery_generation = Some(4);
     config.public_key = Some(seed().verifying_key());

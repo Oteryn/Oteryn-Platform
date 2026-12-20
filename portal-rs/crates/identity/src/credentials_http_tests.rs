@@ -1671,6 +1671,9 @@ async fn restoring_closure_does_not_offer_or_grant_sudo_for_new_intake() -> Test
         "WITH cancelled AS (
              INSERT INTO account_terminations(account_id,scheduled_for,cancelled_at)
              VALUES($1,now()+interval '14 days',now()) RETURNING id
+         ), generation AS (
+             -- Cancelling the generation-1 closure advanced the lifecycle.
+             INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,2)
          )
          INSERT INTO plat3_closure_work(termination_id,account_id,generation,close_operation_id,resolution)
          SELECT id,$1,1,uuidv7(),'CANCEL' FROM cancelled",
