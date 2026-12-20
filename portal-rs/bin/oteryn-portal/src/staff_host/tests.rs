@@ -2274,6 +2274,10 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
     // back to the public sign-in return.
     for (sign_in, destination) in [
         ("/en/login?next=%2Fadmin%2Fsystem", "/admin/system"),
+        (
+            "/en/login?next=%2Fpl%2Fadmin%2Fconsole%2Fapprovals",
+            "/pl/admin/console/approvals",
+        ),
         ("/en/login?next=%2Fen%2Fforum", "/en/"),
     ] {
         finish_mfa(

@@ -110,6 +110,11 @@ fn contact_lost(
 /// None means unavailable, never an empty successful response. No raw result JSON
 /// or unfiltered free-text secrets may be passed to these presentation types.
 pub trait Backend: Clone + Send + Sync + 'static {
+    /// The configured adapter can present request-bound approval reviews.
+    fn approval_review(&self) -> bool {
+        false
+    }
+
     fn for_session(&self, _: oteryn_web::session::BrowserSession) -> Self {
         self.clone()
     }
@@ -216,6 +221,7 @@ pub struct StoredMetadata<A> {
     pool: PgPool,
     auth: crate::rbac::Authorizer<A>,
     store: crate::control::Store,
+    approval_review: bool,
     channel: Option<super::StoredChannel>,
     character_projection: oteryn_characters::lcfa::Projection,
     session: Option<oteryn_web::session::BrowserSession>,
@@ -241,6 +247,7 @@ impl<A: crate::rbac::AccountStateReader> StoredMetadata<A> {
                 Arc::new(oteryn_characters::overview::Accounts(pool.clone())),
             ),
             store: crate::control::Store::new(pool, config),
+            approval_review: config.enabled,
             channel: None,
             session: None,
         }
@@ -315,6 +322,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
     }
 }
 impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMetadata<A> {
+    fn approval_review(&self) -> bool {
+        self.approval_review
+    }
+
     fn for_session(&self, session: oteryn_web::session::BrowserSession) -> Self {
         let mut backend = self.clone();
         backend.session = Some(session);
@@ -385,16 +396,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             return Err(Error::Unavailable);
         };
         let lang = language(filter.lang.as_deref())?;
-        let day = time::OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
-        let timestamp = |date: time::OffsetDateTime| {
-            date.format(&time::format_description::well_known::Rfc3339)
-                .map_err(|_| Error::Unavailable)
-        };
-        let params = serde_json::json!({
-            "limit":100,"admin_id":filter.admin,"operation":filter.operation,
-            "from":timestamp(day - time::Duration::days(30))?,
-            "to":timestamp(day + time::Duration::days(1))?
-        });
+        let day = filter.game_day();
         let Some((query_id, observed_at, value)) = channel
             .snapshot(
                 actor,
@@ -405,7 +407,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 "admin.ledger.query",
                 "game.audit.read",
                 SnapshotScope::Ledger(filter.game_after),
-                params,
+                filter.game_params(day)?,
             )
             .await
             .map_err(|error| Error::from_query(error, lang))?
@@ -417,7 +419,8 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             observed_at,
             partial: value
                 .get("next_cursor")
-                .is_some_and(serde_json::Value::is_string),
+                .is_some_and(|cursor| !cursor.is_null()),
+            next_cursor: super::projection::ledger_cursor(&value, day)?,
             rows: super::projection::ledger(&value)?,
         }))
     }
@@ -583,6 +586,9 @@ where
             "approvals",
         ),
     ] {
+        if area == "approvals" && !(flags.console && state.backend.approval_review()) {
+            continue;
+        }
         let page = match area {
             "players" => Router::new()
                 .route(
@@ -631,13 +637,15 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     let identity = crate::web::PortalIdentity::configured(pool.clone());
     let channel = super::StoredChannel::configured(pool.clone())?;
     let commands = channel.commands(flags.console);
-    let backend = StoredMetadata::new(
+    let approval_review = channel.signer.is_some() && commands.enabled().is_ok();
+    let mut backend = StoredMetadata::new(
         pool.clone(),
         flags,
         identity.clone(),
         crate::control::Config::from_env(),
     )
     .with_channel(channel);
+    backend.approval_review = approval_review;
     let mut app = router(
         pool.clone(),
         flags,
@@ -920,7 +928,9 @@ pub(crate) async fn page<B: Backend>(
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
     let mut page = Page::new(lang, "access");
-    page.show_approvals();
+    if state.backend.approval_review() {
+        page.show_approvals();
+    }
     page.staff_invites = Some(crate::web::text(lang, "staff-invite-title"));
     if state
         .backend

@@ -11,6 +11,8 @@ use oteryn_notify::smtp::AccountMail;
 use sqlx::PgPool;
 use std::sync::Arc;
 
+const INVITATION_KEY_MISMATCH: &str = "staff invitation signing key does not match";
+
 struct Mailer {
     pool: PgPool,
     smtp: AsyncSmtpTransport<Tokio1Executor>,
@@ -114,7 +116,7 @@ impl Handler for StaffInviteMailer {
                     } => (email, locale, token, expires_at),
                     DeliveryDecision::AwaitingApproval
                     | DeliveryDecision::AwaitingIssuerAuthority => {
-                        return Ok(DeliveryOutcome::Deferred);
+                        return Ok(DeliveryOutcome::Deferred(None));
                     }
                     DeliveryDecision::Closed => return Ok(DeliveryOutcome::Complete),
                 };
@@ -316,7 +318,9 @@ impl Handler for Mailer {
         Box::pin(async move {
             match self.deliver(job).await? {
                 DeliveryOutcome::Complete => Ok(()),
-                DeliveryOutcome::Deferred => Err("invitation signing key does not match".into()),
+                DeliveryOutcome::Deferred(reason) => {
+                    Err(reason.unwrap_or("delivery deferred").into())
+                }
             }
         })
     }
@@ -339,7 +343,7 @@ impl Handler for Mailer {
                     Ok(None) => None,
                     Err(InvitationMailError::KeyMismatch) => {
                         tracing::warn!(id = %job.id, "staff invitation signing key does not match; delivery deferred");
-                        return Ok(DeliveryOutcome::Deferred);
+                        return Ok(DeliveryOutcome::Deferred(Some(INVITATION_KEY_MISMATCH)));
                     }
                     Err(InvitationMailError::Database(_)) => {
                         return Err("invitation delivery unavailable".into());

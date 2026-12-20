@@ -928,8 +928,9 @@ impl StoredChannel {
                 .filter(|request| request.status == control::Status::Succeeded)
                 .ok_or(Error::Read(GameReadError::InvalidTarget))?;
             if operation == "admin.ledger.query"
-                && (prior.params["admin_id"] != params["admin_id"]
-                    || prior.params["operation"] != params["operation"])
+                && ["admin_id", "operation", "character_id", "world_id"]
+                    .iter()
+                    .any(|key| prior.params[key] != params[key])
             {
                 return Err(Error::Read(GameReadError::InvalidTarget));
             }
@@ -987,10 +988,17 @@ impl StoredChannel {
                     {
                         return Err(Error::Read(GameReadError::InvalidTarget));
                     }
+                    let mut value = result.result.0;
+                    if operation == "admin.ledger.query"
+                        && value["next_cursor"].is_string()
+                        && value["next_cursor"] == params["cursor"]
+                    {
+                        value["next_cursor"] = Value::Null;
+                    }
                     return Ok(Some((
                         request.request_id,
                         result.completed_at.ok_or(Error::Unavailable)?,
-                        result.result.0,
+                        value,
                     )));
                 }
                 if input.is_some_and(|input| input.character.is_some()) {

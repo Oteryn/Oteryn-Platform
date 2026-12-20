@@ -207,3 +207,9 @@ query-cancelled = Zapytanie anulowane
 retry-query = Ponów zapytanie
 
 audit-game-page-scope = Każda strona dziennika gry zawiera do 100 wpisów. Przejdź do następnej strony, aby sprawdzić starsze wpisy według tych samych filtrów.
+platform-audit-source = Dziennik audytu platformy
+game-target-kind = Typ celu w grze
+game-target-any = Dowolny typ celu
+game-target-world = Identyfikator świata
+game-target-none = Bez celu
+game-audit-partial = Częściowe wyniki gry. Filtry identyfikatora żądania i celu bez określonego typu działają na każdej stronie osobno.

@@ -54,6 +54,7 @@
 </section>
 {% endif %}
 {% if manage %}<section class="op-stack"><h2>{{ roles_label }}</h2><ul>{% for (_, key) in roles %}<li>{{ key }}</li>{% endfor %}</ul>
+{% if can_revoke %}
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="request_key" value="{{ request_key }}">
@@ -65,6 +66,7 @@
 {% if grants_enabled %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}
 <button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button>
 </div></form>
+{% endif %}
 <details><summary>{% if lang == "pl" %}Dostępne uprawnienia{% else %}Available permissions{% endif %}</summary><ul>{% for permission in self.permission_catalog() %}<li><code>{{ permission.as_str() }}</code></li>{% endfor %}</ul></details>
 <p>{% if lang == "pl" %}Nadanie lub odebranie roli uprzywilejowanej innej osobie wymaga zgody drugiego administratora.{% else %}A second administrator must approve granting or revoking another person’s privileged role.{% endif %}</p>
 {% if let Some(grants) = privileged_grants %}
