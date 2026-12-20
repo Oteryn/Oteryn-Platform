@@ -1586,15 +1586,19 @@ async fn contested_closure_allows_later_account_to_finalize() -> TestResult {
     super::lock(&mut lock, first)
         .await?
         .ok_or("missing account")?;
-    let result =
-        tokio::time::timeout(std::time::Duration::from_secs(12), service.run_worker(1)).await??;
-    assert_eq!(result.finalized, 1);
+    let restarted = self::service(&db, Arc::new(BoundaryFixture::default()))?;
+    let (left, right) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        tokio::join!(service.run_worker(1), restarted.run_worker(1))
+    })
+    .await?;
+    assert_eq!(left?.finalized + right?.finalized, 1);
     let closed: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE status='closed'")
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(closed, second);
     lock.rollback().await?;
-    assert_eq!(service.run_worker(1).await?.finalized, 1);
+    assert_eq!(restarted.run_worker(1).await?.finalized, 1);
+    assert_eq!(restarted.run_worker(1).await?.finalized, 0);
     db.close().await
 }
 

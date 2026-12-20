@@ -738,7 +738,18 @@ impl Service {
         let Some((current, verified_at, installed_by_change)) = eligible else {
             return Ok(Outcome::Refused);
         };
-        let change: Change = sqlx::query_as("SELECT * FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1) FOR UPDATE").bind(token_hash(token)).bind(revert).fetch_one(&mut *tx).await?;
+        let change: Option<Change> = sqlx::query_as(
+            "SELECT * FROM account_email_changes
+             WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1) FOR UPDATE",
+        )
+        .bind(token_hash(token))
+        .bind(revert)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(change) = change else {
+            // A retry can replace the confirmation hash while this request waits.
+            return Ok(Outcome::Refused);
+        };
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
             .await?;
@@ -756,6 +767,13 @@ impl Service {
                 let removed = sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1 AND email=$2 AND verified_at=$3")
                     .bind(account).bind(&change.new_email).bind(change.applied_at).execute(&mut *tx).await?.rows_affected();
                 if removed != 1 {
+                    return Ok(Outcome::Refused);
+                }
+                // The predecessor is discovered under the account lock. An
+                // address-first writer may already hold its claim.
+                if let Some(email) = change.previous_backup_email.as_deref()
+                    && !crate::accounts::try_claim_lock(&mut tx, email).await?
+                {
                     return Ok(Outcome::Refused);
                 }
                 let restored = restore_backup(
@@ -985,8 +1003,10 @@ impl Service {
         // The primary update takes the security revocation counter. Claim any
         // backup first because a correction can hold that claim while updating
         // the same counter.
-        if let Some((backup, _)) = &previous_backup {
-            crate::accounts::claim_lock(tx, backup).await?;
+        if let Some((backup, _)) = &previous_backup
+            && !crate::accounts::try_claim_lock(tx, backup).await?
+        {
+            return Ok(false);
         }
         sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
                      UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
@@ -1183,6 +1203,7 @@ async fn invalidate_backup_reset(
     Ok(())
 }
 
+// The caller holds the predecessor address claim.
 async fn restore_backup(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
@@ -1192,7 +1213,6 @@ async fn restore_backup(
     let (Some(email), Some(verified_at)) = (email, verified_at) else {
         return Ok(false);
     };
-    crate::accounts::claim_lock(tx, email).await?;
     if !available(tx, account, email).await? {
         return Ok(false);
     }
