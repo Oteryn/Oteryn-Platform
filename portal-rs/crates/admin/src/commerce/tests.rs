@@ -3900,6 +3900,58 @@ async fn kill_refund_job(h: &Harness, payment: Uuid) {
         .rows_affected();
     assert_eq!(killed, 1);
 }
+#[tokio::test]
+async fn postgres_legacy_refund_operator_leaves_durable_outcomes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let (operation, refused) = queued_refund(&h).await;
+    let provider = RefundStub {
+        refuse: true,
+        ..Default::default()
+    };
+    h.effects()
+        .payments
+        .deliver_refund_with(&provider, &h.pool, operation)
+        .await
+        .unwrap();
+    let (_, charged_back) = queued_refund(&h).await;
+    // A later chargeback preserves the older verified refund event.
+    sqlx::query(
+        "WITH intent AS (
+            UPDATE payment_intents SET state='chargeback' WHERE id=$1 RETURNING id
+         )
+         INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state)
+         SELECT uuidv7(),'test','refund:' || id::text,id,'refunded' FROM intent",
+    )
+    .bind(charged_back)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    for payment in [refused, charged_back] {
+        kill_refund_job(&h, payment).await;
+    }
+    assert!(matches!(
+        reconcile_dead_refunds(&h.pool, Uuid::nil(), false).await,
+        Err(Error::Denied)
+    ));
+    for dry_run in [true, false] {
+        assert!(
+            reconcile_dead_refunds(&h.pool, h.actor, dry_run)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    for payment in [refused, charged_back] {
+        assert_eq!(
+            refund_job(&h, payment).await,
+            ("dead".into(), REFUND_MAX_ATTEMPTS)
+        );
+    }
+    assert_eq!(reconciled_audits(&h).await, 0);
+    h.close().await;
+}
+
 /// Moves the row to `refunding` under an attempt claimed `age` seconds ago.
 async fn claim_refund_row(h: &Harness, operation: Uuid, age: f64) -> Uuid {
     let attempt = Uuid::now_v7();
@@ -5198,6 +5250,103 @@ async fn commerce_review_owner_cannot_cancel_refund() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_refund_forms_require_a_configured_provider() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let h = Harness::new().await.expect("PostgreSQL required");
+    let payment = Uuid::now_v7();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES ($1,$2,'test',$3,250,'PLN','succeeded')")
+        .bind(payment).bind(h.target).bind(payment.to_string()).execute(&h.pool).await.unwrap();
+    // A request queued while the sandbox adapter was configured.
+    let refund = h
+        .service()
+        .submit(
+            context(&h.pool, h.actor).await,
+            request(payment, Command::Refund),
+        )
+        .await
+        .unwrap();
+    let app_for = |flags| {
+        crate::web::guarded(
+            http::configured_routes(h.pool.clone(), flags, None),
+            h.pool.clone(),
+            crate::web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Session(h.second, h.pool.clone()),
+            Authority(h.pool.clone()),
+            rbac::Permission::Access,
+        )
+    };
+    let app = app_for(flags());
+    let id = refund.id;
+    for (lang, notice, approve) in [
+        (
+            "en",
+            "No compatible refund provider is configured.",
+            "Approve as a second staff member",
+        ),
+        (
+            "pl",
+            "Nie skonfigurowano zgodnego operatora zwrotów.",
+            "Zatwierdź jako druga osoba z zespołu",
+        ),
+    ] {
+        let html = localized_page(
+            &app,
+            "/admin/commerce",
+            &format!("portal_language={lang}"),
+            lang,
+        )
+        .await;
+        assert!(html.contains("action=\"/admin/commerce/adjust\""));
+        assert!(!html.contains("action=\"/admin/commerce/refund\""));
+        assert!(!html.contains("action=\"/admin/commerce/refund-coins\""));
+        assert_eq!(
+            html.matches(notice).count(),
+            2,
+            "page and pending request notices"
+        );
+        assert!(html.contains(&format!(
+            "formaction=\"/admin/commerce/cancellations/{id}\""
+        )));
+        assert!(!html.contains(&format!(">{approve}</button>")));
+    }
+    let disabled = Flags {
+        refunds: false,
+        ..flags()
+    };
+    let html = commerce_get(
+        &app_for(disabled),
+        "/admin/commerce?lang=en",
+        StatusCode::OK,
+    )
+    .await;
+    assert!(!html.contains("No compatible refund provider is configured."));
+    assert!(!html.contains(&id.to_string()));
+
+    let (cookie, csrf) = login(app.clone()).await;
+    assert_eq!(
+        commerce_post(
+            &app,
+            &format!("/admin/commerce/cancellations/{id}"),
+            &cookie,
+            format!("_csrf={csrf}&reason=refund_withdrawn"),
+        )
+        .await,
+        StatusCode::SEE_OTHER
+    );
+    let result: Value = sqlx::query_scalar("SELECT result FROM commerce_operations WHERE id=$1")
+        .bind(id)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(h.count("outbox").await, 0);
     h.close().await;
 }
 

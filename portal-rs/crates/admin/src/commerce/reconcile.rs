@@ -18,8 +18,8 @@ pub struct DeadRefund {
 /// Finds unsettled Commerce or sandbox exact-lot refunds with a dead job and,
 /// unless `dry_run`, returns that same job (same key and payload) to `pending` with
 /// its attempts reset, writing one `commerce.refund.reconciled` audit row per
-/// revival in the same transaction. A refund whose intent the payment ledger
-/// already shows refunded is left untouched. A `refunding` row is skipped while its
+/// revival in the same transaction. A refund refused by the provider, or whose intent the payment ledger
+/// already shows refunded (also before a chargeback), is left untouched. A `refunding` row is skipped while its
 /// claim is live under the delivery path's own staleness rule. The actor must
 /// be an active staff account holding payment reconciliation.
 pub async fn reconcile_dead_refunds(
@@ -43,8 +43,26 @@ pub(super) async fn reconcile_dead_refunds_with_lookup(
     rbac::mutation_budget(&mut tx).await?;
     rbac::lock_accounts_and_mutation(&mut tx, &[actor]).await?;
     authorize_operator(&mut tx, actor).await?;
-    let mut found: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as("SELECT r.operation_id,o.id,r.state,r.attempt_id FROM commerce_refunds r JOIN outbox o ON o.kind='commerce.refund' AND o.idempotency_key=r.intent_id::text AND o.payload->>'operation'=r.operation_id::text WHERE o.state='dead' AND r.provider_reference IS NULL AND NOT EXISTS(SELECT 1 FROM payment_intents i WHERE i.id=r.intent_id AND i.state='refunded') AND NOT (r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $1)) ORDER BY r.operation_id LIMIT $2 FOR UPDATE OF r,o")
-        .bind(REFUND_CLAIM_STALE_AFTER.as_secs_f64()).bind(RECONCILE_BATCH).fetch_all(&mut *tx).await?;
+    // Dispatch, definitive refusal and verified settlement all resolve delivery.
+    let mut found: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT r.operation_id,o.id,r.state,r.attempt_id
+         FROM commerce_refunds r
+         JOIN commerce_operations op ON op.id=r.operation_id
+         JOIN payment_intents i ON i.id=r.intent_id
+         JOIN outbox o ON o.kind='commerce.refund' AND o.idempotency_key=r.intent_id::text
+                      AND o.payload->>'operation'=r.operation_id::text
+         WHERE o.state='dead' AND r.provider_reference IS NULL
+           AND op.result->>'refund_outcome' IS DISTINCT FROM 'refused'
+           AND i.state<>'refunded' AND NOT (i.state='chargeback' AND EXISTS(
+               SELECT 1 FROM payment_events WHERE intent_id=i.id AND state='refunded'
+           ))
+           AND NOT (r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $1))
+         ORDER BY r.operation_id LIMIT $2 FOR UPDATE OF r,o",
+    )
+    .bind(REFUND_CLAIM_STALE_AFTER.as_secs_f64())
+    .bind(RECONCILE_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
     // Stripe has its own provider readback and idempotency window. Sandbox
     // delivery is deterministic and already validates the original booking.
     let settings = oteryn_payments::coin::CoinSettings::from_lookup(&lookup);
