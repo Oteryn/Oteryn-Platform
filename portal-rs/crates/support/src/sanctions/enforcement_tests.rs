@@ -2276,11 +2276,23 @@ async fn rejected_replacement_backfill_preserves_existing_expiry_attempt() -> Te
     check_surviving_expiry_after_rejection(RejectionTiming::AfterExpiryAttempt).await
 }
 
+#[tokio::test]
+async fn refused_expiry_is_blocked_after_restore_rejection() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::AfterRefusedExpiry).await
+}
+
+#[tokio::test]
+async fn refused_expiry_is_blocked_after_restore_rejection_backfill() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::BackfillRefusedExpiry).await
+}
+
 #[derive(PartialEq, Eq)]
 enum RejectionTiming {
     AfterMigration,
     BeforeMigration,
     AfterExpiryAttempt,
+    AfterRefusedExpiry,
+    BackfillRefusedExpiry,
 }
 
 async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> TestResult {
@@ -2288,11 +2300,27 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::empty().await?.ok_or("PostgreSQL required")?;
-    oteryn_db::MIGRATOR.run_to(20261202102800, &db.pool).await?;
-    let backfill = timing != RejectionTiming::AfterMigration;
+    let refused_expiry = matches!(
+        timing,
+        RejectionTiming::AfterRefusedExpiry | RejectionTiming::BackfillRefusedExpiry
+    );
+    const REFUSED_EXPIRY_REPAIR_VERSION: i64 = 20261220121400;
+    let backfill = matches!(
+        timing,
+        RejectionTiming::BeforeMigration | RejectionTiming::AfterExpiryAttempt
+    );
     let install_fix = || sqlx::raw_sql(REJECTED_REPLACEMENT_TIMER_MIGRATION).execute(&db.pool);
-    if !backfill {
-        install_fix().await?;
+    if timing == RejectionTiming::AfterRefusedExpiry {
+        oteryn_db::MIGRATOR
+            .run_to(REFUSED_EXPIRY_REPAIR_VERSION, &db.pool)
+            .await?;
+    } else if refused_expiry {
+        oteryn_db::MIGRATOR.run_to(20261220121130, &db.pool).await?;
+    } else {
+        oteryn_db::MIGRATOR.run_to(20261202102800, &db.pool).await?;
+        if !backfill {
+            install_fix().await?;
+        }
     }
 
     let apply = apply();
@@ -2379,7 +2407,10 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         .fetch_one(&db.pool)
     };
     let mut reopened_digest = String::new();
-    for command in &confirmed {
+    let mut old_expiry = None;
+    // Seed the historical journal through the wire publisher because the current
+    // console no longer offers Replace after an active expiry refusal.
+    for &command in &confirmed {
         let mut tx = db.pool.begin().await?;
         persist_typed_decision(&mut tx, command).await?;
         let stored = record(&mut tx, &mute(), command)
@@ -2405,6 +2436,29 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         );
         if command.operation_id == reopened.operation_id {
             reopened_digest = stored.command_digest;
+        }
+        if refused_expiry && command.operation_id == surviving.operation_id {
+            Expiry::new(db.pool.clone(), mute()).clean().await?;
+            let expiry = sqlx::query_as::<_, (Uuid, String, i64)>(
+                "SELECT operation_id, command_digest, position FROM support_enforcement_commands
+                 WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+            )
+            .bind(surviving.sanction_stream_id)
+            .fetch_one(&db.pool)
+            .await?;
+            let refusal = receipt(
+                &Command {
+                    operation_id: expiry.0,
+                    ..surviving.clone()
+                },
+                &expiry.1,
+                "REJECTED",
+                "STALE_REVISION",
+                1,
+                surviving,
+            )?;
+            assert_eq!(status(&app, post(refusal)).await?, StatusCode::OK);
+            old_expiry = Some(expiry);
         }
         if timing == RejectionTiming::AfterExpiryAttempt
             && command.operation_id == surviving.operation_id
@@ -2446,6 +2500,14 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         StatusCode::CONFLICT
     );
     assert_eq!(timer(surviving.operation_id).await?, (None, None));
+    if refused_expiry {
+        let disabled = router(db.pool.clone(), Settings::default(), identities()?);
+        assert_eq!(
+            status(&disabled, post(rejected(generation)?)).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(timer(surviving.operation_id).await?, (None, None));
+    }
     assert_eq!(
         status(&app, post(rejected(generation)?)).await?,
         StatusCode::OK
@@ -2460,6 +2522,19 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         install_fix().await?;
         assert_eq!(timer(apply.operation_id).await?, (None, None));
     }
+    if timing == RejectionTiming::BackfillRefusedExpiry {
+        assert_eq!(timer(surviving.operation_id).await?, (None, None));
+        oteryn_db::MIGRATOR
+            .run_to(REFUSED_EXPIRY_REPAIR_VERSION, &db.pool)
+            .await?;
+    }
+    if timing == RejectionTiming::AfterExpiryAttempt {
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261220121400_support_enforcement_refused_expiry_timers.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+    }
     let should_rearm = timing != RejectionTiming::AfterExpiryAttempt;
     let expected_expiry = surviving.expires_at_ms.filter(|_| should_rearm);
     let expected_block = should_rearm.then_some(reopened.operation_id);
@@ -2468,9 +2543,19 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         (expected_expiry, None)
     );
 
+    if refused_expiry {
+        Expiry::new(db.pool.clone(), Profiles::default())
+            .clean()
+            .await?;
+        assert_eq!(
+            timer(surviving.operation_id).await?,
+            (expected_expiry, None)
+        );
+    }
     Expiry::new(db.pool.clone(), mute()).clean().await?;
     assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
-    let expected_commands = i64::try_from(confirmed.len())? + i64::from(!should_rearm);
+    let expected_commands =
+        i64::try_from(confirmed.len())? + i64::from(!should_rearm || refused_expiry);
     assert_eq!(
         db.count("support_enforcement_commands").await?,
         expected_commands
@@ -2486,6 +2571,45 @@ async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> Test
         .await?;
     tx.commit().await?;
     assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
+    if let Some(old_expiry) = old_expiry {
+        let restarted_app = router(db.pool.clone(), on(120), identities()?);
+        assert_eq!(
+            status(&restarted_app, post(rejected(generation)?)).await?,
+            StatusCode::OK
+        );
+        Expiry::new(db.pool.clone(), mute()).clean().await?;
+        assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
+        let expiry_commands = sqlx::query_as::<_, (Uuid, String, i64)>(
+            "SELECT operation_id, command_digest, position FROM support_enforcement_commands
+             WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+        )
+        .bind(surviving.sanction_stream_id)
+        .fetch_all(&db.pool)
+        .await?;
+        assert_eq!(expiry_commands, [old_expiry]);
+
+        let journal = BrowserJournal {
+            profiles: mute(),
+            policy_revision: Some(1),
+            authority: None,
+        };
+        let target = Target {
+            account: surviving.account_id,
+            character: surviving.character_id,
+            name: "Test character".into(),
+        };
+        let mut tx = db.pool.begin().await?;
+        let rows = journal
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mute = rows
+            .iter()
+            .find(|row| row.profile.name() == "MUTE")
+            .ok_or("mute panel missing")?;
+        assert!(mute.expiry_blocked);
+        assert_eq!(mute.actions, &[Action::Revoke]);
+    }
     db.cleanup().await
 }
 
