@@ -404,6 +404,12 @@ async fn apply_pending(connection: &mut PgConnection, bootstrap: bool) -> Result
     {
         display_name_cutover::apply(connection, &migrator).await?;
     }
+    if !applied
+        .iter()
+        .any(|migration| migration.version == display_name_cutover::DISPLAY_NAME_SYNC)
+    {
+        display_name_cutover::reconcile_and_install_mirror(connection, &migrator).await?;
+    }
     migrator.run_direct(None, connection, false).await
 }
 
