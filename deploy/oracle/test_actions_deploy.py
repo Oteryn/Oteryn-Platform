@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -266,7 +267,8 @@ class LivePortalDeployment(unittest.TestCase):
     def deploy(self, portal, state, *, fail=None, reauthorize=None, ready=None, probe=None,
                fail_backup=False, fail_restore=False, fail_activation=False, leftover='', through_main=False,
                save_base=None, restore_base=None, on_migration=None, asset_status=None,
-               main_qualify=False, capacity=lambda: 60, http=None, resolve_worker=False):
+               main_qualify=False, capacity=lambda: 60, http=None, resolve_worker=False,
+               migrate=None, snapshot=lambda: 'f', requested_sha=None, window_open=True):
         calls = []
         running = True
         now = 0
@@ -295,6 +297,8 @@ class LivePortalDeployment(unittest.TestCase):
                     running = False
                 if 'up' in args:
                     running = True
+            if migrate and args == self.migrate(compose):
+                migrate(args)
             if on_migration and args[-2:] == ['portal', 'migrate']:
                 on_migration()
             if args[:len(compose)] == compose and args[-2:] == ['portal', 'check-image']:
@@ -330,6 +334,8 @@ class LivePortalDeployment(unittest.TestCase):
                 raise ValueError('backup failed')
             if save_base is not None:
                 save_base(path, publish)
+            else:
+                path.write_text('original restore point')
 
         def restore(path, run, inspect):
             calls.append((['restore', path.name], {}))
@@ -338,6 +344,10 @@ class LivePortalDeployment(unittest.TestCase):
                 raise ValueError('restore failed')
             if restore_base is not None:
                 restore_base(path)
+
+        def edge_preflight(run, *, in_maintenance=False):
+            if marker.is_file() != in_maintenance:
+                raise ValueError('unexpected maintenance marker state')
 
         def edge(run, enabled):
             calls.append((['edge', enabled], {}))
@@ -374,6 +384,7 @@ class LivePortalDeployment(unittest.TestCase):
         database = Mock(container='postgres-id')
         database.backup.side_effect = backup
         database.restore.side_effect = restore
+        database.sql.side_effect = lambda run, statement: snapshot()
         with patch.object(deploy, 'PORTAL', portal), patch.object(deploy, 'STATE', state), \
              patch.object(deploy, 'run', side_effect=command), \
              patch.object(deploy.maintenance.subprocess, 'check_output', side_effect=worker_environment), \
@@ -384,10 +395,10 @@ class LivePortalDeployment(unittest.TestCase):
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
              patch.object(deploy, 'contract', return_value='portal-rs-1'), \
              patch.object(deploy.maintenance, 'PostgresRestorePoint', return_value=database), \
-             patch.object(deploy.maintenance, 'edge_preflight'), \
+             patch.object(deploy.maintenance, 'edge_preflight', side_effect=edge_preflight), \
              patch.object(deploy.maintenance, 'edge_maintenance', side_effect=edge), \
              patch.object(deploy.maintenance, 'await_window'), \
-             patch.object(deploy.maintenance, 'window_open', return_value=True), \
+             patch.object(deploy.maintenance, 'window_open', return_value=window_open), \
              patch.object(deploy, 'migration_container', wraps=deploy.migration_container,
                           side_effect=['', leftover] if leftover else None), \
              patch.object(deploy, 'reauthorize', side_effect=reauthorize), \
@@ -397,7 +408,8 @@ class LivePortalDeployment(unittest.TestCase):
                  release_ready if asset_status is not None or http else readiness)):
             try:
                 if through_main:
-                    self.run_main(main_qualify=main_qualify)
+                    command = f'deploy {requested_sha} 100 1' if requested_sha else None
+                    self.run_main(main_qualify=main_qualify, command=command)
                 else:
                     deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
             except BaseException as error:
@@ -658,6 +670,122 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertFalse(list((spool / 'base').iterdir()))
             self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
             self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+
+    def test_display_name_snapshot_pauses_oracle_deploy_and_resumes_after_operator_choice(self):
+        # The database boundary models the migrator's committed snapshot and
+        # nonzero exit. Deliberately use generic stderr and exit status.
+        snapshot = {}
+        canonical = {}
+
+        def migrate(args):
+            if not snapshot:
+                snapshot.update(account='Staff name', profile='Owner name', choice=None)
+            if snapshot['choice'] is None:
+                raise subprocess.CalledProcessError(1, args, output='migration failed')
+            canonical['name'] = snapshot[snapshot['choice']]
+            snapshot.clear()
+
+        fixture = dict(through_main=True, migrate=migrate, snapshot=lambda: 't' if snapshot else 'f')
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            pending = state / 'platform-pending.json'
+            backup = state / (self.sha + '-platform.base.tar')
+            for newly_staged in (True, False):
+                with self.assertRaisesRegex(ValueError, 'display-name reconciliation required') as raised:
+                    self.deploy(portal, state, **fixture)
+                argv = [args for args, _ in raised.exception.calls]
+                self.assertFalse(any('up' in args or args[0] == 'restore' or args == ['edge', False]
+                                     for args in argv))
+                self.assertEqual(['backup'] in argv, newly_staged)
+                self.assertTrue((state / 'edge-marker').is_file())
+                self.assertEqual(json.loads(pending.read_text())['phase'], 'reconciling_display_names')
+                self.assertEqual(snapshot, {'account': 'Staff name', 'profile': 'Owner name', 'choice': None})
+                self.assertFalse((state / 'platform-current.json').exists())
+            snapshot['choice'] = 'profile'
+            pending.with_suffix('.json.actions-next').write_text('interrupted journal update')
+            calls, compose = self.deploy(portal, state, **fixture)
+            argv = [args for args, _ in calls]
+            self.assertFalse(any(args[0] in ('backup', 'restore') or 'build' in args for args in argv))
+            self.assertEqual(backup.read_text(), 'original restore point')
+            self.assertEqual(canonical, {'name': 'Owner name'})
+            self.assertLess(argv.index(self.migrate(compose)), argv.index(self.up(compose, 'portal-worker')))
+            self.assertLess(argv.index(self.up(compose, 'portal-worker')), argv.index(['edge', False]))
+            self.assertFalse(pending.exists())
+            self.assertEqual(json.loads((state / 'platform-current.json').read_text())['phase'], 'ready')
+            self.assertTrue((state / (self.sha + '-platform.json')).is_file())
+
+    def test_display_name_resume_refuses_other_release_expired_approval_and_changed_config(self):
+        def refuse_migration(args):
+            raise subprocess.CalledProcessError(1, args)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            fixture = dict(through_main=True, migrate=refuse_migration, snapshot=lambda: 't')
+            with self.assertRaisesRegex(ValueError, 'display-name reconciliation required'):
+                self.deploy(portal, state, **fixture)
+            pending = state / 'platform-pending.json'
+            original = pending.read_text()
+            with (state / 'deployment.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    self.deploy(portal, state, **fixture)
+
+            def expire(*args):
+                raise ValueError('workflow expired')
+
+            for options, reason in (({'requested_sha': 'b' * 40}, 'explicit reconciliation'),
+                                    ({'reauthorize': expire}, 'workflow expired'),
+                                    ({'window_open': False}, 'window closed'),
+                                    ({'snapshot': lambda: 'f'}, 'snapshot is missing')):
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as raised:
+                    self.deploy(portal, state, **(fixture | options))
+                self.assertFalse(any('migrate' in args or 'up' in args or args[0] == 'restore'
+                                     for args, _ in raised.exception.calls))
+                self.assertEqual(pending.read_text(), original)
+            with (portal / 'compose.yml').open('a') as compose:
+                compose.write('# drift\n')
+            with self.assertRaisesRegex(ValueError, 'configuration differs'):
+                self.deploy(portal, state, **fixture)
+            self.assertEqual(pending.read_text(), original)
+
+    def test_interrupted_display_name_migration_resumes_only_with_a_frozen_snapshot(self):
+        def interrupt(args):
+            raise subprocess.TimeoutExpired(args, 300)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                self.deploy(portal, state, through_main=True, migrate=interrupt)
+            self.assertFalse(any(args[0] == 'restore' for args, _ in raised.exception.calls))
+            pending = state / 'platform-pending.json'
+            self.assertEqual(json.loads(pending.read_text())['phase'], 'migrating')
+            with self.assertRaisesRegex(ValueError, 'snapshot is missing'):
+                self.deploy(portal, state, through_main=True)
+            calls, _ = self.deploy(portal, state, through_main=True, snapshot=lambda: 't')
+            self.assertFalse(any(args[0] in ('backup', 'restore') for args, _ in calls))
+            self.assertFalse(pending.exists())
+
+    def test_failed_readiness_after_display_name_resume_restores_original_backup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            portal, state = self.host(temporary)
+            with self.assertRaisesRegex(ValueError, 'display-name reconciliation required'):
+                self.deploy(portal, state, through_main=True, fail=['portal', 'migrate'], snapshot=lambda: 't')
+
+            def unready(image_id, **kwargs):
+                if image_id == 'new-id':
+                    raise ValueError('candidate unready')
+
+            with self.assertRaisesRegex(ValueError, 'candidate unready') as raised:
+                self.deploy(portal, state, through_main=True, ready=unready, snapshot=lambda: 't')
+            argv = [args for args, _ in raised.exception.calls]
+            self.assertNotIn(['backup'], argv)
+            restore = argv.index(['restore', self.sha + '-platform.base.tar'])
+            compose = deploy.portal_compose()[:-1] + [str(portal / 'compose.yml')]
+            self.assertIn(self.up(compose, *deploy.PORTAL_APPS), argv[restore + 1:])
+            self.assertLess(restore, argv.index(['edge', False]))
+            self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+            self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
+            self.assertFalse((state / (self.sha + '-platform.json')).exists())
 
     def test_failed_readiness_restores_the_previous_release(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1675,7 +1803,7 @@ class GamePreparedRelease(unittest.TestCase):
 class GameBranchUnchanged(unittest.TestCase):
     # Source hashes of the shared and Game functions as reviewed; the same file
     # serves the Game forced command, so a Platform change must not move these.
-    # Updated deliberately for the image artifact, cutover authorization and prepared-release paths.
+    # main also dispatches the Platform-only display-name resume path.
     REVIEWED = {
         'parse': 'bd8fee9ea9ad05d5b40aba43492e6f60c501af325a1495575e5944598fb9837d',
         'run': 'b4446e5599544fc74c497bdd5c224355cf8285cbf143452bc5bebbf5a69bc37b',
@@ -1700,7 +1828,7 @@ class GameBranchUnchanged(unittest.TestCase):
         'receive_artifact': '041463e1f1e59d9411472ccbf4f404335c87adb33d1ee372c8de6e3bb6a4d112',
         'unpack_image': 'f6bb96fea3a0d6cfdebf78ba98614a0d7f2dec9908f216ba79c468e0185116b7',
         'load_image': '1d5a8dfa54f6706ebcbc4ff1e3cc97cdc7adcdb584754b97b89aa7b8e3d565e3',
-        'main': '70ffa42789923a0f96ef7efbf572b85b919ee6b02aa952db696a0abbc583e687',
+        'main': '4782af653ee6c2cad6fa888958f47fc231b84e180c092c0501143f1e51c1bb9f',
     }
 
     def test_shared_and_game_functions_are_unchanged(self):
