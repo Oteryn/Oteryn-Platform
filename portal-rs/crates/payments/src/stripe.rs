@@ -201,6 +201,14 @@ impl StripeProvider {
         self.merchant.as_deref()
     }
 
+    /// Confirm that the configured key still belongs to the configured merchant.
+    pub(crate) async fn verify_refund_merchant(&self) -> Result<(), Error> {
+        if let Some(merchant) = &self.merchant {
+            self.verify_merchant(merchant).await?;
+        }
+        Ok(())
+    }
+
     /// Read only the verified inbox for this provider's configured merchant and mode.
     pub async fn verified_event(
         &self,
@@ -771,7 +779,9 @@ impl StripeProvider {
                         Some(RefundOutcome::Superseded(reference))
                     }
                     (Some(outcome), _, _) => Some(outcome),
-                    (None, false, Some(reference)) if full => {
+                    // A verified full return with no matching tag supersedes a
+                    // tagged booking, even when a won dispute permits refusal.
+                    (None, _, Some(reference)) if full && (tagged || !ambiguous) => {
                         Some(RefundOutcome::Superseded(reference))
                     }
                     (None, false, Some(reference))

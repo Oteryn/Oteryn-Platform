@@ -1791,6 +1791,17 @@ pub(crate) fn provider_for_offer_fixture(pool: PgPool) -> StripeProvider {
     provider
 }
 
+/// Refund offers verify that the key still belongs to the configured merchant.
+pub(crate) fn provider_for_refund_offer_fixture(pool: PgPool) -> StripeProvider {
+    let remote = QualifiedRemote {
+        sandbox: true,
+        ..Default::default()
+    };
+    let mut provider = provider(pool, Arc::new(remote), true);
+    provider.merchant = Some(MERCHANT.into());
+    provider
+}
+
 fn settings(provider: &StripeProvider) -> TestResult<CoinSettings> {
     Ok(CoinSettings {
         enabled: true,
@@ -8336,6 +8347,75 @@ async fn postgres_refund_booking_requires_the_active_stripe_merchant() -> TestRe
 }
 
 #[tokio::test]
+async fn postgres_refund_booking_and_delivery_wait_for_a_rotated_stripe_key() -> TestResult {
+    use crate::refund_policy::{Delivery, Dispatch, Refusal};
+
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider, order) = captured_refund_harness(remote.clone()).await?;
+    let mut rotated = provider.clone();
+    rotated.transport = Arc::new(QualifiedRemote {
+        merchant: Some("acct_other"),
+        ..Default::default()
+    });
+    let wrong_key = h.service(&rotated)?;
+    assert_eq!(
+        h.coins.refundable_coins(h.payer, order.order_id).await?,
+        100
+    );
+    assert_eq!(
+        wrong_key.refundable_coins(h.payer, order.order_id).await?,
+        0
+    );
+    let request = Uuid::now_v7();
+    assert_eq!(
+        wrong_key
+            .refund_order(h.payer, order.order_id, request, 40)
+            .await,
+        Err(Refusal::UnavailablePurchase),
+    );
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert!(oteryn_db::outbox::claim(&h.pool, 5, 60).await?.is_empty());
+
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, request, 40)
+        .await?;
+    let job = oteryn_db::outbox::claim(&h.pool, 1, 60).await?.remove(0);
+    let deferred =
+        Dispatch::for_checkout(h.pool.clone(), provider.environment.clone(), Some(rotated));
+    assert_eq!(deferred.deliver_job(&job).await?, Delivery::Deferred);
+    let attempted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted')",
+    )
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert!(!attempted);
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .is_empty()
+    );
+    let dispatch =
+        Dispatch::for_checkout(h.pool.clone(), provider.environment.clone(), Some(provider));
+    assert_eq!(dispatch.deliver_job(&job).await?, Delivery::Complete);
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_refund_readback_when_disabled_respects_live_leases() -> TestResult {
     use oteryn_db::outbox::Cleanup;
 
@@ -10355,4 +10435,535 @@ async fn postgres_reviewed_dispute_event_still_blocks_refund() -> TestResult {
     ));
     tx.rollback().await?;
     h.close().await
+}
+
+#[tokio::test]
+async fn postgres_history_hides_refunds_blocked_by_durable_stripe_evidence() -> TestResult {
+    browser_refunds_follow_stripe_evidence(true).await
+}
+
+#[tokio::test]
+async fn postgres_checkout_hides_refunds_blocked_by_durable_stripe_evidence() -> TestResult {
+    browser_refunds_follow_stripe_evidence(false).await
+}
+
+async fn browser_refunds_follow_stripe_evidence(history: bool) -> TestResult {
+    use crate::account;
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let sibling = h.new_order().await?;
+    let now = webhook::now()?;
+    for (order, capture) in [
+        (&order, "surface_capture"),
+        (&sibling, "surface_sibling_capture"),
+    ] {
+        h.start(order).await?;
+        bind_qualified_order(&h, order, true).await?;
+        h.deliver(
+            &charge_capture(order, capture, now - 10, authenticated_card()),
+            StatusCode::OK,
+        )
+        .await?;
+    }
+
+    let cookie = account::test_session_cookie(&h.pool, h.payer).await?;
+    let checkout = || {
+        crate::coin_http::router(h.pool.clone(), Some(h.coins.clone())).layer(axum::Extension(
+            oteryn_web::csrf::CsrfConfig {
+                trusted_origins: vec![ORIGIN.into()],
+                ..Default::default()
+            },
+        ))
+    };
+    let refund_form = |id| {
+        let app = checkout();
+        let cookie = &cookie;
+        async move {
+            let path = format!("{}?lang=en", checkout_path(id));
+            let response = app
+                .oneshot(
+                    Request::get(&path)
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            let (_, csrf) = html
+                .split_once("name=\"_csrf\" value=\"")
+                .ok_or("CSRF token")?;
+            let csrf = csrf.split_once('"').ok_or("CSRF token end")?.0;
+            let (_, request) = html
+                .split_once("name=\"refund_request\" value=\"")
+                .ok_or("refund request")?;
+            let request = request.split_once('"').ok_or("refund request end")?.0;
+            Ok::<_, Box<dyn std::error::Error>>(
+                Request::post(path)
+                    .header("host", "oteryn.example")
+                    .header("origin", ORIGIN)
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&action=refund&coins=1&refund_request={request}"
+                    )))?,
+            )
+        }
+    };
+    let open_post = refund_form(order.order_id).await?;
+    let loss_post = refund_form(sibling.order_id).await?;
+    let browser = |provider: &StripeProvider| -> TestResult<Router> {
+        if history {
+            Ok(account::router_with_refunds(
+                h.pool.clone(),
+                account::Flags {
+                    panel_premium_payments: true,
+                },
+                Some(crate::refund_policy::Dispatch::for_checkout(
+                    h.pool.clone(),
+                    provider.environment.clone(),
+                    Some(provider.clone()),
+                )),
+            ))
+        } else {
+            Ok(crate::coin_http::router(
+                h.pool.clone(),
+                Some(h.service(provider)?),
+            ))
+        }
+    };
+    let assert_offer = |app: Router, id, visible| {
+        let cookie = cookie.clone();
+        async move {
+            let order_path = checkout_path(id);
+            for lang in ["en", "pl"] {
+                let target = if history {
+                    format!("/{lang}/panel/payments")
+                } else {
+                    format!("{order_path}?lang={lang}")
+                };
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(&target)
+                            .header("cookie", &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+                let offer = if history {
+                    assert!(html.contains("/payments/receipts/"));
+                    format!("href=\"{order_path}?lang={lang}\"")
+                } else {
+                    assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+                    "name=\"refund_request\"".to_owned()
+                };
+                assert_eq!(html.contains(&offer), visible, "{target}, order {id}");
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+    };
+    let app = browser(&provider)?;
+    assert_offer(app.clone(), order.order_id, true).await?;
+    assert_offer(app.clone(), sibling.order_id, true).await?;
+
+    // Roll back application after verified intake has committed. This keeps the
+    // real signed event pending and rolls back any revision or ledger writes.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_surface_apply() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test application rollback'; END $$;
+         CREATE TRIGGER fail_surface_apply BEFORE UPDATE OF outcome ON stripe_verified_events
+         FOR EACH ROW EXECUTE FUNCTION fail_surface_apply();",
+    )
+    .execute(&h.pool)
+    .await?;
+
+    let open = qualified_dispute(&order, "surface_open", "needs_response", now - 8);
+    h.deliver(&open, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(h.journal_status("evt_surface_open").await?, "pending");
+    assert_eq!(
+        checkout().oneshot(open_post).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_offer(app.clone(), order.order_id, false).await?;
+    assert_offer(app.clone(), sibling.order_id, true).await?;
+
+    let refund = partial_reversal(&order, "surface_refund", false, now - 7, true);
+    h.deliver(&refund, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(h.journal_status("evt_surface_refund").await?, "pending");
+    assert_offer(app.clone(), sibling.order_id, false).await?;
+    assert_eq!(
+        checkout().oneshot(loss_post).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    h.assert_state(&order, OrderState::Paid, 200).await?;
+    let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM outbox WHERE kind=$1)")
+        .bind(crate::refund_policy::JOB_KIND)
+        .fetch_one(&h.pool)
+        .await?;
+    assert!(!queued);
+
+    sqlx::query("DROP TRIGGER fail_surface_apply ON stripe_verified_events")
+        .execute(&h.pool)
+        .await?;
+    drop(app);
+    h.run_recovery(&provider).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_surface_open").await?, "ignored");
+    assert_eq!(h.journal_status("evt_surface_refund").await?, "applied");
+    assert_eq!(h.deliver(&refund, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, 175).await?;
+    let app = browser(&provider)?;
+    assert_offer(app.clone(), order.order_id, false).await?;
+    assert_offer(app.clone(), sibling.order_id, true).await?;
+
+    let won = qualified_dispute(&order, "surface_won", "won", now - 6);
+    h.deliver(&won, StatusCode::OK).await?;
+    assert_offer(app.clone(), order.order_id, true).await?;
+    // The terminal revision also supersedes an older open event when it
+    // arrives out of order, including while that delivery is still pending.
+    sqlx::query(
+        "CREATE TRIGGER fail_surface_apply BEFORE UPDATE OF outcome ON stripe_verified_events
+         FOR EACH ROW EXECUTE FUNCTION fail_surface_apply()",
+    )
+    .execute(&h.pool)
+    .await?;
+    let stale = qualified_dispute(&order, "surface_stale", "needs_response", now - 9);
+    h.deliver(&stale, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_offer(app.clone(), order.order_id, true).await?;
+
+    let loss = qualified_dispute(&order, "surface_loss", "lost", now - 4);
+    h.deliver(&loss, StatusCode::SERVICE_UNAVAILABLE).await?;
+    sqlx::query("DROP TRIGGER fail_surface_apply ON stripe_verified_events")
+        .execute(&h.pool)
+        .await?;
+    // A future retry time cannot make unresolved evidence safe to ignore.
+    sqlx::query("UPDATE stripe_verified_events SET retry_at=now()+interval '30 seconds' WHERE event_id='evt_surface_loss'")
+        .execute(&h.pool).await?;
+    for outcome in ["pending", "review", "rejected", "illegal_transition"] {
+        if outcome != "pending" {
+            sqlx::query(
+                "UPDATE stripe_verified_events SET outcome=$1 WHERE event_id='evt_surface_loss'",
+            )
+            .bind(outcome)
+            .execute(&h.pool)
+            .await?;
+        }
+        assert_offer(app.clone(), order.order_id, false).await?;
+        assert_offer(app.clone(), sibling.order_id, false).await?;
+        assert!(matches!(
+            h.coins
+                .refund_order(h.payer, sibling.order_id, Uuid::now_v7(), 1)
+                .await,
+            Err(crate::refund_policy::Refusal::Unavailable)
+        ));
+    }
+
+    sqlx::query(
+        "INSERT INTO bazaar_reversal_waits(order_id,provider_event_id) VALUES ($1,'evt_surface_loss')",
+    )
+    .bind(order.order_id)
+    .execute(&h.pool)
+    .await?;
+    assert_offer(app.clone(), sibling.order_id, true).await?;
+    sqlx::query("DELETE FROM bazaar_reversal_waits WHERE order_id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    assert_offer(app.clone(), sibling.order_id, false).await?;
+
+    let mut other_merchant = provider.clone();
+    other_merchant.merchant = Some("acct_other".into());
+    sqlx::query(
+        "UPDATE stripe_verified_events SET outcome='ignored' WHERE event_id='evt_surface_loss'",
+    )
+    .execute(&h.pool)
+    .await?;
+    assert_offer(app, sibling.order_id, true).await?;
+    assert_offer(browser(&other_merchant)?, sibling.order_id, false).await?;
+    assert!(matches!(
+        h.service(&other_merchant)?
+            .refund_order(h.payer, sibling.order_id, Uuid::now_v7(), 1)
+            .await,
+        Err(crate::refund_policy::Refusal::UnavailablePurchase)
+    ));
+
+    h.close().await
+}
+async fn book_pre_credit_refund(
+    h: &Harness,
+    provider: &StripeProvider,
+    timestamp: i64,
+) -> TestResult<(CoinOrder, crate::refund_policy::Refund)> {
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "approved_pre_credit",
+            timestamp,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let mut tx = h.pool.begin().await?;
+    let refund = refund_worker(h, provider)
+        .queue_in(&mut tx, intent, Uuid::now_v7(), None, Uuid::now_v7(), None)
+        .await?;
+    tx.commit().await?;
+    assert_eq!((refund.coins, refund.amount.minor_units), (0, 499));
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    Ok((order, refund))
+}
+
+fn refund_worker(h: &Harness, provider: &StripeProvider) -> crate::refund_policy::Dispatch {
+    crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider.clone()),
+    )
+}
+
+async fn claim_refund_job(h: &Harness) -> TestResult<oteryn_db::outbox::Job> {
+    oteryn_db::outbox::claim(&h.pool, 1, 60)
+        .await?
+        .pop()
+        .ok_or_else(|| "refund job missing".into())
+}
+
+async fn pre_credit_outcome(
+    h: &Harness,
+    refund: &crate::refund_policy::Refund,
+) -> TestResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT outcome FROM stripe_pre_credit_refunds WHERE order_id=$1 AND request_id=$2",
+    )
+    .bind(refund.order)
+    .bind(refund.request_id)
+    .fetch_one(&h.pool)
+    .await?)
+}
+
+async fn assert_pre_credit_settled(
+    h: &Harness,
+    order: &CoinOrder,
+    refund: &crate::refund_policy::Refund,
+    state: OrderState,
+    outcome: &str,
+    action: &str,
+) -> TestResult {
+    h.assert_state(order, state, 0).await?;
+    assert_eq!(
+        pre_credit_outcome(h, refund).await?.as_deref(),
+        Some(outcome)
+    );
+    let stored: (String, Option<Uuid>, i64, i64) = sqlx::query_as(
+        "SELECT i.state,o.receipt_id,
+                (SELECT count(*) FROM invoices WHERE intent_id=i.id),
+                (SELECT count(*) FROM audit_log WHERE action=$2 AND request_id=$3
+                 AND target=o.id::text AND after->>'provider_reference' LIKE 're_%')
+         FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+         WHERE o.id=$1",
+    )
+    .bind(refund.order)
+    .bind(action)
+    .bind(refund.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(stored, (state.as_str().into(), None, 0, 1));
+    Ok(())
+}
+
+async fn assert_pre_credit_panel(h: &Harness, order: &CoinOrder, state: OrderState) -> TestResult {
+    let app = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone())).merge(
+        crate::account::router(
+            h.pool.clone(),
+            crate::account::Flags {
+                panel_premium_payments: true,
+            },
+        ),
+    );
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let checkout = checkout_path(order.order_id);
+    for lang in ["en", "pl"] {
+        let expected = crate::account::Locale::parse(lang)
+            .map_err(|_| "test locale")?
+            .text(state.as_str());
+        let history = format!("/{lang}/panel/payments");
+        let url = format!("{checkout}?lang={lang}");
+        for destination in [&history, &url] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(destination.as_str())
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(body.contains(&expected), "{destination}: {expected}");
+            assert!(!body.contains("name=\"refund_request\""));
+            if destination == &history {
+                assert!(!body.contains(&checkout));
+                assert!(!body.contains("/receipts/"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn proved_pre_credit_loss(order: &CoinOrder, amount: i64, timestamp: i64) -> Value {
+    let mut loss = qualified_dispute(order, "approved_dispute_loss", "lost", timestamp);
+    loss["data"]["object"]["amount"] = json!(amount);
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_approved_loss","currency":"pln","reporting_category":"dispute",
+        "amount":-amount,"fee":75,"net":-amount-75
+    }]);
+    loss
+}
+
+fn pre_credit_win(order: &CoinOrder, amount: i64, timestamp: i64) -> Value {
+    let mut win = qualified_dispute(order, "approved_dispute_win", "won", timestamp);
+    win["data"]["object"]["amount"] = json!(amount);
+    win
+}
+
+#[tokio::test]
+async fn postgres_pre_credit_superseded_settles_during_chargeback() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        external_refund_amount: Some(125),
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let now = webhook::now()?;
+    let (order, refund) = book_pre_credit_refund(&h, &provider, now - 10).await?;
+    h.deliver(
+        &partial_reversal(&order, "approved_partial", false, now - 6, true),
+        StatusCode::OK,
+    )
+    .await?;
+    h.deliver(
+        &proved_pre_credit_loss(&order, 374, now - 5),
+        StatusCode::ACCEPTED,
+    )
+    .await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    assert_eq!(pre_credit_outcome(&h, &refund).await?, None);
+    remote.external_refunded.store(true, Ordering::SeqCst);
+    remote
+        .state
+        .lock()
+        .map_err(|_| "remote lock")?
+        .successful_refund = Some(json!({
+        "id":"re_remaining_after_win","status":"succeeded","amount":374,"currency":"pln",
+        "payment_intent":pi(&order),"metadata":{}
+    }));
+
+    let job = claim_refund_job(&h).await?;
+    refund_worker(&h, &provider).deliver(&job).await?;
+    assert!(oteryn_db::outbox::finish(&h.pool, &job, None, false).await?);
+    assert_pre_credit_settled(
+        &h,
+        &order,
+        &refund,
+        OrderState::Chargeback,
+        "superseded",
+        "coin_purchase.refund_superseded",
+    )
+    .await?;
+    assert_pre_credit_panel(&h, &order, OrderState::Chargeback).await?;
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote lock")?
+            .refunds
+            .is_empty()
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_pre_credit_won_dispute_distinguishes_tagged_from_legacy_readback() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+    for tagged in [true, false] {
+        let remote = Arc::new(QualifiedRemote::default());
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let now = webhook::now()?;
+        let (order, refund) = book_pre_credit_refund(&h, &provider, now - 10).await?;
+        if !tagged {
+            // An older POST lacked a tag. Its expired key cannot prove who paid.
+            sqlx::query(
+                "INSERT INTO audit_log (action,target,request_id,before,after,created_at)
+                 VALUES ('coin_purchase.refund_attempted',$1,$2,'null','{}',now()-interval '25 hours')",
+            )
+            .bind(refund.order.to_string())
+            .bind(refund.request_id)
+            .execute(&h.pool)
+            .await?;
+        }
+        h.deliver(
+            &qualified_dispute(&order, "approved_open", "needs_response", now - 5),
+            StatusCode::OK,
+        )
+        .await?;
+        let job = claim_refund_job(&h).await?;
+        assert!(matches!(
+            refund_worker(&h, &provider).deliver(&job).await,
+            Err(Error::Unavailable)
+        ));
+        assert!(outbox::finish(&h.pool, &job, Some("open dispute"), true).await?);
+        h.deliver(&pre_credit_win(&order, 499, now - 1), StatusCode::OK)
+            .await?;
+        h.run_recovery(&provider).await?;
+        remote.external_refunded.store(true, Ordering::SeqCst);
+        sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+            .bind(job.id)
+            .execute(&h.pool)
+            .await?;
+        let result = refund_worker(&h, &provider).recovery(true).clean().await;
+        if tagged {
+            result?;
+            assert_pre_credit_settled(
+                &h,
+                &order,
+                &refund,
+                OrderState::Refunded,
+                "superseded",
+                "coin_purchase.refund_superseded",
+            )
+            .await?;
+        } else {
+            assert_eq!(result, Err(Error::Unavailable.to_string()));
+            assert_eq!(pre_credit_outcome(&h, &refund).await?, None);
+        }
+        assert!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote lock")?
+                .refunds
+                .is_empty()
+        );
+        h.close().await?;
+    }
+    Ok(())
 }
