@@ -64,7 +64,7 @@ test('world registry refreshes browser rows and conditionally validates API snap
     await expect(card.locator('dd')).toHaveText(['local', ...Array(3).fill(t['worlds-unknown'])]);
   }
   const other = lang === 'pl' ? 'en' : 'pl';
-  await page.locator(`header.op-panel a[hreflang=${other}][href="/${other}/worlds"]`).click();
+  await page.locator(`nav.op-panel a[hreflang=${other}][href="/${other}/worlds"]`).click();
   await expect(page.locator('main h1')).toHaveText(messages('crates/ui/i18n', other)['worlds-title']);
 });
 

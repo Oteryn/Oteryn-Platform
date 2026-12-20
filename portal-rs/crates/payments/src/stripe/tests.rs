@@ -1,3 +1,5 @@
+mod legacy_refund;
+
 use std::{
     collections::BTreeMap,
     sync::{
@@ -2134,6 +2136,187 @@ async fn postgres_migration_closes_only_historical_unbooked_stripe_refunds() -> 
         .fetch_one(&h.pool)
         .await?;
         assert_eq!(audits, i64::from(!booked));
+    }
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_migration_accepts_late_partial_stripe_refund_evidence() -> TestResult {
+    let (h, provider) = Harness::qualified_at(
+        Arc::new(QualifiedRemote::default()),
+        Schema::Through(20261218150001),
+    )
+    .await?;
+    let orders = [h.new_order().await?, h.new_order().await?];
+    let mut historical = Vec::new();
+    for (order, disputed) in orders.iter().zip([false, true]) {
+        h.start(order).await?;
+        bind_qualified_order(&h, order, true).await?;
+        let suffix = order.order_id.simple();
+        let timestamp = webhook::now()?;
+        let queued = partial_reversal(order, &format!("queued_{suffix}"), false, timestamp, true);
+        h.deliver(&queued, StatusCode::ACCEPTED).await?;
+        h.deliver(
+            &charge_capture(
+                order,
+                &format!("capture_{suffix}"),
+                timestamp,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        h.assert_state(order, OrderState::Processing, 0).await?;
+
+        let mut full = partial_reversal(order, &format!("full_{suffix}"), false, timestamp, true);
+        full["data"]["object"]["amount_refunded"] = json!(499);
+        assert_eq!(
+            h.deliver(&full, StatusCode::OK).await?["outcome"],
+            "applied"
+        );
+        h.assert_state(order, OrderState::Refunded, 0).await?;
+        // Restore the order projection left by the legacy full refund handler.
+        // The signed delivery produced the intent, payment event and reversal.
+        sqlx::query(
+            "UPDATE coin_purchase_orders SET state='processing', review_required=true,
+                 code='COIN_ORDER_REVERSAL_REVIEW_REQUIRED' WHERE id=$1",
+        )
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+        h.run_recovery(&provider).await?;
+        assert_eq!(
+            h.journal_status(&format!("evt_queued_{suffix}")).await?,
+            "applied"
+        );
+
+        let mut late =
+            partial_reversal(order, &format!("late_{suffix}"), false, timestamp - 1, true);
+        late["data"]["object"]["amount_refunded"] = json!(250);
+        let mut wrong_capture = late.clone();
+        wrong_capture["id"] = json!(format!("evt_wrong_capture_{suffix}"));
+        wrong_capture["data"]["object"]["id"] = json!("ch_wrong");
+        h.deliver(&wrong_capture, StatusCode::UNPROCESSABLE_ENTITY)
+            .await?;
+        assert_eq!(
+            h.deliver(&late, StatusCode::OK).await?["outcome"],
+            "applied"
+        );
+        if disputed {
+            let loss = partial_reversal(order, &format!("loss_{suffix}"), true, timestamp, true);
+            h.deliver(&loss, StatusCode::ACCEPTED).await?;
+            h.run_recovery(&provider).await?;
+            assert_eq!(
+                h.journal_status(&format!("evt_loss_{suffix}")).await?,
+                "applied"
+            );
+        }
+        let journal: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT phase,minor_units,coins FROM coin_capture_reversals
+             WHERE order_id=$1 ORDER BY phase,minor_units",
+        )
+        .bind(order.order_id)
+        .fetch_all(&h.pool)
+        .await?;
+        let mut expected = vec![("refund".into(), 125, 0), ("refund".into(), 250, 0)];
+        if disputed {
+            expected.insert(0, ("lost".into(), 125, 0));
+        }
+        assert_eq!(journal, expected);
+        assert_eq!(h.deliver(&full, StatusCode::OK).await?["replay"], true);
+        h.assert_state(order, OrderState::Processing, 0).await?;
+        historical.push((
+            h.coins.order(h.payer, order.request_id).await?,
+            disputed,
+            full,
+            late,
+        ));
+    }
+
+    // Reproduce a database that already ran the original backfill with these rows.
+    oteryn_db::MIGRATOR.run_to(20261218160000, &h.pool).await?;
+    for (order, _, _, _) in &historical {
+        h.assert_state(order, OrderState::Processing, 0).await?;
+    }
+
+    // Roll back the real migrator once, then retry through the production entry point.
+    let mut attempt = h.pool.begin().await?;
+    let migrator = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(oteryn_db::MIGRATOR.iter().cloned().collect()),
+        locking: false,
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    migrator.run_direct(None, attempt.as_mut(), false).await?;
+    attempt.rollback().await?;
+    for (order, _, _, _) in &historical {
+        h.assert_state(order, OrderState::Processing, 0).await?;
+    }
+    oteryn_db::migrate(&h.pool).await?;
+    oteryn_db::migrate(&h.pool).await?;
+    h.run_recovery(&provider).await?;
+    let restarted = h.service(&provider)?;
+    for (held, disputed, full, late) in historical {
+        assert_eq!(h.deliver(&full, StatusCode::OK).await?["replay"], true);
+        assert_eq!(h.deliver(&late, StatusCode::OK).await?["replay"], true);
+        let order = restarted.order(h.payer, held.request_id).await?;
+        let state = if disputed {
+            OrderState::Processing
+        } else {
+            OrderState::Refunded
+        };
+        h.assert_state(&order, state, 0).await?;
+        assert_eq!(order.revision, held.revision + i64::from(!disputed));
+        assert_eq!(order.review_required, disputed);
+        assert_eq!(order.receipt_id, None);
+        let stored: (String, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT i.state, (SELECT count(*) FROM invoices WHERE intent_id=i.id),
+                    (SELECT count(*) FROM wallet_operations WHERE id=i.id),
+                    (SELECT count(*) FROM wallet_purchase_lots WHERE purchase_id=o.id),
+                    (SELECT count(*) FROM coin_capture_reversals WHERE order_id=o.id),
+                    (SELECT count(*) FROM audit_log WHERE target=o.id::text
+                     AND action='coin_purchase.pre_credit_reversal_reconciled')
+             FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+             WHERE o.id=$1",
+        )
+        .bind(order.order_id)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(
+            stored,
+            (
+                "refunded".into(),
+                0,
+                0,
+                0,
+                2 + i64::from(disputed),
+                i64::from(!disputed)
+            )
+        );
+        if !disputed {
+            assert_eq!(order.code, "COIN_ORDER_REFUNDED_BEFORE_CREDIT");
+            assert_eq!(order.checkout_url, None);
+            assert!(matches!(
+                restarted.order(Uuid::now_v7(), order.request_id).await,
+                Err(CoinError::NotFound)
+            ));
+            assert!(matches!(
+                restarted.reconcile(h.payer, order.request_id).await,
+                Err(CoinError::Conflict)
+            ));
+            assert!(
+                restarted
+                    .catalogue(h.payer, None)
+                    .await?
+                    .recent_orders
+                    .iter()
+                    .any(|entry| {
+                        entry.order_id == order.order_id
+                            && entry.state == state
+                            && !entry.review_required
+                    })
+            );
+            assert_held_refund_pages(&h, restarted.clone(), &order).await?;
+        }
     }
     h.close().await
 }
@@ -8100,6 +8283,93 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
         h.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_precredit_dispute_win_requeues_ignored_full_refund() -> TestResult {
+    precredit_dispute_win_requeues_ignored_full_refund(false).await
+}
+
+#[tokio::test]
+async fn postgres_historical_precredit_dispute_win_requeues_ignored_full_refund() -> TestResult {
+    precredit_dispute_win_requeues_ignored_full_refund(true).await
+}
+
+async fn precredit_dispute_win_requeues_ignored_full_refund(historical: bool) -> TestResult {
+    let schema = if historical {
+        Schema::Without(20261220120200)
+    } else {
+        Schema::Latest
+    };
+    let (mut h, mut provider) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), schema).await?;
+    if !historical {
+        h.enable_dispute_reinstatement(&mut provider)?;
+    }
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "held_refund_capture",
+            now - 10,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let loss = qualified_dispute(&order, "held_refund_loss", "lost", now - 5);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_held_refund_loss").await?, "applied");
+    let held = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(held.state, OrderState::Processing);
+    assert!(held.review_required && held.receipt_id.is_none());
+
+    let mut refund = partial_reversal(&order, "held_refund", false, now - 2, true);
+    refund["data"]["object"]["amount_refunded"] = json!(499);
+    h.deliver(&refund, StatusCode::OK).await?;
+    assert_eq!(h.journal_status("evt_held_refund").await?, "ignored");
+
+    let win = qualified_dispute(&order, "held_refund_win", "won", now - 1);
+    h.deliver(&win, StatusCode::OK).await?;
+    if historical {
+        assert_eq!(h.journal_status("evt_held_refund_win").await?, "ignored");
+        h.enable_dispute_reinstatement(&mut provider)?;
+        oteryn_db::migrate(&h.pool).await?;
+        assert_eq!(h.journal_status("evt_held_refund_win").await?, "pending");
+        h.run_recovery(&provider).await?;
+    }
+    assert_eq!(h.journal_status("evt_held_refund_win").await?, "applied");
+    assert_eq!(h.journal_status("evt_held_refund").await?, "pending");
+
+    sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_held_refund").await?, "applied");
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.receipt_id,
+        None
+    );
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    assert_eq!(h.deliver(&refund, StatusCode::OK).await?["replay"], true);
+    h.close().await
 }
 
 fn proved_loss(order: &CoinOrder, name: &str, timestamp: i64, minor: i64) -> Value {

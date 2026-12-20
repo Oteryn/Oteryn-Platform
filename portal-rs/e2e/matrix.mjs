@@ -6,16 +6,14 @@ const read = name => JSON.parse(fs.readFileSync(new URL(name, import.meta.url), 
 const routeKey = ({ crate, route }) => `${crate} ${route}`;
 export const routeCase = row => row.case ?? `route ${row.crate} ${row.route} [${row.method} ${row.actor}]`;
 export const navigationCase = row => `registry ${row.section}: destination and shared shell`;
-export const routeRows = read('./route-expectations.json').flatMap(({ additionalChecks, journey, ...row }) => {
+export const routeRows = read('./route-expectations.json').flatMap(({ journey, ...row }) => {
   const { crate, route } = row;
-  const probes = [row, ...(additionalChecks ?? []).map(check => ({ crate, route, ...check }))];
-  if (journey) {
-    const { additionalChecks: checks, ...primary } = journey;
-    const { spec, case: title, actor } = primary;
-    probes.push({ crate, route, ...primary },
-      ...(checks ?? []).map(check => ({ crate, route, spec, case: title, actor, ...check })));
-  }
-  return probes;
+  return (journey ? [row, journey] : [row]).flatMap(({ additionalChecks, ...witness }) => {
+    const { spec, case: title, actor } = witness;
+    return [{ crate, route, ...witness }, ...(additionalChecks ?? []).map(check => ({
+      crate, route, ...(spec && { spec, case: title, actor }), ...check,
+    }))];
+  });
 });
 export const profile = 'local';
 export const projects = ['pl-1440', 'pl-390', 'en-1440', 'en-390'];
@@ -39,7 +37,7 @@ export function routeCoverage(inventory, expected, passed) {
   return inventory.routes.flatMap(row => {
     const key = routeKey(row);
     const rows = expected.filter(item => routeKey(item) === key);
-    const probes = inventory.playerRoutes.has(key)
+    const probes = inventory.playerRoutes.has(key) || rows.some(item => item.spec)
       ? row.methods.flatMap(method => {
         const matches = rows.filter(item => item.method === method);
         return matches.length ? matches : [{ ...row, method }];
@@ -51,7 +49,8 @@ export function routeCoverage(inventory, expected, passed) {
       return {
         ...row, actor: probe.actor, method: probe.method, status: probe.status,
         reason: probe.reason, case: title, spec: probe.spec ?? 'routes.spec.mjs',
-        ...(probe.outcome ? { outcome: probe.outcome } : {}),
+        ...(probe.outcome && { outcome: probe.outcome }),
+        ...(probe.spec && probe.redirect && { redirect: probe.redirect }),
         result: covered ? (row.notApplicable ? 'NOT_APPLICABLE' : 'PASS') : 'UNCOVERED',
       };
     });
@@ -77,17 +76,26 @@ function matchesEvidence(attachments, name, probe) {
   }) ?? false;
 }
 
-export function matchesRouteEvidence(attachments, { crate, route, actor, method, status, outcome }) {
-  return matchesEvidence(attachments, 'route-coverage', {
-    crate, route, actor, method, status, ...(outcome ? { outcome } : {}),
-  });
+export function matchesRouteEvidence(attachments, { crate, route, actor, method, status, outcome, redirect, spec }) {
+  const probe = { crate, route, actor, method, status, ...(outcome && { outcome }) };
+  if (!spec) return matchesEvidence(attachments, 'route-coverage', probe);
+  if (redirect) probe.redirect = redirect;
+  return attachments?.some(attachment => {
+    if (attachment.name !== 'journey-route-responses' || !attachment.body) return false;
+    const responses = JSON.parse(Buffer.from(attachment.body, 'base64').toString());
+    return Array.isArray(responses) && responses.some(response => response?.profile === profile
+      && Object.entries(probe).every(([key, value]) => response[key] === value));
+  }) ?? false;
 }
 
 export function routePassedInEveryProject(title, probe, projects, cases, evidence) {
-  return projects.every(project => cases.some(entry =>
-    entry.project === project && entry.case === title && entry.status === 'passed' && entry.attempts === 1
-    && (probe.spec ? entry.spec === probe.spec : entry.spec.split('/').at(-1) === 'routes.spec.mjs')
-    && matchesRouteEvidence(evidence.get(entry), probe)));
+  return projects.length > 0 && projects.every(project => {
+    const matches = cases.filter(entry => entry.project === project && entry.case === title
+      && (probe.spec ? entry.spec === probe.spec : entry.spec.split('/').at(-1) === 'routes.spec.mjs'));
+    const [entry] = matches;
+    return matches.length === 1 && entry.expected === 'passed' && entry.status === 'passed'
+      && entry.attempts === 1 && matchesRouteEvidence(evidence.get(entry), probe);
+  });
 }
 
 export function matchesNavigationEvidence(attachments, { section }) {

@@ -162,6 +162,40 @@ impl DeferredGate {
 #[derive(Clone, Copy)]
 struct GateAnswer;
 
+/// A report destination validated against the mounted public sign-in surface.
+#[derive(Clone, Debug)]
+pub struct ReportReturn(String);
+
+impl ReportReturn {
+    fn parse(target: &str, chrome: &oteryn_ui::Chrome) -> Option<Self> {
+        let section = oteryn_identity::login::report_return_section(target)?;
+        (chrome.login_mounted && chrome.entries.iter().any(|entry| entry.section == section))
+            .then(|| Self(target.to_owned()))
+    }
+
+    fn from_query(query: &str, chrome: &oteryn_ui::Chrome) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Query {
+            report: String,
+        }
+        let query: Query = serde_urlencoded::from_str(query).ok()?;
+        Self::parse(&query.report, chrome)
+    }
+
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+
+    pub fn query(&self) -> String {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        format!(
+            "?report={}",
+            utf8_percent_encode(self.path(), NON_ALPHANUMERIC)
+        )
+    }
+}
+
 fn anonymous_gate(
     shell: &Shell,
     request: &Request,
@@ -169,9 +203,9 @@ fn anonymous_gate(
     lang: &'static str,
     path: &str,
     customize: &impl Fn(&mut oteryn_ui::Chrome),
-) -> Response {
+) -> Option<Response> {
     if local == "account/privacy/export" && crate::session::cookie_id(request.headers()).is_err() {
-        return axum::http::StatusCode::BAD_REQUEST.into_response();
+        return Some(axum::http::StatusCode::BAD_REQUEST.into_response());
     }
     if !shell.registry.login {
         // Without a mounted sign-in page there is nowhere to redirect.
@@ -186,17 +220,20 @@ fn anonymous_gate(
             status.into_response()
         };
         ensure_no_store(response.headers_mut());
-        return response;
+        return Some(response);
     }
-    let mut login = format!("/{lang}/login");
-    if let Some(target) = request.uri().path_and_query()
-        && oteryn_identity::login::weekly_report_return(target.as_str())
-        && let Ok(query) = serde_urlencoded::to_string([("report", target.as_str())])
-    {
-        login.push('?');
-        login.push_str(&query);
+    let login = format!("/{lang}/login");
+    if oteryn_identity::login::report_return_section(path).is_some() {
+        let chrome = shell
+            .registry
+            .chrome(lang, path, oteryn_ui::Account::Anonymous);
+        let target = ReportReturn::parse(request.uri().path_and_query()?.as_str(), &chrome)?;
+        let mut response =
+            axum::response::Redirect::to(&format!("{login}{}", target.query())).into_response();
+        ensure_no_store(response.headers_mut());
+        return Some(response);
     }
-    axum::response::Redirect::to(&login).into_response()
+    Some(axum::response::Redirect::to(&login).into_response())
 }
 
 /// Install as the outermost application middleware so every module can extract Chrome.
@@ -305,9 +342,7 @@ pub async fn with_chrome(
             || local.starts_with("support/reports")
             || local == "pass")
     {
-        Some(anonymous_gate(
-            &shell, &request, local, lang, &path, &customize,
-        ))
+        anonymous_gate(&shell, &request, local, lang, &path, &customize)
     } else {
         None
     };
@@ -361,6 +396,21 @@ pub async fn with_chrome(
         }
     }
     customize(&mut chrome);
+    if matches!(
+        local,
+        "login"
+            | "mfa/login"
+            | "mfa/challenge"
+            | "account/passkeys"
+            | "account/passkeys/authenticate/finish"
+    ) && let Some(target) = request
+        .uri()
+        .query()
+        .and_then(|query| ReportReturn::from_query(query, &chrome))
+    {
+        chrome.alternate_url = format!("/{}/{local}{}", chrome.alternate_lang, target.query());
+        request.extensions_mut().insert(target);
+    }
     request.extensions_mut().insert(chrome.clone());
     let browser = explicitly_accepts_browser_html(&request);
     let oauth_protocol = crate::surface::oauth_protocol_path(request.uri().path());
@@ -659,6 +709,13 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
     if !lower.contains("/static/css/home.css") {
         styles.push_str("<link rel=\"stylesheet\" href=\"/static/css/home.css\">");
     }
+    for stylesheet in ["/static/thais/shell.css", "/static/thais/interior.css"] {
+        if !head.contains(stylesheet) {
+            styles.push_str("<link rel=\"stylesheet\" href=\"");
+            styles.push_str(stylesheet);
+            styles.push_str("\">");
+        }
+    }
     let head = match head.to_ascii_lowercase().find("</head>") {
         Some(at) => format!("{}{styles}{}", &head[..at], &head[at..]),
         None => format!("{styles}{head}"),
@@ -853,9 +910,16 @@ mod tests {
         let out = inject(page, "<header>H</header>", "<footer>F</footer>")
             .ok_or("standalone page must be wrapped")?;
         assert!(out.contains("<html lang=\"pl\" data-theme=\"dark\">"));
-        assert!(out.contains(
-            "components.css\"><link rel=\"stylesheet\" href=\"/static/css/home.css\"></head>"
-        ));
+        let head = out.split_once("</head>").ok_or("composed head")?.0;
+        assert!(
+            head.contains(
+                "components.css\"><link rel=\"stylesheet\" href=\"/static/css/home.css\">"
+            )
+        );
+        for path in ["/static/thais/shell.css", "/static/thais/interior.css"] {
+            assert!(head.contains(path));
+            assert_eq!(out.matches(path).count(), 1);
+        }
         assert!(out.contains("<body class=\"op-theme op-shell page\"><header>H</header><div class=\"op-shell__page\"><main id=\"main\" tabindex=\"-1\">tresc</main></div><footer>F</footer></body></html>"));
         assert!(out.contains("<title>x · Oteryn</title>"));
         assert!(inject(&out, "<header>H</header>", "<footer>F</footer>").is_none());

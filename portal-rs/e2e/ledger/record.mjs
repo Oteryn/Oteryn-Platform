@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from '@playwright/test';
 import { createRequire } from 'node:module';
 import { pool } from '../helpers.mjs';
+import { routeRows } from '../matrix.mjs';
 import { ledgerInventory } from './capture.mjs';
 
 export const inventory = ledgerInventory();
@@ -36,6 +37,8 @@ function bySpecificity(a, b) {
 
 const routes = inventory.routes.map(row => row.route).sort(bySpecificity)
   .map(pattern => ({ pattern, match: matcher(pattern) }));
+const routePattern = pathname => routes.find(route => route.match.test(pathname))?.pattern ?? null;
+const journeys = routeRows.filter(row => row.spec);
 const destinations = forms.map(form => ({ ...form, match: matcher(form.action) }))
   .sort((a, b) => bySpecificity(a.action, b.action));
 
@@ -193,7 +196,7 @@ function start(url, method) {
   const fixtureDatabase = fixtureDatabases.get(target.origin);
   const local = target.origin === origin || fixtureDatabase !== undefined;
   const row = {
-    route_pattern: local ? routes.find(route => route.match.test(target.pathname))?.pattern ?? null : null,
+    route_pattern: local ? routePattern(target.pathname) : null,
     method,
     status: null,
     actor: null,
@@ -208,6 +211,26 @@ function start(url, method) {
   const hit = { attempt, row, local, fixtureDatabase };
   attempt.hits.push(hit);
   return hit;
+}
+
+function finish(hit, url, status, location) {
+  hit.row.status = status;
+  if (!hit.local || status < 300 || status >= 400 || !location || !URL.canParse(location, url)) return;
+  const destination = new URL(location, url);
+  if (destination.origin === new URL(url).origin) hit.redirect = routePattern(destination.pathname);
+}
+
+async function attachJourneyResponses(info, hits) {
+  const spec = relative(testDirectory, info.file);
+  const responses = journeys.filter(probe => probe.spec === spec && probe.case === info.title
+    && hits.some(({ row, redirect }) => row.route_pattern === probe.route && row.method === probe.method
+      && row.status === probe.status && [row.actor].flat().includes(probe.actor)
+      && (!probe.redirect || probe.redirect === redirect)))
+    .map(({ crate, route, actor, method, status, redirect, outcome }) =>
+      ({ profile: process.env.PORTAL_E2E_MATRIX_PROFILE, crate, route, actor, method, status, redirect, outcome }));
+  if (responses.length) {
+    await info.attach('journey-route-responses', { body: JSON.stringify(responses), contentType: 'application/json' });
+  }
 }
 
 export async function recordedPrincipals(info, route, method) {
@@ -236,6 +259,7 @@ export async function flushRecorder(info) {
   }
   attempts.delete(info);
   if (attempt.errors.size) throw new Error(`Ledger recorder failed: ${[...attempt.errors].sort().join(', ')}`);
+  await attachJourneyResponses(info, attempt.hits);
 }
 
 export function installRecorder() {
@@ -259,7 +283,7 @@ export function installRecorder() {
     });
     implementation.on('requestfinished', event => {
       const hit = apiRequests.get(event.requestEvent);
-      if (hit) hit.row.status = event.statusCode;
+      if (hit) finish(hit, event.requestEvent.url, event.statusCode, event.headers.location);
     });
   };
   const watchForms = async (context, page) => {
@@ -306,7 +330,7 @@ export function installRecorder() {
         const request = response.request();
         const hit = browserRequests.get(request);
         if (!hit) return;
-        hit.row.status = response.status();
+        finish(hit, request.url(), response.status(), response.headers().location);
         if (!hit.local) return;
         // Chromium can leave raw headers pending for a preload abandoned on
         // navigation. Start attribution once a response can become evidence.

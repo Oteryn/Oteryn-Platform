@@ -296,7 +296,7 @@ test('staff publish content and handle a player’s support, safety and account 
       const operator = actors.game_admin.page;
       const support = actors.game_support.page;
       await open(support, '/console/dashboard');
-      await expect(support.locator('header a[href^="/console/worlds?"]')).toBeVisible();
+      await expect(support.locator('nav[data-panel="gm"] a[href^="/console/worlds?"]')).toBeVisible();
       await open(operator, '/console/dashboard');
       for (const [path, title, operation] of [
         ['dashboard', pl ? 'Pulpit' : 'Dashboard', 'ops.overview.get'],
@@ -304,7 +304,7 @@ test('staff publish content and handle a player’s support, safety and account 
         ['nodes', pl ? 'Węzły i hosty' : 'Nodes and hosts', 'node.list'],
         ['database', pl ? 'Baza danych' : 'Database', 'db.status'],
       ]) {
-        await operator.locator(`header a[href="/console/${path}?lang=${lang}"]:not([hreflang])`).click();
+        await operator.locator(`nav[data-panel="gm"] a[href="/console/${path}?lang=${lang}"]:not([hreflang])`).click();
         await expect(operator.locator('main h1')).toHaveText(title);
         const form = operator.locator('main form[method=get]');
         await form.locator('[name=agent]').fill('unavailable');

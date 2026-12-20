@@ -1,5 +1,6 @@
 //! Browser reads and account preferences for settled Platform sales.
 mod store;
+mod valuation;
 pub use store::settled_item_quote;
 
 use askama::Template;
@@ -15,7 +16,7 @@ use oteryn_web::{
     ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{BrowserSession, SessionLayer},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -23,10 +24,21 @@ use crate::Error;
 use store::{Account, Change, Filters, MAX_PAGE, PAGE_SIZE, Price, Sale};
 
 pub fn router(pool: PgPool, origin: &str) -> Router {
+    let enabled = crate::game::runtime::enabled_from_env();
+    router_with_valuation(pool, origin, enabled)
+}
+
+#[derive(Clone, Copy)]
+struct ValuationEnabled(bool);
+
+fn router_with_valuation(pool: PgPool, origin: &str, valuation_enabled: bool) -> Router {
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = vec![origin.to_owned()];
     Router::new()
-        .route("/{lang}/bazaar/history", get(market))
+        .route(
+            "/{lang}/bazaar/history",
+            get(market).layer(Extension(ValuationEnabled(valuation_enabled))),
+        )
         .route("/{lang}/account/bazaar/history", get(own).post(mutate))
         .layer(axum::middleware::from_fn_with_state(
             sessions,
@@ -39,7 +51,7 @@ pub fn router(pool: PgPool, origin: &str) -> Router {
         .with_state(pool)
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Search {
     #[serde(flatten)]
@@ -48,6 +60,10 @@ struct Search {
     left: Option<Uuid>,
     right: Option<Uuid>,
     page: u16,
+    valuation_world: Option<Uuid>,
+    valuation_vocation: Option<i16>,
+    valuation_band: Option<i32>,
+    valuation_currency: Option<String>,
 }
 
 impl Search {
@@ -80,6 +96,9 @@ struct History<'a> {
     sales: Vec<Sale>,
     prices: Vec<Price>,
     account: Account,
+    valuation_enabled: bool,
+    worlds: Vec<valuation::World>,
+    valuation_result: Option<(&'static str, Option<Vec<String>>)>,
     message: &'static str,
     previous: Option<String>,
     next: Option<String>,
@@ -95,10 +114,21 @@ impl<'a> History<'a> {
             sales: vec![],
             prices: vec![],
             account: Account::default(),
+            valuation_enabled: false,
+            worlds: vec![],
+            valuation_result: None,
             message: "",
             previous: None,
             next: None,
         }
+    }
+
+    fn valuation_bands(&self) -> impl Iterator<Item = (i32, i32, i32)> {
+        valuation::bands()
+    }
+
+    fn vocation(&self, id: &i16) -> String {
+        self.text(&format!("valuation-vocation-{id}"))
     }
 
     fn text(&self, key: &str) -> String {
@@ -106,7 +136,7 @@ impl<'a> History<'a> {
     }
 
     fn stats_enabled(&self) -> bool {
-        std::env::var(crate::game::runtime::ENABLED).as_deref() == Ok("true")
+        crate::game::runtime::enabled_from_env()
     }
 
     fn path(&self) -> String {
@@ -199,6 +229,7 @@ async fn market(
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     ClientSource(source): ClientSource,
+    Extension(ValuationEnabled(valuation_enabled)): Extension<ValuationEnabled>,
     query: Result<Query<Search>, QueryRejection>,
 ) -> Response {
     let Some(language) = language(&lang) else {
@@ -210,7 +241,7 @@ async fn market(
     {
         return denial.response(language, false);
     }
-    show(pool, &lang, session, query, false).await
+    show(pool, &lang, session, query, false, valuation_enabled).await
 }
 
 async fn own(
@@ -219,7 +250,7 @@ async fn own(
     Extension(session): Extension<BrowserSession>,
     query: Result<Query<Search>, QueryRejection>,
 ) -> Response {
-    show(pool, &lang, session, query, true).await
+    show(pool, &lang, session, query, true, false).await
 }
 
 async fn show(
@@ -228,6 +259,7 @@ async fn show(
     session: BrowserSession,
     query: Result<Query<Search>, QueryRejection>,
     own: bool,
+    valuation_enabled: bool,
 ) -> Response {
     if language(lang).is_none() {
         return failure("en", own, Error::NotFound);
@@ -240,6 +272,7 @@ async fn show(
         return failure(lang, own, Error::InvalidInput);
     };
     let mut page = History::new(lang, own);
+    page.valuation_enabled = valuation_enabled;
     match load(&pool, &mut page, search, actor, &session).await {
         Ok(()) => page.render_response(StatusCode::OK),
         Err(error) => failure(lang, own, error),
@@ -254,6 +287,11 @@ async fn load(
     session: &BrowserSession,
 ) -> Result<(), Error> {
     let ids = search.selection()?;
+    let cohort = if page.valuation_enabled {
+        search.cohort()?
+    } else {
+        None
+    };
     let mut tx = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -300,6 +338,19 @@ async fn load(
         page.prices = store::prices(&mut tx).await?;
     }
     tx.commit().await?;
+    if page.valuation_enabled {
+        page.worlds = valuation::worlds(pool).await?;
+        if let Some(cohort) = cohort {
+            if !page.worlds.iter().any(|world| world.id == cohort.world) {
+                return Err(Error::InvalidInput);
+            }
+            let day = time::OffsetDateTime::now_utc().date();
+            page.valuation_result = Some((
+                cohort.currency(),
+                valuation::daily(pool, &cohort, day).await?,
+            ));
+        }
+    }
     page.sales = sales;
     page.search = search;
     Ok(())

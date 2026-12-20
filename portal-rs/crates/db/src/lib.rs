@@ -15,6 +15,9 @@ mod display_name_cutover;
 /// them with the upgrade guards on an existing database.
 pub static MIGRATOR: PortalMigrator = PortalMigrator(sqlx::migrate!("../../migrations"));
 
+const PENDING_REFUND_RENAME: i64 = 20261205043000;
+const PENDING_REFUND_COMPATIBILITY: i64 = 20261220121800;
+
 /// Runs the embedded SQLx migrations under the same advisory locks as
 /// [`migrate`], waiting for them without holding a statement snapshot.
 #[derive(Debug)]
@@ -403,6 +406,34 @@ async fn apply_pending(connection: &mut PgConnection, bootstrap: bool) -> Result
         .any(|migration| migration.version == display_name_cutover::CANONICAL_DISPLAY_NAME)
     {
         display_name_cutover::apply(connection, &migrator).await?;
+    }
+    if !bootstrap
+        && !applied
+            .iter()
+            .any(|migration| migration.version == PENDING_REFUND_RENAME)
+    {
+        let compatibility = migrator
+            .iter()
+            .find(|migration| migration.version == PENDING_REFUND_COMPATIBILITY)
+            .ok_or(MigrateError::VersionMissing(PENDING_REFUND_COMPATIBILITY))?;
+        migrator
+            .run_direct(Some(PENDING_REFUND_RENAME - 1), connection, false)
+            .await?;
+        // Commit both schema changes and their receipts together so running
+        // workers always have charge_id. Release the table lock before
+        // applying the intervening migrations.
+        let mut tx = connection.begin().await?;
+        migrator
+            .run_direct(Some(PENDING_REFUND_RENAME), &mut *tx, false)
+            .await?;
+        tx.apply(&migrator.table_name, compatibility).await?;
+        tx.commit().await?;
+    }
+    if !applied
+        .iter()
+        .any(|migration| migration.version == display_name_cutover::DISPLAY_NAME_SYNC)
+    {
+        display_name_cutover::reconcile_and_install_mirror(connection, &migrator).await?;
     }
     migrator.run_direct(None, connection, false).await
 }

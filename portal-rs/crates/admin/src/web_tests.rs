@@ -511,7 +511,7 @@ fn localized_responsive_labelled_template() {
             newsletter_label: None,
             forum_label: Some(text(lang, "forum")),
             editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
-            section_links: Vec::new(),
+            section_links: vec![bazaar_readiness_link(lang)],
             privileged_grants: None,
             grants_enabled: false,
             request_key: Uuid::now_v7(),
@@ -545,6 +545,7 @@ fn localized_responsive_labelled_template() {
         assert!(html.contains("op-input"));
         assert!(html.contains("href=\"/admin/operational-mail\""));
         assert!(html.contains("href=\"/admin/moderation/reports\""));
+        assert!(html.contains(&format!("href=\"/admin/{lang}/bazaar/readiness\"")));
         assert!(html.contains(&format!("href=\"/admin/console/audit?lang={lang}\"")));
         assert!(html.contains(if lang == "pl" {
             "Moderacja zgłoszeń"

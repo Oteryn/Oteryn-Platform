@@ -907,6 +907,106 @@ mod tests {
     }
 
     #[test]
+    fn homepage_smooth_scroll_leaves_keyboard_focus_immediate() {
+        let css = include_str!("../../../static/thais/home.css");
+        assert_eq!(css.matches("scroll-behavior: smooth").count(), 1);
+        assert!(css.contains("html:not(:has(:focus-visible)) { scroll-behavior: smooth; }"));
+    }
+
+    #[test]
+    fn home_navigation_fallback_reserves_the_enhanced_bar_height() {
+        let css = include_str!("../../../static/thais/home.css");
+        assert!(css.contains(".om-mast { margin-bottom: calc(-1 * var(--om-bar-height)); }"));
+        assert!(css.contains(concat!(
+            ".om-mast:not(.is-enhanced):not(:has(.om-fallback-menu)) {\n",
+            "  height: var(--om-bar-height);\n"
+        )));
+    }
+
+    #[test]
+    fn shell_uses_compressed_web_fonts() -> Result<(), Box<dyn std::error::Error>> {
+        let static_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/thais");
+        let css = std::fs::read_to_string(static_dir.join("shell.css"))?;
+        let fonts: Vec<_> = css
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("src: url(\""))
+            .filter_map(|line| line.split_once('"').map(|(file, _)| file))
+            .collect();
+        assert_eq!(fonts.len(), 3);
+        let mut total = 0;
+        for file in fonts {
+            let bytes = std::fs::read(static_dir.join(file))?;
+            assert!(bytes.starts_with(b"wOF2"), "{file} uses WOFF2");
+            total += bytes.len();
+        }
+        assert!(total < 566_128, "shell fonts use {total} bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn home_hero_uses_responsive_preloads_without_backdrop_blur()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chrome = Registry::default().chrome("en", "/en/", Account::Anonymous);
+        let html = Home::new(&chrome, &HomeData::default()).render()?;
+        for media in ["(min-width: 961px)", "(width < 961px)"] {
+            let preload =
+                format!(r#"<link rel="preload" as="image" media="{media}" imagesrcset=""#);
+            let srcset = html
+                .split_once(&preload)
+                .and_then(|(_, link)| link.split_once('"'))
+                .ok_or("responsive preload should have a source set")?
+                .0;
+            assert!(html.contains(&format!(r#" srcset="{srcset}" sizes="100vw""#)));
+            for source in srcset.split(", ") {
+                let path = source
+                    .split_whitespace()
+                    .next()
+                    .ok_or("missing hero source")?;
+                let file = path
+                    .strip_prefix("/static/thais/")
+                    .ok_or("missing static hero")?;
+                let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../static/thais")
+                    .join(file);
+                let size = std::fs::metadata(asset)?.len();
+                assert!(size < 1_000_000, "{file} is {size} bytes");
+            }
+        }
+        let css = include_str!("../../../static/thais/home.css");
+        assert!(!css.contains(".hero::after"));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_backgrounds_use_smaller_gate_images() -> Result<(), Box<dyn std::error::Error>> {
+        let static_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/thais");
+        let original = std::fs::metadata(static_dir.join("brama.webp"))?.len();
+        for (css, sources) in [
+            (
+                include_str!("../../../static/thais/interior.css"),
+                &[
+                    "brama-dee0c725.webp",
+                    "brama-0a5fa173.webp",
+                    "brama-8c66cbecc.webp",
+                    "brama-1692ad85.webp",
+                ][..],
+            ),
+            (
+                include_str!("../../../static/thais/shop.css"),
+                &["brama-8c66cbecc.webp", "brama-1692ad85.webp"][..],
+            ),
+        ] {
+            for source in sources {
+                assert!(css.contains(&format!(r#"url("{source}")"#)));
+                assert!(std::fs::metadata(static_dir.join(source))?.len() < original);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn home_and_account_states_in_both_languages() -> Result<(), askama::Error> {
         for lang in ["pl", "en"] {
             for enabled in [false, true] {

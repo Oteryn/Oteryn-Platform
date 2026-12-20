@@ -306,6 +306,9 @@ async fn postgres_pages_permissions_unavailable_and_happy_render() {
             assert!(html.contains("&#60;script&#62;"));
             assert!(!html.contains("<script>"));
             assert!(html.contains("width=device-width"));
+            assert!(!html.contains("<header"));
+            assert!(html.contains(r##"<a class="op-skip" href="#main">"##));
+            assert!(html.contains(r#"<main id="main" tabindex="-1""#));
             assert!(html.contains(r#"<label for="agent""#));
             // HTML pattern uses the Unicode Sets (v) regex flag, which requires
             // a literal hyphen in a character class to be escaped.

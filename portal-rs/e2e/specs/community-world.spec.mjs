@@ -230,6 +230,6 @@ test('wiki calculator submits each calculation and checks results and refusal', 
   await open(page, `${path}?calculator=loot&total=101&members=0`, 400);
   await expect(main.getByRole('alert')).toHaveText(t.invalid);
   const other = lang === 'pl' ? 'en' : 'pl';
-  await follow(page, page.locator(`header:not(#portal-header) a[href="/${other}/wiki/calculators"][hreflang="${other}"]`), `/${other}/wiki/calculators`);
+  await follow(page, page.locator(`nav:not(.foot-langs) a[href="/${other}/wiki/calculators"][hreflang="${other}"]`), `/${other}/wiki/calculators`);
   await expect(page.locator('html')).toHaveAttribute('lang', other);
 });

@@ -126,7 +126,7 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
 
     await test.step('Select and refresh the four Game console pages, including world and node details', async () => {
       expect((await page.goto(`/console/dashboard?lang=${lang}`)).status()).toBe(200);
-      const nav = page.locator('header nav.op-tabs');
+      const nav = page.locator('nav.op-tabs[data-panel="gm"]');
       await expect(nav.locator('a')).toHaveText(lang === 'pl'
         ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Dzienniki diagnostyczne', 'Obsługa alertów', 'Wykresy zapytań ekonomicznych', 'Analityka i monitoring', 'Dane dzienne świata', 'Światy i węzły', 'Polecenia gry', 'Stan katalogów światów']
         : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Diagnostic logs', 'Alert triage', 'Economy query charts', 'Analytics and monitoring', 'World daily', 'Worlds and nodes', 'Game commands', 'World directory status']);
@@ -157,9 +157,9 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
         await page.getByRole('link', {name:['Sprawdź zapisane wyniki','Check stored results'][language]}).click();
         await expect(section.locator('.op-badge')).toHaveText(`R0 · ${unavailable}`);
         const alternate = lang === 'pl' ? 'en' : 'pl';
-        await page.locator(`header a[hreflang="${alternate}"]`).click();
+        await page.locator(`nav.op-row a[hreflang="${alternate}"]`).click();
         await expect(page.locator('html')).toHaveAttribute('lang', alternate);
-        await page.locator(`header a[hreflang="${lang}"]`).click();
+        await page.locator(`nav.op-row a[hreflang="${lang}"]`).click();
         await expect(page.locator('html')).toHaveAttribute('lang', lang);
       }
     });
@@ -223,7 +223,7 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
         expect(change.after.assigned).toBe(true);
       }
       expect(changes.some(change => change.after.role === role)).toBe(true);
-      await page.locator('header a[href^="/admin/console/audit?"]').click();
+      await page.locator('nav.op-panel a[href^="/admin/console/audit?"]').click();
       const form = page.locator('main form[method="get"]');
       await form.locator('[name="operation"]').fill('rbac.role.granted');
       await form.locator('[name="target"]').fill(accountId);

@@ -204,6 +204,7 @@ pub(crate) struct Panel<I, A> {
     pub(crate) pool: PgPool,
 }
 
+pub(crate) const DATA_BROWSER_FLAG: &str = "OTERYN_ADMIN_DATA_BROWSER";
 pub(crate) fn config_from_env() -> Result<PanelConfig, Box<dyn std::error::Error>> {
     config_from(&|key| std::env::var(key).ok())
 }
@@ -696,6 +697,7 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
             registration_policy::CONFIRM_PATH,
             axum::routing::post(registration_policy::confirm::<I, A>),
         )
+        .merge(crate::data_browser::configured(&state))
         .merge(crate::system::routes(pool))
         .merge(crate::charts::routes(
             state.pool.clone(),
@@ -1639,6 +1641,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         },
         None => Vec::new(),
     };
+    match s.auth.check(context, Permission::ManageMarketplace).await {
+        Ok(()) => section_links.push(bazaar_readiness_link(lang)),
+        Err(Error::Denied) => {}
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
     if oteryn_characters::services::operator_status_available(&s.pool, context.account).await {
         let path = if lang == "pl" {
             "/pl/admin/character-services"
@@ -1795,6 +1802,18 @@ fn db_console_url(raw: Option<String>) -> Option<String> {
     .then_some(url)
 }
 
+fn bazaar_readiness_link(lang: &str) -> (&'static str, String) {
+    let path = if lang == "pl" {
+        "/admin/pl/bazaar/readiness"
+    } else {
+        "/admin/en/bazaar/readiness"
+    };
+    (
+        path,
+        oteryn_bazaar::characters::http::text(lang, "readiness-title"),
+    )
+}
+
 async fn section_links<A: AccountStateReader>(
     auth: &Authorizer<A>,
     context: CheckContext,
@@ -1804,6 +1823,7 @@ async fn section_links<A: AccountStateReader>(
 ) -> Result<Vec<(&'static str, String)>, Error> {
     use crate::console::{self, Operation};
     let mut links = Vec::new();
+    links.extend(crate::data_browser::navigation(auth, context, lang).await?);
     if nav.console_enabled {
         for (operation, href, label) in [
             (Operation::Overview, "/console/dashboard", "dashboard"),
@@ -2309,4 +2329,37 @@ pub(crate) fn translated_with_args(
             )
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn data_browser_mount_matches_configured_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use tower::ServiceExt;
+
+    let pool = PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    let app = router(
+        pool,
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        PendingAuthentication,
+        PendingAuthentication,
+    );
+    let response = app
+        .oneshot(
+            axum::http::Request::get("/admin/data")
+                .header("host", "staff.test")
+                .body(axum::body::Body::empty())?,
+        )
+        .await?;
+    let enabled = matches!(
+        std::env::var(DATA_BROWSER_FLAG).as_deref(),
+        Ok("read" | "write")
+    );
+    assert_eq!(
+        response.headers().contains_key("content-security-policy"),
+        enabled
+    );
+    Ok(())
 }

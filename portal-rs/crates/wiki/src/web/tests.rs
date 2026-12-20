@@ -2607,10 +2607,10 @@ async fn wiki_article_footer_follows_published_translation_slug() {
         assert_eq!(response.status(), StatusCode::OK);
         let html = body(response).await;
         let article_header = html
-            .split_once(r#"<header class="op-card">"#)
+            .split_once(r#"<nav class="op-card" aria-label="#)
             .unwrap()
             .1
-            .split_once("</header>")
+            .split_once("</nav>")
             .unwrap()
             .0;
         assert!(article_header.contains(&format!(
@@ -2825,10 +2825,13 @@ async fn postgres_wiki_article_alias_selects_published_preferred_edition() {
             let alternate_link = format!(
                 r#"href="/{other}/wiki/articles/{slug}" lang="{other}" hreflang="{other}""#
             );
-            let article_header = html.split_once(r#"<header class="op-card">"#).unwrap().1;
+            let article_header = html
+                .split_once(r#"<nav class="op-card" aria-label="#)
+                .unwrap()
+                .1;
             assert!(
                 article_header
-                    .split_once("</header>")
+                    .split_once("</nav>")
                     .unwrap()
                     .0
                     .contains(&alternate_link)

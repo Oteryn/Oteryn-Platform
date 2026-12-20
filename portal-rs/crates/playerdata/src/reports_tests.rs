@@ -921,6 +921,7 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -1102,7 +1103,12 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         }
     }
 
-    let (status, notes) = journal_request(&app, export, "a", None).await?;
+    let (status, notes) = crate::authority::tests::across_restore(
+        &db.pool,
+        id(1),
+        journal_request(&app, export, "a", None),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK);
     let notes: Vec<serde_json::Value> = serde_json::from_str(&notes)?;
     assert_eq!(notes.len(), 2);

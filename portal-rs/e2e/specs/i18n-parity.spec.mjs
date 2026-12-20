@@ -506,7 +506,7 @@ const signInCopy = {
 
 async function assertSignInControls(page, locale) {
   const copy = signInCopy[locale];
-  const form = page.locator('main form:is([action$="/login"], [action*="/login?next="])');
+  const form = page.locator('main form:is([action$="/login"], [action*="/login?next="], [action*="/login?report="])');
   await expect(form.locator('label[for=email]')).toHaveText(copy.email);
   await expect(form.locator('label[for=password]')).toHaveText(copy.password);
   await expect(form.getByRole('button')).toHaveText(copy.submit);

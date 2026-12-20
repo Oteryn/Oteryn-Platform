@@ -1518,7 +1518,7 @@
   {
     "template": "templates/account/mfa/page.html",
     "line": 28,
-    "action": "/{lang}/mfa/challenge{native_query}{login_query}",
+    "action": "/{lang}/mfa/challenge{native_query}{login_query}{report_query}",
     "method": "POST",
     "route_pattern": null,
     "crate": "web",
@@ -1703,7 +1703,7 @@
   },
   {
     "template": "templates/account/register.html",
-    "line": 5,
+    "line": 9,
     "action": "/{lang}/register{native_query}",
     "method": "POST",
     "route_pattern": null,
@@ -2247,6 +2247,107 @@
     ],
     "buttons": [
       null
+    ]
+  },
+  {
+    "template": "templates/admin/data_browser/list.html",
+    "line": 3,
+    "action": "/admin/data/{table}",
+    "method": "GET",
+    "route_pattern": null,
+    "crate": "admin",
+    "fields": [
+      "direction",
+      "filter",
+      "lang",
+      "op",
+      "sort",
+      "value"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/data_browser/page.html",
+    "line": 30,
+    "action": "/admin/data",
+    "method": "POST",
+    "route_pattern": "/admin/data",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "current_password",
+      "table",
+      "totp"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/data_browser/record.html",
+    "line": 16,
+    "action": "/admin/data/{table}/insert",
+    "method": "POST",
+    "route_pattern": "/admin/data/{table}/insert",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "null.{{ field.name }}",
+      "reason",
+      "value.{{ field.name }}",
+      "version"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "edit"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/data_browser/record.html",
+    "line": 16,
+    "action": "/admin/data/{table}/row",
+    "method": "POST",
+    "route_pattern": "/admin/data/{table}/row",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "null.{{ field.name }}",
+      "reason",
+      "value.{{ field.name }}",
+      "version"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "edit"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/data_browser/record.html",
+    "line": 43,
+    "action": "/admin/data/{table}/row",
+    "method": "POST",
+    "route_pattern": "/admin/data/{table}/row",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "confirm-table",
+      "reason",
+      "version"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "delete"
+      }
     ]
   },
   {
@@ -4116,7 +4217,41 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 95,
+    "line": 62,
+    "action": "/{lang}/account/bazaar/history",
+    "method": "GET",
+    "route_pattern": "/{lang}/account/bazaar/history",
+    "crate": "bazaar",
+    "fields": [
+      "valuation_band",
+      "valuation_currency",
+      "valuation_vocation",
+      "valuation_world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/bazaar/history.html",
+    "line": 62,
+    "action": "/{lang}/bazaar/history",
+    "method": "GET",
+    "route_pattern": "/{lang}/bazaar/history",
+    "crate": "bazaar",
+    "fields": [
+      "valuation_band",
+      "valuation_currency",
+      "valuation_vocation",
+      "valuation_world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/bazaar/history.html",
+    "line": 143,
     "action": "/{lang}/account/bazaar/history",
     "method": "GET",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4130,7 +4265,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 95,
+    "line": 143,
     "action": "/{lang}/bazaar/history",
     "method": "GET",
     "route_pattern": "/{lang}/bazaar/history",
@@ -4144,7 +4279,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 127,
+    "line": 175,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4160,7 +4295,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 169,
+    "line": 219,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4176,7 +4311,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 178,
+    "line": 228,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4326,6 +4461,20 @@
       "mode",
       "request_id",
       "{{ name }}"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/bazaar/readiness_staff.html",
+    "line": 17,
+    "action": "/admin/{lang}/bazaar/readiness",
+    "method": "GET",
+    "route_pattern": null,
+    "crate": "web",
+    "fields": [
+      "listing"
     ],
     "buttons": [
       null

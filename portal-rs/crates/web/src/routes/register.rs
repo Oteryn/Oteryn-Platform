@@ -566,3 +566,37 @@ mod authenticated_tests;
 #[cfg(test)]
 #[path = "register_character_tests.rs"]
 mod character_tests;
+
+#[cfg(test)]
+#[test]
+fn registration_preloads_the_heading_font() -> Result<(), Box<dyn std::error::Error>> {
+    for language in [Language::En, Language::Pl] {
+        let html = RegisterPage {
+            lang: language.code(),
+            language,
+            csrf: String::new(),
+            config: ConsentConfig::default(),
+            email: String::new(),
+            errors: BTreeMap::new(),
+            character: None,
+            character_invalid: false,
+            turnstile: Widget::default(),
+            native_query: String::new(),
+        }
+        .render()?;
+        let head = html
+            .split_once("</head>")
+            .ok_or("missing registration head")?
+            .0;
+        let styles = head
+            .find("rel=\"stylesheet\"")
+            .ok_or("missing registration stylesheet")?;
+        for subset in ["latin", "latin-ext"] {
+            let link = format!(
+                r#"<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/fonts/cinzel-{subset}.woff2">"#
+            );
+            assert!(head[..styles].contains(&link));
+        }
+    }
+    Ok(())
+}

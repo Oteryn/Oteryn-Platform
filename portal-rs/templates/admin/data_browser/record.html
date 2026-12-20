@@ -1,0 +1,60 @@
+<h1>{% if record.insert %}{{ self.t("insert") }}{% else %}{{ self.t("row") }}{% endif %}</h1>
+{% if record.insert %}<p>{{ self.t("insert-default") }}</p>{% endif %}
+{% if !record.insert %}
+<div class="op-table-wrap" role="region" tabindex="0" aria-label="{{ self.t("row") }}">
+  <table class="op-table">
+    <thead><tr><th scope="col">{{ self.t("column") }}</th><th scope="col">{{ self.t("type") }}</th><th scope="col">{{ self.t("value") }}</th></tr></thead>
+    <tbody>
+    {% for field in record.fields %}
+    <tr><th scope="row">{{ field.name }}</th><td>{{ field.kind }}</td><td>{% if let Some(value) = field.value %}<pre>{{ value }}</pre>{% else %}<em>NULL</em>{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% if may_manage %}
+<form method="post" action="{{ location.row_url }}" class="op-card op-stack">
+  {% if !record.insert %}<h2>{{ self.t("edit") }}</h2>{% endif %}
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  {% if !record.insert %}<input type="hidden" name="version" value="{{ record.version }}">{% endif %}
+  <fieldset class="op-stack"{% if !sudo %} disabled{% endif %}>
+    {% for field in record.fields %}
+    {% if field.writable %}
+    <div class="op-field">
+      <label for="field-{{ loop.index }}">{{ field.name }} · {{ field.kind }}</label>
+      <textarea id="field-{{ loop.index }}" class="op-input" name="value.{{ field.name }}" rows="2">
+{{ field.input }}</textarea>
+      {% if field.nullable %}<label><input type="checkbox" name="null.{{ field.name }}" value="1"{% if field.null %} checked{% endif %}> NULL</label>{% endif %}
+    </div>
+    {% else if record.insert %}
+    <p>{{ field.name }} · {{ field.kind }} · {{ self.t("automatic") }}</p>
+    {% endif %}
+    {% endfor %}
+    <div class="op-field">
+      <label for="change-reason">{{ self.t("reason") }}</label>
+      <textarea id="change-reason" class="op-input" name="reason" required maxlength="500" rows="2">{{ record.reason }}</textarea>
+    </div>
+    <button class="op-button op-button--primary" name="action" value="edit" type="submit">{{ self.t("save") }}</button>
+  </fieldset>
+</form>
+{% if !record.insert %}
+<details class="op-card">
+  <summary>{{ self.t("delete") }}</summary>
+  <form method="post" action="{{ location.row_url }}" class="op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="version" value="{{ record.version }}">
+    <fieldset class="op-stack"{% if !sudo %} disabled{% endif %}>
+      <div class="op-field">
+        <label for="confirm-table">{{ self.t("type-table") }} {% if let Some(name) = location.table %}<code>{{ name }}</code>{% endif %}</label>
+        <input class="op-input" id="confirm-table" name="confirm-table" required autocomplete="off">
+      </div>
+      <div class="op-field">
+        <label for="delete-reason">{{ self.t("reason") }}</label>
+        <textarea id="delete-reason" class="op-input" name="reason" required maxlength="500" rows="2">{{ record.reason }}</textarea>
+      </div>
+      <button class="op-button" name="action" value="delete" type="submit">{{ self.t("delete") }}</button>
+    </fieldset>
+  </form>
+</details>
+{% endif %}
+{% endif %}

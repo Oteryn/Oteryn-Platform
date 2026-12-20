@@ -60,14 +60,14 @@ test('enforcement confirmation retains its refusal probe and requires the staff 
   const confirmed = probes.find(row => row.outcome === 'confirmed');
   const wrongPassword = probes.find(row => row.outcome === 'incorrect-password');
   const evidence = [{
-    name: 'route-coverage',
-    body: Buffer.from(JSON.stringify({ ...confirmed, profile })).toString('base64'),
+    name: 'journey-route-responses',
+    body: Buffer.from(JSON.stringify([{ ...confirmed, profile }])).toString('base64'),
   }];
   assert.equal(matchesRouteEvidence(evidence, confirmed), true);
   assert.equal(matchesRouteEvidence(evidence, wrongPassword), false);
   const title = 'Staff moderation publishes a password-confirmed Game sanction once';
   assert.equal(routeCase(confirmed), title);
-  const entry = { case: title, spec: 'specs/panels/gm-enforce.spec.mjs', status: 'passed', attempts: 1 };
+  const entry = { case: title, spec: 'specs/panels/gm-enforce.spec.mjs', expected: 'passed', status: 'passed', attempts: 1 };
   const results = (changes = {}) => projects.map(project => ({ ...entry, project, ...changes }));
   const passed = cases => routePassedInEveryProject(
     title, confirmed, projects, cases, new Map(cases.map(item => [item, evidence])),
@@ -76,4 +76,46 @@ test('enforcement confirmation retains its refusal probe and requires the staff 
   assert.equal(passed(results().slice(0, -1)), false);
   assert.equal(passed(results({ spec: 'specs/routes.spec.mjs' })), false);
   assert.equal(passed(results({ attempts: 2 })), false);
+});
+
+test('sudo and control step-up require their owning journey responses in every project', () => {
+  const routes = ['/account/sudo', '/admin/control/step-up'];
+  for (const route of routes) {
+    const probes = routeRows.filter(row => row.route === route && row.spec);
+    const write = probes.find(row => row.outcome === 'successful write');
+    assert.ok(write, route);
+    const cases = projects.map(project => ({
+      project, case: write.case, spec: write.spec, expected: 'passed', status: 'passed', attempts: 1,
+    }));
+    const attachment = (changes = {}, name = 'journey-route-responses') => ({
+      name,
+      body: Buffer.from(JSON.stringify([{ ...write, profile, ...changes }])).toString('base64'),
+    });
+    const passed = (entries, attachments) => routePassedInEveryProject(
+      write.case, write, projects, entries, new Map(entries.map(entry => [entry, attachments])),
+    );
+    assert.equal(passed(cases, [attachment()]), true);
+    assert.equal(passed(cases.slice(1), [attachment()]), false);
+    assert.equal(passed(cases, []), false);
+    assert.equal(passed([...cases, cases[0]], [attachment()]), false);
+    assert.equal(passed(cases, [attachment({}, 'route-coverage')]), false);
+    assert.equal(passed(cases, [attachment({ route: '/unrelated' })]), false);
+    assert.equal(passed(cases, [attachment({ method: 'GET' })]), false);
+    assert.equal(passed(cases, [attachment({ actor: 'anonymous' })]), false);
+    assert.equal(passed(cases, [attachment({ status: 403 })]), false);
+    assert.equal(passed(cases.map(entry => ({ ...entry, spec: 'specs/routes.spec.mjs' })), [attachment()]), false);
+    assert.equal(passed(cases.map(entry => ({ ...entry, case: 'another journey' })), [attachment()]), false);
+    if (write.redirect) {
+      assert.equal(passed(cases, [attachment({ redirect: '/{lang}/account/sudo' })]), false);
+    }
+  }
+});
+
+test('owning journey coverage requires every registered route method', () => {
+  const { routes } = loadInventory();
+  const route = routes.find(row => row.route === '/admin/control/step-up');
+  const inventory = { routes: [route], playerRoutes: new Set() };
+  const probes = routeRows.filter(row => row.route === route.route && row.method !== 'POST');
+  assert.deepEqual(routeCoverage(inventory, probes, () => true)
+    .filter(row => row.result === 'UNCOVERED').map(row => row.method), ['POST']);
 });

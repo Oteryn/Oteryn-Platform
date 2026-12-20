@@ -211,9 +211,10 @@ test('journal report and notes enforce Game access and email preferences persist
   const reports = `${account}/journal/reports`;
   const notes = `${reports}/notes`;
   const target = `${notes}?kind=session&id=019a541b-a000-7000-8000-000000000001`;
-  // chrome.rs keeps the weekly-report target as ?report= (login::weekly_report_return).
+  // chrome.rs keeps each report destination as ?report= (login::report_return_section).
   await refusesAnonymous(page, reports, 303, `/${lang}/login?report=${encodeURIComponent(reports)}`);
-  await refusesAnonymous(page, `${notes}/export`, 303, `/${lang}/login`);
+  await refusesAnonymous(page, `${notes}/export`, 303,
+    `/${lang}/login?report=${encodeURIComponent(`${notes}/export`)}`);
 
   const player = seedPlayer(lang);
   await signIn(page, lang, player);

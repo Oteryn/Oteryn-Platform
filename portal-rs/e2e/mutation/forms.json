@@ -96,7 +96,7 @@
     {
       "source": "templates/account/login/page.html:8",
       "ordinal": 1,
-      "action": "/{{ lang }}/login{{ native_query }}",
+      "action": "/{{ lang }}/login{{ native_query }}{{ report_query }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -110,7 +110,7 @@
     {
       "source": "templates/account/mfa/page.html:8",
       "ordinal": 1,
-      "action": "/{{ lang }}/login{{ login_query }}",
+      "action": "/{{ lang }}/login{{ login_query }}{{ report_query }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -138,10 +138,10 @@
     {
       "source": "templates/account/mfa/page.html:28",
       "ordinal": 1,
-      "action": "/{{ lang }}/mfa/{% if mode == \"oauth\" %}oauth{{ oauth_query }}{% else %}challenge{{ native_query }}{{ login_query }}{% endif %}",
+      "action": "/{{ lang }}/mfa/{% if mode == \"oauth\" %}oauth{{ oauth_query }}{% else %}challenge{{ native_query }}{{ login_query }}{{ report_query }}{% endif %}",
       "actionVariants": [
         "/{{ lang }}/mfa/oauth{{ oauth_query }}",
-        "/{{ lang }}/mfa/challenge{{ native_query }}{{ login_query }}"
+        "/{{ lang }}/mfa/challenge{{ native_query }}{{ login_query }}{{ report_query }}"
       ],
       "fields": [
         "_csrf",
@@ -288,7 +288,7 @@
       ]
     },
     {
-      "source": "templates/account/register.html:5",
+      "source": "templates/account/register.html:9",
       "ordinal": 1,
       "action": "/{{ lang }}/register{{ native_query }}",
       "actionVariants": [],
@@ -599,6 +599,60 @@
           "value": "{{ op }}"
         },
         {}
+      ]
+    },
+    {
+      "source": "templates/admin/data_browser/page.html:30",
+      "ordinal": 1,
+      "action": "/admin/data?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "table",
+        "current_password",
+        "totp"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/data_browser/record.html:16",
+      "ordinal": 1,
+      "action": "{{ location.row_url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "version",
+        "value.{{ field.name }}",
+        "null.{{ field.name }}",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "edit"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/data_browser/record.html:43",
+      "ordinal": 1,
+      "action": "{{ location.row_url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "version",
+        "confirm-table",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "delete"
+        }
       ]
     },
     {
@@ -2012,7 +2066,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:127",
+      "source": "templates/bazaar/history.html:175",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -2030,7 +2084,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:169",
+      "source": "templates/bazaar/history.html:219",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -2048,7 +2102,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:178",
+      "source": "templates/bazaar/history.html:228",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -3625,7 +3679,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/bazaar.rs:344",
+      "source": "crates/admin/src/bazaar.rs:347",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -3655,7 +3709,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/bazaar.rs:351",
+      "source": "crates/admin/src/bazaar.rs:354",
       "ordinal": 1,
       "action": "",
       "actionVariants": [
@@ -5765,7 +5819,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:706",
+          "source": "crates/admin/src/web.rs:708",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -5959,6 +6013,36 @@
     },
     {
       "method": "POST",
+      "route": "/admin/data",
+      "sources": [
+        {
+          "source": "crates/admin/src/data_browser/mod.rs:68",
+          "handler": "http::confirm::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/data/{table}/insert",
+      "sources": [
+        {
+          "source": "crates/admin/src/data_browser/mod.rs:74",
+          "handler": "http::insert::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/data/{table}/row",
+      "sources": [
+        {
+          "source": "crates/admin/src/data_browser/mod.rs:70",
+          "handler": "http::change_row::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/admin/discovery/announcements/{id}",
       "sources": [
         {
@@ -6072,7 +6156,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:710",
+          "source": "crates/admin/src/web.rs:712",
           "handler": "incidents::create::"
         }
       ]
@@ -6082,7 +6166,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:715",
+          "source": "crates/admin/src/web.rs:717",
           "handler": "incidents::assign::"
         }
       ]
@@ -6092,7 +6176,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:679",
+          "source": "crates/admin/src/web.rs:680",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -6102,7 +6186,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:671",
+          "source": "crates/admin/src/web.rs:672",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -6112,7 +6196,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:675",
+          "source": "crates/admin/src/web.rs:676",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -6332,7 +6416,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:691",
+          "source": "crates/admin/src/web.rs:692",
           "handler": "registration_policy::save::"
         }
       ]
@@ -6342,7 +6426,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:695",
+          "source": "crates/admin/src/web.rs:696",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -6352,7 +6436,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:666",
+          "source": "crates/admin/src/web.rs:667",
           "handler": "change::"
         }
       ]
@@ -6362,7 +6446,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:683",
+          "source": "crates/admin/src/web.rs:684",
           "handler": "invitations::create::"
         }
       ]
@@ -6372,7 +6456,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:687",
+          "source": "crates/admin/src/web.rs:688",
           "handler": "invitations::revoke::"
         }
       ]
@@ -6612,7 +6696,7 @@
       "route": "/admin/{lang}/bazaar",
       "sources": [
         {
-          "source": "crates/admin/src/bazaar.rs:236",
+          "source": "crates/admin/src/bazaar.rs:239",
           "handler": "store::"
         }
       ]
@@ -7236,7 +7320,7 @@
       "route": "/{lang}/account/bazaar/history",
       "sources": [
         {
-          "source": "crates/bazaar/src/history/mod.rs:30",
+          "source": "crates/bazaar/src/history/mod.rs:42",
           "handler": "mutate"
         }
       ]
@@ -7250,7 +7334,7 @@
           "handler": "create::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:298",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:302",
           "handler": "create"
         }
       ]
@@ -7264,7 +7348,7 @@
           "handler": "bid::"
         },
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:302",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:306",
           "handler": "bid"
         }
       ]
@@ -7274,7 +7358,7 @@
       "route": "/{lang}/account/bazaar/{listing}/control",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:303",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:307",
           "handler": "control"
         }
       ]
@@ -7438,7 +7522,7 @@
       "route": "/{lang}/account/passkeys/authenticate/finish",
       "sources": [
         {
-          "source": "crates/identity/src/passkeys_http.rs:82",
+          "source": "crates/identity/src/passkeys_http.rs:83",
           "handler": "authenticate_finish"
         }
       ]
@@ -7448,7 +7532,7 @@
       "route": "/{lang}/account/passkeys/authenticate/start",
       "sources": [
         {
-          "source": "crates/identity/src/passkeys_http.rs:78",
+          "source": "crates/identity/src/passkeys_http.rs:79",
           "handler": "authenticate_start"
         }
       ]
@@ -7458,7 +7542,7 @@
       "route": "/{lang}/account/passkeys/register/finish",
       "sources": [
         {
-          "source": "crates/identity/src/passkeys_http.rs:74",
+          "source": "crates/identity/src/passkeys_http.rs:75",
           "handler": "register_finish"
         }
       ]
@@ -7468,7 +7552,7 @@
       "route": "/{lang}/account/passkeys/register/start",
       "sources": [
         {
-          "source": "crates/identity/src/passkeys_http.rs:70",
+          "source": "crates/identity/src/passkeys_http.rs:71",
           "handler": "register_start"
         }
       ]
@@ -7478,7 +7562,7 @@
       "route": "/{lang}/account/passkeys/{id}/remove",
       "sources": [
         {
-          "source": "crates/identity/src/passkeys_http.rs:86",
+          "source": "crates/identity/src/passkeys_http.rs:87",
           "handler": "remove"
         }
       ]
@@ -7856,7 +7940,7 @@
       "route": "/{lang}/bazaar/discovery",
       "sources": [
         {
-          "source": "crates/bazaar/src/game/runtime/browser.rs:293",
+          "source": "crates/bazaar/src/game/runtime/browser.rs:297",
           "handler": "set_preference"
         }
       ]
@@ -7866,11 +7950,11 @@
       "route": "/{lang}/bazaar/items",
       "sources": [
         {
-          "source": "crates/bazaar/src/items/web.rs:76",
+          "source": "crates/bazaar/src/items/web.rs:82",
           "handler": "unavailable"
         },
         {
-          "source": "crates/bazaar/src/items/web.rs:99",
+          "source": "crates/bazaar/src/items/web.rs:105",
           "handler": "create::"
         }
       ]
@@ -7880,11 +7964,11 @@
       "route": "/{lang}/bazaar/items/{id}/{action}",
       "sources": [
         {
-          "source": "crates/bazaar/src/items/web.rs:79",
+          "source": "crates/bazaar/src/items/web.rs:85",
           "handler": "unavailable"
         },
         {
-          "source": "crates/bazaar/src/items/web.rs:105",
+          "source": "crates/bazaar/src/items/web.rs:111",
           "handler": "action::"
         }
       ]

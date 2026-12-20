@@ -1,3 +1,5 @@
+mod legacy_refund;
+
 use oteryn_db::outbox::OffsetDateTime;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -1016,20 +1018,24 @@ impl Service {
         };
 
         lock_financial_evidence(tx, payment_intent).await?;
-        let eligible: bool = sqlx::query_scalar(
-            "SELECT o.receipt_id IS NULL
+        let (eligible, ignored_refunds): (bool, Vec<String>) = sqlx::query_as(
+            "WITH refunds AS (
+                 SELECT event_id,outcome FROM stripe_verified_events e
+                 WHERE e.environment=$2 AND e.merchant=$3 AND e.kind='charge.refunded'
+                   AND e.effect->>'payment_intent'=$4
+                   AND e.effect#>>'{amount,currency}'=$5
+                   AND e.effect#>>'{amount,minor_units}'=$6::bigint::text
+                   AND e.effect#>>'{action,Refund,capture}'=$7
+                   AND e.effect#>>'{action,Refund,charge_amount}'=$6::bigint::text
+             )
+             SELECT o.receipt_id IS NULL
                  AND ((o.state='processing' AND o.review_required)
                    OR (o.state='chargeback' AND o.code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'))
                  AND i.state IN ('succeeded','chargeback')
                  AND EXISTS (SELECT FROM payment_events pe WHERE pe.intent_id=i.id
                              AND pe.provider='stripe' AND pe.state='succeeded')
-                 AND NOT EXISTS (SELECT FROM stripe_verified_events e
-                    WHERE e.environment=$2 AND e.merchant=$3
-                      AND e.effect->>'payment_intent'=$4
-                      AND e.effect->'amount'->>'currency'=$5
-                      AND (e.effect->'amount'->>'minor_units')::bigint=$6
-                      AND e.effect->'action'->'Refund'->>'capture'=$7
-                      AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=$6)
+                 AND NOT EXISTS (SELECT FROM refunds WHERE outcome<>'ignored'),
+                 ARRAY(SELECT event_id FROM refunds WHERE outcome='ignored')
              FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
              WHERE o.id=$1 FOR UPDATE OF i,o",
         )
@@ -1078,6 +1084,18 @@ impl Service {
             crate::coin_store::capture_principal_in(tx, binding.order_id, binding.minor_units)
                 .await?;
         if covered < binding.minor_units {
+            if !ignored_refunds.is_empty() {
+                // Keep credit fenced until recovery applies the verified refund.
+                sqlx::query(
+                    "UPDATE stripe_verified_events SET outcome='pending',retry_at=clock_timestamp()
+                     WHERE environment=$1 AND merchant=$2 AND event_id=ANY($3) AND outcome='ignored'",
+                )
+                .bind(environment)
+                .bind(merchant)
+                .bind(&ignored_refunds)
+                .execute(&mut *tx)
+                .await?;
+            }
             sqlx::query(
                 "UPDATE payment_intents SET state='succeeded',updated_at=now()
                  WHERE id=$1 AND state='chargeback'",

@@ -1376,11 +1376,15 @@ async fn login_watermark(app: &Router, db: &Db, account: &str, through: u64) {
 
 async fn login_watermark_at_epoch(app: &Router, db: &Db, account: &str, through: u64, epoch: u64) {
     let now = db_now(db).await;
-    let body = format!(
-        r#"{{"contract_version":1,"operation":"PublishGameJournalProgressWatermarkV1","source_authority":"{PROGRESS_AUTHORITY}","account_id":"{account}","projection_epoch":"{epoch}","recovery_generation":"3","family":"game_login","complete_through":"{through}","observed_at_unix_ms":"{now}","baseline_complete":true}}"#
-    );
+    let body = login_watermark_body(account, through, epoch, now);
     let (status, body) = post(app, PROGRESS_SAN, http::PROGRESS_WATERMARK_PATH, &body).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn login_watermark_body(account: &str, through: u64, epoch: u64, now: i64) -> String {
+    format!(
+        r#"{{"contract_version":1,"operation":"PublishGameJournalProgressWatermarkV1","source_authority":"{PROGRESS_AUTHORITY}","account_id":"{account}","projection_epoch":"{epoch}","recovery_generation":"3","family":"game_login","complete_through":"{through}","observed_at_unix_ms":"{now}","baseline_complete":true}}"#
+    )
 }
 /// The login history of `account` as event ids, newest first.
 async fn history(db: &Db, account: &str) -> Vec<Uuid> {
@@ -1405,6 +1409,195 @@ fn login_reader(db: &Db) -> crate::logins::Logins {
             source: PROGRESS_AUTHORITY.into(),
         }),
     }
+}
+
+async fn restore_test_waiter(pool: &PgPool, blocker: i32) -> i32 {
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected a PostgreSQL lock waiter")
+}
+
+#[tokio::test]
+async fn postgres_login_watermark_waits_for_restore_disposition_and_commits() {
+    use oteryn_characters::restore::operator::{Decision, Operator, Recorded};
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    let configured =
+        |on| crate::journal::configured_router(db.pool.clone(), &settings(on), identities());
+    let app = configured(true);
+    let now = db_now(&db).await;
+    let old_event = Uuid::now_v7();
+    let new_event = Uuid::now_v7();
+    let older = login_record(SELLER, CHARACTER, ["12", "9"], 1, old_event, now - 2000);
+    let pending = login_record(SELLER, CHARACTER, ["12", "9"], 2, new_event, now - 1000);
+    assert_eq!(record(&app, &older).await.0, StatusCode::OK);
+    login_watermark(&app, &db, SELLER, 1).await;
+    assert_eq!(record(&app, &pending).await.0, StatusCode::OK);
+
+    let body = login_watermark_body(SELLER, 2, 1, db_now(&db).await);
+    let path = http::PROGRESS_WATERMARK_PATH;
+    assert_eq!(
+        post(&configured(false), PROGRESS_SAN, path, &body).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post(&app, ITEMS_SAN, path, &body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(&app, PROGRESS_SAN, path, "{}").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let stale_epoch = login_watermark_body(SELLER, 2, 2, db_now(&db).await);
+    assert_eq!(
+        post(&app, PROGRESS_SAN, path, &stale_epoch).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(history(&db, SELLER).await, vec![old_event]);
+
+    db.exec(
+        "INSERT INTO roles (key) VALUES ('restore_test_operator')",
+        &[],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO role_permissions (role_id, permission)
+         SELECT id, permission FROM roles CROSS JOIN unnest(ARRAY['admin.access','game.player.manage']) permission
+         WHERE key='restore_test_operator'",
+        &[],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO account_roles (account_id, role_id)
+         SELECT $1::uuid, id FROM roles WHERE key='restore_test_operator'",
+        &[BUYER],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO character_restore_queue (reason,restore_event_id)
+         VALUES ('character_authority.restore_notice_exchange_unavailable',uuidv7())",
+        &[],
+    )
+    .await;
+    let operator = Operator::new(db.pool.clone(), true);
+    let actor = id(BUYER);
+    let review = operator.inspect(actor, 0, 1).await.unwrap().remove(0);
+    let queue_id = review.id;
+    let version = review.version;
+    let replay_version = version.clone();
+
+    // Pause the real disposition after it acquires restore and before issuance.
+    let mut pause = db.pool.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(actor)
+            .fetch_one(&mut *pause)
+            .await
+            .unwrap();
+    let disposition = tokio::spawn(async move {
+        operator
+            .record(actor, queue_id, &version, Decision::Retain)
+            .await
+    });
+    let restore_holder = restore_test_waiter(&db.pool, blocker).await;
+    let sent = body.clone();
+    let watermark = tokio::spawn(async move { post(&app, PROGRESS_SAN, path, &sent).await });
+    restore_test_waiter(&db.pool, restore_holder).await;
+    let mut probe = db.pool.begin().await.unwrap();
+    let account_free = sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+        .bind(id(SELLER))
+        .fetch_one(&mut *probe)
+        .await;
+    probe.rollback().await.unwrap();
+    let journal_account_free: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,73))")
+            .bind(SELLER)
+            .fetch_one(&mut *pause)
+            .await
+            .unwrap();
+    pause.rollback().await.unwrap();
+
+    let (disposition, watermark) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(disposition, watermark)
+    })
+    .await
+    .expect("disposition and watermark did not finish");
+    let disposition = disposition.unwrap();
+    let accepted = watermark.unwrap();
+    assert!(
+        matches!(disposition, Ok(Recorded::Applied)) && accepted.0 == StatusCode::OK,
+        "disposition: {disposition:?}; watermark: {accepted:?}"
+    );
+    account_free.expect("watermark held the account row while waiting for restore");
+    assert!(
+        journal_account_free,
+        "watermark held the journal account lock while waiting for restore"
+    );
+    assert_eq!(history(&db, SELLER).await, vec![new_event, old_event]);
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM pd_streams WHERE family='game_login' AND published_through=2"
+        )
+        .await,
+        1
+    );
+
+    // Re-create the request services with new database connections, then replay.
+    let reopened = PgPool::connect_with(
+        db.pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", &db.schema)]),
+    )
+    .await
+    .unwrap();
+    let restarted =
+        crate::journal::configured_router(reopened.clone(), &settings(true), identities());
+    assert_eq!(post(&restarted, PROGRESS_SAN, path, &body).await, accepted);
+    assert!(matches!(
+        Operator::new(reopened.clone(), true)
+            .record(actor, queue_id, &replay_version, Decision::Retain)
+            .await,
+        Ok(Recorded::Replay)
+    ));
+    reopened.close().await;
+    assert_eq!(db.count("SELECT count(*) FROM pd_game_logins").await, 2);
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_dispositions WHERE decision='retain'")
+            .await,
+        1
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM audit_log WHERE action='character.restore_queue.disposition'"
+        )
+        .await,
+        1
+    );
+    db.close().await;
 }
 
 #[tokio::test]
@@ -4372,6 +4565,8 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::open().await else { return };
     seller(&db).await;
+    browser_session(&db, SELLER, "a").await;
+    browser_session(&db, BUYER, "b").await;
     let (app, segment) = session_fixture(&db, 9).await;
     let party = r#"{"party_id":"019a5000-0000-7000-8000-000000000010","members":[{"member_slot":0,"is_subject":true,"active_seconds":"60"},{"member_slot":1,"is_subject":false,"active_seconds":"60"}],"loot":[{"member_slot":0,"item_key":"item:ruby","quantity":"1"},{"member_slot":1,"item_key":"item:ruby","quantity":"3"}]}"#;
     let segment = segment.replace(r#""party":null"#, &format!(r#""party":{party}"#));
@@ -4481,6 +4676,71 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
     let drops = hunt.drops.as_deref().unwrap();
     assert_eq!(drops[0].item_key, "item:ruby");
     assert_eq!(drops.len(), 1);
+
+    let second =
+        next_segment(&segment).replace(r#""source_revision":"2""#, r#""source_revision":"3""#);
+    assert_eq!(publish_segment(&app, &second).await, StatusCode::OK);
+    let second_id =
+        serde_json::from_str::<serde_json::Value>(&second).unwrap()["record"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let router = |enabled| {
+        crate::hunts::web::configured_router_from(
+            db.pool.clone(),
+            |key| match key {
+                "OTERYN_PLAYERDATA_HUNTS_READ" if enabled => Some("true".into()),
+                "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+                _ => None,
+            },
+            true,
+        )
+    };
+    let enabled = router(true);
+    let disabled = router(false);
+    for lang in ["en", "pl"] {
+        let index = format!("/{lang}/account/hunts");
+        let detail = format!("{index}/{session_id}");
+        let drops = format!("{index}/journal/{CHARACTER}");
+        let compare = format!("{index}/compare?first={session_id}&second={second_id}");
+        let link = format!("{detail}/share");
+        assert_eq!(
+            across_restore(&db.pool, account, browser_get(&enabled, &link, "a"))
+                .await
+                .0,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            browser_get(&disabled, &link, "a").await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_ne!(
+            browser_get(&enabled, &link, "b").await.0,
+            StatusCode::SEE_OTHER
+        );
+        for (path, marker) in [
+            (&index, session_id.to_string()),
+            (&detail, session_id.to_string()),
+            (&drops, "item:ruby".into()),
+            (&compare, second_id.clone()),
+        ] {
+            let (status, body) =
+                across_restore(&db.pool, account, browser_get(&enabled, path, "a")).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains(&marker), "{path} did not contain {marker}");
+            assert_eq!(
+                browser_get(&disabled, path, "a").await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert!(!browser_get(&enabled, path, "b").await.1.contains(&marker));
+        }
+    }
+    assert_eq!(
+        browser_get(&enabled, "/en/account/hunts?page=bad", "a")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 
     let changed = segment.replace(
         r#""experience_gained":"100""#,

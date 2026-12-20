@@ -135,7 +135,7 @@ export const builtInPermissions = {
     registration.policy.view registration.policy.manage players.account.edit.email players.account.edit.display-name
     players.account.edit.locale players.account.edit.public-account-association players.account.edit.public-status-visible
     players.account.edit.character-profiles-hidden puzzles.publish ${forumStaff} forum.board.create forum.board.edit
-    account.email.edit account.status.edit account.flags.edit`,
+    account.email.edit account.status.edit account.flags.edit admin.data.view admin.data.manage`,
   security_admin: `admin.access admin.roles.manage admin.roles.grant audit.view`,
   content_editor: `cms.news.manage cms.pages.manage media.manage portal.announcements.manage events.manage events.publish
     support.content.manage wiki.access wiki.articles.manage wiki.categories.manage wiki.publish admin.access
