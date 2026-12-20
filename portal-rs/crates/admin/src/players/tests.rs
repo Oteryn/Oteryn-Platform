@@ -1272,6 +1272,86 @@ impl StaffSession for KickBrowser {
         })
     }
 }
+#[tokio::test]
+async fn postgres_player_detail_localizes_suspension_cutoff_and_keeps_role_and_flag_gates() {
+    use oteryn_identity::security_revocations::{Page, read_page};
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL is required");
+    kick_fixture(&db).await;
+    sqlx::query(
+        "INSERT INTO identity_effective_suspensions(sanction_id, account_id, effective_at)
+         VALUES (uuidv7(), $1, '2025-04-15 12:34:56+00')",
+    )
+    .bind(db.target)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    read_page(
+        &db.pool,
+        Page {
+            after: None,
+            limit: 1,
+        },
+    )
+    .await
+    .unwrap();
+    let moderator = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
+        .bind(moderator)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (account, export, history, kick) in [
+        (db.approver, true, true, true),
+        (db.approver, false, true, false),
+        (db.support, true, true, false),
+        (moderator, true, false, true),
+    ] {
+        let app = http::router(
+            db.pool.clone(),
+            Flags {
+                players: true,
+                characters: false,
+                coin_holds: false,
+                game_revocation_export: export,
+            },
+            PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            KickBrowser { account, mfa: true },
+            Staff,
+            Backend { id: db.target },
+        );
+        for (lang, label) in [
+            ("en", "Account restriction took effect"),
+            ("pl", "Ograniczenie konta weszło w życie"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/players/{}", db.target))
+                        .header("host", "staff.test")
+                        .header("accept-language", lang)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                html.contains(&format!("{label} · 2025-04-15 12:34:56 UTC")),
+                history
+            );
+            assert_eq!(html.contains("value=\"kick\""), kick);
+        }
+    }
+    db.close().await;
+}
+
 async fn kick_session(app: axum::Router, path: &str) -> (String, String, Option<Uuid>) {
     let response = app
         .oneshot(
@@ -2381,10 +2461,20 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
     );
 }
 
+async fn email_change_presence(pool: &PgPool, origin: &str) -> (PgConnection, PgConnection) {
+    use oteryn_identity::email_change::readiness::{Role, advertise};
+
+    (
+        advertise(pool, Role::Web, origin).await.unwrap(),
+        advertise(pool, Role::Worker, origin).await.unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn postgres_http_staff_assisted_email_change() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let _presence = email_change_presence(&db.pool, "https://portal.example.invalid").await;
     sqlx::query(
         "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
          VALUES($1,'staff@example.invalid','synthetic-hash','active','en',now())",
@@ -2593,13 +2683,18 @@ async fn postgres_staff_email_requires_worker_delivery() {
     const CASE: &str = "OTERYN_TEST_STAFF_EMAIL_CASE";
     const HOST: &str = "staff.test";
     const ORIGIN: &str = "https://portal.example.invalid";
+    const WORKER_ORIGIN: &str = "OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN";
     let Ok(case) = std::env::var(CASE) else {
-        for case in [
-            "missing-smtp",
-            "invalid-tls",
-            "invalid-origin",
-            "disabled",
-            "ready",
+        for (case, worker_origin) in [
+            ("missing-smtp", None),
+            ("invalid-tls", None),
+            ("invalid-origin", None),
+            ("worker-absent", None),
+            ("disabled", None),
+            ("split-host", Some("https://localhost:18443")),
+            ("matched-worker", Some(ORIGIN)),
+            ("invalid-worker-origin", Some("")),
+            ("ready", None),
         ] {
             let mut test = std::process::Command::new(std::env::current_exe().unwrap());
             test.args([
@@ -2637,7 +2732,11 @@ async fn postgres_staff_email_requires_worker_delivery() {
                     "starttls"
                 },
             )
-            .env_remove("OTERYN_SMTP_PORT");
+            .env_remove("OTERYN_SMTP_PORT")
+            .env_remove(WORKER_ORIGIN);
+            if let Some(worker_origin) = worker_origin {
+                test.env(WORKER_ORIGIN, worker_origin);
+            }
             if case == "missing-smtp" {
                 test.env_remove("OTERYN_SMTP_HOST");
             }
@@ -2655,6 +2754,27 @@ async fn postgres_staff_email_requires_worker_delivery() {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active',$3,now())")
             .bind(id).bind(email).bind(locale).execute(&db.pool).await.unwrap();
     }
+    let _presence = if matches!(
+        case.as_str(),
+        "ready" | "matched-worker" | "split-host" | "invalid-worker-origin"
+    ) {
+        Some(email_change_presence(&db.pool, ORIGIN).await)
+    } else {
+        None
+    };
+    let _web_only = if case == "worker-absent" {
+        Some(
+            oteryn_identity::email_change::readiness::advertise(
+                &db.pool,
+                oteryn_identity::email_change::readiness::Role::Web,
+                ORIGIN,
+            )
+            .await
+            .unwrap(),
+        )
+    } else {
+        None
+    };
     let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let app = http::configured_router(db.pool.clone(), false).unwrap();
     let path = format!("/admin/players/{}", db.target);
@@ -2672,7 +2792,7 @@ async fn postgres_staff_email_requires_worker_delivery() {
     assert_eq!(page.status(), StatusCode::OK);
     let html = to_bytes(page.into_body(), 100_000).await.unwrap();
     let html = std::str::from_utf8(&html).unwrap();
-    let ready = case == "ready";
+    let ready = matches!(case.as_str(), "ready" | "matched-worker");
     assert_eq!(html.contains("value=\"account-email\""), ready, "{case}");
     assert!(html.contains("value=\"account-status\""), "{case}");
     let csrf = html
@@ -2723,6 +2843,14 @@ async fn postgres_staff_email_requires_worker_delivery() {
         );
     }
 
+    if case == "split-host" {
+        let suspend = "action=account-status&reason=support_case&body=suspended";
+        assert_eq!(
+            staff_security_post(&app, &path, HOST, &cookie, csrf, suspend).await,
+            StatusCode::SEE_OTHER
+        );
+    }
+
     let counts: (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM account_email_changes),
                 (SELECT count(*) FROM account_email_change_mail),
@@ -2748,6 +2876,38 @@ async fn postgres_staff_email_requires_worker_delivery() {
             .unwrap();
         let sender = std::sync::Arc::new(oteryn_notify::CaptureSender::default());
         worker.sender = sender.clone();
+        if case == "matched-worker" {
+            worker.service.origin = "https://localhost:18443".into();
+            worker.tick().await.unwrap();
+            assert!(sender.emails.lock().unwrap().is_empty());
+            let pending: bool = sqlx::query_scalar(
+                "SELECT delivered_at IS NULL AND delivery_attempts = 0 AND body <> ''
+                 FROM account_email_change_mail",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert!(pending);
+
+            let changed_origin = email_change_presence(&db.pool, &worker.service.origin).await;
+            worker.tick().await.unwrap();
+            assert!(sender.emails.lock().unwrap().is_empty());
+            drop(changed_origin);
+            let deferred: bool = sqlx::query_scalar(
+                "SELECT delivered_at IS NULL AND delivery_attempts = 1
+                        AND next_attempt_at > now() AND body <> ''
+                 FROM account_email_change_mail",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert!(deferred);
+            sqlx::query("UPDATE account_email_change_mail SET next_attempt_at=now()")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            worker.service.origin = ORIGIN.into();
+        }
         worker.tick().await.unwrap();
         {
             let emails = sender.emails.lock().unwrap();
@@ -2780,6 +2940,7 @@ async fn postgres_staff_email_replay_preserves_password_reset_cancellation() {
     const ORIGIN: &str = "https://portal.example.invalid";
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let _presence = email_change_presence(&db.pool, ORIGIN).await;
     for (id, email) in [
         (db.approver, "admin@example.invalid"),
         (db.target, OWNER_EMAIL),

@@ -57,6 +57,7 @@ export function routeOf(url) {
 
 export const staffRoute = route => /^(?:admin|console)(?:\/|$)/.test(route);
 const staffAnalytics = route => /^admin\/analytics(?:\/|$)/.test(route);
+const consoleReturnPaths = new Set(['/console/dashboard', '/console/worlds', '/console/nodes', '/console/database']);
 
 export function staffDenied(route, actor) {
   return staffRoute(route) && (actor === 'player' || (actor === 'anonymous' && staffAnalytics(route)));
@@ -76,9 +77,8 @@ export function redirectDestination(url, actor, locale) {
   if (actor === 'anonymous') {
     if (staffRoute(route) && !staffAnalytics(route)) {
       const path = url.pathname;
-      // The staff guard preserves admin destinations. GM console routes
-      // fall back to the admin landing page after authentication.
       const next = /^\/admin(?:\/|$)|^\/(?:pl|en)\/admin\/roles\/confirm$/.test(path)
+        || consoleReturnPaths.has(path)
         ? path + url.search : '/admin';
       return `/login?${new URLSearchParams({ next })}`;
     }

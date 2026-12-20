@@ -535,6 +535,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   const create = '/admin/moderation/enforcement/create';
   expect((await page.goto(create)).status()).toBe(200);
   const form = page.locator('form').filter({ has: page.locator('[value=issue_game_sanction]') });
+  await expect(form).toBeVisible();
   const { target, fields } = await formPayload(form);
   const effective = Math.floor(Date.now() / 1000);
   const input = {
@@ -547,10 +548,20 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
 
   const sudo = `/${lang}/admin/moderation/enforcement/confirm`;
+  const recordConfirmation = (method, response, outcome) => info.attach('route-coverage', {
+    body: JSON.stringify({
+      crate: 'identity', route: '/{lang}/admin/moderation/enforcement/confirm',
+      actor: 'game_master_senior', method, status: response.status(), outcome,
+      profile: process.env.PORTAL_E2E_MATRIX_PROFILE,
+    }),
+    contentType: 'application/json',
+  });
   const opened = page.waitForResponse(response => response.request().isNavigationRequest()
     && response.request().method() === 'GET' && new URL(response.url()).pathname === sudo);
   await page.locator(`main a[href="${sudo}"]`).click();
-  expect((await opened).status()).toBe(200);
+  const confirmationPage = await opened;
+  expect(confirmationPage.status()).toBe(200);
+  await recordConfirmation('GET', confirmationPage);
   await expect.poll(() => recordedPrincipals(info, '/{lang}/admin/moderation/enforcement/confirm', 'GET'))
     .toContainEqual({actor: ['game_master_senior', 'moderator'], credential: 'session', status: 200});
   await expect(page.locator('html')).toHaveAttribute('lang', lang);
@@ -559,22 +570,27 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
     "SELECT 1 AS confirmed FROM credential_security_events WHERE account_id=$1 AND kind='sudo_confirmed'",
     [staff.account.id],
   );
-  expect((await post(page, sudoForm.target ?? sudo, { current_password: staff.account.password })).status()).toBe(403);
+  const missingCsrf = await post(page, sudoForm.target ?? sudo, { current_password: staff.account.password });
+  expect(missingCsrf.status()).toBe(403);
+  await recordConfirmation('POST', missingCsrf);
   const wrongPassword = await post(page, sudoForm.target ?? sudo, {
     ...sudoForm.fields, current_password: `${staff.account.password}wrong`,
   });
   expect(wrongPassword.status()).toBe(302);
   expect(wrongPassword.headers()['location']).toBe(sudo);
   expect(await sudoEvents()).toEqual([]);
+  await recordConfirmation('POST', wrongPassword, 'incorrect-password');
   const confirmed = await post(page, sudoForm.target ?? sudo, {
     ...sudoForm.fields, ...await sudoFields(staff.account),
   });
   expect(confirmed.status()).toBe(302);
   expect(confirmed.headers()['location']).toBe(create);
   expect(await sudoEvents()).toEqual([{ confirmed: 1 }]);
+  await recordConfirmation('POST', confirmed, 'confirmed');
   expect((await page.goto(create)).status()).toBe(200);
   input._csrf = (await formPayload(form)).fields._csrf;
   expect((await post(page, target, { ...input, _csrf: 'invalid' })).status()).toBe(403);
+  expect(await query('SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1', [operation])).toEqual([]);
   expect((await post(page, target, input)).status()).toBe(303);
   expect((await post(page, target, input)).status()).toBe(303);
   expect((await post(page, target, { ...input, reason_code: '43' })).status()).toBe(409);
@@ -582,6 +598,7 @@ test('Staff moderation publishes a password-confirmed Game sanction once', async
   const readGame = enforcementGame();
   const applied = await readGame(operation, {
     account_id: owner.id, character_id: character, profile: 'JAIL', intent: 'APPLY', decision_revision: 1,
+    policy_revision: Number(process.env.PORTAL_GAME_ENFORCEMENT_POLICY_REVISION),
   });
   const stream = applied.command.sanction_stream_id;
   expect(await query('SELECT operation_id FROM support_enforcement_commands WHERE sanction_stream_id=$1', [stream]))

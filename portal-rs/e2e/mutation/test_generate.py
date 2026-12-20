@@ -1,15 +1,57 @@
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 if __package__:
+    from . import generate
     from .generate import TAG, attributes, inventory
 else:
+    import generate
     from generate import TAG, attributes, inventory
 
 
 class InventoryTest(unittest.TestCase):
+    def test_inventory_excludes_inline_test_forms_and_routes(self):
+        with TemporaryDirectory() as temp:
+            portal = Path(temp)
+            source = portal / "crates/example/src/lib.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text("""\
+#[cfg(test)]
+mod fixtures {
+    fn test_only() {
+        let router = Router::new().route("/test-only", post(save));
+        let form = r#"<form method="post" action="/test-only"></form>"#;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only() {
+        let router = Router::new().route("/another-test", post(save));
+    }
+}
+
+fn production() {
+    let router = Router::new().route("/production", post(save));
+    let form = r#"<form method="post" action="/production"></form>"#;
+}
+""")
+            with patch.object(generate, "PORTAL", portal):
+                generated = inventory()
+
+        [form] = generated["forms"]
+        self.assertEqual(form["action"], "/production")
+        self.assertEqual(form["source"], "crates/example/src/lib.rs:18")
+        self.assertEqual(generated["routes"], [{
+            "method": "POST",
+            "route": "/production",
+            "sources": [{"source": "crates/example/src/lib.rs:17", "handler": "save"}],
+        }])
+
     def test_checked_in_form_inventories_match_source(self):
         for script in ("mutation/generate.py", "ledger/forms.py"):
             with self.subTest(script=script):
@@ -133,6 +175,30 @@ print(perf_counter() - started)
         self.assertEqual(form["actionVariants"], ["/admin/moderation/reports/{id}"])
         self.assertIn({"name": "action", "value": "moderate"}, form["submits"])
         self.assertIn({"name": "status", "value": "closed"}, form["submits"])
+
+
+    def assert_staff_confirmation(self, suffix, grants):
+        [row] = [row for row in inventory()["routes"] if row["route"].endswith(suffix)]
+        self.assertEqual((row["method"], row["route"]), ("POST", f"/{{lang}}{suffix}"))
+        self.assertEqual(len(row["sources"]), 2)
+        locales = []
+        for source in row["sources"]:
+            self.assertEqual(source["handler"], "sudo")
+            self.assertEqual(source["guard"], {"kind": "staff", "all": grants})
+            file, line = source["source"].rsplit(":", 1)
+            self.assertEqual(file, "crates/identity/src/staff_confirmation_http.rs")
+            lines = (Path(__file__).resolve().parents[2] / file).read_text().splitlines()
+            registration = "\n".join(lines[int(line) - 1:int(line) + 1])
+            locales.append(registration.split('"/', 1)[1].split("/", 1)[0])
+        self.assertCountEqual(locales, ["pl", "en"])
+
+    def test_staff_roles_confirmation_writes_keep_both_grant_guarded_registrations(self):
+        self.assert_staff_confirmation("/admin/roles/confirm", ["admin.access", "admin.roles.grant"])
+
+    def test_game_sanction_confirmation_writes_keep_both_issuance_guarded_registrations(self):
+        self.assert_staff_confirmation("/admin/moderation/enforcement/confirm", [
+            "admin.access", "support.enforcement.manage", "game.sanction.read", "game.sanction.enforce",
+        ])
 
 
 if __name__ == "__main__":

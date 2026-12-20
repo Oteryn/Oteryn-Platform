@@ -136,7 +136,7 @@ impl PublicActions {
         };
         let path = target.as_ref().map_or_else(|| href_path(href), Url::path);
         let local = local_path(path);
-        if local == "support/tickets" || local.starts_with("support/tickets/") {
+        if is_ticket_path(path) {
             self.tickets
         } else if local == "worlds" || local.starts_with("worlds/") {
             self.worlds
@@ -163,13 +163,25 @@ fn local_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+fn tickets_enabled() -> bool {
+    std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true")
+}
+
+fn is_ticket_path(path: &str) -> bool {
+    let path = local_path(path);
+    ["support/tickets", "admin/support/tickets"]
+        .into_iter()
+        .any(|base| {
+            path == base
+                || path
+                    .strip_prefix(base)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+}
+
 /// Resolve the destination against the page being viewed so relative, dot-segment
 /// and same-origin absolute links are recognised like root-relative ones.
 fn is_ticket_destination(href: &str, page_url: Option<&Url>) -> bool {
-    let is_ticket_path = |path: &str| {
-        let local = local_path(path);
-        local == "support/tickets" || local.starts_with("support/tickets/")
-    };
     match page_url {
         Some(page) => page
             .join(href)
@@ -187,10 +199,6 @@ struct PublicPages {
 
 pub fn router(pool: PgPool) -> Router {
     router_with_actions(pool, PublicActions::configured())
-}
-
-fn tickets_enabled() -> bool {
-    std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true")
 }
 
 fn configured_origin() -> Option<Url> {

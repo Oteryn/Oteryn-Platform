@@ -48,6 +48,7 @@ house = House
 bank = Bank balance
 logins = Last login times
 empty = No matching records.
+game-audit-page-empty = No matching Game records on this page.
 
 game-read-invalid-target = The selected target or filters are incompatible with this Game read.
 game-read-character-online = The character must be offline. Sign out of the character and try again.
@@ -203,4 +204,10 @@ query-superseded = Query delivery was superseded
 query-cancelled = Query cancelled
 retry-query = Retry query
 
-audit-game-page-scope = Game filters search only the first page returned by Game (up to 100 entries). Older entries links apply to the Platform log.
+audit-game-page-scope = Game returns up to 100 entries per page. Continue to the next Game page to check older entries against the same filters.
+platform-audit-source = Platform audit log
+game-target-kind = Game target type
+game-target-any = Any target type
+game-target-world = World ID
+game-target-none = No target
+game-audit-partial = Partial Game results. The request ID and unscoped target filters apply page by page.

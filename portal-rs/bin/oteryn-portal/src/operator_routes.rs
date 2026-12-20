@@ -26,6 +26,12 @@ impl PuzzlePublisher {
             authority: extensions.get::<MutationAuthorization>()?.clone(),
         })
     }
+}
+
+impl PublicationAuthority for PuzzlePublisher {
+    fn account(&self) -> Uuid {
+        self.context.account
+    }
 
     async fn authorize(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), puzzles::Error> {
         self.authority
@@ -36,19 +42,12 @@ impl PuzzlePublisher {
                 _ => puzzles::Error::Forbidden,
             })
     }
-}
 
-impl PublicationAuthority for PuzzlePublisher {
-    fn account(&self) -> Uuid {
-        self.context.account
-    }
-
-    async fn authorize_and_audit(
+    async fn audit(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         publication: &Publication,
     ) -> Result<(), puzzles::Error> {
-        self.authorize(tx).await?;
         audit::append(
             tx,
             Entry {
@@ -67,9 +66,8 @@ impl PublicationAuthority for PuzzlePublisher {
             },
         )
         .await
-        .map_err(|_| puzzles::Error::Unavailable)?;
-        // The audit insert can wait past the grant's expiry even with its row locked.
-        self.authorize(tx).await
+        .map(|_| ())
+        .map_err(|_| puzzles::Error::Unavailable)
     }
 }
 

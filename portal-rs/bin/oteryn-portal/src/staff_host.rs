@@ -48,15 +48,18 @@ pub(crate) struct SharedStaffReturn(Option<String>);
 
 impl SharedStaffReturn {
     pub(crate) fn login_query(&self) -> Option<String> {
-        self.0
-            .as_deref()
-            .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
-            .map(|query| format!("?{query}"))
+        self.destination().and_then(return_query)
     }
 
     pub(crate) fn destination(&self) -> Option<&str> {
         self.0.as_deref()
     }
+}
+
+pub(crate) fn return_query(target: &str) -> Option<String> {
+    serde_urlencoded::to_string([("next", target)])
+        .ok()
+        .map(|query| format!("?{query}"))
 }
 
 /// The shared host keeps public sign-in; validated admin destinations survive it.
@@ -69,13 +72,19 @@ async fn shared_boundary(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if login_path(request.uri().path()) && config.matches_host(request.headers()) {
+    if !config.matches_host(request.headers()) {
+        return next.run(request).await;
+    }
+    if login_flow_path(request.uri().path()) {
         let target = request
             .uri()
             .query()
             .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
             .and_then(|input| shared_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(SharedStaffReturn(target));
+    }
+    if unlocalized(request.uri().path()) == "/mfa/challenge" {
+        request.extensions_mut().insert(SharedStaffHost);
     }
     next.run(request).await
 }
@@ -128,18 +137,17 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path)
-        || matches!(path, "/en/pass/operator" | "/pl/pass/operator")
         || (unlocalized(path) == "/account/sudo"
             && crate::credentials_http::is_sanction_confirmation(request.uri()))
     {
-        let destination = if login_path(path) {
-            request.uri().query().map(|query| {
+        let destination = if login_flow_path(path) {
+            request.uri().query().and_then(|query| {
                 serde_urlencoded::from_str::<LoginQuery>(query)
                     .ok()
                     .and_then(|input| {
                         oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
                     })
-                    .unwrap_or_else(|| "/admin".to_owned())
+                    .or_else(|| login_path(path).then(|| "/admin".to_owned()))
             })
         } else {
             None
@@ -148,8 +156,7 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
             origin: config.csrf_origin(),
             destination,
         });
-    } else if !under(unlocalized(path), "/admin")
-        && !under(unlocalized(path), "/console")
+    } else if !oteryn_admin::web::staff_route_path(path)
         && !path.starts_with("/static/")
         && path != "/favicon.ico"
     {
@@ -174,6 +181,10 @@ fn unlocalized(path: &str) -> &str {
 
 fn login_path(path: &str) -> bool {
     matches!(unlocalized(path), "/login" | "/mfa/login")
+}
+
+fn login_flow_path(path: &str) -> bool {
+    login_path(path) || unlocalized(path) == "/mfa/challenge"
 }
 
 fn auth_path(path: &str) -> bool {
@@ -222,8 +233,8 @@ pub(crate) async fn shell(
 impl StaffHost {
     pub(crate) fn login_query(&self) -> String {
         self.destination()
-            .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
-            .map_or_else(String::new, |query| format!("?{query}"))
+            .and_then(return_query)
+            .unwrap_or_default()
     }
 
     pub(crate) fn destination(&self) -> Option<&str> {

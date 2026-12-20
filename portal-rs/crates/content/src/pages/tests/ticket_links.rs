@@ -38,6 +38,8 @@ fn unavailable_ticket_links_are_stripped_in_every_spelling() -> Result<(), url::
         "//portal.example.test/en/support/tickets#replies",
         "../support/tickets",
         "/en/extra/../support/tickets",
+        "/admin/support/tickets",
+        "/admin/support/tickets/closed?state=closed",
     ];
     let safe = [
         "https://external.example.test/en/support/tickets",

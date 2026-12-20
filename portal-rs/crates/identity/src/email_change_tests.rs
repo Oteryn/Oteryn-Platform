@@ -33,7 +33,7 @@ impl Security for Authority {
 }
 async fn setup() -> Result<Option<(database::Database, Service, Uuid)>, Box<dyn std::error::Error>>
 {
-    let Some(db) = database::Database::open().await? else {
+    let Some(db) = database::Database::open_ready().await? else {
         return Ok(None);
     };
     let id = Uuid::now_v7();
@@ -926,7 +926,7 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
         }
     }
 
-    let Some(db) = database::Database::open().await? else {
+    let Some(db) = database::Database::open_ready().await? else {
         return Ok(());
     };
     sqlx::query(
@@ -1093,7 +1093,7 @@ async fn rollback_worker_delivers_pending_staff_email_notices() -> TestResult {
         }
     }
 
-    let Some(db) = database::Database::open().await? else {
+    let Some(db) = database::Database::open_ready().await? else {
         return Ok(());
     };
     // Database::open already applies the panels migration. A rolled-back worker
@@ -2803,7 +2803,7 @@ async fn rollback_worker_delivers_localized_pending_staff_email_notices() -> Tes
         }
     }
 
-    let Some(db) = database::Database::open().await? else {
+    let Some(db) = database::Database::open_ready().await? else {
         return Ok(());
     };
     // Database::open already applies the panels migration. A rolled-back worker

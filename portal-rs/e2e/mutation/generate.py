@@ -3,6 +3,10 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import staff_confirmation
 
 if __package__:
     from .field_coverage import artifacts
@@ -464,6 +468,22 @@ def source_files():
                 yield file
 
 
+def read_source(file):
+    source = file.read_text()
+    if file.suffix != ".rs":
+        return source
+    # The scanner reads rustfmt-formatted inline modules. Match the module's
+    # closing brace at its opening indentation and preserve source line numbers.
+    return re.sub(
+        r"^([ \t]*)#\[cfg\(test\)\][ \t]*\n"
+        r"(?:\1#\[[^\n]*\][ \t]*\n)*"
+        r"\1(?:pub(?:\([^)\n]*\))? )?mod \w+ \{\n.*?^\1\}[ \t]*$",
+        lambda match: "\n" * match[0].count("\n"),
+        source,
+        flags=re.M | re.S,
+    )
+
+
 def canonical(path):
     return re.sub(r"^/(?:pl|en|\{locale\})/", "/{lang}/", path)
 
@@ -538,14 +558,16 @@ def registrations(source):
 
 
 def inventory():
-    sources = {file.relative_to(PORTAL).as_posix(): file.read_text() for file in source_files()}
+    sources = {file.relative_to(PORTAL).as_posix(): read_source(file) for file in source_files()}
+    # Only a tree with the staff confirmation routes needs the RBAC catalog.
+    permissions = (staff_confirmation.permission_catalog(sources[staff_confirmation.RBAC])
+                   if staff_confirmation.CONFIRMATION in sources else None)
     routes = {}
     form_rows = []
     for path, source in sources.items():
         form_rows.extend(forms(path, source, sources))
         if not path.endswith(".rs"):
             continue
-        source = source.split("#[cfg(test)]\nmod tests {", 1)[0]
         if path.startswith(("crates/gateway/", "crates/internal-api/")):
             continue
         constants = dict(CONSTANT.findall(source))
@@ -576,6 +598,9 @@ def inventory():
                     key = method.upper(), canonical(endpoint)
                     route_row = routes.setdefault(key, dict(method=key[0], route=key[1], sources=[]))
                     registration = dict(source=location(path, source, offset), handler=handler if handler != "|" else "inline closure")
+                    if path == staff_confirmation.CONFIRMATION:
+                        suffix = key[1].removeprefix("/{lang}")
+                        registration["guard"] = staff_confirmation.guard(sources, suffix, permissions)
                     if registration not in route_row["sources"]:
                         route_row["sources"].append(registration)
     return dict(forms=form_rows, routes=[routes[key] for key in sorted(routes)])

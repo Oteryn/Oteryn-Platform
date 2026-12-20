@@ -677,6 +677,12 @@ pre-backup check and bilingual signup probes. The candidate Oracle image
 checks the published editions before applying migrations when an older helper
 handles a legacy request.
 
+When `OTERYN_ACCOUNT_EMAIL_CHANGE=true`, keep an explicit `OTERYN_SMTP_FROM`
+in the retained worker environment while a rollback may restore an image that
+requires it. The runner checks the effective worker configuration before
+stopping services. Coordinate retained environment changes under
+`state/actions/deployment.lock`.
+
 ### Game image artifact (deploy-image)
 
 The `game` forced command accepts only `status` and
@@ -1095,7 +1101,9 @@ all it starts and keeps verification jobs queued as a disabled consumer. In both
 cases serve refuses registration POSTs with 503 until restarted with valid delivery
 configuration. Existing queued verification jobs remain untouched during that
 configuration failure. Configure enabled reset/email-change/referral/Bazaar
-consumers' additional settings before starting the worker.
+consumers' additional settings before starting the worker. With email change
+enabled, `prepare-platform.sh` also requires an explicit `OTERYN_SMTP_FROM` in
+the effective worker configuration before stopping services.
 
 The gateway also trusts only Caddy at `172.18.0.10`, and receives the same single
 resolved client address header. Native login/recovery and browser account/source
@@ -1366,7 +1374,8 @@ The workflow polls bare `status` while either staging slot is occupied.
 With the current helper and adapter installed, SSH `deploy` waits up to four
 hours for the exact attempt and returns its result and logs. The workflow's
 subsequent SHA-only SSH status and logs refer to the latest SSH submission
-for that SHA. A direct host retry leaves that selection intact. The workflow
+for that SHA. A direct host retry leaves that selection intact. Without an SSH
+submission for the SHA, a SHA-only SSH read returns 2. The workflow
 serializes submissions from its runner, and the runner SSH key is dedicated to
 that workflow.
 The workflow succeeds only when its final SHA-only `status` and `logs`

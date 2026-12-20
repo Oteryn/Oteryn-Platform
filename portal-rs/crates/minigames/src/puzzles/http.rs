@@ -89,8 +89,10 @@ fn puzzles_requested<T: AsRef<OsStr>>(lookup: &dyn Fn(&str) -> Option<T>) -> boo
 /// Navigation and publication require both the puzzle flag and effective World reads.
 pub fn configured_flags_from<T: AsRef<OsStr>>(lookup: &dyn Fn(&str) -> Option<T>) -> Flags {
     Flags {
-        daily_puzzles: puzzles_requested(lookup)
-            && oteryn_world::configured_world_enabled_from(lookup),
+        // A non-UTF-8 value stays present but never equals an enabling value.
+        daily_puzzles: oteryn_core::daily_puzzles_enabled_from(&|key| {
+            lookup(key).map(|value| value.as_ref().to_string_lossy().into_owned())
+        }),
     }
 }
 

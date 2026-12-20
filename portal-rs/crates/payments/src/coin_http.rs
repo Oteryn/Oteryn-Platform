@@ -222,16 +222,38 @@ async fn orders(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    reply(
-        async {
-            let (service, payer) = payer(&service, &headers).await?;
-            if query.is_some_and(|query| !query.is_empty()) {
-                return Err(CoinError::Invalid);
+    let history = async {
+        let (service, payer) = payer(&service, &headers).await?;
+        service
+            .order_history(payer, false, history_cursor(query.as_deref())?)
+            .await
+    }
+    .await;
+    match history {
+        Ok((orders, next)) => {
+            let mut response = Json(orders).into_response();
+            if let Some(next) = next
+                && let Ok(link) =
+                    HeaderValue::from_str(&format!("<{API}/orders?after={next}>; rel=\"next\""))
+            {
+                response.headers_mut().insert(header::LINK, link);
             }
-            service.native_orders(payer).await
+            response
         }
-        .await,
-    )
+        Err(error) => refusal(error),
+    }
+}
+
+/// The only accepted history query is one canonical `after` order ID.
+fn history_cursor(query: Option<&str>) -> Result<Option<Uuid>, CoinError> {
+    match query {
+        None | Some("") => Ok(None),
+        Some(query) => query
+            .strip_prefix("after=")
+            .and_then(canonical_id)
+            .map(Some)
+            .ok_or(CoinError::Invalid),
+    }
 }
 
 async fn create(State(service): State<Service>, headers: HeaderMap, body: Body) -> Response {
@@ -346,6 +368,24 @@ impl CheckoutQuery {
             .filter(|mode| stripe && matches!(*mode, "success" | "cancel"))
     }
 
+    /// Send a guest to sign in, returning afterwards to a fresh GET of this checkout.
+    async fn sign_in(
+        &self,
+        session: &BrowserSession,
+        (order, locale): (Uuid, Locale),
+        stripe: bool,
+        login: LoginAvailable,
+    ) -> Response {
+        if !login.0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let target = Some(self.login_target(order, locale, stripe));
+        if session.set(RETURN_KEY, &target).await.is_err() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Redirect::to(&format!("/{}/login", locale.0)).into_response()
+    }
+
     fn login_target(&self, order: Uuid, locale: Locale, stripe: bool) -> String {
         let mut target = self.target(order, locale);
         if let Some(mode) = self.return_mode(stripe) {
@@ -373,14 +413,9 @@ async fn page(
     };
     let stripe = !service.sandbox_enabled();
     let Some(account) = session.account_id().await else {
-        if !login.0 {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        let target = Some(query.login_target(order, locale, stripe));
-        if session.set(RETURN_KEY, &target).await.is_err() {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        return Redirect::to(&format!("/{}/login", locale.0)).into_response();
+        return query
+            .sign_in(&session, (order, locale), stripe, login)
+            .await;
     };
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     render_checkout(
@@ -493,18 +528,20 @@ async fn act(
     let Ok(locale) = query.locale(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Some(order) = canonical_id(&order) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(account) = session.account_id().await else {
+        return query
+            .sign_in(&session, (order, locale), !service.sandbox_enabled(), login)
+            .await;
+    };
     let sign_in = || {
         if login.0 {
             Redirect::to(&format!("/{}/login", locale.0)).into_response()
         } else {
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-    };
-    let Some(account) = session.account_id().await else {
-        return sign_in();
-    };
-    let Some(order) = canonical_id(&order) else {
-        return StatusCode::NOT_FOUND.into_response();
     };
     if decision.action == "stripe" {
         return match service
@@ -851,7 +888,7 @@ mod qualification_tests {
                 .await?,
             0
         );
-        let enabled = router_with_login(pool.clone(), Some(service), true)
+        let enabled = router_with_login(pool.clone(), Some(service.clone()), true)
             .oneshot(Request::get(format!("{path}?lang=en")).body(Body::empty())?)
             .await?;
         assert_eq!(enabled.status(), StatusCode::SEE_OTHER);
@@ -861,6 +898,39 @@ mod qualification_tests {
                 .fetch_one(&pool)
                 .await?,
             format!("{path}?lang=en")
+        );
+        // A guest POST returns to a fresh GET of the same checkout after sign-in.
+        let guest = "a".repeat(64);
+        let token = "b".repeat(64);
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at)
+             VALUES (sha256($1::bytea),'test',$2,now()+interval '1 hour',now()+interval '1 day')",
+        )
+        .bind(guest.as_bytes())
+        .bind(&token)
+        .execute(&pool)
+        .await?;
+        let posted = router_with_login(pool.clone(), Some(service), true)
+            .oneshot(
+                Request::post(format!("{path}?lang=en"))
+                    .header(
+                        header::COOKIE,
+                        format!("{}={guest}", oteryn_web::session::COOKIE_NAME),
+                    )
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={token}&action=refund&coins=1")))?,
+            )
+            .await?;
+        assert_eq!(posted.status(), StatusCode::SEE_OTHER);
+        assert_eq!(posted.headers()[header::LOCATION], "/en/login");
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT data->>'oauth_return' FROM web_sessions WHERE id_hash=sha256($1::bytea)"
+            )
+            .bind(guest.as_bytes())
+            .fetch_one(&pool)
+            .await?,
+            Some(format!("{path}?lang=en"))
         );
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

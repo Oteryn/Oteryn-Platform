@@ -35,7 +35,7 @@ test('season pass imports solved Portal puzzles once and reports Game availabili
   const viewport = info.project.use.viewport;
   const origin = new URL(info.project.use.baseURL).origin;
   const pass = `/${lang}/pass`;
-  const operatorPath = `${pass}/operator`;
+  const operatorPath = `/${lang}/admin/pass/operator`;
   const labels = messages('templates/pass', lang);
   const season = uuid7();
   const challenge = uuid7();
@@ -68,6 +68,7 @@ test('season pass imports solved Portal puzzles once and reports Game availabili
     await expect(gameChallenge).not.toContainText('0 / 7');
     const rewardCard = page.locator('article').filter({ hasText: 'season.frame' });
     await expect(rewardCard).toContainText(labels['points-required']);
+    expect((await page.request.get(`${pass}/operator`)).status()).toBe(404);
     expect((await page.request.get(operatorPath)).status()).toBe(403);
 
     const progress = `${pass}/${season}/progress`;
@@ -100,7 +101,9 @@ test('season pass imports solved Portal puzzles once and reports Game availabili
     const staff = await staffContext.newPage();
     await seededStaff(staff, lang, 'platform_admin');
     await staff.goto(pass);
-    await staff.getByRole('link', { name: labels.operations }).click();
+    await expect(staff.locator(`a[href="${operatorPath}"]`)).toHaveCount(0);
+    await staff.goto(`/admin?lang=${lang}`);
+    await staff.locator(`main a[href="${operatorPath}"]`).click();
     await expect(staff).toHaveURL(origin + operatorPath);
     await expect(staff.locator('main')).toContainText(season);
     await expect(staff.locator('main')).toContainText(labels['data-unavailable']);

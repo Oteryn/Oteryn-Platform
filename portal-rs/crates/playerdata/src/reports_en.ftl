@@ -24,3 +24,7 @@ invalid-preference = Check your email preference and try again.
 email-withdraw = Withdraw weekly email consent
 email-unavailable = Weekly email delivery is unavailable.
 email-news-required = Turn on News emails in notification settings to receive weekly reports.
+email-delivery-sent = The mail server accepted this week’s email.
+email-delivery-unconfirmed = The mail server has not confirmed acceptance of this week’s email.
+email-delivery-queued = This week’s email is queued.
+email-delivery-skipped = This week’s email was not sent.

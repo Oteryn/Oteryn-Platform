@@ -5692,7 +5692,7 @@
       ]
     },
     {
-      "route": "/{lang}/pass/operator",
+      "route": "/{lang}/admin/pass/operator",
       "crate": "minigames",
       "flags": [
         "OTERYN_ADMIN_PANEL"

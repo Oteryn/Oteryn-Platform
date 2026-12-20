@@ -53,9 +53,8 @@ pub fn configured_world_enabled() -> bool {
 pub fn configured_world_enabled_from<T: AsRef<std::ffi::OsStr>>(
     lookup: &dyn Fn(&str) -> Option<T>,
 ) -> bool {
-    let primary = lookup("OTERYN_WORLD_ENABLED");
-    let legacy = lookup("PORTAL_WORLD_ENABLED");
-    (primary.is_some() || legacy.is_some())
-        && primary.is_none_or(|value| value.as_ref() == "true")
-        && legacy.is_none_or(|value| value.as_ref() == "1")
+    // A non-UTF-8 value stays present but never equals an enabling value.
+    oteryn_core::world_enabled_from(&|key| {
+        lookup(key).map(|value| value.as_ref().to_string_lossy().into_owned())
+    })
 }

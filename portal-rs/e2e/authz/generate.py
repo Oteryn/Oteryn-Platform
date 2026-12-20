@@ -7,6 +7,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import staff_confirmation
+
 from check_coverage import collect_coverage
 from matrix_cases import OUTPUT as CASE_OUTPUT, existing_cells, generate_cases
 
@@ -112,17 +115,9 @@ def strings(expression):
 
 
 def role_catalog():
-    source = (PORTAL / "crates/admin/src/rbac/catalog.rs").read_text()
+    source = (PORTAL / staff_confirmation.RBAC).read_text()
     permission_source, role_source = source.split("impl BuiltInRole {")
-    permissions = {
-        name: direct or block
-        for name, direct, block in re.findall(
-            r'Self::(\w+)\s*=>\s*(?:"([^"]+)"|\{\s*"([^"]+)"\s*\})', permission_source
-        )
-    }
-    required = section(permission_source, r"pub const ALL:.*?= &\[([^\]]*)\];")
-    if set(re.findall(r"Self::(\w+)", required)) != permissions.keys():
-        raise ValueError("Permission::ALL and as_str disagree")
+    permissions = staff_confirmation.permission_catalog(permission_source)
     roles = dict(re.findall(r'Self::(\w+)\s*=>\s*"([^"]+)"', role_source))
     defaults = {
         name: [permissions[p] for p in re.findall(r'Permission::(\w+)', body)]
@@ -586,14 +581,8 @@ def guard_for(files, file, url, method, permission, permissions):
                 permission = section(composition, rf'Permission::(\w+),\s*{name}\(')
             if group == "admin/src/commerce/http.rs" and path == "/admin/commerce/reconcile":
                 permission = "ReconcilePayments"
-            if group == "identity/src/staff_confirmation_http.rs":
-                if path == "/admin/moderation/enforcement/confirm":
-                    panel = files["crates/admin/src/web.rs"]
-                    policy = section(panel, r'const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS:.*?= &\[([^\]]*)\]')
-                    grants = ["Access", *re.findall(r'Permission::(\w+)', policy)]
-                    return "public", {"kind": "staff", "all": [permissions[grant] for grant in grants]}
-                composition = files["bin/oteryn-portal/src/main.rs"]
-                permission = section(composition, r'configured_guard\(\s*staff_confirmation,.*?Permission::(\w+)')
+            if file == staff_confirmation.CONFIRMATION:
+                return "public", staff_confirmation.guard(files, path, permissions)
             if group == "forum/src/staff.rs":
                 permission = section(files[file], r'configured_guard\(.*?Permission::(\w+)')
             if not permission:
