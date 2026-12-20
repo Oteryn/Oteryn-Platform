@@ -6167,7 +6167,7 @@
   },
   {
     "template": "templates/playerdata/places.html",
-    "line": 16,
+    "line": 17,
     "action": "/{lang}/atlas/places/participation",
     "method": "POST",
     "route_pattern": "/{lang}/atlas/places/participation",
@@ -6183,7 +6183,7 @@
   },
   {
     "template": "templates/playerdata/reports/email_settings.html",
-    "line": 4,
+    "line": 5,
     "action": "/{lang}/account/journal/reports/email",
     "method": "POST",
     "route_pattern": "/{lang}/account/journal/reports/email",
