@@ -10356,3 +10356,184 @@ async fn postgres_reviewed_dispute_event_still_blocks_refund() -> TestResult {
     tx.rollback().await?;
     h.close().await
 }
+
+async fn held_qualified_capture(h: &Harness, order: &CoinOrder, now: i64) -> TestResult {
+    h.start(order).await?;
+    bind_qualified_order(h, order, true).await?;
+    sqlx::query("UPDATE accounts SET email_verified_at=NULL WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    h.deliver(
+        &charge_capture(
+            order,
+            "held_reinstatement_capture",
+            now,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        h.coins.order(h.payer, order.request_id).await?.state,
+        OrderState::Processing
+    );
+    sqlx::query("UPDATE accounts SET email_verified_at=now() WHERE id=$1")
+        .bind(h.payer)
+        .execute(&h.pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_older_mixed_win_retries_without_the_review_bit() -> TestResult {
+    let (mut h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
+    let order = h.new_order().await?;
+    let now = webhook::now()?;
+    held_qualified_capture(&h, &order, now - 8).await?;
+    h.deliver(
+        &partial_reversal(&order, "older_mixed_refund", false, now - 7, true),
+        StatusCode::OK,
+    )
+    .await?;
+    let mut loss = partial_reversal(&order, "older_mixed_loss", true, now - 6, true);
+    loss["data"]["object"]["amount"] = json!(374);
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_older_mixed_loss","currency":"pln","reporting_category":"dispute",
+        "amount":-374,"fee":75,"net":-449
+    }]);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let mut win = qualified_dispute(&order, "older_mixed_win", "won", now - 5);
+    win["data"]["object"]["amount"] = json!(374);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_older_mixed_win").await?, "applied");
+    // A rollback worker could commit the paid-intent transition with this bit unset.
+    sqlx::query("UPDATE coin_purchase_orders SET review_required=false WHERE id=$1")
+        .bind(order.order_id)
+        .execute(&h.pool)
+        .await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    let mut native = settings(&provider)?;
+    let host = Arc::new(NativeRetryHost(settlement::Host(h.pool.clone()), h.payer));
+    native.enabled = false;
+    let disabled = Arc::new(CoinPurchases::with_stripe(
+        h.pool.clone(),
+        native.clone(),
+        provider.clone(),
+        host.clone(),
+    ));
+    let off = crate::coin_http::router(h.pool.clone(), Some(disabled));
+    native.enabled = true;
+    let restarted = Arc::new(
+        CoinPurchases::with_stripe(h.pool.clone(), native, provider.clone(), host)
+            .with_test_maturity(),
+    );
+    assert!(
+        !restarted
+            .order(h.payer, order.request_id)
+            .await?
+            .review_required
+    );
+    let route = crate::coin_http::router(h.pool.clone(), Some(restarted));
+    let path = format!(
+        "/api/v1/native-account/coin-purchases/requests/{}/reconcile",
+        order.request_id
+    );
+    let request = |token| {
+        Request::post(&path)
+            .header("authorization", token)
+            .body(Body::empty())
+    };
+    for (app, token, status) in [
+        (off, "Bearer payer", StatusCode::SERVICE_UNAVAILABLE),
+        (route.clone(), "Bearer unknown", StatusCode::UNAUTHORIZED),
+        (route.clone(), "Bearer other", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(app.oneshot(request(token)?).await?.status(), status);
+    }
+    let mut receipt = None;
+    for _ in 0..2 {
+        let response = route.clone().oneshot(request("Bearer payer")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let paid: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await?)?;
+        let returned = paid["receipt_id"]
+            .as_str()
+            .ok_or("missing receipt")?
+            .to_owned();
+        assert_eq!(*receipt.get_or_insert_with(|| returned.clone()), returned);
+    }
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+    let credits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wallet_operations WHERE account_id=$1 AND amount>0",
+    )
+    .bind(h.payer)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(credits, 1);
+    h.close().await
+}
+
+struct NativeRetryHost(settlement::Host, Uuid);
+
+impl crate::coin_store::CoinHost for NativeRetryHost {
+    fn payer<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> crate::coin_store::HostFuture<'a, Result<Uuid, CoinError>> {
+        Box::pin(async move {
+            match token {
+                "payer" => Ok(self.1),
+                "other" => Ok(Uuid::now_v7()),
+                _ => Err(CoinError::Unauthorized),
+            }
+        })
+    }
+
+    fn ownership(
+        &self,
+        payer: Uuid,
+        character: Uuid,
+    ) -> crate::coin_store::HostFuture<'_, crate::coin_store::Ownership> {
+        self.0.ownership(payer, character)
+    }
+
+    fn restriction_in<'a>(
+        &'a self,
+        db: &'a mut sqlx::PgConnection,
+        payer: Uuid,
+    ) -> crate::coin_store::HostFuture<'a, Result<Option<String>, CoinError>> {
+        self.0.restriction_in(db, payer)
+    }
+
+    fn credit_in<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
+        key: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> crate::coin_store::HostFuture<'a, Result<(), CoinError>> {
+        self.0.credit_in(tx, key, payer, coins)
+    }
+
+    fn reverse_in<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'static, sqlx::Postgres>,
+        key: Uuid,
+        payer: Uuid,
+        coins: i64,
+    ) -> crate::coin_store::HostFuture<'a, Result<crate::coin_store::Debit, CoinError>> {
+        self.0.reverse_in(tx, key, payer, coins)
+    }
+
+    fn wallet(
+        &self,
+        payer: Uuid,
+    ) -> crate::coin_store::HostFuture<'_, Result<crate::coin_store::WalletSnapshot, CoinError>>
+    {
+        self.0.wallet(payer)
+    }
+}

@@ -1227,13 +1227,22 @@ impl CoinPurchases {
             return Ok(order.order);
         }
         if order.order.state != OrderState::Processing
-            || !order.order.review_required
             || order.order.receipt_id.is_some()
             || intent.try_get::<String, _>("state")? != "succeeded"
         {
             return Err(CoinError::Conflict);
         }
-        if !Self::has_retryable_settlement(&mut tx, &order, provider).await?
+        // A verified dispute win reopens the order even if the review bit was lost.
+        let reopened = order.order.review_required
+            || (self.provider.merchant().is_some()
+                && sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM stripe_dispute_reinstatements WHERE order_id=$1)",
+                )
+                .bind(order.order.order_id)
+                .fetch_one(&mut *tx)
+                .await?);
+        if !reopened
+            || !Self::has_retryable_settlement(&mut tx, &order, provider).await?
             || self.try_credit(&mut tx, &order).await?.is_some()
         {
             return Err(CoinError::Conflict);
