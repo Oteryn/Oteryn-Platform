@@ -654,6 +654,31 @@ class StagingDeploy(unittest.TestCase):
                     code = error.code
                 self.assertEqual(code, 3)
 
+    def test_sha_only_ssh_reads_require_a_bound_attempt(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        attempt = '1' * 32
+        staging.attempt_directory(directory, attempt).mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed', {'attempt': attempt, 'mode': 'deploy-only'})
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        for command in ('status', 'logs'):
+            with self.subTest(command=command), self.serving():
+                self.assertEqual(self.cli([command, SHA]).returncode, 0)
+                self.assertEqual(self.cli([command], ssh=True).returncode, 0)
+                self.assertEqual(self.cli([command, f'{SHA}.{attempt}'], ssh=True).returncode, 0)
+                missing = self.cli([command, SHA], ssh=True)
+                self.assertEqual(missing.returncode, 2)
+                self.assertNotIn('passed', missing.stdout)
+                marker = directory / 'ssh-attempt'
+                marker.write_text('../current\n')
+                with patch('sys.stderr', new=io.StringIO()) as error:
+                    self.assertEqual(self.cli([command, SHA], ssh=True).returncode, 1)
+                    self.assertIn('invalid staging attempt pointer', error.getvalue())
+                marker.write_text('2' * 32 + '\n')
+                self.assertEqual(self.cli([command, SHA], ssh=True).returncode, 3)
+                marker.unlink()
+
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
         listing = f'{"b" * 40}\trefs/heads/codex/other\n{SHA}\trefs/heads/staging/portal\n'
@@ -1668,10 +1693,13 @@ class StagingDeploy(unittest.TestCase):
             return ''
 
         def run(args, **kwargs):
+            nonlocal started
             if args[:3] == ['docker', 'exec', connector]:
                 self.assertEqual(args[3:], ['cloudflared', 'tunnel', '--metrics',
                                             '127.0.0.1:20241', 'ready'])
-                if state != 'connected':
+                if state == 'worker restarts':
+                    started = '2026-11-29T00:00:01Z'
+                elif state != 'connected':
                     raise subprocess.CalledProcessError(1, args)
             if args[:2] == ['docker', 'inspect']:
                 return started
@@ -1691,6 +1719,10 @@ class StagingDeploy(unittest.TestCase):
             state = 'connected'
             with patch('sys.stdout', new=io.StringIO()):
                 self.assertEqual(staging.observe('status', SHA), 0)
+            state = 'worker restarts'
+            with patch('sys.stdout', new=io.StringIO()) as out:
+                self.assertEqual(staging.observe('status', SHA), 1)
+                self.assertIn('"ready": false', out.getvalue())
             # The origin wait runs before the connector is published.
             state = 'missing'
             self.assertTrue(staging.ready(directory, tunnel=False))
