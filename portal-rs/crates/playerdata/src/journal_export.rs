@@ -107,12 +107,15 @@ fn unavailable(families: impl IntoIterator<Item = &'static str>) -> Families {
 /// Uses the recent owner pages for G-9 and logins, and at most 16 roster
 /// candidates with up to 200 published observations per character and family.
 pub async fn assemble(pool: &PgPool, owner: AccountId) -> Result<JournalExport, Error> {
-    assemble_with(
-        pool,
-        owner,
-        &Settings::from_lookup(|key| std::env::var(key).ok()),
-    )
-    .await
+    assemble_from_lookup(pool, owner, |key| std::env::var(key).ok()).await
+}
+
+pub(crate) async fn assemble_from_lookup(
+    pool: &PgPool,
+    owner: AccountId,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<JournalExport, Error> {
+    assemble_with(pool, owner, &Settings::from_lookup(lookup)).await
 }
 
 /// Adapt qualified owner sections to the identity download format.
