@@ -555,9 +555,17 @@ fn adm2_ops_history_labels_expiry_without_an_outcome() {
         after: serde_json::json!({"status": "expired"}),
         timed_out_without_result: true,
     };
-    assert!(event.details("en").contains("Timed out, outcome unknown"));
+    assert!(
+        event
+            .annotation("en")
+            .contains("Timed out, outcome unknown")
+    );
     event.timed_out_without_result = false;
-    assert!(!event.details("en").contains("Timed out, outcome unknown"));
+    assert!(
+        !event
+            .annotation("en")
+            .contains("Timed out, outcome unknown")
+    );
 }
 
 #[tokio::test]

@@ -276,6 +276,9 @@ pub(crate) struct Rows {
 
 pub(crate) struct Entry {
     pub details: String,
+    pub target: Option<String>,
+    pub target_hidden: String,
+    pub annotation: String,
     pub changes: Vec<Change>,
     pub timestamp: String,
     pub datetime: String,
@@ -313,30 +316,23 @@ struct Event {
 }
 
 impl Event {
-    fn details(&self, lang: &str) -> String {
-        let annotation = match self.action.as_str() {
+    fn annotation(&self, lang: &str) -> String {
+        match self.action.as_str() {
             _ if self.timed_out_without_result => {
                 format!(" · {}", super::text(lang, "commands-timeout-unknown"))
             }
-            "rbac.role.granted" | "rbac.role.revoked" => self
-                .after
-                .get("role")
-                .and_then(|role| Field::Role.value(role))
+            "rbac.role.granted" | "rbac.role.revoked" => [&self.after, &self.before]
+                .into_iter()
+                .find_map(|snapshot| {
+                    snapshot
+                        .get("role")
+                        .and_then(|role| Field::Role.value(role))
+                })
                 .map_or_else(String::new, |role| {
                     format!(" · {} {role}", tr(lang, "audit-field-role"))
                 }),
             _ => String::new(),
-        };
-        format!(
-            "{} · {} · {} · {}{}",
-            self.request_id,
-            self.admin,
-            self.operation,
-            self.target
-                .clone()
-                .unwrap_or_else(|| tr(lang, "audit-target-hidden")),
-            annotation,
-        )
+        }
     }
 }
 
@@ -443,7 +439,13 @@ async fn platform_rows(
         entries: events
             .into_iter()
             .map(|event| Entry {
-                details: event.details(lang),
+                details: format!(
+                    "{} · {} · {}",
+                    event.request_id, event.admin, event.operation
+                ),
+                target: event.target.clone(),
+                target_hidden: tr(lang, "audit-target-hidden"),
+                annotation: event.annotation(lang),
                 changes: changes(
                     lang,
                     &event.action,

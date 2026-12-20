@@ -1278,10 +1278,11 @@ async fn delete(
         .await
         .map_err(authorization_status)?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(library_redirect(
-        form.lang.as_deref().or(options.lang.as_deref()),
-        None,
-    ))
+    let mut response = library_redirect(form.lang.as_deref().or(options.lang.as_deref()), None);
+    if method == Method::DELETE {
+        *response.status_mut() = StatusCode::SEE_OTHER;
+    }
+    Ok(response)
 }
 
 async fn verify_asset(connection: &mut sqlx::PgConnection, id: Uuid) -> Result<(), StatusCode> {

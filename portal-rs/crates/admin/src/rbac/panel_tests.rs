@@ -2626,7 +2626,7 @@ async fn narrowing_a_held_role_commits_before_revoking_the_staff_session() -> Te
             &db,
             &cookie,
             &csrf,
-            format!("action=set-permissions&role={role}&permissions=")
+            format!("action=set-permissions&role={role}&permissions=&reason=role_assignment")
         )
         .await?,
         StatusCode::SEE_OTHER

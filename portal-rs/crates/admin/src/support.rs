@@ -491,6 +491,7 @@ pub struct ReportDetails {
 }
 #[derive(Debug, Clone)]
 pub struct EnforcementDetails {
+    pub account_sanction: bool,
     pub target: Uuid,
     pub category: String,
     pub effective_at: i64,

@@ -749,6 +749,7 @@ pub(crate) struct Section {
 
 #[derive(Debug)]
 pub(crate) struct SectionLine {
+    pub identifier: Option<String>,
     pub text: String,
     pub changes: Vec<super::audit::Change>,
 }
@@ -837,6 +838,7 @@ impl Page {
             lines
                 .into_iter()
                 .map(|text| SectionLine {
+                    identifier: None,
                     text,
                     changes: vec![],
                 })
@@ -856,6 +858,7 @@ impl Page {
             lines: match lines {
                 Some(lines) if !lines.is_empty() => lines,
                 other => vec![SectionLine {
+                    identifier: None,
                     text: tr(
                         self.lang,
                         if other.is_none() {
@@ -943,16 +946,28 @@ pub(crate) async fn page<B: Backend>(
     {
         page.invitations = Some(crate::web::text(lang, "invite-legacy-link"));
     }
-    page.section(
+    page.section_with_query(
         "roles",
         Some(
             roles
                 .into_iter()
                 .map(|(role, permission)| {
-                    format!("{role}: {}", role_permission_label(lang, &permission))
+                    let label = role_permission_label(lang, &permission);
+                    let (identifier, text) = if label == permission {
+                        (format!("{role}: {permission}"), String::new())
+                    } else {
+                        (format!("{role}:"), format!(" {label}"))
+                    };
+                    SectionLine {
+                        identifier: Some(identifier),
+                        text,
+                        changes: vec![],
+                    }
                 })
                 .collect(),
         ),
+        None,
+        None,
     );
     page.section(
         "signers",

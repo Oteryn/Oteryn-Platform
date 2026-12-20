@@ -352,6 +352,14 @@ impl<A: AccountStateReader> Authorizer<A> {
                 )
             }
         };
+        let reason = if matches!(change, Change::SetPermissions { .. })
+            && members.contains(&context.account)
+        {
+            // Held roles can only be narrowed. Record the diff without an assignment reason.
+            None
+        } else {
+            reason
+        };
         audit::append_with_reason(
             &mut tx,
             Entry {
