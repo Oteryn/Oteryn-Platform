@@ -332,6 +332,24 @@ fn status(error: Error, lang: &str) -> Response {
     };
     (code, text(lang, key)).into_response()
 }
+
+fn ticket_conflict(lang: &str, message: &str, current_ticket: Option<&str>) -> Response {
+    let mut body = format!("<p>{}</p>", escape(&oteryn_ui::text(lang, message)));
+    if let Some(path) = current_ticket {
+        body.push_str(&format!(
+            "<p><a href=\"{}\">{}</a></p>",
+            escape(path),
+            escape(&oteryn_ui::text(lang, "error-409-open-form"))
+        ));
+    }
+    (
+        StatusCode::CONFLICT,
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        shell(lang, body),
+    )
+        .into_response()
+}
+
 fn invalid_mutation(headers: &HeaderMap) -> Response {
     let language = if language(headers) == "en" {
         oteryn_web::Language::En
@@ -1464,21 +1482,13 @@ async fn change<A: AccountStateReader, B: Backend>(
         }
         // 2300d357: invalid submissions answer with the localized form message.
         Err(Error::Invalid) => invalid_mutation(&headers),
-        Err(error) => {
-            use oteryn_web::chrome::TicketConflict;
-            let conflict = match (area, error) {
-                (Area::Tickets, Error::StaleTicketVersion) => Some(TicketConflict::StaleVersion {
-                    recovery_path: destination,
-                }),
-                (Area::Tickets, Error::TicketStateConflict) => Some(TicketConflict::State),
-                _ => None,
-            };
-            let mut response = status(error, lang);
-            if let Some(conflict) = conflict {
-                response.extensions_mut().insert(conflict);
-            }
-            response
+        Err(Error::StaleTicketVersion) if area == Area::Tickets => {
+            ticket_conflict(lang, "error-409-stale-description", Some(&destination))
         }
+        Err(Error::TicketStateConflict) if area == Area::Tickets => {
+            ticket_conflict(lang, "error-409-ticket-state-description", None)
+        }
+        Err(error) => status(error, lang),
     }
 }
 

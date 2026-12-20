@@ -917,6 +917,74 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?,
         StatusCode::SEE_OTHER
     );
+    if scenario.is_none() {
+        let path = format!("/admin/support/tickets/{ticket}");
+        let post_conflict = |language: &str, form: &str| {
+            let request = Request::post(&path)
+                .header("host", &host)
+                .header("cookie", &cookie)
+                .header("origin", format!("https://{host}"))
+                .header("accept-language", language)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&reason=Reviewed+ticket&{form}"
+                )));
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request?).await?;
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                assert_eq!(
+                    response.headers()[axum::http::header::CONTENT_TYPE],
+                    "text/html; charset=utf-8"
+                );
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(
+                    to_bytes(response.into_body(), 100_000).await?.to_vec(),
+                )?)
+            }
+        };
+        let before = ticket_audit_count().await?;
+        for (lang, stale, label, state) in [
+            (
+                "en",
+                "The form is out of date.",
+                "Open current form",
+                "This action is unavailable in the current ticket state.",
+            ),
+            (
+                "pl",
+                "Formularz jest nieaktualny.",
+                "Otwórz aktualny formularz",
+                "Ta czynność jest niedostępna w obecnym stanie zgłoszenia.",
+            ),
+        ] {
+            for form in [
+                "lock_version=3&action=reply&body=Stale+reply&internal=true",
+                "lock_version=3&action=ticket_status&status=closed",
+            ] {
+                let html = post_conflict(lang, form).await?;
+                assert!(html.contains(stale));
+                assert!(html.contains(&format!("href=\"{path}\">{label}</a>")));
+            }
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("host", &host)
+                        .header("cookie", &cookie)
+                        .header("accept-language", lang)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains("name=\"lock_version\" value=\"4\""));
+            let blocked =
+                post_conflict(lang, "lock_version=4&action=reply&body=Blocked+reply").await?;
+            assert!(blocked.contains(state));
+            assert!(!blocked.contains(&format!("href=\"{path}\">")));
+        }
+        assert_eq!(ticket_audit_count().await?, before);
+    }
     let report_snapshot = || {
         sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT to_jsonb(r) FROM player_reports r WHERE id=$1",

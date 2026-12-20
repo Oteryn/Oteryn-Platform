@@ -83,7 +83,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
         && allowed(&panel, actor, Permission::RevokeStaffInvite)
             .await
             .map_err(unavailable)?;
-    let delivery_unavailable = can_create && issuance_key().is_none();
+    let delivery_unavailable = can_create && panel.invitation_key.is_none();
     let can_create = can_create && !delivery_unavailable;
     let roles = if can_create {
         staff::delegable_roles(&panel.pool, actor.account)
@@ -130,17 +130,10 @@ pub(super) struct CreateForm {
     days: i32,
 }
 
-fn issuance_key() -> Option<InvitationKey> {
-    let mail_configured = [
-        "OTERYN_SMTP_HOST",
-        "OTERYN_SMTP_USERNAME",
-        "OTERYN_SMTP_PASSWORD",
-        "OTERYN_MAIL_FROM",
-        "OTERYN_PUBLIC_ORIGIN",
-    ]
-    .into_iter()
-    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
-    mail_configured.then(InvitationKey::configured).flatten()
+pub(super) fn configured_key() -> Option<InvitationKey> {
+    let key = InvitationKey::configured()?;
+    oteryn_notify::smtp::AccountMail::configured().ok()?;
+    Some(key)
 }
 
 pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
@@ -161,7 +154,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
             return admin_notice(lang, status, "invite-invalid-input");
         }
     };
-    let Some(key) = issuance_key() else {
+    let Some(key) = panel.invitation_key.as_ref() else {
         return admin_notice(
             lang,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -175,7 +168,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
         days: form.days,
         locale: lang,
     };
-    match staff::create(&panel.pool, &auth, actor, &key, input).await {
+    match staff::create(&panel.pool, &auth, actor, key, input).await {
         Ok(_) => Redirect::to("/admin/roles/invitations?result=created").into_response(),
         Err(error) => admin_error(lang, error),
     }
