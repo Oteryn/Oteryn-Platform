@@ -118,7 +118,13 @@ pub(crate) fn decision_notice(
         oteryn_notify::Locale::Pl => Locale("pl"),
         oteryn_notify::Locale::En => Locale("en"),
     };
-    format!("{}: {}", locale.text(status), outcome.trim())
+    let label = locale.text(status);
+    let outcome = outcome.trim();
+    if outcome.is_empty() {
+        format!("{label}:")
+    } else {
+        format!("{label}: {outcome}")
+    }
 }
 
 #[cfg(test)]
@@ -126,10 +132,7 @@ pub(crate) fn decision_notice(
 fn appeal_decision_notices_use_the_appeal_catalog() {
     use oteryn_notify::Locale::{En, Pl};
 
-    assert_eq!(
-        decision_notice(En, "reviewing", ""),
-        "Appeal under review: "
-    );
+    assert_eq!(decision_notice(En, "reviewing", ""), "Appeal under review:");
     assert_eq!(
         decision_notice(Pl, "accepted", "  Uzasadnienie  "),
         "Odwołanie uwzględnione: Uzasadnienie"

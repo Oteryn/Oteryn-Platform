@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import {execFileSync, spawn} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {withoutPostgresDefaults} from './postgres-url.mjs';
 const [file,...args]=process.argv.slice(2);
 if(!file||!args.length)throw new Error('Usage: node run.mjs /absolute/scratch/env.json test [Playwright arguments]');
 const readJson = path => JSON.parse(fs.readFileSync(path, 'utf8'));
-const env={...process.env,...readJson(file)};
+const env=withoutPostgresDefaults({...process.env,...readJson(file)});
 
 const outboxCA = env.PORTAL_E2E_OUTBOX_ENV && readJson(env.PORTAL_E2E_OUTBOX_ENV).SSL_CERT_FILE;
 const gameCA = env.PORTAL_E2E_GAME_DATA_REPORT && readJson(env.PORTAL_E2E_GAME_DATA_REPORT).caFile;

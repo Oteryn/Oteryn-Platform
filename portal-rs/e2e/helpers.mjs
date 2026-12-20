@@ -3,7 +3,7 @@ import pg from 'pg';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import dns from 'node:dns';
-import { withoutPostgresDefaults } from './postgres-url.mjs';
+import { pinLoopback, withoutPostgresDefaults } from './postgres-url.mjs';
 dns.setDefaultResultOrder('ipv4first');
 export const password = () => `Local!${crypto.randomBytes(18).toString('hex')}`;
 function validateDisposableDatabaseUrl(value) {
@@ -25,17 +25,20 @@ function validateDisposableDatabaseUrl(value) {
      || (sslmode.length && !['disable', 'prefer', 'require', 'verify-ca', 'verify-full'].includes(sslmode[0]))) {
    throw new Error('Fixture PostgreSQL URLs may only specify one SSL mode and no destination overrides');
  }
- url.port ||= '5432';
+ pinLoopback(url);
  return url.href;
 }
 export function disposableDatabaseUrl(env = process.env) {
  return validateDisposableDatabaseUrl(env.PORTAL_E2E_DATABASE_URL || env.OTERYN_DATABASE_URL);
 }
-// Cross-runtime fixture commands use the original validated connection string.
+export function disposableDatabaseEnv(env = process.env) {
+ return { ...withoutPostgresDefaults(env), OTERYN_DATABASE_URL: disposableDatabaseUrl(env) };
+}
+// Cross-runtime fixture commands require the same explicit destination.
 export function fixtureDatabaseURL(value = process.env.PORTAL_E2E_DATABASE_URL || process.env.OTERYN_DATABASE_URL) {
-  validateDisposableDatabaseUrl(value);
-  if (new URL(value).search) throw new Error('Fixture commands require PostgreSQL URLs without query parameters');
-  return value;
+  const url = validateDisposableDatabaseUrl(value);
+  if (new URL(url).search) throw new Error('Fixture commands require PostgreSQL URLs without query parameters');
+  return url;
 }
 export function fixtureDatabaseEnv(value, overrides = {}) {
   const env = withoutPostgresDefaults({ ...process.env, ...overrides });
