@@ -188,6 +188,9 @@ struct SessionCut {
 // ownership and erasure and produces the facts from the reconciled prefix.
 async fn session_cut(pool: &PgPool, owner: AccountId, source: &str) -> Option<SessionCut> {
     let mut tx = pool.begin().await.ok()?;
+    oteryn_characters::ownership::shared_restore_fence(&mut tx)
+        .await
+        .ok()?;
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,73))")
         .bind(owner.to_string())
         .execute(&mut *tx)

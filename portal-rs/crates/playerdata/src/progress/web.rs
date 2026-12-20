@@ -51,20 +51,21 @@ impl Journal {
 }
 
 pub fn router(pool: PgPool) -> Router {
-    let on = |key| std::env::var(key).as_deref() == Ok("true");
+    router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn router_from(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Router {
+    let on = |key| lookup(key).as_deref() == Some("true");
     let state = Journal {
-        settings: Settings::from_lookup(|key| std::env::var(key).ok()),
+        settings: Settings::from_lookup(&lookup),
         read_enabled: on("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED"),
         login_enabled: on("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
-        peer_configured: std::env::var(PROGRESS_IDENTITY).is_ok_and(|s| !s.trim().is_empty()),
+        peer_configured: lookup(PROGRESS_IDENTITY).is_some_and(|s| !s.trim().is_empty()),
         mfa: Mfa::configured(pool.clone()).ok(),
         pool: pool.clone(),
     };
     let mut layer = SessionLayer::new(pool);
-    layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
-        .ok()
-        .into_iter()
-        .collect();
+    layer.csrf.trusted_origins = lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
     let routes = Router::new()
         .route("/{lang}/account/journal", get(show).post(create))
         .route("/{lang}/account/journal/goals/{goal}", post(change))

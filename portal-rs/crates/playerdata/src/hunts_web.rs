@@ -96,10 +96,18 @@ pub(super) fn mount(
 }
 
 pub fn configured_router(pool: PgPool) -> Router {
-    configured_router_from(pool, |key| std::env::var(key).ok())
+    configured_router_from(
+        pool,
+        |key| std::env::var(key).ok(),
+        crate::sessions::party_privacy_accepted(),
+    )
 }
 
-pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
+pub(crate) fn configured_router_from(
+    pool: PgPool,
+    get: impl Fn(&str) -> Option<String>,
+    party: bool,
+) -> Router {
     let settings = crate::sessions::Settings::from_lookup(&get);
     mount(
         Journal {
@@ -109,7 +117,7 @@ pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<
         None,
         Flags {
             read: get("OTERYN_PLAYERDATA_HUNTS_READ").as_deref() == Some("true"),
-            party: crate::sessions::party_privacy_accepted(),
+            party,
         },
         Arc::new(Unpriced),
     )
