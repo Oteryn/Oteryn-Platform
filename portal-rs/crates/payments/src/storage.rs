@@ -28,6 +28,9 @@ pub struct Payments<P, A> {
     browser_refunds: bool,
     browser_reversals: bool,
     native_refunds: bool,
+    /// Native test refunds without the maturity switch. It qualifies only the
+    /// dispatch of a refund that staff approved before maturity was disabled.
+    native_refund_rail: bool,
 }
 
 /// Discover the immutable intent owner before taking the intent row. Staff
@@ -66,6 +69,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             browser_refunds: browser_reversals && oteryn_wallet::coin_maturity_enabled(),
             browser_reversals,
             native_refunds: native_test_refunds_enabled(),
+            native_refund_rail: native_test_refund_rail_enabled(),
         }
     }
 
@@ -308,6 +312,25 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         db: &mut sqlx::PgConnection,
         intent: &Intent,
     ) -> Result<(), Error> {
+        self.ensure_refundable_credit(db, intent, false).await
+    }
+
+    /// Validate an already approved refund dispatch against its original
+    /// credit. Maturity gates new approvals, not the dispatch of approved ones.
+    pub async fn ensure_approved_refundable_credit_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+    ) -> Result<(), Error> {
+        self.ensure_refundable_credit(db, intent, true).await
+    }
+
+    async fn ensure_refundable_credit(
+        &self,
+        db: &mut sqlx::PgConnection,
+        intent: &Intent,
+        dispatch: bool,
+    ) -> Result<(), Error> {
         self.enabled()?;
         let credited: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND kind='top_up')",
@@ -327,7 +350,12 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             {
                 return Ok(());
             }
-            if self.native_refunds && crate::coin_store::sandbox_receipt_in(db, intent).await? {
+            let approved = dispatch
+                && self.native_refund_rail
+                && approved_test_refund_in(db, intent.id).await?;
+            if (self.native_refunds || approved)
+                && crate::coin_store::sandbox_receipt_in(db, intent).await?
+            {
                 return Ok(());
             }
         }
@@ -634,14 +662,37 @@ fn browser_test_payments_enabled() -> bool {
 }
 
 pub(crate) fn native_test_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && matches!(
-            std::env::var("OTERYN_ENV").as_deref(),
-            Ok("testing" | "preprod")
-        )
-        && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
+    oteryn_wallet::coin_maturity_enabled() && native_test_refund_rail_enabled()
+}
+
+fn native_test_refund_rail_enabled() -> bool {
+    matches!(
+        std::env::var("OTERYN_ENV").as_deref(),
+        Ok("testing" | "preprod")
+    ) && std::env::var("PORTAL_COIN_PURCHASES_ENABLED").as_deref() == Ok("true")
         && std::env::var("PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
+}
+
+// The approval is immutable and bound to the delivered test intent.
+async fn approved_test_refund_in(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM commerce_refunds r
+            JOIN commerce_operations o ON o.id=r.operation_id
+            JOIN payment_intents i ON i.id=r.intent_id
+            WHERE i.id=$1 AND i.provider='test' AND r.provider=i.provider
+              AND r.account_id=i.account_id AND r.amount=i.amount AND r.currency=i.currency
+              AND o.target_id=i.id AND o.command->>'kind'='refund'
+              AND o.approved_by IS NOT NULL AND o.result IS NOT NULL
+              AND o.result->>'refund_outcome' IS DISTINCT FROM 'refused')",
+    )
+    .bind(intent)
+    .fetch_one(db)
+    .await
 }
 
 /// Called with a payment intent lock. A definitive refusal releases the
