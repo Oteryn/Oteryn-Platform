@@ -1453,6 +1453,66 @@ async fn postgres_disposed_recipient_cannot_be_reinvited_by_replaying_a_request(
 }
 
 #[tokio::test]
+async fn issuance_replays_after_recipient_redaction() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let worker_pool = fixture_pool(&std::env::var("PORTAL_TEST_DATABASE_URL")?, &f.schema).await?;
+    let key = Uuid::now_v7();
+    let email = "unregistered@example.invalid";
+    let issue = |address, roles, locale| {
+        f.invites
+            .create(f.inviter, &f.key, address, roles, locale, request(key))
+    };
+    let id = issue(email, vec![f.role], "pl").await?;
+    sqlx::query(
+        "UPDATE staff_invites SET created_at=now()-interval '40 days',
+         expires_at=now()-interval '38 days' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    oteryn_identity::termination::retention::Retention(worker_pool.clone())
+        .run(10)
+        .await?;
+    let (address, jobs, audits): (String, i64, i64) = sqlx::query_as(
+        "SELECT email,
+                (SELECT count(*) FROM outbox WHERE kind='email.staff-invite'),
+                (SELECT count(*) FROM audit_log WHERE action='staff.invite.created')
+         FROM staff_invites WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((address.as_str(), jobs, audits), ("[redacted]", 0, 1));
+    assert_eq!(
+        issue(" Unregistered@Example.Invalid ", vec![f.role; 2], "pl").await?,
+        id
+    );
+    for (address, roles, locale) in [
+        ("different@example.invalid", vec![f.role], "pl"),
+        (email, vec![Uuid::now_v7()], "pl"),
+        (email, vec![f.role], "en"),
+        ("invalid", vec![f.role], "pl"),
+    ] {
+        assert!(matches!(
+            issue(address, roles, locale).await,
+            Err(Error::InvalidInput)
+        ));
+    }
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM staff_invites),
+                (SELECT count(*) FROM outbox WHERE kind='email.staff-invite'),
+                (SELECT count(*) FROM audit_log WHERE action='staff.invite.created')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(effects, (1, 0, 1));
+    worker_pool.close().await;
+    f.close().await
+}
+
+#[tokio::test]
 async fn postgres_request_keys_survive_upgrade_and_verified_legacy_erasure() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let f = Fixture::open_at(Some(20261207100130)).await?;
@@ -1773,17 +1833,51 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
         .await?;
 
     let make_invite = async |email, locale| {
-        let id = f
-            .invites
-            .create(
-                f.inviter,
-                &f.key,
-                email,
-                vec![platform],
-                locale,
-                request(Uuid::now_v7()),
+        let id = if previous_version.is_some() {
+            // Write the pending invitation in the format used by the previous binary.
+            let id = Uuid::now_v7();
+            let token = new_token()?;
+            let mut tx = pool.begin().await?;
+            let expires: OffsetDateTime = sqlx::query_scalar(
+                "INSERT INTO staff_invites
+                    (id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at,
+                     request_key,requires_approval)
+                 VALUES ($1,$2,ARRAY[$3],$4,$5,$6,statement_timestamp(),
+                         statement_timestamp()+interval '48 hours',$7,true)
+                 RETURNING expires_at",
+            )
+            .bind(id)
+            .bind(email)
+            .bind(platform)
+            .bind(f.inviter.account)
+            .bind(token_hash(&token))
+            .bind(locale)
+            .bind(Uuid::now_v7())
+            .fetch_one(&mut *tx)
+            .await?;
+            outbox::enqueue(
+                &mut tx,
+                MAIL_KIND,
+                &json!({"invite":id,"ciphertext":f.key.seal(&token)?}).to_string(),
+                &id.to_string(),
+                expires,
+                DELIVERY_ATTEMPT_BUDGET,
             )
             .await?;
+            tx.commit().await?;
+            id
+        } else {
+            f.invites
+                .create(
+                    f.inviter,
+                    &f.key,
+                    email,
+                    vec![platform],
+                    locale,
+                    request(Uuid::now_v7()),
+                )
+                .await?
+        };
         f.invites.approve(original, id, REASON).await?;
         let payload: String = sqlx::query_scalar(
             "SELECT payload::text FROM outbox WHERE kind=$1 AND idempotency_key=$2",
@@ -1892,6 +1986,9 @@ async fn approver_disposal(previous_version: Option<i64>) -> TestResult {
     let mut detached = before;
     for row in &mut detached {
         row.1 = None;
+        if previous_version.is_some() {
+            row.2["request_proof"] = serde_json::Value::Null;
+        }
     }
     let actual = read_invites().await?;
     assert!(

@@ -48,15 +48,18 @@ pub(crate) struct SharedStaffReturn(Option<String>);
 
 impl SharedStaffReturn {
     pub(crate) fn login_query(&self) -> Option<String> {
-        self.0
-            .as_deref()
-            .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
-            .map(|query| format!("?{query}"))
+        self.destination().and_then(return_query)
     }
 
     pub(crate) fn destination(&self) -> Option<&str> {
         self.0.as_deref()
     }
+}
+
+pub(crate) fn return_query(target: &str) -> Option<String> {
+    serde_urlencoded::to_string([("next", target)])
+        .ok()
+        .map(|query| format!("?{query}"))
 }
 
 /// The shared host keeps public sign-in; validated admin destinations survive it.
@@ -69,13 +72,18 @@ async fn shared_boundary(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if login_path(request.uri().path()) && config.matches_host(request.headers()) {
+    if !config.matches_host(request.headers()) {
+        return next.run(request).await;
+    }
+    if login_path(request.uri().path()) {
         let target = request
             .uri()
             .query()
             .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
             .and_then(|input| shared_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(SharedStaffReturn(target));
+    } else if unlocalized(request.uri().path()) == "/mfa/challenge" {
+        request.extensions_mut().insert(SharedStaffHost);
     }
     next.run(request).await
 }
@@ -222,8 +230,8 @@ pub(crate) async fn shell(
 impl StaffHost {
     pub(crate) fn login_query(&self) -> String {
         self.destination()
-            .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
-            .map_or_else(String::new, |query| format!("?{query}"))
+            .and_then(return_query)
+            .unwrap_or_default()
     }
 
     pub(crate) fn destination(&self) -> Option<&str> {
