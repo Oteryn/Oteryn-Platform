@@ -89,6 +89,7 @@ struct Payment {
     updated_at: String,
     intent_updated_at: String,
     review_version: String,
+    alternate_review_version: Option<String>,
     refund_state: Option<String>,
     refund_exhausted: bool,
     refund_attempts: Option<i32>,
@@ -156,13 +157,27 @@ impl Payment {
     // Bind the policy result when the ledger alone cannot determine the
     // refund status. The queue also reads the ledger digest from old reviews.
     fn form_version(&self, refund_key: &str) -> String {
+        self.form_version_of(&self.review_version, refund_key)
+    }
+
+    // Reviews recorded before the single-reversal digest change carry the
+    // aggregate encoding; their form version stays accepted.
+    fn accepts_form_version(&self, refund_key: &str, version: &str) -> bool {
+        self.form_version(refund_key) == version
+            || self
+                .alternate_review_version
+                .as_deref()
+                .is_some_and(|alternate| self.form_version_of(alternate, refund_key) == version)
+    }
+
+    fn form_version_of(&self, review_version: &str, refund_key: &str) -> String {
         if self.refund_status().is_some()
             || (self.order_coins.is_none() && (self.credited || self.provider != "test"))
         {
-            return self.review_version.clone();
+            return review_version.to_owned();
         }
         let mut digest = Sha256::new();
-        digest.update(self.review_version.as_bytes());
+        digest.update(review_version.as_bytes());
         digest.update(refund_key.as_bytes());
         hex::encode(digest.finalize())
     }
@@ -303,7 +318,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         evidence.refund_settled,evidence.refund_refused,payout.paid_minor AS refund_paid_minor,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
         extract(epoch FROM p.updated_at)::text AS intent_updated_at,
-        version.observed AS review_version,
+        version.observed AS review_version, version.alternate AS alternate_review_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
         (native.exhausted OR legacy.exhausted) AS refund_exhausted,
         COALESCE(coin_job.attempts, job.attempts) AS refund_attempts,
@@ -364,8 +379,10 @@ pub(in crate::commerce) const PAYMENTS: &str = "
     LEFT JOIN coin_purchase_reversals r ON r.order_id=o.id
     LEFT JOIN coin_purchase_holds h ON h.account_id=p.account_id
     CROSS JOIN LATERAL (
-        SELECT COALESCE(SUM(d.owed),0)::bigint AS owed,
-            jsonb_agg(jsonb_build_array(reversal.id,COALESCE(d.owed,0)) ORDER BY reversal.id) AS reversals
+        SELECT COALESCE(SUM(d.owed) FILTER (WHERE d.owed>0),0)::bigint AS owed,
+            MAX(d.owed) FILTER (WHERE reversal.id=r.id) AS native_owed,
+            bool_or(reversal.id IS DISTINCT FROM r.id) AS additional_reversal,
+            jsonb_agg(jsonb_build_array(reversal.id,GREATEST(d.owed,0)) ORDER BY reversal.id) AS reversals
         FROM (
             SELECT r.id WHERE r.payer_account_id=p.account_id
             UNION
@@ -375,7 +392,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             JOIN browser_topup_reversals b ON b.receipt_id=i.id AND b.intent_id=i.intent_id
             WHERE i.intent_id=p.id AND i.account_id=p.account_id AND b.payer=p.account_id
         ) reversal
-        LEFT JOIN coin_outstanding_debts d ON d.reversal_id=reversal.id AND d.account_id=p.account_id AND d.owed>0
+        LEFT JOIN coin_outstanding_debts d ON d.reversal_id=reversal.id AND d.account_id=p.account_id
     ) debt
     LEFT JOIN LATERAL (
         SELECT id FROM coin_purchase_hold_releases WHERE account_id=p.account_id
@@ -416,11 +433,11 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             AND NOT evidence.refund_settled AND NOT evidence.refund_refused AS exhausted
     ) legacy
     CROSS JOIN LATERAL (
-        SELECT encode(sha256(convert_to((jsonb_build_array(
+        SELECT jsonb_build_array(
             p.id,p.account_id,p.provider,p.currency,p.amount,p.state,
             extract(epoch FROM p.updated_at),o.id,o.revision,o.exponent,o.review_required,o.code,
-            r.id,r.kind,r.outcome,
-            CASE WHEN debt.reversals IS NOT NULL THEN jsonb_build_array(debt.owed,debt.reversals) END,
+            r.id,r.kind,r.outcome
+        ) AS prefix, (jsonb_build_array(
             h.hold_id,h.order_id,release.id,
             evidence.refund_settled,evidence.refund_refused,evidence.refund_requested,evidence.credited,
             refund_request.id,extract(epoch FROM refund_request.updated_at),
@@ -436,12 +453,28 @@ pub(in crate::commerce) const PAYMENTS: &str = "
             native_approvals.history,lot.remaining,coin_job.idempotency_key,coin_job.payload
         ) END || CASE WHEN legacy.exhausted AND job.state='running'
             THEN jsonb_build_array('expired_commerce_refund_lease') ELSE '[]'::jsonb END
-        )::text,'UTF8')),'hex') AS observed
+        ) AS suffix,
+        jsonb_build_array(debt.owed,debt.reversals) AS aggregate_debt
+    ) facts
+    CROSS JOIN LATERAL (
+        -- The digest already includes r.id. Keep the legacy nullable debt scalar
+        -- for that evidence alone and hash the full set for additional reversals.
+        SELECT encode(sha256(convert_to((facts.prefix || jsonb_build_array(
+            CASE WHEN debt.additional_reversal THEN facts.aggregate_debt
+                 ELSE to_jsonb(debt.native_owed) END
+        ) || facts.suffix)::text,'UTF8')),'hex') AS observed,
+        -- The aggregate build encoded a native-only reversal as a debt array
+        -- too. Accept that encoding only for the same current facts.
+        CASE WHEN debt.reversals IS NOT NULL AND NOT debt.additional_reversal
+             THEN encode(sha256(convert_to((facts.prefix || jsonb_build_array(
+                 facts.aggregate_debt
+             ) || facts.suffix)::text,'UTF8')),'hex') END AS alternate
     ) version
     LEFT JOIN LATERAL (
         SELECT updated_at FROM commerce_operations
         WHERE target_id=p.id AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
-          AND COALESCE(result->>'evidence_version',result->>'review_version')=version.observed
+          AND COALESCE(result->>'evidence_version',result->>'review_version')
+              IN (version.observed,version.alternate)
         ORDER BY updated_at DESC,id DESC LIMIT 1
     ) review ON true
     CROSS JOIN LATERAL (
@@ -798,7 +831,7 @@ pub(in crate::commerce) async fn record_review(
                 // A delivery retry can change the queue without changing the intent
                 // that was acknowledged. Legacy reviews have only the full digest.
                 let same_intent = intent_version.as_deref().map_or(
-                    observed.review_version == version,
+                    observed.review_version == version || observed.alternate_review_version.as_deref() == Some(version.as_str()),
                     |revision| revision == observed.intent_updated_at,
                 );
                 return if same_intent { Ok(None) } else { Err(Error::Conflict) };
@@ -806,7 +839,7 @@ pub(in crate::commerce) async fn record_review(
             // The form binds the refund eligibility shown to staff when the
             // ledger evidence alone does not determine it.
             let refund_key = observed.refund_key(conn, legacy, native.as_ref().map(|policy| &policy.0)).await?;
-            if observed.form_version(refund_key) != version {
+            if !observed.accepts_form_version(refund_key, &version) {
                 return Err(Error::Conflict);
             }
             let state: IntentState = serde_json::from_value(serde_json::Value::String(observed.state.clone()))
