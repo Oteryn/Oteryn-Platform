@@ -2,7 +2,9 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{ConnectInfo, FromRequest, Multipart, Query, Request, State},
+    extract::{
+        ConnectInfo, FromRequest, Multipart, Path, Query, Request, State, rejection::FormRejection,
+    },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -31,8 +33,60 @@ struct Services {
     pool: PgPool,
     notifications: Option<Arc<oteryn_notify::Notifications>>,
     termination: termination::Terminations,
-    game_enabled: bool,
     intake_enabled: bool,
+    closure_actions: ClosureActions,
+}
+
+/// Which closure actions an owner may take now, from the live closure status.
+#[derive(Clone, Copy)]
+pub(super) struct ClosureActions {
+    intake_enabled: bool,
+    game_enabled: bool,
+}
+
+impl ClosureActions {
+    pub(super) fn new(intake_enabled: bool, game_enabled: bool) -> Self {
+        Self {
+            intake_enabled: intake_enabled && game_enabled,
+            game_enabled,
+        }
+    }
+
+    /// A new request needs open intake and no closure that is pending or
+    /// still waiting for its Game restoration, decided as new intake decides
+    /// it rather than from the displayed Game state.
+    fn intake_available(self, status: Option<&ClosureStatus>) -> bool {
+        self.intake_enabled
+            && status.is_none_or(|state| {
+                state.platform == PlatformState::Cancelled && !state.restoration_pending
+            })
+    }
+
+    /// A pending closure can be cancelled unless its Game close was issued
+    /// while the Game closure boundary is off.
+    fn cancellation_available(self, status: Option<&ClosureStatus>) -> bool {
+        status.is_some_and(|state| pending(state) && (self.game_enabled || !state.close_issued))
+    }
+
+    pub(super) async fn authorize_sudo<'a>(
+        self,
+        db: impl sqlx::PgExecutor<'a>,
+        owner: Uuid,
+    ) -> Result<(), StatusCode> {
+        let status = ClosureStatus::for_owner(db, owner).await.map_err(failure)?;
+        if self.intake_available(status.as_ref()) || self.cancellation_available(status.as_ref()) {
+            Ok(())
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+}
+
+fn pending(state: &ClosureStatus) -> bool {
+    matches!(
+        state.platform,
+        PlatformState::Scheduled | PlatformState::Pending
+    )
 }
 #[derive(Debug)]
 pub(crate) struct TerminationBoundary;
@@ -131,30 +185,55 @@ impl termination::Boundary for TerminationBoundary {
         })
     }
 }
-pub fn configured_router(pool: PgPool, termination: termination::Terminations) -> Router {
-    router(
+/// Fails when the unsubscribe signer is configured but unusable, rather
+/// than serving without the unsubscribe routes.
+pub fn configured_router(
+    pool: PgPool,
+    termination: termination::Terminations,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let signer = oteryn_notify::Unsubscribe::configured_if_set().map_err(|_| {
+        "OTERYN_NOTIFY_UNSUBSCRIBE_URL is not a usable portal unsubscribe route \
+         (https://host/unsubscribe, /en/unsubscribe or /pl/unsubscribe)"
+    })?;
+    Ok(router_with_signer(
         pool,
         termination,
         oteryn_identity::navigation::game_closure_enabled(),
         oteryn_identity::navigation::closure_enabled(),
-    )
+        signer,
+    ))
 }
 
+#[cfg(test)]
 pub(super) fn router(
     pool: PgPool,
     termination: termination::Terminations,
     game_enabled: bool,
     intake_qualified: bool,
 ) -> Router {
-    let notifications = oteryn_notify::Unsubscribe::configured()
-        .ok()
-        .map(|unsubscribe| {
-            Arc::new(oteryn_notify::Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(AccountState(pool.clone())),
-                unsubscribe,
-            })
-        });
+    router_with_signer(
+        pool,
+        termination,
+        game_enabled,
+        intake_qualified,
+        oteryn_notify::Unsubscribe::configured().ok(),
+    )
+}
+
+fn router_with_signer(
+    pool: PgPool,
+    termination: termination::Terminations,
+    game_enabled: bool,
+    intake_qualified: bool,
+    signer: Option<oteryn_notify::Unsubscribe>,
+) -> Router {
+    let notifications = signer.map(|unsubscribe| {
+        Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(AccountState(pool.clone())),
+            unsubscribe,
+        })
+    });
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
@@ -188,7 +267,7 @@ pub(super) fn router(
     if notifications.is_some() {
         routes = routes.merge(Router::new().route(
             "/{lang}/unsubscribe",
-            axum::routing::post(one_click_unsubscribe),
+            axum::routing::post(one_click_unsubscribe).options(probe_unsubscribe),
         ));
     }
     let routes = routes
@@ -197,8 +276,8 @@ pub(super) fn router(
             pool,
             notifications,
             termination,
-            game_enabled,
             intake_enabled,
+            closure_actions: ClosureActions::new(intake_enabled, game_enabled),
         })
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024));
     oteryn_web::ratelimit::finish_routes(routes)
@@ -632,6 +711,30 @@ async fn one_click_unsubscribe(
     unsubscribe(&st, &limiter, l, peer, &headers, &q.token).await
 }
 
+// Verify the same token as the public handlers without creating a browser
+// session, consuming browser rate-limit quota, or changing consent.
+async fn probe_unsubscribe(
+    State(st): State<Services>,
+    Path(lang): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    if !matches!(lang.as_str(), "pl" | "en") {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let token = headers
+        .get(oteryn_notify::UNSUBSCRIBE_PROBE_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    unsubscribe_target(&st, token)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            (header::CACHE_CONTROL.as_str(), "no-store"),
+            (oteryn_notify::UNSUBSCRIBE_PROBE_READY, "1"),
+        ],
+    ))
+}
+
 fn unsubscribe_target<'a>(
     st: &'a Services,
     token: &str,
@@ -745,22 +848,10 @@ async fn deletion(
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let (closure, intake_enabled) = deletion_page(&st.termination, id, st.intake_enabled).await?;
-    let pending = closure.as_ref().is_some_and(|state| {
-        matches!(
-            state.platform,
-            PlatformState::Scheduled | PlatformState::Pending
-        )
-    });
-    let request_enabled = intake_enabled
-        && closure
-            .as_ref()
-            .is_none_or(|state| state.platform == PlatformState::Cancelled);
-    let action = if pending
-        && closure
-            .as_ref()
-            .is_some_and(|state| st.game_enabled || !state.close_issued)
-    {
+    let (closure, _) = deletion_page(&st.termination, id, st.intake_enabled).await?;
+    let pending = closure.as_ref().is_some_and(pending);
+    let request_enabled = st.closure_actions.intake_available(closure.as_ref());
+    let action = if st.closure_actions.cancellation_available(closure.as_ref()) {
         format!("/{}/account/privacy/delete/cancel", l.code())
     } else if request_enabled {
         format!("/{}/account/privacy/delete", l.code())
@@ -905,13 +996,23 @@ async fn cancel(
     Extension(s): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Form(input): Form<DeleteInput>,
+    input: Result<Form<DeleteInput>, FormRejection>,
 ) -> Result<Response, StatusCode> {
     let limiter = supplied.map(|v| v.0).unwrap_or_else(|| st.limiter.clone());
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    if !st.termination.has_pending(id).await.map_err(failure)? {
+    let closure = st.termination.latest_status(id).await.map_err(failure)?;
+    if !closure.as_ref().is_some_and(pending) {
         return Err(StatusCode::NOT_FOUND);
     }
+    // An issued Game close cannot be withdrawn while the boundary is off;
+    // refuse before the form or the shared quota is used.
+    if !st.closure_actions.cancellation_available(closure.as_ref()) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let Form(input) = match input {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if let Err(r) = rate(
         &limiter,
         &headers,
@@ -1213,6 +1314,7 @@ mod deletion_tests {
                     service.clone(),
                     intake,
                     true,
+                    intake,
                 ))
                 .layer(Extension(Language::En));
             let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
@@ -1648,6 +1750,7 @@ mod deletion_tests {
                 .await?;
         let runtime = crate::account_closure::configured(pool.clone())?;
         let app = configured_router(pool.clone(), runtime.terminations)
+            .map_err(|error| error.to_string())?
             .layer(Extension(Language::En))
             .layer(Extension(ConnectInfo(
                 "127.0.0.1:12345".parse::<SocketAddr>()?,
@@ -1812,3 +1915,7 @@ mod proof_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "account_lifecycle_unsubscribe_tests.rs"]
+mod unsubscribe_tests;

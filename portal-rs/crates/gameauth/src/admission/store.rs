@@ -448,14 +448,29 @@ async fn final_validity(
     response: &[u8],
     expires: i64,
 ) -> Result<PreparedResponse, Error> {
-    let recovery_expires = if request.protocol == 3 {
-        sqlx::query_scalar::<_, Option<i64>>("SELECT max(expires_at) FROM native_recovery_handles WHERE attempt_ref=$1 AND revoked_at IS NULL")
-            .bind(request.attempt_ref).fetch_one(&mut *db).await.map_err(|_| Error::Unavailable)?
+    let (recovery_expires, device_expires) = if request.protocol == 3 {
+        // The freshly minted or replaced handle and its family are already
+        // locked. Its device idle lease can end before the handle's expiry.
+        sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT h.expires_at, LEAST(d.absolute_expires_at, d.idle_expires_at)
+             FROM native_recovery_handles h LEFT JOIN device_sessions d ON d.id=h.device_family_id
+             WHERE h.attempt_ref=$1 AND h.revoked_at IS NULL ORDER BY h.expires_at DESC LIMIT 1",
+        )
+        .bind(request.attempt_ref)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .map_or((None, None), |(expires, device)| (Some(expires), device))
     } else {
-        None
+        (None, None)
     };
     let at = now(db).await?;
-    PreparedResponse::new(response, expires, at, recovery_expires)
+    let mut prepared = PreparedResponse::new(response, expires, at, recovery_expires)?;
+    if device_expires.is_some() {
+        prepared.recovery_lease_expires = device_expires;
+        prepared.finish()?;
+    }
+    Ok(prepared)
 }
 pub(super) struct PreparedResponse {
     response: Vec<u8>,
@@ -463,6 +478,8 @@ pub(super) struct PreparedResponse {
     at: i64,
     recovery_expires: Option<i64>,
     recovery_authority_expires: Option<i64>,
+    /// The bound device family's lease; the handle is not advertised past it.
+    recovery_lease_expires: Option<i64>,
     measured: std::time::Instant,
 }
 impl PreparedResponse {
@@ -478,6 +495,7 @@ impl PreparedResponse {
             at,
             recovery_expires,
             recovery_authority_expires: None,
+            recovery_lease_expires: None,
             measured: std::time::Instant::now(),
         };
         prepared.finish()?;
@@ -500,6 +518,12 @@ impl PreparedResponse {
             // The recovery caller maps this rejection to HandleRejected.
             return Err(Error::TicketRejected);
         }
-        wire::refresh_validity(&self.response, self.expires, now, self.recovery_expires)
+        // Recovery needs a live device lease, so advertise the earlier deadline;
+        // an ended lease leaves no remaining time and omits the handle.
+        let recovery_expires = self.recovery_expires.map(|handle| {
+            self.recovery_lease_expires
+                .map_or(handle, |lease| handle.min(lease))
+        });
+        wire::refresh_validity(&self.response, self.expires, now, recovery_expires)
     }
 }

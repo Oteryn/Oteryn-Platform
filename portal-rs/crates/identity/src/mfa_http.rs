@@ -208,6 +208,7 @@ fn compose_with_snapshot(
         }
     }
     let panel = oteryn_admin::web::PanelConfig::configured().unwrap_or_default();
+    let panel = (!staff_host::shares_configured_public_host(&panel.host)).then_some(panel);
     let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.pool(),
@@ -241,11 +242,13 @@ fn compose_with_snapshot(
         .layer(axum::middleware::from_fn(rewrite_login))
 }
 async fn mfa_session(
-    State((layer, panel)): State<(SessionLayer, oteryn_admin::web::PanelConfig)>,
+    State((layer, panel)): State<(SessionLayer, Option<oteryn_admin::web::PanelConfig>)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    if panel.matches_host(request.headers()) {
+    if let Some(panel) = panel
+        && panel.matches_host(request.headers())
+    {
         // Keep the shared CSRF policy's other settings.
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
         csrf.trusted_origins = vec![panel.csrf_origin()];

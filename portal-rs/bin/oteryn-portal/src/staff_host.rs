@@ -89,6 +89,11 @@ async fn shared_boundary(
     next.run(request).await
 }
 
+/// A panel host shared with the public site keeps the public CSRF origin.
+pub(crate) fn shares_configured_public_host(host: &str) -> bool {
+    shares_public_host(host, std::env::var("OTERYN_PUBLIC_ORIGIN").ok().as_deref())
+}
+
 fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
     // Uri discards fragments when parsing, so reject those from the raw origin.
     let Some(origin) = public_origin

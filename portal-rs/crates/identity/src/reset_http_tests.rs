@@ -110,6 +110,68 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
 }
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+#[tokio::test]
+async fn disabled_reset_is_unreachable_and_unlinked_in_both_languages() -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_DISABLED_RESET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "reset_http::tests::disabled_reset_is_unreachable_and_unlinked_in_both_languages",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_PASSWORD_RESET", "false")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return Ok(());
+    }
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug='support')")
+        .execute(&db.pool).await?;
+    let app =
+        configured_router(db.pool.clone()).merge(oteryn_content::pages::router(db.pool.clone()));
+    for lang in ["en", "pl"] {
+        for (method, route) in [
+            ("GET", "forgot-password"),
+            ("POST", "forgot-password"),
+            ("GET", "reset-password"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(format!("/{lang}/{route}"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        }
+        let r = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/{lang}/support"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(r.status(), StatusCode::OK);
+        let html = String::from_utf8(axum::body::to_bytes(r.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains(&format!("href=\"/{lang}/forgot-password\"")));
+    }
+    assert_eq!(oteryn_db::outbox::counts(&db.pool).await?.pending, 0);
+    let mut worker = crate::worker::Registry::default();
+    crate::reset_delivery::register(&mut worker, db.pool.clone())?;
+    assert!(!worker.handles("email.password-reset"));
+    db.close().await
+}
+
 fn post(path: &str, cookie: &str, body: String) -> axum::http::Request<axum::body::Body> {
     let mut request = axum::http::Request::new(axum::body::Body::from(body));
     *request.method_mut() = axum::http::Method::POST;
@@ -741,6 +803,226 @@ async fn browser_backup_key_reissue() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn browser_restarts_backup_reissue_after_lost_response() -> TestResult {
+    for lang in ["en", "pl"] {
+        let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+        let password = "original password";
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES ($1,$2,'en','active',now()) RETURNING id",
+        )
+        .bind(RESET_PRIMARY)
+        .bind(oteryn_identity::password::hash(password)?)
+        .fetch_one(&db.pool)
+        .await?;
+        let email = "backup@example.test";
+        sqlx::query(
+            "INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,now())",
+        )
+        .bind(id)
+        .bind(email)
+        .execute(&db.pool)
+        .await?;
+        let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+        let make_app = |ip: &str, enabled| -> Result<Router, Box<dyn std::error::Error>> {
+            Ok(test_router(
+                db.pool.clone(),
+                Some(key.clone()),
+                SessionLayer::new(db.pool.clone()),
+                Enabled(enabled),
+            )
+            .layer(Extension(ConnectInfo(ip.parse::<SocketAddr>()?))))
+        };
+        let app = make_app("127.0.0.2:2345", true)?;
+        let forgot = format!("/{lang}/forgot-password");
+        let (cookie, html) = reissue_browser(&app, &forgot).await?;
+        let request = serde_urlencoded::to_string([
+            ("_csrf", reissue_field(&html, "_csrf")?),
+            ("email", email),
+        ])?;
+        assert_eq!(
+            app.clone()
+                .oneshot(post(&forgot, &cookie, request))
+                .await?
+                .status(),
+            StatusCode::FOUND
+        );
+        let token = queued_reset_tokens(&db.pool, &key)
+            .await?
+            .pop()
+            .ok_or("reset link")?;
+        let link = format!("/{lang}/reset-password/{token}");
+        let start = format!("/{lang}/reset-password/reissue/start");
+        let confirm = format!("/{lang}/reset-password/reissue/confirm");
+        let form = |html: &str, token: &str| -> Result<String, Box<dyn std::error::Error>> {
+            Ok(serde_urlencoded::to_string([
+                ("_csrf", reissue_field(html, "_csrf")?),
+                ("email", email),
+                ("token", token),
+            ])?)
+        };
+        let disabled = make_app("127.0.0.2:2345", false)?;
+        let (cookie, html) = reissue_browser(&disabled, &link).await?;
+        assert!(!html.contains(&start));
+        assert_eq!(
+            disabled
+                .clone()
+                .oneshot(post(&start, &cookie, form(&html, &token)?))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            disabled
+                .oneshot(post(&confirm, &cookie, String::new()))
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let (cookie, html) = reissue_browser(&app, &link).await?;
+        assert!(html.contains(&format!("formaction=\"{start}\"")));
+        let original = app
+            .oneshot(post(&start, &cookie, form(&html, &token)?))
+            .await?;
+        assert_eq!(original.status(), StatusCode::OK);
+        assert_eq!(original.headers()["cache-control"], "no-store");
+        // Keep the discarded response only to check that its candidate cannot win.
+        let original = String::from_utf8(
+            axum::body::to_bytes(original.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        let window = || {
+            use sqlx::types::time::OffsetDateTime;
+            sqlx::query_as::<_, (OffsetDateTime, OffsetDateTime)>(
+                "SELECT used_at,key_reissue_expires_at FROM account_password_resets WHERE account_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&db.pool)
+        };
+        let deadline = window().await?;
+
+        // Recreate the router/session layer and reopen the email in the same browser.
+        let app = make_app("127.0.0.3:2345", true)?;
+        let (other_cookie, other_html) = reissue_browser(&app, &link).await?;
+        for (browser, body, expected) in [
+            (
+                &other_cookie,
+                form(&other_html, &token)?,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                &cookie,
+                form(&html, "malformed")?,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                &cookie,
+                format!("email={email}&token={token}"),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&start, browser, body))
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+        let reopened = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get(&link)
+                    .header("cookie", &cookie)
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(reopened.status(), StatusCode::OK);
+        let reopened = String::from_utf8(
+            axum::body::to_bytes(reopened.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        let start_form = form(&reopened, &token)?;
+        let retry = app
+            .clone()
+            .oneshot(post(&start, &cookie, start_form.clone()))
+            .await?;
+        assert_eq!(
+            retry.status(),
+            StatusCode::OK,
+            "{lang}: restart after lost response"
+        );
+        assert_eq!(retry.headers()["cache-control"], "no-store");
+        assert_eq!(
+            window().await?,
+            deadline,
+            "restart must preserve the spent link and grant expiry"
+        );
+        assert_eq!(queued_reset_tokens(&db.pool, &key).await?, [token]);
+        let retry = String::from_utf8(
+            axum::body::to_bytes(retry.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(retry.contains(if lang == "en" {
+            "reopen the original link in this browser"
+        } else {
+            "otwórz pierwotny link w tej przeglądarce"
+        }));
+        assert!(retry.contains(&format!("href=\"{forgot}\"")));
+        let confirmation = |html: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let raw = html
+                .split_once("<code>")
+                .and_then(|(_, part)| part.split_once("</code>"))
+                .ok_or("replacement key")?
+                .0;
+            Ok(serde_urlencoded::to_string([
+                ("_csrf", reissue_field(html, "_csrf")?),
+                ("grant", reissue_field(html, "grant")?),
+                ("recovery_key", raw),
+                ("current_password", password),
+            ])?)
+        };
+        let current = confirmation(&retry)?;
+        for (body, expected) in [
+            (confirmation(&original)?, StatusCode::UNPROCESSABLE_ENTITY),
+            (current.clone(), StatusCode::OK),
+            (current.clone(), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post(&confirm, &cookie, body))
+                    .await?
+                    .status(),
+                expected
+            );
+        }
+        assert_eq!(
+            app.oneshot(post(&start, &cookie, start_form))
+                .await?
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let digest: String = sqlx::query_scalar(
+            "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1 AND confirmed_at IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?;
+        let candidate: ReissueConfirmation = serde_urlencoded::from_str(&current)?;
+        assert!(oteryn_identity::password::verify(
+            &oteryn_identity::recovery_key::normalize(&candidate.recovery_key),
+            &digest,
+        ));
+        db.close().await?;
+    }
+    Ok(())
+}
+
 fn reissue_field<'a>(html: &'a str, name: &str) -> Result<&'a str, &'static str> {
     html.split(&format!("name=\"{name}\" value=\""))
         .nth(1)
@@ -1165,5 +1447,220 @@ async fn forgot_password_ignores_unusable_backup_proof_on_primary() -> TestResul
     // Switching channels does not mutate the worker's live claim.
     assert!(oteryn_db::outbox::finish(&db.pool, claim, None, false).await?);
     assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn staff_cancelled_legacy_reset_can_be_resent_in_both_locales() -> TestResult {
+    use axum::{body::Body, http::Request};
+    use oteryn_admin::web::{PanelConfig, PortalIdentity};
+
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let staff: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES('staff@example.test','fixture','en','active',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let role: uuid::Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('mail_operator') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(staff)
+        .bind(role)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission) VALUES
+         ($1,'admin.access'),($1,'mail.outbox.view')",
+    )
+    .bind(role)
+    .execute(pool)
+    .await?;
+    let admin = |admin_panel| {
+        let identity = PortalIdentity::configured_from(pool.clone(), &|name| {
+            (name == "OTERYN_MFA_KEY").then(|| "07".repeat(32))
+        });
+        oteryn_admin::web::router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel,
+                host: "staff.example.test".into(),
+            },
+            identity.clone(),
+            identity,
+        )
+    };
+    let outbox = "/admin/mail-outbox";
+    let staff_request = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("host", "staff.example.test")
+            .header("origin", "https://staff.example.test")
+    };
+
+    for (lang, source) in [("en", 2), ("pl", 3)] {
+        let public = |request_enabled| {
+            router(
+                pool.clone(),
+                Some(key.clone()),
+                SessionLayer::new(pool.clone()),
+                Enabled(true),
+                request_enabled,
+            )
+            .layer(Extension(BrowserLogin(true)))
+            .layer(Extension(ConnectInfo(SocketAddr::from((
+                [127, 0, 0, source],
+                1234,
+            )))))
+        };
+        let recovery = format!("/{lang}/forgot-password");
+        let (cookie, form) = reissue_browser(&public(true), &recovery).await?;
+        let csrf = reissue_field(&form, "_csrf")?;
+        let (staff_cookie, staff_form) = reissue_browser(&public(true), &recovery).await?;
+        let staff_csrf = reissue_field(&staff_form, "_csrf")?;
+        crate::test_staff::browser(pool, staff, &staff_cookie).await?;
+
+        let email = format!("{lang}@example.test");
+        let account: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+             VALUES($1,'fixture',$2,'active',now()) RETURNING id",
+        )
+        .bind(&email)
+        .bind(lang)
+        .fetch_one(pool)
+        .await?;
+        let request = || post(&recovery, &cookie, format!("_csrf={csrf}&email={email}"));
+        assert_eq!(
+            public(false).oneshot(request()).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let reissue = format!("/{lang}/reset-password/reissue/start");
+        for enabled in [false, true] {
+            let response = public(enabled)
+                .oneshot(post(
+                    &reissue,
+                    &cookie,
+                    format!("_csrf={csrf}&email=invalid"),
+                ))
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let html = String::from_utf8(
+                axum::body::to_bytes(response.into_body(), 100_000)
+                    .await?
+                    .to_vec(),
+            )?;
+            assert_eq!(html.contains(&format!("href=\"{recovery}\"")), enabled);
+        }
+        sqlx::query("ALTER TABLE outbox DISABLE TRIGGER capture_mail_reset_issuance")
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            public(true).oneshot(request()).await?.status(),
+            StatusCode::FOUND
+        );
+        sqlx::query("ALTER TABLE outbox ENABLE TRIGGER capture_mail_reset_issuance")
+            .execute(pool)
+            .await?;
+        let job: uuid::Uuid = sqlx::query_scalar(
+            "SELECT id FROM outbox WHERE kind='email.password-reset'
+             AND payload->>'account_id'=$1::uuid::text AND mail_reset_issued_at IS NULL",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        let cancel = |csrf: &str, id: &str| {
+            let filters = format!("lang={lang}");
+            staff_request("/admin/mail-outbox/cancel")
+                .method("POST")
+                .header("cookie", &staff_cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string([
+                    ("_csrf", csrf),
+                    ("id", id),
+                    ("attempts", "0"),
+                    ("filters", &filters),
+                ])?))
+                .map_err(Box::<dyn std::error::Error>::from)
+        };
+        let job_id = job.to_string();
+        let denied = admin(false).oneshot(cancel(staff_csrf, &job_id)?).await?;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+        let denied = admin(true).oneshot(cancel(staff_csrf, &job_id)?).await?;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission) VALUES($1,'mail.outbox.cancel')",
+        )
+        .bind(role)
+        .execute(pool)
+        .await?;
+        for (csrf, id, status) in [
+            ("bad", job_id.as_str(), StatusCode::FORBIDDEN),
+            (staff_csrf, "bad", StatusCode::BAD_REQUEST),
+            (staff_csrf, job_id.as_str(), StatusCode::SEE_OTHER),
+            (staff_csrf, job_id.as_str(), StatusCode::CONFLICT),
+        ] {
+            assert_eq!(
+                admin(true).oneshot(cancel(csrf, id)?).await?.status(),
+                status
+            );
+        }
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE role_id=$1 AND permission='mail.outbox.cancel'",
+        )
+        .bind(role)
+        .execute(pool)
+        .await?;
+        let original: Vec<u8> = sqlx::query_scalar(
+            "UPDATE account_password_resets SET created_at=now()-interval '61 seconds'
+             WHERE account_id=$1 RETURNING token_hash",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            public(true).oneshot(request()).await?.status(),
+            StatusCode::FOUND
+        );
+        let (fresh, pending, cancelled): (Vec<u8>, i64, i64) = sqlx::query_as(
+            "SELECT r.token_hash, count(*) FILTER (WHERE m.state='pending' AND o.mail_reset_issued_at=r.created_at),
+                    count(*) FILTER (WHERE m.state='cancelled' AND o.mail_reset_issued_at IS NOT NULL)
+             FROM outbox o JOIN admin_mail_outbox m ON m.id=o.id
+             JOIN account_password_resets r ON o.payload->>'account_id'=r.account_id::text
+             WHERE r.account_id=$1 GROUP BY r.token_hash",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?;
+        assert_ne!(fresh, original);
+        assert_eq!((pending, cancelled), (1, 1));
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mail.outbox.cancelled' AND target=$2",
+        )
+        .bind(staff)
+        .bind(&job_id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(audited, 1);
+        let list = admin(true)
+            .oneshot(
+                staff_request(&format!("{outbox}?lang={lang}&kind=email.password-reset"))
+                    .header("cookie", staff_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(list.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(list.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\"")));
+        assert!(html.contains(&format!("data-job-id=\"{job}\" data-state=\"cancelled\"")));
+        assert!(!html.contains(&email));
+    }
     db.close().await
 }

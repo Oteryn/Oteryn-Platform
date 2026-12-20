@@ -351,6 +351,7 @@ impl Handler for Mailer {
                 DeliveryOutcome::Deferred(reason) => {
                     Err(reason.unwrap_or("delivery deferred").into())
                 }
+                DeliveryOutcome::Rejected(error) => Err(error),
             }
         })
     }

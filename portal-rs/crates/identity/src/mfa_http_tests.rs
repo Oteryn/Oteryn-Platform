@@ -3553,3 +3553,182 @@ async fn totp_login_challenge_offers_no_email_code() -> Result<(), Box<dyn std::
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('replace@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enroll")?;
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
+        .build()?;
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let mut codes = mfa
+        .confirm(id, "test password", &totp.generate(start - 30).to_string())
+        .await?
+        .ok_or("confirm")?;
+    let hashes = || {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT code_hash FROM account_recovery_codes WHERE account_id=$1 ORDER BY code_hash",
+        )
+        .bind(id)
+        .fetch_all(&db.pool)
+    };
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa.clone(),
+        SessionLayer::new(db.pool.clone()),
+        false,
+    );
+    let peer = ConnectInfo(SocketAddr::from(([192, 0, 2, 83], 1234)));
+    let session_cookie = |response: &Response| {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .rfind(|v| !v.contains("Max-Age=0"))
+            .and_then(|v| v.split(';').next())
+            .map(str::to_owned)
+            .ok_or("cookie")
+    };
+    let html = async |response: Response| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await?
+                .to_vec(),
+        )?)
+    };
+    let csrf_of = |html: &str| {
+        html.split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .map(str::to_owned)
+            .ok_or("csrf")
+    };
+    let get = |path: &str, cookie: &str| {
+        axum::http::Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(axum::body::Body::empty())
+    };
+    let post = |path: &str, cookie: &str, body: String| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(peer)
+            .body(axum::body::Body::from(body))
+    };
+    for (step, lang) in ["en", "pl"].into_iter().enumerate() {
+        // The owner signs in with a saved recovery code and replaces the set.
+        let page = app
+            .clone()
+            .oneshot(get(&format!("/{lang}/login"), "")?)
+            .await?;
+        let guest = session_cookie(&page)?;
+        let csrf = csrf_of(&html(page).await?)?;
+        let signed = app
+            .clone()
+            .oneshot(post(
+                &format!("/{lang}/login"),
+                &guest,
+                format!("_csrf={csrf}&email=replace%40example.test&password=test+password"),
+            )?)
+            .await?;
+        assert_eq!(
+            signed.headers()[header::LOCATION],
+            format!("/{lang}/mfa/challenge").as_str()
+        );
+        let pending = session_cookie(&signed)?;
+        let challenge = app
+            .clone()
+            .oneshot(get(&format!("/{lang}/mfa/challenge"), &pending)?)
+            .await?;
+        let csrf = csrf_of(&html(challenge).await?)?;
+        let verified = app
+            .clone()
+            .oneshot(post(
+                &format!("/{lang}/mfa/challenge"),
+                &pending,
+                format!("_csrf={csrf}&code={}", codes[0]),
+            )?)
+            .await?;
+        assert_eq!(verified.status(), StatusCode::FOUND);
+        let cookie = session_cookie(&verified)?;
+        let settings = app
+            .clone()
+            .oneshot(get(&format!("/{lang}/mfa"), &cookie)?)
+            .await?;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let page = html(settings).await?;
+        assert!(page.contains(&format!("action=\"/{lang}/mfa/manage\"")));
+        assert!(page.contains("value=\"rotate_codes\""));
+        assert!(!page.contains("<textarea"));
+        let csrf = csrf_of(&page)?;
+        let previous = hashes().await?;
+        assert_eq!(previous.len(), 7);
+        let code = totp.generate(start + 30 * step as u64);
+        let refused = app
+            .clone()
+            .oneshot(post(
+                &format!("/{lang}/mfa/manage"),
+                &cookie,
+                format!("_csrf={csrf}&action=rotate_codes&password=wrong&code={code}"),
+            )?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(hashes().await?, previous);
+        let replaced = app
+            .clone()
+            .oneshot(post(
+                &format!("/{lang}/mfa/manage"),
+                &cookie,
+                format!("_csrf={csrf}&action=rotate_codes&password=test+password&code={code}"),
+            )?)
+            .await?;
+        assert_eq!(replaced.status(), StatusCode::OK);
+        assert_eq!(replaced.headers()[header::CONTENT_LANGUAGE], lang);
+        let page = html(replaced).await?;
+        let shown: Vec<String> = page
+            .split("rows=\"2\">")
+            .skip(1)
+            .filter_map(|rest| rest.split("</textarea>").next())
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(shown.len(), 8, "{page}");
+        let current = hashes().await?;
+        assert_eq!(current.len(), 8);
+        assert!(current.iter().all(|hash| !previous.contains(hash)));
+        assert!(codes.iter().all(|old| !shown.contains(old)));
+        // The replacement signs the browser out; the new codes are the way back in.
+        let signed_out = app
+            .clone()
+            .oneshot(get(&format!("/{lang}/mfa"), &cookie)?)
+            .await?;
+        assert_eq!(
+            signed_out.headers()[header::LOCATION],
+            format!("/{lang}/login").as_str()
+        );
+        codes = shown;
+    }
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='mfa.recovery_codes_rotated'",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(audits, 2);
+    db.close().await
+}

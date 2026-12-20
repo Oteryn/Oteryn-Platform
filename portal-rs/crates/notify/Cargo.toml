@@ -24,6 +24,12 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 url = "2.5"
 rustls-pki-types = "1"
+bytes = "1"
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "aws-lc-rs", "native-tokio"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+thiserror = "2"
 
 [dev-dependencies]
 oteryn-db = { workspace = true, features = ["test-support"] }
