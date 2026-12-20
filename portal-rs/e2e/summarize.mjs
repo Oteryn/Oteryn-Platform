@@ -3,8 +3,24 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {loadInventory, matchesNavigationEvidence, navigationCoverage, profile, projects as requiredProjects, routeCoverage, routePassedInEveryProject, routeRows} from './matrix.mjs';
-const root=path.resolve(import.meta.dirname,'..');
+import { inventoryDigest, validateCapture } from './ledger/capture.mjs';
+
+const repository = path.resolve(import.meta.dirname, '../..');
+const git = (...args) => execFileSync('git', args, { cwd: repository, encoding: 'utf8' });
+const sourceTreeExcludes = ['e2e/REPORT.md', 'e2e/qualification.json', 'e2e/COVERAGE.md'];
+const sourcePaths = ['portal-rs', ...sourceTreeExcludes.map(file => `:(exclude)portal-rs/${file}`)];
 const raw=JSON.parse(fs.readFileSync(process.argv[2]||new URL('./test-results/results.json',import.meta.url),'utf8'));
+const capture = validateCapture(raw.config?.metadata?.ledger);
+if (capture.revision !== git('rev-parse', 'HEAD').trim()) {
+  throw new Error('The Playwright capture revision does not match HEAD. Check out the captured revision or rerun Playwright.');
+}
+if (capture.inventory !== inventoryDigest()) {
+  throw new Error('The route and form inventory does not match the Playwright capture.');
+}
+if (git('status', '--porcelain', '--untracked-files=normal', '--', ...sourcePaths)) {
+  throw new Error('Qualification requires a clean portal-rs source tree.');
+}
+
 const inventory=loadInventory();
 const evidence=new Map();
 const cases=[];
@@ -31,10 +47,10 @@ const routes=routeCoverage(inventory, routeRows, (title, probe) =>
  routePassedInEveryProject(title, probe, requiredProjects, cases, evidence));
 const sections=navigationCoverage(inventory, (title, row) =>
  passedInEveryProject(title, 'navigation.spec.mjs', attachments => matchesNavigationEvidence(attachments, row)));
-const files=execFileSync('git',['ls-files','--cached','--others','--exclude-standard','portal-rs'],{cwd:path.dirname(root),encoding:'utf8'}).trim().split('\n').filter(f=>!['portal-rs/e2e/REPORT.md','portal-rs/e2e/qualification.json','portal-rs/e2e/COVERAGE.md'].includes(f)).sort();
+const files=git('ls-files','-z','--cached','--',...sourcePaths).split('\0').filter(Boolean).sort();
 const hash=crypto.createHash('sha256');
-for(const file of files){hash.update(file);hash.update('\0');hash.update(fs.readFileSync(path.join(path.dirname(root),file)));hash.update('\0');}
-const qualification={schemaVersion:3,profile,testedHead:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),sourceTreeSha256:hash.digest('hex'),sourceTreeExcludes:['e2e/REPORT.md','e2e/qualification.json','e2e/COVERAGE.md'],startedAt:raw.stats.startTime,durationMs:raw.stats.duration,projects:counts,coverage:{routes:routes.length,covered:routes.filter(r=>r.result==='PASS').length,notApplicable:routes.filter(r=>r.result==='NOT_APPLICABLE').length,uncovered:routes.filter(r=>r.result==='UNCOVERED').length,sections:sections.length,sectionsCovered:sections.filter(r=>r.result==='PASS').length},cases,routes,sections};
+for(const file of files){hash.update(file);hash.update('\0');hash.update(fs.readFileSync(path.join(repository,file)));hash.update('\0');}
+const qualification={schemaVersion:3,profile,testedHead:capture.revision,sourceTreeSha256:hash.digest('hex'),sourceTreeExcludes,startedAt:raw.stats.startTime,durationMs:raw.stats.duration,projects:counts,coverage:{routes:routes.length,covered:routes.filter(r=>r.result==='PASS').length,notApplicable:routes.filter(r=>r.result==='NOT_APPLICABLE').length,uncovered:routes.filter(r=>r.result==='UNCOVERED').length,sections:sections.length,sectionsCovered:sections.filter(r=>r.result==='PASS').length},cases,routes,sections};
 qualification.runnerErrors=raw.errors?.length||0;
 qualification.status=projects.length===requiredProjects.length&&requiredProjects.every(project=>projects.includes(project))&&cases.length>0&&cases.every(c=>c.expected==='passed'&&c.status==='passed'&&c.attempts===1)&&!qualification.runnerErrors&&!qualification.coverage.uncovered&&qualification.coverage.sectionsCovered===sections.length?'PASS':'FAIL';
 fs.writeFileSync(new URL('./qualification.json',import.meta.url),JSON.stringify(qualification,null,2)+'\n');
