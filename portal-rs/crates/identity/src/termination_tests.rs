@@ -2146,6 +2146,10 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
             .await?;
         let historical = staff_invite_fixture(&db, &address, issuer, None, 33, locale).await?;
 
+        // The replacement address has no verified owner at issuance.
+        let replacement = "replacement@example.invalid";
+        let unowned = staff_invite_fixture(&db, replacement, issuer, None, 32, locale).await?;
+
         let authority = Arc::new(BoundaryFixture::default());
         let email_change = Service {
             pool: db.pool.clone(),
@@ -2154,8 +2158,8 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
             origin: "https://portal.example.invalid".into(),
         };
         let change = Request {
-            email: "replacement@example.invalid".into(),
-            email_confirmation: "replacement@example.invalid".into(),
+            email: replacement.into(),
+            email_confirmation: replacement.into(),
             current_password: "termination test password".into(),
             proof: original_holder.to_string(),
             recovery: true,
@@ -2222,7 +2226,7 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
             ids.sort_unstable();
             Ok::<_, Box<dyn std::error::Error>>(ids)
         };
-        assert_eq!(exported_invites().await?, [historical, recent]);
+        assert_eq!(exported_invites().await?, [historical, unowned, recent]);
 
         let terminations = service(&db, authority)?;
         let (first, second) = if later_holder_first {
@@ -2248,14 +2252,13 @@ async fn postgres_reassigned_address_disposal_uses_invite_issuance_owner() -> Te
 
             assert_staff_invites(&db, &[historical], still_open == Some(original_holder)).await?;
             assert_staff_invites(&db, &[recent], still_open == Some(later_holder)).await?;
-            let expected_export = still_open.map(|holder| {
-                if holder == original_holder {
-                    historical
-                } else {
-                    recent
-                }
-            });
-            assert_eq!(exported_invites().await?, expected_export.as_slice());
+            assert_staff_invites(&db, &[unowned], true).await?;
+            let expected_export = match still_open {
+                Some(holder) if holder == original_holder => vec![historical, unowned],
+                Some(_) => vec![unowned, recent],
+                None => vec![unowned],
+            };
+            assert_eq!(exported_invites().await?, expected_export);
             if still_open == Some(original_holder) {
                 let removed: bool =
                     sqlx::query_scalar("SELECT platform_erase_legacy_staff_invites($1,$2)")
