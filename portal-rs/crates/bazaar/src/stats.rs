@@ -2,13 +2,10 @@
 //!
 //! `StatsSource` is the narrow read seam for aggregation. It must read settlement completion,
 //! current privacy authorization and recovery fences atomically, never raw snapshots or bids.
-//! No game commands, outbox dispatch, money mutations or retained caches are needed here.
-//!
-//! Provisional calculation bounds: at most 90 days and 10,000 observations, five
-//! samples per published cohort, similarity within ten percent of target level.
-//! These are conservative implementation choices, not an accepted public privacy
-//! policy. Production adapters must remain unavailable until that policy (including
-//! permitted cohorts and protection against differencing queries) is approved.
+//! History valuations for completed character auctions use fixed, disjoint level bands,
+//! a closed UTC window of 90 days and at least five sales per world, vocation, band
+//! and currency. The history adapter caches both rounded prices and suppression for
+//! the UTC day. Projection-based statistics use their existing Game read seam.
 
 #[path = "stats_http.rs"]
 mod stats_http;
@@ -22,9 +19,45 @@ use std::{
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-/// Conservative suppression pending acceptance of G-7's public aggregation policy.
 const MIN_SAMPLES: usize = 5;
 const MAX_ROWS: usize = 10_000;
+
+// Consecutive integer bands never overlap. Levels in gaps are ineligible.
+pub(crate) const LEVEL_BANDS: &[i32] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 18, 23, 29, 36, 45, 56, 70, 86, 106, 130, 160, 196, 240,
+    294, 360, 441, 540, 661, 809, 990, 1211, 1481, 1811, 2215, 2708, 3310, 4046, 4946,
+];
+
+pub(crate) fn band_bounds(centre: i32) -> Result<(i32, i32), Error> {
+    if LEVEL_BANDS.binary_search(&centre).is_err() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(((centre * 9 + 9) / 10, centre * 11 / 10))
+}
+
+pub(crate) fn character_valuation(mut prices: Vec<i64>) -> Option<[String; 3]> {
+    if prices.len() < MIN_SAMPLES {
+        return None;
+    }
+    prices.sort_unstable();
+    let last = prices.len() - 1;
+    let median_twice = i128::from(prices[last / 2]) + i128::from(prices[prices.len() / 2]);
+    Some([
+        round_price(median_twice),
+        round_price(2 * i128::from(prices[last / 4])),
+        round_price(2 * i128::from(prices[last - last / 4])),
+    ])
+}
+
+fn round_price(twice: i128) -> String {
+    if twice < 20 && twice % 2 == 1 {
+        return format!("{}.5", twice / 2);
+    }
+    let digits = (twice / 2).ilog10();
+    let step = 10_i128.pow(digits.saturating_sub(1));
+    // Round the exact half-unit median once, with ties rounded up.
+    ((twice + step) / (2 * step) * step).to_string()
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatsFlags {
