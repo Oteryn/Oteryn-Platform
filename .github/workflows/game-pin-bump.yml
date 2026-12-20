@@ -68,11 +68,15 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
-          if docker manifest inspect "ghcr.io/oteryn/oteryn-full-stack-game:$STAGING" >/dev/null 2>&1; then
+          if docker manifest inspect "ghcr.io/oteryn/oteryn-full-stack-game:$STAGING" >/dev/null 2>inspect.err; then
             echo 'published=true' >> "$GITHUB_OUTPUT"
-          else
+          elif grep -qi 'manifest unknown\|no such manifest\|not found' inspect.err; then
             echo 'Staging image is not published yet; nothing to propose.' >> "$GITHUB_STEP_SUMMARY"
             echo 'published=false' >> "$GITHUB_OUTPUT"
+          else
+            # Access or network failures must not look like "not published yet".
+            cat inspect.err >&2
+            exit 1
           fi
           docker logout ghcr.io >/dev/null
 
@@ -84,7 +88,7 @@ jobs:
           app-id: ${{ secrets.GAME_PIN_APP_ID }}
           private-key: ${{ secrets.GAME_PIN_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
+          repositories: Oteryn-Platform
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
@@ -100,9 +104,14 @@ jobs:
         run: |
           set -euo pipefail
           branch="chore/game-pin-${STAGING:0:12}"
-          if gh api "repos/$REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
-            echo "Branch $branch already exists." >> "$GITHUB_STEP_SUMMARY"
+          prs="$(gh api "repos/$REPO/pulls?state=all&head=${REPO%%/*}:$branch" --jq length)"
+          if [ "$prs" != 0 ]; then
+            echo "A pull request from $branch already exists." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if gh api "repos/$REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
+            # Left behind by a run that stopped before opening its pull request.
+            gh api -X DELETE "repos/$REPO/git/refs/heads/$branch" >/dev/null
           fi
           sed -i "s/^  GAME_SHA: $CURRENT\$/  GAME_SHA: $STAGING/" gate.yml
           test "$(grep -c "^  GAME_SHA: $STAGING\$" gate.yml)" = 1
