@@ -2091,3 +2091,38 @@ async fn postgres_shared_host_mfa_returns_to_validated_admin_destinations() -> T
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn staff_host_admits_localized_mfa_code_replacement() -> TestResult {
+    let paths = [
+        "/en/mfa/manage",
+        "/pl/mfa/manage",
+        "/en/mfa/replace/confirm",
+        "/pl/mfa/replace/confirm",
+    ];
+    let mut routes = Router::new();
+    for path in paths {
+        routes = routes.route(
+            path,
+            axum::routing::post(
+                |axum::Extension(staff): axum::Extension<StaffHost>| async move {
+                    assert_eq!(staff.origin, format!("https://{STAFF}"));
+                    StatusCode::OK
+                },
+            ),
+        );
+    }
+    let app = layer(routes, panel(true), None);
+    for path in paths {
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(path, STAFF)
+                    .method(Method::POST)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    Ok(())
+}
