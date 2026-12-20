@@ -9,6 +9,13 @@ mod rate_clock;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 const NOW: u64 = 1790000200;
+/// The suite runs one day after the fixtures' observation time, well inside
+/// their P90D retention, whatever the real date: the runtime clock and each
+/// test schema's `clock_timestamp()` lag the wall clock by this one offset.
+pub(super) fn clock_shift() -> i64 {
+    static SHIFT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| time::OffsetDateTime::now_utc().unix_timestamp() - (NOW as i64 + 86400))
+}
 fn vectors() -> std::result::Result<Vec<serde_json::Value>, serde_json::Error> {
     let v: serde_json::Value = serde_json::from_slice(include_bytes!("fixtures/snapshots.json"))?;
     Ok(v["vectors"].as_array().cloned().unwrap_or_default())
@@ -279,6 +286,13 @@ impl Db {
             .connect(&url)
             .await?;
         oteryn_db::migrate(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE
+             AS 'SELECT pg_catalog.clock_timestamp() - make_interval(secs => {})'",
+            clock_shift()
+        )))
+        .execute(&pool)
+        .await?;
         sqlx::query("INSERT INTO world_status(id,name) VALUES($1,'Synthetic fixture world') ON CONFLICT DO NOTHING").bind(schema::id("0192a000-0000-7000-8000-000000000012")?).execute(&pool).await?;
         Ok(Some(Self {
             pool,
@@ -2338,7 +2352,10 @@ async fn postgres_prediction_waits_for_publication_and_rechecks_deadline() -> Te
     // Have a player without a saved choice enter the fence just before the cutoff.
     let mut writer = block_publication(&db).await?;
     let cutoff_ms = i128::from(cutoff) * 1000;
-    let now_ms = || time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let now_ms = || {
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000
+            - i128::from(clock_shift()) * 1000
+    };
     tokio::time::sleep(Duration::from_millis(u64::try_from(
         cutoff_ms - 100 - now_ms(),
     )?))
@@ -2575,7 +2592,7 @@ async fn postgres_retained_samples_do_not_block_verified_league_routes() -> Test
                 flags,
                 runtime::GameAuthority::new(c.clone()),
             ),
-            || time::OffsetDateTime::now_utc().unix_timestamp(),
+            runtime::unix_now,
             sample,
         )
     };
