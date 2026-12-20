@@ -1,3 +1,5 @@
+mod legacy_refund;
+
 use oteryn_db::outbox::OffsetDateTime;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};

@@ -81,6 +81,8 @@ pub(crate) fn booking_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
 }
 
 pub const JOB_KIND: &str = "payments.coin_refund";
+pub(crate) const DELIVERY_ATTEMPTS: i32 = 10;
+pub(crate) const CAPTURE_RECONCILED: &str = "coin_purchase.refund_capture_reconciled";
 pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
 const PAYOUT_VERIFIED: &str = "coin_purchase.refund_payout_verified";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
@@ -439,7 +441,7 @@ impl Dispatch {
             &payload,
             &refund.order.to_string(),
             outbox::OffsetDateTime::now_utc(),
-            10,
+            DELIVERY_ATTEMPTS,
         )
         .await?;
         sqlx::query("UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now() WHERE id=$1")
@@ -684,6 +686,19 @@ impl Dispatch {
                             });
                         may_post &=
                             post_before.is_some() && matches!(posting, StripePosting::Retry);
+                        if may_post {
+                            let read_only: bool = sqlx::query_scalar(
+                                "SELECT EXISTS (SELECT FROM audit_log
+                                 WHERE request_id=$1 AND target=$2 AND action=$3
+                                   AND after->>'read_only'='true')",
+                            )
+                            .bind(refund.request_id)
+                            .bind(refund.order.to_string())
+                            .bind(CAPTURE_RECONCILED)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            may_post = !read_only;
+                        }
                         tagged = recorded_tag;
                     }
                     None if may_post => {
@@ -1051,6 +1066,42 @@ async fn lock_delivery_in(
         return Err(Error::InvalidInput);
     }
     Ok(purchase)
+}
+
+/// Confirm that the original booking still holds its exact reserved Wallet debit.
+pub(crate) async fn verify_booked_debit_in(
+    tx: &mut PgConnection,
+    refund: &Refund,
+    environment: &str,
+) -> Result<bool, Error> {
+    if refund.coins <= 0 || refund.request_id.get_version_num() != 7 {
+        return Ok(false);
+    }
+    refund.amount.validate()?;
+    let purchase = lock_delivery_in(tx, refund, environment, Some("stripe")).await?;
+    if payout_in(tx, refund.order, refund.request_id)
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM wallet_incoming_capacity c
+             JOIN wallet_operations w ON w.id=c.id AND w.account_id=c.account_id
+             JOIN wallet_purchase_lots l ON l.purchase_id=$4 AND l.account_id=c.account_id
+             WHERE c.id=$1 AND c.account_id=$2 AND c.amount=$3 AND w.amount=-c.amount
+               AND w.kind='adjustment' AND w.reference_id=$4 AND w.reason='coin-purchase-refund'
+               AND l.credit_operation_id=$5
+         )",
+    )
+    .bind(refund.request_id)
+    .bind(purchase.payer_account_id)
+    .bind(refund.coins)
+    .bind(refund.order)
+    .bind(refund.intent)
+    .fetch_one(tx)
+    .await?)
 }
 
 /// The payer Wallet lock precedes the financial evidence fence, as in intake.

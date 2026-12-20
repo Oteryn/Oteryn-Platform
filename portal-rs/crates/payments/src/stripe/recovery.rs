@@ -326,8 +326,8 @@ pub(super) async fn review(
     Ok(())
 }
 
-/// One bounded worker job handles both halves of Stripe reconciliation. Only the
-/// same qualified configuration that mounts the Stripe route registers the job.
+/// One bounded worker job handles Stripe checkout and settlement recovery.
+/// Only the same qualified configuration that mounts the Stripe route registers it.
 #[derive(Debug)]
 pub struct Recovery(pub(super) Service);
 
@@ -361,14 +361,23 @@ impl Recovery {
         let merchant = self.0.provider.merchant.as_deref().ok_or(Error::Disabled)?;
         // Independent claims share the worker deadline. A slow create retry
         // must leave the inbox its own full readback and apply budget.
-        let (checkout, event, readback) = tokio::join!(
+        let (checkout, event, readback, refund) = tokio::join!(
             self.recover_checkout(merchant),
             self.0.recover_event(merchant),
             self.review_readback(merchant),
+            sqlx::__rt::timeout(
+                Duration::from_secs(10),
+                self.0.reconcile_booked_refund(merchant),
+            ),
         );
         checkout?;
         event?;
-        readback
+        readback?;
+        // A timed-out readback retains its scheduled retry.
+        if let Ok(result) = refund {
+            result?;
+        }
+        Ok(())
     }
 
     /// A checkout reviewed at its key deadline can release its unpaid slot
