@@ -542,10 +542,14 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     await nav.locator(`a[href="${path}?lang=${lang}"]`).click();
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(titles[index]);
-    const skip = page.locator('a[href="#main"]');
+    // web/src/chrome.rs without_module_skip(): the composed shell keeps exactly one skip link.
+    await expect(page.locator('a[href="#main"]')).toHaveCount(1);
+    const skip = page.locator('a.skip[href="#main"]');
     await expect(skip).toHaveText(polish ? 'Przejdź do treści' : 'Skip to content');
-    await skip.click();
+    await skip.focus();
+    await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/#main$/);
+    await expect(page.locator('main')).toBeFocused();
     const form = page.locator('main form[method=get]');
     await expect(form.locator('label')).toHaveText(polish
       ? ['Identyfikator agenta', 'Identyfikator świata lub węzła (opcjonalny, tylko szczegóły)']
