@@ -156,7 +156,7 @@ pub async fn claim_filtered_with_deadline(
         let mut exhausted = QueryBuilder::new(
             "WITH exhausted AS (
            SELECT id FROM outbox WHERE state = 'running' AND leased_until <= now()
-             AND attempts >= max_attempts AND NOT (kind = ANY(",
+             AND attempts - mail_attempts_credited >= max_attempts AND NOT (kind = ANY(",
         );
         exhausted.push_bind(disabled).push("))");
         filter(&mut exhausted);
@@ -179,7 +179,7 @@ pub async fn claim_filtered_with_deadline(
         );
         due.push_bind(disabled).push(
             ")) AND ((state = 'pending' AND run_after <= now()) OR
-             (state = 'running' AND leased_until <= now() AND attempts < max_attempts))",
+             (state = 'running' AND leased_until <= now() AND attempts - mail_attempts_credited < max_attempts))",
         );
         filter(&mut due);
         let rows: Vec<(Uuid, String, String, i32)> = due
@@ -251,9 +251,9 @@ pub async fn finish(
         "WITH finished AS (
          UPDATE outbox SET
            state = CASE WHEN $3::text IS NULL THEN 'done'
-                        WHEN $4 OR attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+                        WHEN $4 OR attempts - mail_attempts_credited >= max_attempts THEN 'dead' ELSE 'pending' END,
            run_after = CASE WHEN $3::text IS NULL THEN run_after ELSE
-             now() + make_interval(secs => LEAST(3600.0, power(2.0, LEAST(attempts, 12))) * (0.5 + random() * 0.5)) END,
+             now() + make_interval(secs => LEAST(3600.0, power(2.0, LEAST(attempts - mail_attempts_credited, 12))) * (0.5 + random() * 0.5)) END,
            leased_until = NULL, last_error = left($3, 2048), updated_at = now()
          WHERE id = $1 AND attempts = $2 AND state = 'running' AND leased_until > now()
          RETURNING kind, schedule_slot, updated_at
@@ -271,6 +271,52 @@ pub async fn finish(
     .bind(permanent)
     .fetch_one(pool)
     .await
+}
+
+/// Record that this invitation claim is about to try SMTP. An expired or
+/// replaced owner must never start delivery after losing its claim.
+pub async fn start_invitation_delivery(pool: &PgPool, job: &Job) -> Result<bool, Error> {
+    Ok(sqlx::query(
+        "UPDATE outbox SET mail_delivery_attempt=attempts
+         WHERE id=$1 AND kind=$3 AND mail_cancelled_at IS NULL
+           AND attempts=$2 AND state='running' AND leased_until>clock_timestamp()",
+    )
+    .bind(job.id)
+    .bind(job.attempts)
+    .bind(&job.kind)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Release an invitation claim without charging its delivery budget. The
+/// monotonically increasing claim number remains the acknowledgement fence.
+pub async fn defer_invitation(pool: &PgPool, job: &Job) -> Result<bool, Error> {
+    defer_invitation_with_reason(pool, job, None).await
+}
+
+pub async fn defer_invitation_with_reason(
+    pool: &PgPool,
+    job: &Job,
+    reason: Option<&str>,
+) -> Result<bool, Error> {
+    Ok(sqlx::query(
+        "UPDATE outbox SET state='pending', mail_attempts_credited=mail_attempts_credited+1,
+            run_after=CASE WHEN mail_wake_attempt=attempts THEN clock_timestamp()
+                           ELSE clock_timestamp()+interval '1 minute' END,
+            leased_until=NULL,last_error=$4,updated_at=clock_timestamp()
+         WHERE id=$1 AND kind=$3 AND mail_cancelled_at IS NULL
+           AND attempts=$2 AND state='running' AND leased_until>clock_timestamp()",
+    )
+    .bind(job.id)
+    .bind(job.attempts)
+    .bind(&job.kind)
+    .bind(reason)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Counts for metrics exporters, including zero values for empty states. No payloads or errors.

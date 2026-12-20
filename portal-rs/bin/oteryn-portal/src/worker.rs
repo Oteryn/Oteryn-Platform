@@ -246,7 +246,8 @@ impl Default for Registry {
             // Keep this producer's mail on rollback builds without an invite
             // consumer. Registering the consumer re-enables claims for the kind.
             disabled: vec![
-                "email.staff-invite".into(),
+                oteryn_admin::staff_invites::MAIL_KIND.into(),
+                oteryn_admin::rbac::staff::MAIL_JOB.into(),
                 "cleanup.staff-invite-rollback".into(),
             ],
             coin_refunds: None,
@@ -457,6 +458,14 @@ async fn execute_observed(
     let acknowledged = match result {
         Ok(DeliveryOutcome::Complete) => outbox::finish(pool, &job, None, false).await?,
         Err(error) => outbox::finish(pool, &job, Some(&error), false).await?,
+        Ok(DeliveryOutcome::Deferred(reason))
+            if matches!(
+                job.kind.as_str(),
+                oteryn_admin::staff_invites::MAIL_KIND | oteryn_admin::rbac::staff::MAIL_JOB
+            ) =>
+        {
+            outbox::defer_invitation_with_reason(pool, &job, reason).await?
+        }
         Ok(DeliveryOutcome::Deferred(reason)) => {
             // The handler has finished and no further acknowledgement can use
             // this claim. Release the live lease and return its attempt together.
@@ -1003,9 +1012,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.password-reset",
         "email.verify",
         "email.account_exists",
-        oteryn_admin::rbac::staff::MAIL_JOB,
-        // Preserve newer producers' rows if this worker is the rollback version.
-        "email.staff-invite",
         "operations.refresh-statistics",
         oteryn_notify::EMAIL_JOB,
         "operations.refresh-statistics",

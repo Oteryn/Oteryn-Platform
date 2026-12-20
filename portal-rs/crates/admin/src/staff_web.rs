@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_notify::smtp::AccountMail;
 use oteryn_web::{
     Language,
     ratelimit::{ClientSource, Denial, Keys, NamedPolicy, RateLimiter},
@@ -131,9 +132,8 @@ pub(super) struct CreateForm {
 }
 
 pub(super) fn configured_key() -> Option<InvitationKey> {
-    let key = InvitationKey::configured()?;
-    oteryn_notify::smtp::AccountMail::configured().ok()?;
-    Some(key)
+    AccountMail::configured().ok()?;
+    InvitationKey::configured()
 }
 
 pub(super) async fn create<I: StaffSession, A: AccountStateReader>(

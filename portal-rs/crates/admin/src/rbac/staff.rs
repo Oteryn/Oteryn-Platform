@@ -550,3 +550,23 @@ pub async fn mail(
         ),
     }))
 }
+
+/// Older workers acknowledged a signing-key mismatch exactly like a send.
+/// Replay those indistinguishable legacy completions once while still live.
+pub async fn recover_mail(pool: &PgPool, key: &InvitationKey) -> Result<u64, sqlx::Error> {
+    crate::staff_invites::recover_mail(
+        pool,
+        "SELECT o.id,i.id::text,i.token_hash,i.expires_at
+         FROM outbox o JOIN staff_invitations i ON o.idempotency_key=i.id::text
+         WHERE o.kind=$1 AND o.mail_cancelled_at IS NULL
+           AND o.payload->>'invitation'=i.id::text AND ($2::uuid IS NULL OR o.id>$2)
+           AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at>clock_timestamp()
+           AND (o.state='dead' AND o.last_error='unknown job kind: email.staff_invitation'
+                OR o.mail_delivery_attempt IS DISTINCT FROM o.attempts
+                   AND (o.state='done' OR o.state='dead' AND o.last_error='lease expired on final attempt'))
+         ORDER BY o.id LIMIT 64 FOR UPDATE OF o,i SKIP LOCKED",
+        MAIL_JOB,
+        |id, expected| Uuid::parse_str(id).is_ok_and(|id| token_hash(&key.token(id)) == expected),
+    )
+    .await
+}
