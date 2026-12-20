@@ -172,21 +172,34 @@ async fn postgres_legacy_issuance_replays_completed_submissions() {
             .unwrap(),
         Some(id)
     );
-    for invalid in [
-        NewInvitation {
-            days: 1,
-            ..input("pl")
-        },
-        NewInvitation {
-            request_key: Some(Uuid::nil()),
-            ..input("en")
-        },
-    ] {
-        assert!(matches!(
-            staff::create(pool, &auth, actor, &key, invalid).await,
-            Err(InviteError::Rbac(Error::InvalidInput))
-        ));
-    }
+    assert!(matches!(
+        staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            NewInvitation {
+                days: 1,
+                ..input("pl")
+            },
+        )
+        .await,
+        Err(InviteError::Duplicate)
+    ));
+    assert!(matches!(
+        staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            NewInvitation {
+                request_key: Some(Uuid::nil()),
+                ..input("en")
+            },
+        )
+        .await,
+        Err(InviteError::Rbac(Error::InvalidInput))
+    ));
 
     let dispose = |account_id| async move {
         sqlx::query("UPDATE accounts SET email=$2,status='closed' WHERE id=$1")

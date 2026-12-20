@@ -227,9 +227,8 @@ pub(crate) async fn create(
     )
     .await
     .map_err(|error| match error {
-        crate::create_receipt::Error::Invalid | crate::create_receipt::Error::Conflict => {
-            InviteError::Rbac(Error::InvalidInput)
-        }
+        crate::create_receipt::Error::Invalid => InviteError::Rbac(Error::InvalidInput),
+        crate::create_receipt::Error::Conflict => InviteError::Duplicate,
         crate::create_receipt::Error::Storage(error) => error.into(),
     })? {
         crate::create_receipt::Receipt::Fresh(id) => id,

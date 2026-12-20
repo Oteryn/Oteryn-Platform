@@ -466,7 +466,8 @@ async fn staff_invitation_issuance_uses_worker_smtp_readiness() {
     }
     for lang in ["pl", "en"] {
         let list = inviter.page(&routes, INVITATIONS, lang).await;
-        let response = inviter.post(&routes, INVITATIONS, lang, &form(lang)).await;
+        let keyed = format!("{}&request_key={}", form(lang), Uuid::now_v7());
+        let response = inviter.post(&routes, INVITATIONS, lang, &keyed).await;
         assert_eq!(
             response.status(),
             if ready {
@@ -485,9 +486,18 @@ async fn staff_invitation_issuance_uses_worker_smtp_readiness() {
                 response.headers()[header::LOCATION],
                 "/admin/roles/invitations?result=created"
             );
+            for retry in [&keyed, &form(lang)] {
+                let response = inviter.post(&routes, INVITATIONS, lang, retry).await;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(
+                    response.headers()[header::LOCATION],
+                    "/admin/roles/invitations?result=created"
+                );
+            }
+            let competing = format!("{}&request_key={}", form(lang), Uuid::now_v7());
             assert_eq!(
                 inviter
-                    .post(&routes, INVITATIONS, lang, &form(lang))
+                    .post(&routes, INVITATIONS, lang, &competing)
                     .await
                     .status(),
                 StatusCode::CONFLICT
