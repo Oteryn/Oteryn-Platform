@@ -3,13 +3,31 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-function listJournalEmailCase(mode) {
+function listCases(mode, ...selection) {
   const env = { PATH: process.env.PATH };
   if (mode !== undefined) env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY = mode;
   return spawnSync('npm', [
-    'test', '--', '--list', 'specs/routes.spec.mjs', '--grep', 'account/journal/reports/email',
+    'test', '--', '--list', ...selection,
   ], { cwd: fileURLToPath(new URL('.', import.meta.url)), env, encoding: 'utf8' });
 }
+
+function listJournalEmailCase(mode) {
+  return listCases(mode, 'specs/routes.spec.mjs', '--grep', 'account/journal/reports/email');
+}
+
+test('standalone npm test selects staff console without a journal delivery mode', () => {
+  const result = listCases(undefined, 'staff-console.spec.mjs');
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /staff-console\.spec\.mjs/);
+});
+
+test('standalone npm test selects unrelated routes without a journal delivery mode', () => {
+  const result = listCases(undefined, 'specs/routes.spec.mjs', '--grep-invert', 'account/journal/reports/email');
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /specs\/routes\.spec\.mjs/);
+});
 
 for (const mode of [undefined, '', 'stmp']) {
   test(`standalone npm test refuses journal delivery mode ${JSON.stringify(mode)}`, () => {

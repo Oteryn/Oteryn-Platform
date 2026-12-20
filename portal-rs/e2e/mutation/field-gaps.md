@@ -440,8 +440,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/playerdata/journal.html:16` · `POST /{lang}/account/journal` · `kind`, `remind_on`, `request_id`, `title`
 - `templates/playerdata/journal.html:45` · `POST /{lang}/account/journal/goals/{goal}` · `action`
 - `templates/playerdata/journal.html:58` · `GET /{lang}/account/journal` · `character`
-- `templates/playerdata/places.html:16` · `POST /{lang}/atlas/places/participation` · `participating`, `revision`
-- `templates/playerdata/reports/email_settings.html:4` · `POST /{lang}/account/journal/reports/email` · `revision`, `week`
+- `templates/playerdata/places.html:17` · `POST /{lang}/atlas/places/participation` · `participating`, `revision`
+- `templates/playerdata/reports/email_settings.html:5` · `POST /{lang}/account/journal/reports/email` · `revision`, `week`
 - `templates/playerdata/reports/weekly-note.html:19` · `POST /{lang}/account/journal/reports/weekly-note` · `body`, `revision`
 
 ## gameauth

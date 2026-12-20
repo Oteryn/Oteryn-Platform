@@ -93,10 +93,10 @@ Use a native Node 22+ installation, so loopback services and Chromium run togeth
 For an already running isolated portal, set `PORTAL_E2E_ORIGIN` and
 `PORTAL_E2E_DATABASE_URL`. To include the query matrix in `npm test`, also set
 `PORTAL_E2E_QUERY_ORIGIN` and `PORTAL_E2E_QUERY_DATABASE_URL` to the separate
-local listener and disposable database seeded with the query catalog. Also set
-`OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY` to the portal's weekly journal email
-mode, `smtp` or `off` (use `off` when the portal leaves it unset). Standalone
-`npm test` validates the mode before starting Playwright. Run
+local listener and disposable database seeded with the query catalog. When the
+journal email route case is selected, set `OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY`
+to the portal's weekly journal email mode, `smtp` or `off` (use `off` when the
+portal leaves it unset). Run
 `node --test standalone.test.mjs` to check the standalone command.
 `run.mjs` supplies the mode from `env.json`. The
 Bazaar legacy spec also needs the matching

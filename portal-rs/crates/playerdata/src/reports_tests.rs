@@ -107,7 +107,7 @@ fn weekly_success_and_invalid_evidence() -> TestResult {
     assert!(matches!(build(id(1), week, data), Err(Error::Unavailable)));
     let mut data = snapshot(id(1));
     data.sessions[0].experience_gained = "01".into();
-    assert!(build(id(1), week, data).is_err());
+    assert!(matches!(build(id(1), week, data), Err(Error::Invalid)));
     let mut data = snapshot(id(1));
     data.sessions.push(data.sessions[0].clone());
     assert!(build(id(1), week, data).is_err());
@@ -1485,6 +1485,96 @@ async fn postgres_journal_opt_out_stops_queued_weekly_email() -> TestResult {
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_weekly_email_distinguishes_invalid_evidence_from_incomplete_coverage()
+-> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    #[derive(Debug)]
+    struct Evidence(Snapshot);
+    impl JournalSource for Evidence {
+        fn snapshot(&self, _: Uuid, _: Week) -> SourceFuture<'_, Snapshot> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+
+        fn authorize<'a>(
+            &'a self,
+            tx: &'a mut Transaction<'_, Postgres>,
+            account: Uuid,
+            target: Target,
+        ) -> SourceFuture<'a, OffsetDateTime> {
+            DenySource.authorize(tx, account, target)
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let _presence = weekly::register_worker(&db.pool).await?;
+    let (reports, source) = db.service();
+    enable_weekly_email(&reports).await?;
+    let smtp = Arc::new(oteryn_notify::CaptureSender::default());
+    weekly_worker(reports.clone(), smtp.clone())?
+        .clean()
+        .await?;
+    let [job] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected one claimed job")?;
+    let (start, now) = previous_closed_week();
+    let week = Week::new(start, now)?;
+    let valid = source.snapshot(id(1), week).await?;
+    let mut too_many_sessions = valid.clone();
+    too_many_sessions
+        .sessions
+        .resize(10001, valid.sessions[0].clone());
+    let mut too_many_drops = valid.clone();
+    too_many_drops.drops.resize(50001, valid.drops[0].clone());
+    let mut malformed = valid.clone();
+    malformed.sessions[0].experience_gained = "01".into();
+    let mut incomplete = valid;
+    incomplete.covered_end -= 1;
+
+    use weekly::Delivery::{Complete, SourceUnavailable};
+    let uri = format!("/en/account/journal/reports?week={start}&format=json");
+    for (data, error, delivery, status) in [
+        (
+            too_many_sessions,
+            Error::Denied,
+            Complete,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            too_many_drops,
+            Error::Denied,
+            Complete,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            malformed,
+            Error::Invalid,
+            Complete,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            incomplete,
+            Error::Unavailable,
+            SourceUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let reports = Reports {
+            source: Arc::new(Evidence(data)),
+            ..reports.clone()
+        };
+        assert_eq!(reports.weekly(id(1), start, now).await.err(), Some(error));
+        let app = http::router(reports.clone());
+        assert_eq!(journal_request(&app, &uri, "a", None).await?.0, status);
+        let worker = weekly_worker(reports, smtp.clone())?;
+        assert_eq!(worker.deliver(&job).await?, delivery);
+    }
+    assert!(smtp.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    db.close().await
+}
+
 #[derive(Debug)]
 struct ConsentProbe {
     pool: PgPool,
@@ -1944,7 +2034,10 @@ async fn postgres_ordinary_expiry_removes_session_note_and_keeps_character_note(
         .bind(id(1))
         .execute(&db.pool)
         .await?;
-    assert_eq!(download().await?["pd_report_notes"], serde_json::json!([]));
+    assert_eq!(
+        download().await?["pd_report_notes"],
+        exported["pd_report_notes"]
+    );
     retention.expire_batch().await?;
     let notes: Vec<String> = sqlx::query_scalar("SELECT body FROM pd_report_notes ORDER BY body")
         .fetch_all(&db.pool)

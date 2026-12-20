@@ -223,15 +223,10 @@ fn session_experience(value: &str) -> Result<u128> {
     Ok(amount)
 }
 fn build(account: Uuid, week: Week, mut data: Snapshot) -> Result<Report> {
-    if data.account_id != account {
+    if data.account_id != account || data.sessions.len() > 10000 || data.drops.len() > 50000 {
         return Err(Error::Denied);
     }
-    if !data.complete
-        || data.covered_start > week.start
-        || data.covered_end < week.end
-        || data.sessions.len() > 10000
-        || data.drops.len() > 50000
-    {
+    if !data.complete || data.covered_start > week.start || data.covered_end < week.end {
         return Err(Error::Unavailable);
     }
     let mut times = std::collections::HashMap::new();
@@ -390,14 +385,7 @@ impl Reports {
     pub async fn weekly(&self, account: Uuid, start: i64, now: i64) -> Result<Report> {
         self.enabled()?;
         let week = Week::new(start, now)?;
-        self.source
-            .snapshot(account, week)
-            .await
-            .and_then(|data| build(account, week, data))
-            .map_err(|error| match error {
-                Error::Invalid => Error::Unavailable,
-                other => other,
-            })
+        build(account, week, self.source.snapshot(account, week).await?)
     }
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
         Ok(self.note_editor(account, target).await?.1)

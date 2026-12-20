@@ -904,6 +904,43 @@ async fn postgres_replay_fences_start_at_contribution_removal() {
 }
 
 #[tokio::test]
+async fn postgres_participation_opt_out_waits_for_publication_lock() {
+    use std::time::Duration;
+
+    let pool = database().await.expect("PostgreSQL is required");
+    let owner = account(&pool).await;
+    let store = store(&pool, Arc::new(Source::default()));
+    opt_in(&store, owner).await;
+    let (active, revision) = store
+        .preference_editor(owner, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(active);
+
+    let mut publication = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(81005230117)")
+        .execute(&mut *publication)
+        .await
+        .unwrap();
+    let opt_out = store.set_preference(owner, owner, revision, false);
+    tokio::pin!(opt_out);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(3500), &mut opt_out)
+            .await
+            .is_err(),
+        "opt-out must wait while the publication lock is held"
+    );
+    publication.commit().await.unwrap();
+    opt_out.await.unwrap();
+    assert_eq!(
+        store.preference_editor(owner, owner).await.unwrap(),
+        Some((false, revision + 1))
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn postgres_journal_opt_out_withdraws_atlas_before_places_worker()
 -> Result<(), Box<dyn std::error::Error>> {
     use sha2::{Digest, Sha256};

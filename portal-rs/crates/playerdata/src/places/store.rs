@@ -260,12 +260,13 @@ impl PlacesStore {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
         // Serialize publication, contribution and privacy changes. Publication never
         // caches outputs: after this commit the next read recomputes its thresholds.
         sqlx::query("SELECT pg_advisory_xact_lock(81005230117)")
             .execute(&mut *tx)
             .await?;
+        // Start the mutation budget after the publication lock is available.
+        oteryn_db::mutation_budget(&mut tx).await?;
         if Self::locked_opt_out(&mut tx, actor, owner).await? {
             return Err(Error::Denied);
         }
