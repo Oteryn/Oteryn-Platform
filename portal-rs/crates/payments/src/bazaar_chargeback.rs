@@ -675,6 +675,7 @@ impl CoinPurchases {
                 "UPDATE coin_purchase_orders SET state=$2,revision=revision+1,
                         code=CASE WHEN review_required AND NOT $5 THEN code ELSE COALESCE($3,code) END,
                         review_required=(review_required OR $4) AND NOT $5,
+                        checkout_url=CASE WHEN $5 THEN NULL ELSE checkout_url END,
                         updated_at=now() WHERE id=$1",
             )
             .bind(order.id)
