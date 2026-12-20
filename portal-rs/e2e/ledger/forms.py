@@ -61,6 +61,10 @@ ACTIONS = {
     "templates/admin/analytics_economy.html": [("/admin/analytics/economy",)],
     "templates/admin/analytics_health.html": [("/admin/analytics/health",)],
     "templates/admin/commands.html": [("/console/commands", "/console/integrity/commands")],
+    "templates/admin/data_browser/list.html": [("/admin/data/{table}",)],
+    "templates/admin/data_browser/record.html": [
+        ("/admin/data/{table}/row", "/admin/data/{table}/insert"), ("/admin/data/{table}/row",),
+    ],
     "templates/admin/events/form.html": [("/admin/events", "/admin/events/{id}"), ()],
     "templates/admin/game-report.html": [("/console/reports/{report}",)] * 2,
     "templates/admin/integrity_case.html": [("/console/integrity/cases/{id}",)] * 3,
@@ -81,7 +85,7 @@ ACTIONS = {
         ("/{lang}/account/bazaar/sell",), ("/{lang}/bazaar/{listing}",), (),
     ],
     "templates/bazaar/discovery.html": [(), *[("/{lang}/bazaar/discovery",)] * 3],
-    "templates/bazaar/history.html": [BAZAAR_HISTORY, (), BAZAAR_HISTORY, (), (), ()],
+    "templates/bazaar/history.html": [BAZAAR_HISTORY, (), BAZAAR_HISTORY, BAZAAR_HISTORY, (), (), ()],
     "templates/bazaar/item.html": [
         tuple("/{lang}/bazaar/items/{id}/" + action for action in ("accept", "reject")),
         tuple("/{lang}/bazaar/items/{id}/" + action for action in ("publish", "renew", "cancel")),
