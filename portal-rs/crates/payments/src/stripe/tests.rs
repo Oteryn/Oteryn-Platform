@@ -1,3 +1,5 @@
+mod legacy_refund;
+
 use std::{
     collections::BTreeMap,
     sync::{
