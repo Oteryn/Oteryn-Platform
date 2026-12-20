@@ -743,6 +743,7 @@ pub(crate) struct Page {
 pub(crate) struct Section {
     pub title: String,
     pub lines: Vec<SectionLine>,
+    pub identifiers: bool,
     pub next_query: Option<String>,
     pub game_observation: Option<String>,
 }
@@ -853,6 +854,7 @@ impl Page {
     ) {
         self.sections.push(Section {
             title: tr(self.lang, title),
+            identifiers: title == "roles" && lines.as_ref().is_some_and(|lines| !lines.is_empty()),
             lines: match lines {
                 Some(lines) if !lines.is_empty() => lines,
                 other => vec![SectionLine {

@@ -469,6 +469,9 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
         assert!(html.contains("Unavailable"), "{area}");
         assert!(html.contains("width=device-width"));
         assert!(!html.contains("method=\"post\""));
+        if area == "access" {
+            assert!(html.contains("<code>platform_admin: admin.access</code>"));
+        }
         // Preserve a real rendered artifact for narrow viewport/accessibility checks.
         if let Ok(dir) = std::env::var("PORTAL_CONSOLE_RENDER_DIR") {
             std::fs::write(format!("{dir}/{area}.html"), html)?;

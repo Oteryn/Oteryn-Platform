@@ -530,15 +530,15 @@ pub async fn with_chrome(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/html"))
-        && let Some(policy) = response
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|v| v.to_str().ok())
-        && let Ok(value) = shell_asset_policy(policy).parse()
     {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, value);
+        for (name, value) in response.headers_mut().iter_mut() {
+            if *name == header::CONTENT_SECURITY_POLICY
+                && let Ok(policy) = value.to_str()
+                && let Ok(adapted) = shell_asset_policy(policy).parse()
+            {
+                *value = adapted;
+            }
+        }
     }
     response
 }

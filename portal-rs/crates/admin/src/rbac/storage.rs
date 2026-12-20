@@ -352,6 +352,16 @@ impl<A: AccountStateReader> Authorizer<A> {
                 )
             }
         };
+        // A held role can only be narrowed. The panel's role-assignment code
+        // does not describe that change, whose before and after remain audited.
+        let audit_reason = if panel
+            && matches!(change, Change::SetPermissions { .. })
+            && members.contains(&context.account)
+        {
+            None
+        } else {
+            reason
+        };
         audit::append_with_reason(
             &mut tx,
             Entry {
@@ -364,7 +374,7 @@ impl<A: AccountStateReader> Authorizer<A> {
                 before,
                 after,
             },
-            reason,
+            audit_reason,
         )
         .await?;
         self.check_in(&mut tx, context, Permission::ManageRoles)

@@ -468,11 +468,14 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
-                "SELECT q.id,lock_version,public_reason,
-                        CASE WHEN EXISTS (SELECT FROM sanctions s WHERE s.id=q.id AND s.withdrawn)
-                             THEN 'withdrawn' ELSE status END, appeal_status
+                "SELECT q.id,q.lock_version,q.public_reason,
+                        CASE WHEN s.withdrawn THEN 'withdrawn'
+                             WHEN q.status='active' AND s.enforcement_profile IS NULL
+                                  AND s.expires_at<=statement_timestamp() THEN 'expired'
+                             ELSE q.status END, q.appeal_status
                  FROM support_staff_sanction_queue q
-                 ORDER BY COALESCE(appeal_status IN ('requested','reviewing'),false) DESC,created_at DESC,id DESC
+                 LEFT JOIN sanctions s ON s.id=q.id
+                 ORDER BY COALESCE(q.appeal_status IN ('requested','reviewing'),false) DESC,q.created_at DESC,q.id DESC
                  LIMIT 30 OFFSET $1"
             }
         };
