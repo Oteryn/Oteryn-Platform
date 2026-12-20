@@ -3,8 +3,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{
-        ConnectInfo, FromRequest, Multipart, Path, Query, Request, State,
-        rejection::FormRejection,
+        ConnectInfo, FromRequest, Multipart, Path, Query, Request, State, rejection::FormRejection,
     },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
