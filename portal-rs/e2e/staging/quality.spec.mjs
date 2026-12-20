@@ -2,6 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import axeCore from 'axe-core';
 import { test, expect } from '@playwright/test';
 import { createHash } from 'node:crypto';
+import { rename, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { actors, stagingOrigin } from './config.mjs';
 import { browserPath, documentLanguage, languageFilter, matchingRoute, maxSamples, routes } from './routes.mjs';
@@ -229,6 +230,14 @@ for (const actor of actors) {
 
     const covered = new Map();
     const evidence = [];
+    let completed = false;
+    const report = info.outputPath('quality-inventory.json');
+    const reportData = () => JSON.stringify({ actor, locale, completed, evidence });
+    async function checkpoint() {
+      const temporary = report + '.tmp';
+      await writeFile(temporary, reportData(), { mode: 0o600 });
+      await rename(temporary, report);
+    }
     let nextSessionCheck = 0;
     async function checkSession() {
       if (actor === 'anonymous' || performance.now() < nextSessionCheck) return;
@@ -247,6 +256,7 @@ for (const actor of actors) {
     }
 
     try {
+      await checkpoint();
       await checkSession();
       const tested = new Map();
       let addedSamples;
@@ -268,6 +278,7 @@ for (const actor of actors) {
               evidence.push({ pattern: entry.pattern, outcome: 'audit error', location });
               expect.soft(false, `${entry.pattern}: audit completed ${location ?? ''}`).toBe(true);
             }
+            await checkpoint();
             if (evidence.length % 25 === 0) {
               console.info(`[quality] ${info.project.name} ${actor} processed ${evidence.length} samples and audited ${covered.size} documents`);
             }
@@ -275,11 +286,14 @@ for (const actor of actors) {
         }
       } while (addedSamples);
       expect(covered.size, 'rendered documents audited').toBeGreaterThan(0);
+      completed = true;
     } finally {
-      await session.close();
-      await info.attach('quality-inventory', {
-        contentType: 'application/json', body: JSON.stringify({ actor, locale, evidence }),
-      });
+      try {
+        await session.close();
+      } finally {
+        await checkpoint();
+        await info.attach('quality-inventory', { contentType: 'application/json', path: report });
+      }
     }
   });
 }

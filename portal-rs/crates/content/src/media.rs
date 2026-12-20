@@ -675,9 +675,14 @@ async fn index(
     Extension(auth): Extension<MutationAuthorization>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
     Query(options): Query<Options>,
-) -> Result<Html<String>, StatusCode> {
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
     use askama::Template;
-    let lang = locale(options.lang.as_deref());
+    let lang = match options.lang.as_deref() {
+        Some("en") => "en",
+        Some("pl") => "pl",
+        _ => oteryn_ui::preferred_language(&headers),
+    };
     let pagination = crate::Pagination { page: options.page };
     let query = options.q.trim();
     if query.chars().count() > 255
@@ -757,7 +762,14 @@ async fn index(
         items,
         can_manage_news,
     };
-    Ok(Html(page.render().map_err(unavailable)?))
+    Ok((
+        [
+            (header::CONTENT_LANGUAGE, lang),
+            (header::VARY, "Accept-Language, Cookie"),
+        ],
+        Html(page.render().map_err(unavailable)?),
+    )
+        .into_response())
 }
 
 pub(crate) async fn can_manage(

@@ -286,7 +286,7 @@ def bindings(path, source, all_sources):
         return {"{{ action }}": re.findall(r'{% set action = "([^"]+)" %}', edit)}
     if path == "crates/admin/src/commerce/page.html":
         router = all_sources["crates/admin/src/commerce/http.rs"]
-        commands = router.split("for (key, command) in [", 1)[1].split("] {", 1)[0]
+        commands = section(router, r"let commands: Vec<_> = \[(.*?)\n    \]")
         return {"{{action.key}}": re.findall(r'\(\s*"([^"]+)",\s*Command::', commands)}
     if path == "crates/admin/src/console/templates/page.html":
         console = all_sources["crates/admin/src/console/mod.rs"]

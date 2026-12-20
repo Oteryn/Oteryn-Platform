@@ -221,6 +221,14 @@ async fn browser_form(
         .to_string();
     let html = String::from_utf8(to_bytes(response.into_body(), 1024 * 1024).await?.to_vec())?;
     assert!(html.contains("/register/abuse.js"));
+    let (head, _) = html
+        .split_once("</head>")
+        .ok_or("missing registration head")?;
+    for font in ["cinzel-latin", "cinzel-latin-ext"] {
+        assert!(head.contains(&format!(
+            r#"<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/fonts/{font}.woff2">"#
+        )));
+    }
     let csrf = html
         .split("name=\"_csrf\" value=\"")
         .nth(1)
