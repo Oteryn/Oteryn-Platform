@@ -304,3 +304,5 @@ public P /admin/operational-mail/{id}
 public G /admin/referrals
 public G /admin/wiki/game-evidence
 public G /{lang}/atlas/bestiary
+public G /admin/{lang}/bazaar/readiness
+public G /{locale}/bazaar/readiness

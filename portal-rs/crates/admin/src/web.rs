@@ -1637,6 +1637,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         },
         None => Vec::new(),
     };
+    match s.auth.check(context, Permission::ManageMarketplace).await {
+        Ok(()) => section_links.push(bazaar_readiness_link(lang)),
+        Err(Error::Denied) => {}
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
     if oteryn_characters::services::operator_status_available(&s.pool, context.account).await {
         let path = if lang == "pl" {
             "/pl/admin/character-services"
@@ -1791,6 +1796,18 @@ fn db_console_url(raw: Option<String>) -> Option<String> {
     (!host.is_empty()
         && !url.contains(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>'))
     .then_some(url)
+}
+
+fn bazaar_readiness_link(lang: &str) -> (&'static str, String) {
+    let path = if lang == "pl" {
+        "/admin/pl/bazaar/readiness"
+    } else {
+        "/admin/en/bazaar/readiness"
+    };
+    (
+        path,
+        oteryn_bazaar::characters::http::text(lang, "readiness-title"),
+    )
 }
 
 async fn section_links<A: AccountStateReader>(

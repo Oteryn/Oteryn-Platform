@@ -670,7 +670,10 @@ async fn run_configured(
                 db.clone(),
                 bazaar.clone(),
             ));
-            let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::bazaar::configured_router(
+                db.clone(),
+                bazaar.as_ref(),
+            )?);
             let app = app.merge(oteryn_bazaar::activity::configured_router(db.clone()));
             let app = app.merge(oteryn_playerdata::places::configured_router(
                 db.clone(),

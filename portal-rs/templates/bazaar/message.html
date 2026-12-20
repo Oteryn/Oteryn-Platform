@@ -1,1 +1,1 @@
-{% extends "bazaar/layout.html" %}{% block title %}{{ title }}{% endblock %}{% block content %}<h1>{{ title }}</h1><p role="status">{{ message }}</p>{% endblock %}
+{% extends "bazaar/layout.html" %}{% block title %}{{ title }}{% endblock %}{% block content %}<h1>{{ title }}</h1><p role="status">{{ message }}</p><p><a class="op-link" href="/{{ lang }}/bazaar/readiness">{{ self.readiness_label() }}</a></p>{% endblock %}

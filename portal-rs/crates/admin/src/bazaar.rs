@@ -197,20 +197,22 @@ fn command_error(error: oteryn_bazaar::Error) -> oteryn_bazaar::Error {
     error
 }
 
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+mod readiness;
+
+pub fn configured_router(
+    pool: PgPool,
+    runtime: Option<&oteryn_bazaar::game::runtime::Runtime>,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true");
-    if !enabled {
-        return Ok(Router::new());
-    }
-    web::configured_guard(
-        routes(
+    let mut app = readiness::routes(pool.clone(), runtime.map(|runtime| runtime.config.clone()));
+    if enabled {
+        app = app.merge(routes(
             pool.clone(),
             web::PortalIdentity::configured(pool.clone()),
             enabled,
-        ),
-        pool,
-        Permission::ManageMarketplace,
-    )
+        ));
+    }
+    web::configured_guard(app, pool, Permission::ManageMarketplace)
 }
 pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
     pool: PgPool,
@@ -219,11 +221,12 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static>(
     accounts: A,
     enabled: bool,
 ) -> Router {
-    if !enabled {
-        return Router::new();
+    let mut app = readiness::routes(pool.clone(), None);
+    if enabled {
+        app = app.merge(routes(pool.clone(), accounts.clone(), enabled));
     }
     web::guarded(
-        routes(pool.clone(), accounts.clone(), enabled),
+        app,
         pool,
         config,
         identity,
