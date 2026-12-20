@@ -1,0 +1,118 @@
+name: Game pin bump
+
+# Opens one pull request that moves GAME_SHA in full-stack-gate.yml to the head of Oteryn-Game's
+# `staging` branch, once Game's staging CI has published that commit's full-stack image. The pull
+# request is opened with the oteryn-game-pin GitHub App token so the normal pull-request checks run
+# on it; it is merged like any other change, never automatically.
+# Review/retirement: review when full-stack-gate.yml stops pinning GAME_SHA or Game's image moves;
+# retire with full-stack-gate.yml.
+
+on:
+  schedule:
+    - cron: '41 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: game-pin-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Propose Game pin bump
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Resolve pinned and staging Game commits
+        id: pin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_sha="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          gh api "repos/$REPO/contents/.github/workflows/full-stack-gate.yml?ref=$main_sha" --jq .content \
+            | base64 -d > gate.yml
+          current="$(sed -n 's/^  GAME_SHA: \([0-9a-f]\{40\}\)$/\1/p' gate.yml)"
+          [[ "$current" =~ ^[0-9a-f]{40}$ ]]
+          test "$(grep -c '^  GAME_SHA: ' gate.yml)" = 1
+          staging="$(gh api repos/Oteryn/Oteryn-Game/commits/staging --jq .sha)"
+          [[ "$staging" =~ ^[0-9a-f]{40}$ ]]
+          {
+            printf 'main_sha=%s\n' "$main_sha"
+            printf 'current=%s\n' "$current"
+            printf 'staging=%s\n' "$staging"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Pinned: `%s`\n\nStaging: `%s`\n' "$current" "$staging" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$current" = "$staging" ]; then
+            echo 'Pin already matches staging.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          status="$(gh api "repos/Oteryn/Oteryn-Game/compare/$current...$staging" --jq .status)"
+          if [ "$status" != ahead ]; then
+            echo "Staging is not a descendant of the pin (compare status: $status)." >&2
+            exit 1
+          fi
+          echo 'needed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Require the published staging image
+        id: image
+        if: steps.pin.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGING: ${{ steps.pin.outputs.staging }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+          if docker manifest inspect "ghcr.io/oteryn/oteryn-full-stack-game:$STAGING" >/dev/null 2>&1; then
+            echo 'published=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Staging image is not published yet; nothing to propose.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+          fi
+          docker logout ghcr.io >/dev/null
+
+      - name: Mint the pin bot token
+        id: app
+        if: steps.image.outputs.published == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.GAME_PIN_APP_ID }}
+          private-key: ${{ secrets.GAME_PIN_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Open the bump pull request
+        if: steps.image.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          MAIN_SHA: ${{ steps.pin.outputs.main_sha }}
+          CURRENT: ${{ steps.pin.outputs.current }}
+          STAGING: ${{ steps.pin.outputs.staging }}
+        run: |
+          set -euo pipefail
+          branch="chore/game-pin-${STAGING:0:12}"
+          if gh api "repos/$REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
+            echo "Branch $branch already exists." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sed -i "s/^  GAME_SHA: $CURRENT\$/  GAME_SHA: $STAGING/" gate.yml
+          test "$(grep -c "^  GAME_SHA: $STAGING\$" gate.yml)" = 1
+          blob_sha="$(gh api "repos/$REPO/contents/.github/workflows/full-stack-gate.yml?ref=$MAIN_SHA" --jq .sha)"
+          gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$MAIN_SHA" >/dev/null
+          gh api -X PUT "repos/$REPO/contents/.github/workflows/full-stack-gate.yml" \
+            -f branch="$branch" -f sha="$blob_sha" -f content="$(base64 -w0 gate.yml)" \
+            -f message="chore(ci): bump full-stack Game pin to ${STAGING:0:12}" >/dev/null
+          body="$(printf 'Moves `GAME_SHA` in `full-stack-gate.yml` from `%s` to `%s`, the head of Oteryn-Game `staging`, whose full-stack image is published.\n\nGame changes: https://github.com/Oteryn/Oteryn-Game/compare/%s...%s\n\nOpened by the Game pin bump workflow; merge only when the checks are green.' \
+            "$CURRENT" "$STAGING" "$CURRENT" "$STAGING")"
+          url="$(gh api -X POST "repos/$REPO/pulls" -f head="$branch" -f base=main \
+            -f title="chore(ci): bump full-stack Game pin to ${STAGING:0:12}" -f body="$body" --jq .html_url)"
+          printf 'Opened %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
