@@ -1537,6 +1537,21 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     let response = app
         .clone()
         .oneshot(
+            Request::get("/admin/moderation/enforcement")
+                .header("host", &host)
+                .header("accept-language", "en")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&format!(
+        "/admin/moderation/enforcement/{lapsed}\">Lapsed sanction</a> <span>(Expired)</span>"
+    )));
+    let response = app
+        .clone()
+        .oneshot(
             Request::get(format!("/admin/moderation/enforcement/{lapsed}"))
                 .header("host", &host)
                 .header("accept-language", "en")
@@ -3090,6 +3105,7 @@ async fn check_timed_sanction(
     let get = |path: String| async move {
         let request = Request::get(path)
             .header("host", host)
+            .header("accept-language", "en")
             .header("cookie", cookie)
             .body(Body::empty())?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.clone().oneshot(request).await?)
@@ -3151,6 +3167,23 @@ async fn check_timed_sanction(
             "support.enforcement_sanction_revoked"
         ]
     );
+    let expired: Uuid = sqlx::query_scalar(
+        "INSERT INTO sanctions (account_id,category,status,public_reason,effective_at,expires_at,created_by)
+         VALUES ($1,'warning','active','Elapsed warning',now()-interval '2 hours',
+                 now()-interval '1 hour',$1) RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let queue = get(format!("/admin/{area}")).await?;
+    assert_eq!(queue.status(), StatusCode::OK);
+    let queue = String::from_utf8(to_bytes(queue.into_body(), 100_000).await?.to_vec())?;
+    let expired_record = queue
+        .split(&format!("/admin/{area}/{expired}"))
+        .nth(1)
+        .and_then(|row| row.split_once("</li>").map(|(row, _)| row))
+        .ok_or("elapsed sanction missing from staff queue")?;
+    assert!(expired_record.contains("Expired"), "{expired_record}");
     Ok(())
 }
 

@@ -315,6 +315,7 @@ struct CheckoutPage {
     state: String,
     sandbox_actions: bool,
     sandbox: bool,
+    awaiting_payment: bool,
     start_stripe: bool,
     refundable_coins: i64,
     refund_request: Uuid,
@@ -485,6 +486,7 @@ async fn render_checkout(
         refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
+        awaiting_payment: order.state == OrderState::AwaitingPayment,
     }
     .response()
 }
@@ -730,6 +732,7 @@ mod tests {
             review: false,
             sandbox: true,
             sandbox_actions: true,
+            awaiting_payment: true,
             start_stripe: false,
             retry_credit: false,
             refundable_coins: 0,

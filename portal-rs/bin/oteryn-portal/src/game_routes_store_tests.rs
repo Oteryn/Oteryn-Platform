@@ -3258,19 +3258,52 @@ async fn assert_restore_replay_checks_store_scope(
     assert_eq!(reply.0, StatusCode::OK);
     let response: serde_json::Value = serde_json::from_slice(&reply.1).unwrap();
     assert_eq!(response["outstanding"], 1);
+    let pending_path = delivery::http::PENDING_PATH;
+    let pending_v2_path = pending_path.replacen("/v1/", "/v2/", 1);
+    let mut pending = fixture("pending-request.valid.json");
+    set(&mut pending, "after_source_revision", text("0"));
+    set(&mut pending, "after_operation_id", text(Uuid::nil()));
+    let pending_v1 = canonical::encode(&pending).unwrap();
+    set(&mut pending, "contract_version", Value::Unsigned(2));
+    set(
+        &mut pending,
+        "operation",
+        text("ListPendingStoreOperationsV2"),
+    );
+    let pending_v2 = canonical::encode(&pending).unwrap();
+
     let exact = config.remove(CAPABILITY).unwrap();
+    let without_capability = db.app(&config).await;
     let mut other_world: serde_json::Value = serde_json::from_str(&exact).unwrap();
-    other_world["world_id"] = serde_json::json!(Uuid::now_v7());
-    for scope in [None, Some(other_world.to_string())] {
-        if let Some(scope) = scope {
-            config.insert(CAPABILITY.into(), scope);
-        }
-        let unreachable = db.app(&config).await;
+    let world = Uuid::now_v7();
+    other_world["world_id"] = serde_json::json!(world);
+    config.insert(CAPABILITY.into(), other_world.to_string());
+    let shifted = db.app(&config).await;
+    for unreachable in [&without_capability, &shifted] {
         assert_eq!(
-            call(&unreachable, RESTORE_PEER, restore::PATH, notice)
-                .await
-                .0,
+            call(unreachable, STORE, restore::PATH, notice).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(unreachable, STORE, pending_path, &pending_v1).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            store_capability_call(
+                unreachable,
+                STORE,
+                &pending_v2_path,
+                &pending_v2,
+                None,
+                Some(capability),
+            )
+            .await
+            .0,
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(unreachable, RESTORE_PEER, restore::PATH, notice).await,
+            (StatusCode::SERVICE_UNAVAILABLE, vec![])
         );
         assert_eq!(
             db.count(
@@ -3280,6 +3313,24 @@ async fn assert_restore_replay_checks_store_scope(
             1
         );
     }
+    let shifted_capability = format!("oteryn.store.maturity.v2/{world}/{}", db.revision);
+    let page = store_capability_call(
+        &shifted,
+        STORE,
+        &pending_v2_path,
+        &pending_v2,
+        None,
+        Some(&shifted_capability),
+    )
+    .await;
+    assert_eq!(page.0, StatusCode::OK);
+    assert_eq!(decode(&page.1).get("pending"), Some(&Value::Array(vec![])));
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM store_receipts").await, 1);
     assert_eq!(
         db.count(
             "SELECT count(*) FROM character_restore_queue
@@ -3293,14 +3344,57 @@ async fn assert_restore_replay_checks_store_scope(
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(call(&app, RESTORE_PEER, restore::PATH, notice).await, reply);
+    let mut rolled: serde_json::Value = serde_json::from_str(&exact).unwrap();
+    let next_price_list = PRICE_LIST.replace(r#""unit_price":"25""#, r#""unit_price":"35""#);
+    let next_catalog = Catalog::parse(next_price_list.as_bytes()).unwrap();
+    assert_ne!(next_catalog.revision(), db.revision);
+    rolled["catalog_revision"] = serde_json::json!(next_catalog.revision());
+    config.insert(CAPABILITY.into(), rolled.to_string());
+    let rolled = db.app(&config).await;
+    assert_eq!(
+        call(&rolled, RESTORE_PEER, restore::PATH, notice).await,
+        reply
+    );
+    let page = store_capability_call(
+        &rolled,
+        STORE,
+        &pending_v2_path,
+        &pending_v2,
+        None,
+        Some(capability),
+    )
+    .await;
+    assert_eq!(page.0, StatusCode::OK);
+    let page = decode(&page.1);
+    let Value::Array(entries) = page.get("pending").unwrap() else {
+        panic!("missing pending delivery operations");
+    };
+    assert_eq!(entries.len(), 2);
     let mut replacement = decode(receipt);
+    assert!(entries.iter().any(|entry| {
+        entry.get("operation_kind") == Some(&text("DELIVER"))
+            && entry.get("operation_id") == replacement.get("operation_id")
+    }));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.get("operation_kind") == Some(&text("CLAIM")))
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM store_operations o JOIN store_reconcile_state r USING(operation_id)
+             WHERE o.state='REOPENED' AND r.resolved_receipt_id IS NULL"
+        )
+        .await,
+        1
+    );
     set(&mut replacement, "recovery_generation", text("9"));
     let replacement = canonical::encode(&replacement).unwrap();
     let receipt_path = delivery::http::RECEIPT_PATH.replacen("/v1/", "/v2/", 1);
     for _ in 0..2 {
         assert_eq!(
             store_capability_call(
-                &app,
+                &rolled,
                 STORE,
                 &receipt_path,
                 &replacement,
@@ -3317,12 +3411,18 @@ async fn assert_restore_replay_checks_store_scope(
             .await,
         0
     );
-    let closed = call(&app, RESTORE_PEER, restore::PATH, notice).await;
+    let closed = call(&without_capability, RESTORE_PEER, restore::PATH, notice).await;
     let response: serde_json::Value = serde_json::from_slice(&closed.1).unwrap();
     assert_eq!(
         (closed.0, &response["status"]),
         (StatusCode::OK, &serde_json::json!("ACKNOWLEDGED"))
     );
+    assert_eq!(
+        call(&app, RESTORE_PEER, restore::PATH, notice).await,
+        closed
+    );
+    assert_eq!(db.count("SELECT count(*) FROM store_receipts").await, 2);
+    assert_eq!(db.available().await, 75);
 }
 
 #[tokio::test]

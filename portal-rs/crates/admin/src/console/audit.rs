@@ -276,6 +276,9 @@ pub(crate) struct Rows {
 
 pub(crate) struct Entry {
     pub details: String,
+    pub target: Option<String>,
+    pub target_hidden: String,
+    pub annotation: String,
     pub changes: Vec<Change>,
     pub timestamp: String,
     pub datetime: String,
@@ -313,30 +316,23 @@ struct Event {
 }
 
 impl Event {
-    fn details(&self, lang: &str) -> String {
-        let annotation = match self.action.as_str() {
+    fn annotation(&self, lang: &str) -> String {
+        match self.action.as_str() {
             _ if self.timed_out_without_result => {
                 format!(" · {}", super::text(lang, "commands-timeout-unknown"))
             }
-            "rbac.role.granted" | "rbac.role.revoked" => self
-                .after
-                .get("role")
-                .and_then(|role| Field::Role.value(role))
+            "rbac.role.granted" | "rbac.role.revoked" => [&self.after, &self.before]
+                .into_iter()
+                .find_map(|snapshot| {
+                    snapshot
+                        .get("role")
+                        .and_then(|role| Field::Role.value(role))
+                })
                 .map_or_else(String::new, |role| {
                     format!(" · {} {role}", tr(lang, "audit-field-role"))
                 }),
             _ => String::new(),
-        };
-        format!(
-            "{} · {} · {} · {}{}",
-            self.request_id,
-            self.admin,
-            self.operation,
-            self.target
-                .clone()
-                .unwrap_or_else(|| tr(lang, "audit-target-hidden")),
-            annotation,
-        )
+        }
     }
 }
 
@@ -443,7 +439,13 @@ async fn platform_rows(
         entries: events
             .into_iter()
             .map(|event| Entry {
-                details: event.details(lang),
+                details: format!(
+                    "{} · {} · {}",
+                    event.request_id, event.admin, event.operation
+                ),
+                target: event.target.clone(),
+                target_hidden: tr(lang, "audit-target-hidden"),
+                annotation: event.annotation(lang),
                 changes: changes(
                     lang,
                     &event.action,
@@ -549,7 +551,11 @@ const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
     (&["rbac.role.created"], &["key", "permissions"]),
     (&["rbac.role.permissions_changed"], &["permissions"]),
     (
-        &["rbac.role.granted", "rbac.role.revoked"],
+        &[
+            "rbac.role.granted",
+            "rbac.role.revoked",
+            "rbac.first_admin.bootstrapped",
+        ],
         &["assigned", "role"],
     ),
     (&["players.kick"], &["native_security_generation"]),
@@ -744,7 +750,7 @@ fn display(lang: &str, action: &str, field: &str, value: &Value) -> Option<Strin
         {
             Some(workflow_label(lang, field, text))
         }
-        ("approved_by", Value::String(text)) => Uuid::parse_str(text).ok().map(|id| id.to_string()),
+        ("approved_by" | "requested_by", _) => Field::Id.value(value),
         ("locale", Value::String(text)) if matches!(text.as_str(), "en" | "pl") => {
             Some(text.clone())
         }
@@ -767,7 +773,11 @@ fn changes(lang: &str, action: &str, target: &str, before: &Value, after: &Value
     } else {
         after
     };
+    let initial_approver_requester = (action == "rbac.role.granted"
+        && after.get("bootstrap").and_then(Value::as_str) == Some("second-admin"))
+    .then_some("requested_by");
     fields(action, target)
+        .chain(initial_approver_requester)
         .filter_map(|field| {
             let previous = before.get(field).unwrap_or(&Value::Null);
             let current = after.get(field).unwrap_or(&Value::Null);

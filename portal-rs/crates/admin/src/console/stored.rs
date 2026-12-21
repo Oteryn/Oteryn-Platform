@@ -1065,16 +1065,35 @@ impl Channel for StoredChannel {
     ) -> Result<AgentView, Error> {
         let owner = self.owner(Some(agent), operation.name(), target).await?;
         let scope = Self::ops_target(&owner, operation, target)?;
-        let selected = self
+        let params = Self::ops_params(operation);
+        let mut selected = self
             .authorized_request(
                 actor,
                 &owner,
                 operation.name(),
                 &scope,
-                Some(&Self::ops_params(operation)),
+                Some(&params),
                 request,
             )
             .await?;
+        if selected.is_none()
+            && matches!(
+                operation,
+                Operation::Worlds | Operation::Nodes | Operation::Migrations
+            )
+        {
+            // Reads admitted before the list limit was explicit used empty parameters.
+            selected = self
+                .authorized_request(
+                    actor,
+                    &owner,
+                    operation.name(),
+                    &scope,
+                    Some(&json!({})),
+                    request,
+                )
+                .await?;
+        }
         let missing_selection = request.is_some() && selected.is_none();
         let (verified, read_error) = match self.verified_result(&owner, selected.as_ref()).await {
             Ok(result) => (result, None),

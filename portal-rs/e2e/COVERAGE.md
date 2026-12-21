@@ -12,6 +12,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/analytics/economy` | admin | OTERYN_ADMIN_ANALYTICS_INGEST, OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/analytics/economy/data` | admin | OTERYN_ADMIN_ANALYTICS_INGEST, OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/analytics/health/data` | admin | OTERYN_ADMIN_ANALYTICS_INGEST, OTERYN_ADMIN_ANALYTICS_PRESENT, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/{lang}/bazaar/readiness` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/{lang}/bazaar` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/character-cases` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/character-cases/review` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -85,6 +86,10 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/control/approvals/{id}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_ADMIN_CONTROL_ENABLED | staff | pending | NOT_RUN |
 | `/admin/control/step-up` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_ADMIN_CONTROL_ENABLED | staff | pending | NOT_RUN |
 | `/console/commands/step-up` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_ADMIN_CONTROL_ENABLED | staff | pending | NOT_RUN |
+| `/admin/data` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/data/{table}` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/data/{table}/row` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/data/{table}/insert` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/downloads` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/entitlements` | admin | OTERYN_ADMIN_PANEL, PRODUCTS_ENTITLEMENTS_GENERIC_LEDGER_ENABLED | staff | pending | NOT_RUN |
 | `/admin/errors` | admin | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
@@ -176,6 +181,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/account/bazaar/{listing}/report` | bazaar | always mounted | owner | pending | NOT_RUN |
 | `/{lang}/bazaar/sellers/{seller}` | bazaar | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/account/bazaar/{listing}/promote` | bazaar | always mounted | owner | pending | NOT_RUN |
+| `/{lang}/bazaar/readiness` | bazaar | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/bazaar/stats` | bazaar | OTERYN_BAZAAR_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/bazaar/stats/estimate` | bazaar | OTERYN_BAZAAR_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/bazaar/stats/compare` | bazaar | OTERYN_BAZAAR_ENABLED | anonymous/player | pending | NOT_RUN |
@@ -326,14 +332,16 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/account/security` | identity | OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED | owner | pending | NOT_RUN |
 | `/{lang}/account/security/native-devices` | identity | OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED | owner | pending | NOT_RUN |
 | `/account/security/native-devices` | identity | OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED | owner | pending | NOT_RUN |
-| `/{lang}/account/security/email` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | owner | pending | NOT_RUN |
-| `/account/security/email` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | owner | pending | NOT_RUN |
-| `/{lang}/email-change/recover` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | anonymous/player | pending | NOT_RUN |
-| `/email-change/recover` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | anonymous/player | pending | NOT_RUN |
-| `/{lang}/email-change/confirm/{token}` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | anonymous/player | pending | NOT_RUN |
-| `/email-change/confirm/{token}` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | anonymous/player | pending | NOT_RUN |
-| `/{lang}/email-change/revert/{token}` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | anonymous/player | pending | NOT_RUN |
-| `/email-change/revert/{token}` | identity | OTERYN_ACCOUNT_EMAIL_CHANGE | anonymous/player | pending | NOT_RUN |
+| `/{lang}/account/security/email` | identity | always mounted | owner | pending | NOT_RUN |
+| `/account/security/email` | identity | always mounted | owner | pending | NOT_RUN |
+| `/{lang}/account/security/email/manage` | identity | always mounted | owner | pending | NOT_RUN |
+| `/account/security/email/manage` | identity | always mounted | owner | pending | NOT_RUN |
+| `/{lang}/email-change/recover` | identity | always mounted | anonymous/player | pending | NOT_RUN |
+| `/email-change/recover` | identity | always mounted | anonymous/player | pending | NOT_RUN |
+| `/{lang}/email-change/confirm/{token}` | identity | always mounted | anonymous/player | pending | NOT_RUN |
+| `/email-change/confirm/{token}` | identity | always mounted | anonymous/player | pending | NOT_RUN |
+| `/{lang}/email-change/revert/{token}` | identity | always mounted | anonymous/player | pending | NOT_RUN |
+| `/email-change/revert/{token}` | identity | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/account/privacy/export` | identity | OTERYN_ACCOUNT_EXPORT_ENABLED, OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED | owner | pending | NOT_RUN |
 | `/logout` | identity | always mounted | anonymous/player | pending | NOT_RUN |
 | `/{lang}/logout` | identity | always mounted | anonymous/player | pending | NOT_RUN |
@@ -394,8 +402,8 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/account/sessions/all` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_LOGIN, OTERYN_ACCOUNT_PASSKEYS, OTERYN_ACCOUNT_SESSIONS | owner | pending | NOT_RUN |
 | `/{lang}/account/sessions/{id}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_LOGIN, OTERYN_ACCOUNT_PASSKEYS, OTERYN_ACCOUNT_SESSIONS | owner | pending | NOT_RUN |
 | `/account/sessions/{id}` | identity | OTERYN_ACCOUNT_CREDENTIALS, OTERYN_ACCOUNT_LOGIN, OTERYN_ACCOUNT_PASSKEYS, OTERYN_ACCOUNT_SESSIONS | owner | pending | NOT_RUN |
-| `/{lang}/admin/roles/confirm` | identity | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/{lang}/admin/moderation/enforcement/confirm` | identity | OTERYN_ADMIN_PANEL, PORTAL_GAME_ENFORCEMENT_ENABLED | staff | pending | NOT_RUN |
+| `/{lang}/admin/roles/confirm` | identity | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/{lang}/admin/moderation/enforcement/confirm` | identity | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL, PORTAL_GAME_ENFORCEMENT_ENABLED | staff | pending | NOT_RUN |
 | `/{lang}/collection` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/collection/{character}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/collection/{character}/decks` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
@@ -404,11 +412,11 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/collection/battles/{id}` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/collection/battles/{id}/forfeit` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/collection/decks/{id}/delete` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/admin/collection/fixed-sets` | minigames | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/admin/collection/fixed-sets` | minigames | OTERYN_ADMIN_PANEL, OTERYN_COLLECTION_SETS_ENABLED | staff | pending | NOT_RUN |
 | `/{lang}/collection-pvp` | minigames | OTERYN_COLLECTION_ENABLED, OTERYN_COLLECTION_JOURNAL_READ_ENABLED, OTERYN_COLLECTION_PVP_ENABLED, OTERYN_COLLECTION_SETS_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/league` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/league/prediction` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/admin/pass/operator` | minigames | OTERYN_ADMIN_PANEL | anonymous/player | pending | NOT_RUN |
+| `/{lang}/admin/pass/operator` | minigames | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/{lang}/pass` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/pass/{season}/buy` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/pass/{season}/claim` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |

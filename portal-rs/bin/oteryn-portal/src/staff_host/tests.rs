@@ -3121,3 +3121,356 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
     assert_eq!(totals, if enabled { (3, 2) } else { (0, 0) });
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_staff_password_only_tabs_keep_form_target_on_retry() -> TestResult {
+    const CHILD: &str = "STAFF_PASSWORD_TABS_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "staff_host::tests::postgres_staff_password_only_tabs_keep_form_target_on_retry",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "false")
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('operator@example.test',$1,'active','pl',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let app =
+        public_routes(db.pool.clone()).merge(crate::login_http::configured_router(db.pool.clone()));
+    let app = app.layer(middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(db.pool.clone()),
+        },
+        shell,
+    ));
+    let app = configured(oteryn_web::register::configured(app))?;
+    let sign_in = "/pl/login?next=%2Fadmin%2Froles%3Fview%3Dactive";
+    let (cookie, csrf, html) = form_page(
+        app.clone()
+            .oneshot(browser_request(sign_in, STAFF).body(Body::empty())?)
+            .await?,
+    )
+    .await?;
+    assert_staff_layout(&html, "Logowanie do panelu administracyjnego");
+    let action = html
+        .split_once("method=\"post\" action=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("missing login form action")?
+        .0;
+    assert_eq!(action, sign_in);
+    let (cookie_name, token) = cookie.split_once('=').ok_or("invalid test cookie")?;
+    assert_eq!(cookie_name, COOKIE_NAME);
+    sqlx::query(
+        "UPDATE web_sessions SET data=jsonb_build_object('identity.staff_return','/admin/abandoned')
+         WHERE id_hash=sha256(convert_to($1,'UTF8'))",
+    ).bind(token).execute(&db.pool).await?;
+    let another_tab = app
+        .clone()
+        .oneshot(
+            browser_request("/pl/login?next=%2Fadmin%2Fother-tab", STAFF)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(another_tab.status(), StatusCode::OK);
+    let post = |path: &str, password: &str| {
+        browser_request(path, STAFF)
+            .method(Method::POST)
+            .header(header::ORIGIN, format!("https://{STAFF}"))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&email=operator%40example.test&password={password}"
+            )))
+    };
+    let refusal = app.clone().oneshot(post(action, "wrong+password")?).await?;
+    assert_eq!(refusal.status(), StatusCode::FOUND);
+    assert_eq!(refusal.headers()[header::LOCATION], sign_in);
+    let signed_in = app.clone().oneshot(post(action, "test+password")?).await?;
+    assert_eq!(signed_in.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        signed_in.headers()[header::LOCATION],
+        "/admin/roles?view=active"
+    );
+    let new_cookie = session_cookie(&signed_in)?;
+    assert_ne!(new_cookie, cookie);
+    let session_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(session_count, 1);
+    let replay = app.clone().oneshot(post(action, "test+password")?).await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    let plain = app
+        .oneshot(
+            browser_request("/pl/login", STAFF)
+                .header(header::COOKIE, new_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()[header::LOCATION], "/admin");
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_configured_fixed_set_publication_reaches_player_catalogue() -> TestResult {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    const CHILD: &str = "STAFF_FIXED_SET_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "staff_host::tests::postgres_configured_fixed_set_publication_reaches_player_catalogue",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_COLLECTION_SETS_ENABLED", "true")
+            .env("OTERYN_COLLECTION_ENABLED", "true")
+            .env("OTERYN_WORLD_ENABLED", "true")
+            .env("PORTAL_WORLD_ENABLED", "1")
+            .status()?;
+        assert!(result.success());
+        return Ok(());
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let email = "set-publisher@example.test";
+    let (_, _, codes) = enrolled_staff_operator(pool, email).await?;
+    let reader = "set-reader@example.test";
+    let (reader_id, _, reader_codes) = enrolled_staff_operator(pool, reader).await?;
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(reader_id)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='security_admin'",
+    )
+    .bind(reader_id)
+    .execute(pool)
+    .await?;
+    let login_app = browser_app(pool, STAFF, false, false).await?;
+    let publisher = finish_mfa(
+        &login_app,
+        pool,
+        STAFF,
+        "/en/login",
+        email,
+        &codes[0],
+        "/admin",
+    )
+    .await?;
+    let denied = finish_mfa(
+        &login_app,
+        pool,
+        STAFF,
+        "/en/login",
+        reader,
+        &reader_codes[0],
+        "/admin",
+    )
+    .await?;
+    let world = Uuid::now_v7();
+    let card = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('a',40),'ready')",
+    )
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+        .bind(world)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,'Creature','rat',$2,true)")
+        .bind(world).bind(json!({
+            "definition":{"identity":{"family":"Creature","key":"rat"},"client_projection":"ClientSafe"},
+            "authoring":{"profile":{"details":{"display_name":"Rat","bestiary":{}}}}
+        })).execute(pool).await?;
+    sqlx::query("INSERT INTO world_visibility(kind,key,allowed) VALUES('Creature','rat',true)")
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO collection_cards(id,definition,sprite) VALUES($1,$2,decode('01','hex'))")
+        .bind(card).bind(json!({
+            "id":card,"world_version":world,"kind":"Creature","key":"rat","race_key":"rat",
+            "race_revision":"1","final_kill_threshold":1,"name":{"en":"Rat","pl":"Szczur"},"appearance_id":1
+        })).execute(pool).await?;
+
+    let compose = |off: Option<&str>| {
+        let app = oteryn_minigames::collection_pvp::http::configured_router(pool.clone());
+        let app = crate::operator_routes::mount_configured(app, pool.clone(), &|key| {
+            if Some(key) == off
+                || (off == Some("OTERYN_WORLD_ENABLED") && key == "PORTAL_WORLD_ENABLED")
+            {
+                return Some("false".into());
+            }
+            std::env::var_os(key)
+        })?;
+        configured(oteryn_web::register::configured(app))
+    };
+    let post = |cookie: &str, host, csrf: &str, body: serde_json::Value| {
+        browser_request("/admin/collection/fixed-sets", host)
+            .method(Method::POST)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, format!("https://{host}"))
+            .header("x-csrf-token", csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+    };
+    let catalogue = |lang, cookie: &str| {
+        browser_request(&format!("/{lang}/collection-pvp"), PUBLIC)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let dashboard_csrf = |cookie: &str| {
+        browser_request("/admin/roles", STAFF)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let response = login_app
+        .clone()
+        .oneshot(dashboard_csrf(&publisher)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let publisher_csrf = csrf_token(&html)?;
+    let response = login_app.oneshot(dashboard_csrf(&denied)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let denied_csrf = csrf_token(&html)?;
+    let id = Uuid::now_v7();
+    let offer = json!({"id":id,"version":1,"price":10,"cards":[{"card_id":card,"quantity":2}]});
+    for flag in [
+        "OTERYN_COLLECTION_SETS_ENABLED",
+        "OTERYN_WORLD_ENABLED",
+        "OTERYN_ADMIN_PANEL",
+    ] {
+        assert_eq!(
+            compose(Some(flag))?
+                .oneshot(post(&publisher, STAFF, publisher_csrf, offer.clone())?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND,
+            "{flag}"
+        );
+    }
+    let app = compose(None)?;
+    let invalid_csrf = "bad".to_owned();
+    for (staff, host, csrf, body, expected) in [
+        (
+            &publisher,
+            PUBLIC,
+            publisher_csrf,
+            offer.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            &denied,
+            STAFF,
+            denied_csrf,
+            offer.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &publisher,
+            STAFF,
+            &invalid_csrf,
+            offer.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &publisher,
+            STAFF,
+            publisher_csrf,
+            json!({"id":id,"version":1,"price":0,"cards":[]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            &publisher,
+            STAFF,
+            publisher_csrf,
+            offer.clone(),
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        let response = app.clone().oneshot(post(staff, host, csrf, body)?).await?;
+        assert_eq!(response.status(), expected);
+    }
+    let restarted = compose(None)?;
+    assert_eq!(
+        restarted
+            .clone()
+            .oneshot(post(&publisher, STAFF, publisher_csrf, offer.clone())?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let mut conflicting = offer.clone();
+    conflicting["price"] = json!(11);
+    assert_eq!(
+        restarted
+            .clone()
+            .oneshot(post(&publisher, STAFF, publisher_csrf, conflicting)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (lang, name) in [("en", "Rat"), ("pl", "Szczur")] {
+        let response = restarted
+            .clone()
+            .oneshot(catalogue(lang, &publisher)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&id.to_string()));
+        assert!(html.contains(name));
+    }
+    sqlx::query("UPDATE collection_pvp_sets SET published=false WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        restarted
+            .oneshot(post(&publisher, STAFF, publisher_csrf, offer)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (published, audits): (bool, i64) = sqlx::query_as(
+        "SELECT published,(SELECT count(*) FROM audit_log WHERE action='collection.set.published' AND request_id=$1)
+         FROM collection_pvp_sets WHERE id=$1",
+    )
+    .bind(id).fetch_one(pool).await?;
+    assert_eq!((published, audits), (false, 1));
+    db.close().await
+}

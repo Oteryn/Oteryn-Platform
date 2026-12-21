@@ -182,6 +182,7 @@ audit-value-restriction = Restriction
 audit-value-suspension = Suspension
 audit-target-hidden = Page target hidden
 audit-field-approved-by = Approver
+audit-field-requested-by = Requesting administrator
 audit-field-allowed = Allowed
 audit-field-confirmed = Confirmed
 audit-field-media-id = Media ID

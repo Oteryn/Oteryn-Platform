@@ -139,7 +139,8 @@ export async function run({ config, args, portalOptions = {}, harnessEnv = {}, b
     })]);
     const databaseURL = JSON.parse(fs.readFileSync(path.join(output, 'secrets', 'env.json'))).OTERYN_DATABASE_URL;
     const ca = path.join(output, 'certs', 'ca.pem');
-    releaseCa = trustHarnessCa(ca);
+    // The browser listener uses the certificate already trusted by run.mjs.
+    if (!browser) releaseCa = trustHarnessCa(ca);
     if (exercise) {
       await Promise.race([interruption, exercise({ origin: publicOrigin, databaseURL, account: steps[0].args })]);
       return;
@@ -151,7 +152,7 @@ export async function run({ config, args, portalOptions = {}, harnessEnv = {}, b
         PORTAL_API_LOGIN_PASSWORD: steps[0].args.password,
         PORTAL_API_OTHER_LOGIN_PASSWORD: steps[1].args.password,
         PORTAL_API_WEBHOOK_SECRET: webhookSecret,
-        NODE_EXTRA_CA_CERTS: ca,
+        ...(!browser && { NODE_EXTRA_CA_CERTS: ca }),
         PORTAL_E2E_DATABASE_URL: databaseURL }, stdio: 'inherit' });
     playwrightStopped = once(playwright, 'close');
     const [code] = await Promise.race([interruption, playwrightStopped]);
