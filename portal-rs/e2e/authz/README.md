@@ -143,6 +143,9 @@ Explicit HEAD requests check the same authorization
 outcome as GET and assert an empty body. The fallback profile separately
 exercises all nine standard methods on the unavailable checkout registration,
 including GET and POST.
+Page aliases without a route of their own, and email-change links during a pause,
+reach the site fallback in `crates/web/src/lib.rs`. It never checks the method, so
+the inventory lists these paths with all nine methods.
 Bazaar item cases are keyed by the startup profile. The unavailable profile and
 the Game-backed browser profile have their own cases. The generic qualified item
 router is an embedding API with no Portal startup mount, recorded separately in

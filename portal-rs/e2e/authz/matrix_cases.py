@@ -68,13 +68,29 @@ def fixture_key(path):
     return LOCALE.sub('{lang}', path)
 
 
-def catalogue_reads():
+def expectation_rows(record):
+    """Expand one record as routeRows does in ../matrix.mjs.
+
+    Additional checks of a journey witness inherit its spec, case and actor.
+    Checks of a route probe inherit nothing and must name their actor.
+    """
+    for witness in filter(None, (record, record.get('journey'))):
+        inherited = {key: witness[key] for key in ('spec', 'case', 'actor')} if 'spec' in witness else {}
+        for row in (witness, *({**inherited, **check} for check in witness.get('additionalChecks', []))):
+            if 'actor' not in row:
+                raise ValueError(f"Route expectation has no actor: {record['route']} {row['method']}")
+            yield row
+
+
+def catalogue_reads(records):
     statuses = defaultdict(set)
-    for index, record in enumerate(json.loads(EXPECTATIONS.read_text())):
-        for row in (record, *record.get('additionalChecks', [])):
+    for index, record in enumerate(records):
+        for row in expectation_rows(record):
             # These expectations can have a different terminal path or depend
-            # on extra fixture setup. They do not specify this raw request.
-            if (row['method'] != 'GET' or record.keys() & {'target', 'redirect', 'localeStatus', 'crawlStatus'}
+            # on extra fixture setup, as every browser journey (spec) does.
+            # They do not specify this raw request.
+            if (row['method'] != 'GET' or 'spec' in row
+                    or record.keys() & {'target', 'redirect', 'localeStatus', 'crawlStatus'}
                     or row['status'] not in {200, 403}):
                 continue
             actor = 'platform_admin' if row['actor'] == 'staff' else row['actor']
@@ -83,7 +99,7 @@ def catalogue_reads():
 
 
 def generate_cases(inventory, covered):
-    catalogue = catalogue_reads()
+    catalogue = catalogue_reads(json.loads(EXPECTATIONS.read_text()))
     boundaries = {
         fixture_key(row['path']): row
         for row in json.loads((ROOT / 'browser-boundaries.json').read_text())

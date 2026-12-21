@@ -15,11 +15,20 @@ from matrix_cases import OUTPUT as CASE_OUTPUT, existing_cells, generate_cases
 
 PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("routes.json")
+SITE = "crates/web/src/lib.rs"
+REDIRECTS = "crates/web/src/redirects.rs"
 METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "trace", "connect")
 STRING = r'"(?:[^"\\]|\\.)*"'
 CHARACTER = r"'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n]))'"
 TOKEN_START = re.compile(CHARACTER + r'|r(?P<hashes>#{0,255})"|"|//|/\*|[()\[\]{},;]')
 QUOTED_STRING = re.compile(STRING, re.S)
+# Every attribute but the last ends its line, so attribute text has only one possible split.
+ATTRIBUTES = r'(?:#\[[^\n]*\][ \t]*\n\s*)*(?:#\[[^\n]*\][ \t]*)?'
+MODULE = re.compile(rf'(?m)^[ \t]*({ATTRIBUTES})(?:pub(?:\([^)]*\))?\s+)?mod (\w+)\s*;')
+TEST_ITEM = re.compile(
+    rf'#\[cfg\(test\)\]\s*{ATTRIBUTES}'
+    r'(?:mod \w+\s*|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn \w+[^;{]*?)\{'
+)
 
 
 def tokens(source, start=0):
@@ -82,17 +91,32 @@ def arguments(source, opening):
     raise ValueError("unterminated Rust call")
 
 
+def module_files(file, source):
+    """Yield each declared module file and whether only tests compile that declaration."""
+    children = file.parent if file.name in {"lib.rs", "main.rs", "mod.rs"} else file.with_suffix("")
+    for match in MODULE.finditer(source):
+        attributes, name = match.groups()
+        alias = re.search(r'#\[path\s*=\s*"([^"]+)"\]', attributes)
+        targets = [file.parent / alias[1]] if alias else [children / f"{name}.rs", children / name / "mod.rs"]
+        for target in targets:
+            yield target.resolve(), "#[cfg(test)]" in attributes
+
+
 def sources():
-    for file in sorted(path for root in ("crates", "bin")
-                       for path in (PORTAL / root).glob("*/src/**/*.rs")):
-        if "tests" in file.parts or re.search(r'(?:^|_)(?:test|tests|test_db)\.rs$', file.name):
+    paths = sorted(path for root in ("crates", "bin")
+                   for path in (PORTAL / root).glob("*/src/**/*.rs"))
+    # The binary can mount a file that its own crate declares only for tests.
+    declared = {test: set() for test in (True, False)}
+    for path in paths:
+        for module, test in module_files(path, path.read_text()):
+            declared[test].add(module)
+    test_only = declared[True] - declared[False]
+    for file in paths:
+        if ("tests" in file.parts or file.resolve() in test_only
+                or re.search(r'(?:^|_)(?:test|tests|test_db)\.rs$', file.name)):
             continue
         source = code_only(file.read_text())
-        test_items = (
-            r"#\[cfg\(test\)\]\s*(?:#\[[^\n]+\]\s*)*"
-            r"(?:mod \w+\s*|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn \w+[^;{]*?)\{"
-        )
-        for item in reversed(list(re.finditer(test_items, source))):
+        for item in reversed(list(TEST_ITEM.finditer(source))):
             opening = item.end() - 1
             depth = 1
             for token, _, end in tokens(source, opening + 1):
@@ -266,7 +290,10 @@ def path_variants(files, file, source, position, path, handler):
                                  + r'",\s*Permission::(\w+),')
         return [(direct, handler, permission)]
     if re.fullmatch(r'(?:\w+::)*[A-Z][A-Z0-9_]*', path):
-        return [(resolve(path), handler, "@Enforcement" if group == "admin/src/support_web.rs" else None)]
+        url = resolve(path)
+        if group == "admin/src/control/http.rs" and not url.startswith("/internal/"):
+            url = section(source, r'\.nest\(\s*"([^"]+)"') + url
+        return [(url, handler, "@Enforcement" if group == "admin/src/support_web.rs" else None)]
     if group == "web/src/entry_points.rs" and "{code}" in path:
         template = strings(path)[0]
         languages = re.findall(r'Language::(\w+)', section(before, r'for lang in \[([^\]]+)\]'))
@@ -283,9 +310,13 @@ def path_variants(files, file, source, position, path, handler):
             values = section(family, r'pub fn path\(.*?match self \{(.*?)\}')
             prefix = strings(path)[0].split("{}")[0]
             return [(prefix + suffix, handler, None) for suffix in strings(values)]
-    if group == "web/src/redirects.rs":
-        pairs = section(source, r'const MAPPINGS[^=]+=\s*&\[(.*?)\];')
-        return [(old, handler, None) for old in strings(pairs)[::2]]
+    if group == "wiki/src/entities.rs" and path == '&format!("/wiki/{kind}")':
+        # The loop mounts one exact path per entity kind, and {kind} stands for all of them.
+        # Page aliases also name some of these paths, so list those separately.
+        kinds = section(files["crates/wiki/src/domain.rs"], r'const ENTITY_KINDS[^=]+=\s*\[(.*?)\];')
+        exact = {f"/wiki/{kind}" for kind in strings(kinds)}
+        return [(url, handler, None) for url in
+                ("/wiki/{kind}", *(alias for alias in page_aliases(files) if alias in exact))]
     if group == "admin/src/console/access.rs":
         branch = section(before, r'("(?:\w+)"|_)\s*=>\s*Router::new\(\)\s*$')
         rows = re.findall(r'\(\s*"(/[^"]+)",\s*((?:Permission::|super::\w+::)\w+),\s*"(\w+)"', before)
@@ -419,7 +450,7 @@ def path_variants(files, file, source, position, path, handler):
         for value in values:
             url = literal(value) or resolve(value)
             expression = handler
-            if handler in {"handler", "route"}:
+            if handler in {"handler", "route"} or group == "wallet/src/wire.rs":
                 array = next(m[2] for m in reversed(tuples) if re.search(rf'\b{variable}\b', m[1]))
                 if group == "wallet/src/wire.rs":
                     method = re.search(re.escape(value) + r',\s*(true|false)', array)[1]
@@ -849,9 +880,70 @@ def refusal_for(files, listener, file, url):
     return dict(status=status, source=f"{file}:{source.count(chr(10), 0, position) + 1}")
 
 
+def page_aliases(files):
+    return strings(section(files[REDIRECTS], r'const MAPPINGS[^=]+=\s*&\[(.*?)\];'))[::2]
+
+
+def covers(pattern, path):
+    """Whether one route pattern matches every path that another one describes."""
+    parts, segments = pattern.split("/"), path.split("/")
+    if parts[-1].startswith("{*"):
+        parts.pop()
+        if len(segments) <= len(parts):
+            return False
+        segments = segments[:len(parts)]
+    return len(parts) == len(segments) and all(
+        part == segment or part.startswith("{") for part, segment in zip(parts, segments))
+
+
+def add_site_fallback(files, rows):
+    """Add the page aliases and mail links that the site fallback serves.
+
+    Axum calls the fallback, whatever the method, for a path that no route matches. When a
+    route does match, it answers its other methods with 405 and the fallback adds nothing.
+    An alias with a route of its own keeps only that route here, also when a setting can
+    unmount it (/login and /forgot-password).
+    """
+    if any("redirects::router" in source for source in files.values()):
+        raise ValueError("the redirect test router is mounted outside tests")
+    fallback = files[SITE].find(".fallback(redirects::redirect)")
+    if fallback < 0:
+        raise ValueError(f"{SITE} does not mount the redirect fallback")
+    item = {"source": f"{SITE}:{files[SITE].count(chr(10), 0, fallback) + 1}", "guard": {"kind": "anonymous"}}
+
+    def add(url, method, registrations):
+        rows.setdefault(("public", url, method), {
+            "listener": "public", "path": url, "method": method.upper(), "registrations": []
+        })["registrations"].extend(registrations)
+
+    mounted = {url for listener, url, _ in rows if listener == "public"}
+    for alias in page_aliases(files):
+        if alias in mounted:
+            continue
+        patterns = [url for url in mounted if covers(url, alias)]
+        if len(patterns) > 1:
+            raise ValueError(f"{alias}: more than one route matches: {sorted(patterns)}")
+        for method in METHODS:
+            if not patterns:
+                add(alias, method, [item])
+            elif row := rows.get(("public", patterns[0], method)):
+                add(alias, method, row["registrations"])
+
+    # Their module mounts these links only while email changes are available. The fallback
+    # exists to answer them during a pause, so list it after the concrete registration.
+    redirect = section(files[REDIRECTS], r'pub async fn redirect\((.*?)EMAIL_CHANGE_LINKS')
+    links = section(files[REDIRECTS], r'const EMAIL_CHANGE_LINKS[^=]+=\s*&\[(.*?)\];')
+    for prefix in ("/", *re.findall(r'strip_prefix\("([^"]+)"\)', redirect)):
+        for link in strings(links):
+            for method in METHODS:
+                add(f"{prefix}{link}{{token}}", method, [item])
+
+
 def inventory(files, permissions):
     rows = {}
     for file, source, offset, path, handler in route_calls(files):
+        if file == REDIRECTS:
+            continue  # Only tests use this router. The portal mounts the site fallback.
         line = source.count("\n", 0, offset) + 1
         try:
             for url, expression, permission in path_variants(files, file, source, offset, path, handler):
@@ -888,6 +980,8 @@ def inventory(files, permissions):
                     row["registrations"].append(item)
         except (AttributeError, KeyError, StopIteration, ValueError) as error:
             raise ValueError(f"{file}:{line}: {path}: {error}") from error
+    if REDIRECTS in files:
+        add_site_fallback(files, rows)
     return [rows[key] for key in sorted(rows)]
 
 

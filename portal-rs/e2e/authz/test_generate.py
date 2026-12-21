@@ -1,7 +1,12 @@
+import json
+import subprocess
 import unittest
+from pathlib import Path
 
-from generate import handlers, inventory, role_catalog, sources
-from matrix_cases import cells, existing_cells, generate_cases
+from generate import (
+    METHODS, REDIRECTS, SITE, TEST_ITEM, covers, handlers, inventory, module_files, page_aliases, role_catalog, sources,
+)
+from matrix_cases import EXPECTATIONS, catalogue_reads, cells, existing_cells, expectation_rows, generate_cases
 
 
 class AuthorizationInventory(unittest.TestCase):
@@ -17,6 +22,145 @@ class AuthorizationInventory(unittest.TestCase):
         self.assertEqual(cells(snapshot) - covered,
                          {("support", *key), ("new_role", *key), ("other-owner", *key)})
         self.assertEqual(generate_cases(snapshot, covered), [])
+
+    def test_additional_checks_follow_the_route_runner_inheritance(self):
+        probe = {
+            "route": "/probe", "actor": "anonymous", "method": "GET", "status": 404,
+            "journey": {
+                "spec": "a.spec.mjs", "case": "journey", "actor": "support", "method": "POST", "status": 303,
+                "additionalChecks": [
+                    {"method": "GET", "status": 200},
+                    {"actor": "player", "method": "GET", "status": 403},
+                ],
+            },
+            "additionalChecks": [{"actor": "player", "method": "GET", "status": 403}],
+        }
+        self.assertEqual(
+            [(row["actor"], row["method"], row["status"], row.get("spec")) for row in expectation_rows(probe)],
+            [
+                ("anonymous", "GET", 404, None), ("player", "GET", 403, None),
+                ("support", "POST", 303, "a.spec.mjs"), ("support", "GET", 200, "a.spec.mjs"),
+                ("player", "GET", 403, "a.spec.mjs"),
+            ],
+        )
+        # A journey response depends on its fixture. Only the route probe is a raw request.
+        self.assertEqual(catalogue_reads([probe]), {("/probe", "player"): {(403, 0)}})
+        with self.assertRaisesRegex(ValueError, "no actor: /probe GET"):
+            list(expectation_rows({**probe, "additionalChecks": [{"method": "GET", "status": 200}]}))
+
+    def test_expansion_matches_the_route_runner(self):
+        rows = [row for record in json.loads(EXPECTATIONS.read_text()) for row in expectation_rows(record)]
+        script = (
+            "import { routeRows } from './matrix.mjs';"
+            "console.log(JSON.stringify(routeRows.map(({ actor, method, status, spec }) => "
+            "({ actor, method, status, spec }))))"
+        )
+        runner = json.loads(subprocess.run(
+            ["node", "--input-type=module", "-e", script], cwd=EXPECTATIONS.parent,
+            check=True, capture_output=True, text=True,
+        ).stdout)
+        fields = ("actor", "method", "status", "spec")
+        self.assertEqual([{key: row[key] for key in fields if key in row} for row in rows], runner)
+
+    def test_coin_wire_methods_follow_the_path_table(self):
+        _, permissions = role_catalog()
+        prefix = "/internal/v1/coins/"
+        methods = {}
+        for row in inventory(dict(sources()), permissions):
+            if row["path"].startswith(prefix):
+                methods.setdefault(row["path"].removeprefix(prefix), set()).add(row["method"])
+        reads = {"operations/{operation_id}", "accounts/{account_id}/balance", "accounts/{account_id}/history"}
+        writes = {"transfers", "market/offers", "market/settlements", "market/cancellations"}
+        self.assertEqual(methods, {
+            **{path: {"GET", "HEAD"} for path in reads}, **{path: {"POST"} for path in writes},
+        })
+
+    def test_inventory_keeps_only_registrations_mounted_outside_tests(self):
+        files = dict(sources())
+        # Declared under cfg(test), with no other declaration.
+        self.assertNotIn("crates/admin/src/data_browser/postgres.rs", files)
+        # Its own crate declares it under cfg(test), and the portal binary mounts it.
+        self.assertIn("crates/identity/src/export_http.rs", files)
+
+        _, permissions = role_catalog()
+        rows = inventory(files, permissions)
+        routes = {(row["listener"], row["method"], row["path"]) for row in rows}
+        self.assertNotIn(("public", "GET", "/bootstrap"), routes)
+        self.assertIn(("public", "GET", "/en/account/privacy/export"), routes)
+        # A nested constant path keeps the prefix of its nest call.
+        self.assertIn(("internal", "POST", "/internal/v1/admin-control/delivery-dispositions"), routes)
+        self.assertNotIn(("public", "POST", "/delivery-dispositions"), routes)
+
+    def test_module_attributes_parse_in_linear_time(self):
+        source = '#[a] #[cfg(test)]\n#[path = "b.rs"] mod a;\n\n#[cfg(feature = "x")]\npub(crate) mod c;\nmod d;\n'
+        root = Path("/crate/src")
+        self.assertEqual(list(module_files(root / "lib.rs", source)), [
+            (root / "b.rs", True),
+            (root / "c.rs", False), (root / "c/mod.rs", False),
+            (root / "d.rs", False), (root / "d/mod.rs", False),
+        ])
+        # A pattern that can split this text in more than one way never finishes.
+        run = "#[a]" * 1000
+        self.assertEqual(list(module_files(root / "lib.rs", run)), [])
+        self.assertIsNone(TEST_ITEM.search("#[cfg(test)]" + run))
+
+    def test_site_fallback_answers_every_method_of_paths_without_a_route(self):
+        files = dict(sources())
+        _, permissions = role_catalog()
+        methods, registrations = {}, {}
+        for row in inventory(files, permissions):
+            if row["listener"] == "public":
+                methods.setdefault(row["path"], set()).add(row["method"])
+                registrations[row["method"], row["path"]] = row["registrations"]
+        line = next(number for number, text in enumerate(files[SITE].splitlines(), 1)
+                    if ".fallback(redirects::redirect)" in text)
+        fallback = {"source": f"{SITE}:{line}", "guard": {"kind": "anonymous"}}
+        every = {method.upper() for method in METHODS}
+
+        served = {path for (_, path), items in registrations.items() if fallback in items}
+        aliases = set(page_aliases(files))
+        for path in served:
+            with self.subTest(path=path):
+                self.assertEqual(methods[path], every)
+        for path in served & aliases:
+            for method in every:
+                self.assertEqual(registrations[method, path], [fallback], path)
+        self.assertLessEqual({"/servers", "/highscores", "/start", "/characters/{name}"}, served)
+
+        # A matching route answers 405 for its other methods, so the fallback never runs.
+        routed = aliases - served
+        self.assertLessEqual({"/news", "/login", "/wiki/items", "/wiki/items/{slug}"}, routed)
+        for path in routed:
+            with self.subTest(path=path):
+                self.assertLessEqual({"GET", "HEAD"}, methods[path])
+                self.assertLessEqual(methods[path], {"GET", "HEAD", "POST"})
+
+        # A pause unmounts the routes of these links and leaves them to the fallback.
+        links = {f"{prefix}/email-change/{action}/{{token}}"
+                 for prefix in ("", "/pl", "/en") for action in ("confirm", "revert")}
+        self.assertEqual(served - aliases, links)
+        for path in links:
+            self.assertEqual(registrations["DELETE", path], [fallback])
+            for method in ("GET", "HEAD", "POST"):
+                guards = [item["guard"]["kind"] for item in registrations[method, path]]
+                self.assertEqual(guards, ["signed-link", "anonymous"])
+
+        for change, message in (
+            ({SITE: files[SITE].replace(".fallback(redirects::redirect)", "")}, "does not mount the redirect fallback"),
+            ({"crates/web/src/other.rs": "app.merge(redirects::router())"}, "mounted outside tests"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                inventory({**files, **change}, permissions)
+        self.assertNotIn(REDIRECTS, {item["source"].rsplit(":", 1)[0]
+                                     for items in registrations.values() for item in items})
+
+    def test_route_pattern_covers_only_paths_it_always_matches(self):
+        self.assertTrue(covers("/wiki/{kind}/{key}", "/wiki/items/{slug}"))
+        self.assertTrue(covers("/static/{*path}", "/static/css/{name}"))
+        self.assertFalse(covers("/static/{*path}", "/static"))
+        self.assertFalse(covers("/wiki/{slug}", "/wiki/items/{slug}"))
+        # These two meet only when the slug is "events".
+        self.assertFalse(covers("/{locale}/events", "/download/{slug}"))
 
     def test_block_and_direct_permission_arms_are_catalogued(self):
         roles, permissions = role_catalog()

@@ -37,6 +37,24 @@
   },
   {
     "method": "POST",
+    "path": "/internal/v1/admin-control/delivery-dispositions",
+    "peer": "bootstrap-intents",
+    "status": 404,
+    "source": "crates/admin/src/control/http.rs:290",
+    "localLimit": "The standard private harness disables admin-control dispatch. The browser-backed private listener leaves delivery dispositions disabled.",
+    "limitSource": "crates/admin/src/control/http.rs:312"
+  },
+  {
+    "method": "POST",
+    "path": "/internal/v1/admin-control/delivery-evidence",
+    "peer": "bootstrap-intents",
+    "status": 404,
+    "source": "crates/admin/src/control/recovery.rs:437",
+    "localLimit": "The standard private harness disables admin-control dispatch. The browser-backed private listener leaves delivery dispositions disabled.",
+    "limitSource": "crates/admin/src/control/recovery.rs:437"
+  },
+  {
+    "method": "POST",
     "path": "/internal/v1/admin-control/heartbeat",
     "peer": "bootstrap-intents",
     "status": 404,
