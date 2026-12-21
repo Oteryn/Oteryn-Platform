@@ -82,10 +82,29 @@ def arguments(source, opening):
     raise ValueError("unterminated Rust call")
 
 
+def module_files(file, source):
+    """Yield each declared module file and whether only tests compile that declaration."""
+    children = file.parent if file.name in {"lib.rs", "main.rs", "mod.rs"} else file.with_suffix("")
+    for match in re.finditer(r'(?m)^[ \t]*((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod (\w+)\s*;', source):
+        attributes, name = match.groups()
+        alias = re.search(r'#\[path\s*=\s*"([^"]+)"\]', attributes)
+        targets = [file.parent / alias[1]] if alias else [children / f"{name}.rs", children / name / "mod.rs"]
+        for target in targets:
+            yield target.resolve(), "#[cfg(test)]" in attributes
+
+
 def sources():
-    for file in sorted(path for root in ("crates", "bin")
-                       for path in (PORTAL / root).glob("*/src/**/*.rs")):
-        if "tests" in file.parts or re.search(r'(?:^|_)(?:test|tests|test_db)\.rs$', file.name):
+    paths = sorted(path for root in ("crates", "bin")
+                   for path in (PORTAL / root).glob("*/src/**/*.rs"))
+    # The binary can mount a file that its own crate declares only for tests.
+    declared = {test: set() for test in (True, False)}
+    for path in paths:
+        for module, test in module_files(path, path.read_text()):
+            declared[test].add(module)
+    test_only = declared[True] - declared[False]
+    for file in paths:
+        if ("tests" in file.parts or file.resolve() in test_only
+                or re.search(r'(?:^|_)(?:test|tests|test_db)\.rs$', file.name)):
             continue
         source = code_only(file.read_text())
         test_items = (
@@ -266,7 +285,10 @@ def path_variants(files, file, source, position, path, handler):
                                  + r'",\s*Permission::(\w+),')
         return [(direct, handler, permission)]
     if re.fullmatch(r'(?:\w+::)*[A-Z][A-Z0-9_]*', path):
-        return [(resolve(path), handler, "@Enforcement" if group == "admin/src/support_web.rs" else None)]
+        url = resolve(path)
+        if group == "admin/src/control/http.rs" and not url.startswith("/internal/"):
+            url = section(source, r'\.nest\(\s*"([^"]+)"') + url
+        return [(url, handler, "@Enforcement" if group == "admin/src/support_web.rs" else None)]
     if group == "web/src/entry_points.rs" and "{code}" in path:
         template = strings(path)[0]
         languages = re.findall(r'Language::(\w+)', section(before, r'for lang in \[([^\]]+)\]'))
@@ -284,6 +306,10 @@ def path_variants(files, file, source, position, path, handler):
             prefix = strings(path)[0].split("{}")[0]
             return [(prefix + suffix, handler, None) for suffix in strings(values)]
     if group == "web/src/redirects.rs":
+        if path != "old":
+            template = strings(path)[0].replace("{{token}}", "{token}")
+            links = section(source, r'const EMAIL_CHANGE_LINKS[^=]+=\s*&\[(.*?)\];')
+            return [(template.replace("{prefix}", prefix), handler, None) for prefix in strings(links)]
         pairs = section(source, r'const MAPPINGS[^=]+=\s*&\[(.*?)\];')
         return [(old, handler, None) for old in strings(pairs)[::2]]
     if group == "admin/src/console/access.rs":
@@ -419,7 +445,7 @@ def path_variants(files, file, source, position, path, handler):
         for value in values:
             url = literal(value) or resolve(value)
             expression = handler
-            if handler in {"handler", "route"}:
+            if handler in {"handler", "route"} or group == "wallet/src/wire.rs":
                 array = next(m[2] for m in reversed(tuples) if re.search(rf'\b{variable}\b', m[1]))
                 if group == "wallet/src/wire.rs":
                     method = re.search(re.escape(value) + r',\s*(true|false)', array)[1]

@@ -217,9 +217,11 @@ async function assertAdminControlPeers(harness, wrongPeer, db) {
   for (const row of privateCases.filter(({ path }) => path.startsWith('/internal/v1/admin-control/'))) {
     await test.step(`${row.method} ${row.path} with a CA-valid agent peer`, async () => {
       const before = await db.snapshot();
-      expect(await internalRequest(harness, row, wrongPeer), row.limitSource).toBe(403);
+      // Disabled delivery controls refuse every peer before checking its identity.
+      const delivery = row.path.includes('/delivery-');
+      expect(await internalRequest(harness, row, wrongPeer), row.limitSource).toBe(delivery ? 404 : 403);
       assertRefusalState(before, await db.snapshot());
-      const expected = row.path.endsWith('/{endpoint}') ? 404 : 400;
+      const expected = delivery || row.path.endsWith('/{endpoint}') ? 404 : 400;
       expect(await internalRequest(harness, row, { key, cert }), row.source).toBe(expected);
     });
   }
