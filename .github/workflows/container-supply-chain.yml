@@ -148,6 +148,17 @@ jobs:
           severity-cutoff: critical
           fail-build: true
           output-format: table
+      - name: Fail on high findings that have a fix
+        # Debian marks some high findings in the base image "won't fix"; those
+        # cannot be patched here, so this gate fails only when a fix exists.
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: docker-archive:${{ runner.temp }}/portal-image/portal-image.tar
+          config: ${{ runner.temp }}/portal-grype.yaml
+          severity-cutoff: high
+          only-fixed: true
+          fail-build: true
+          output-format: table
 
   provenance:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
