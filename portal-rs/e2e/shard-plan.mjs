@@ -1,15 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-// Per-spec seconds averaged across four projects in PR #2088, run 47598250948
-// on 839266b1 (2026-12-06).
+// Per-spec seconds: medians of the en-1440 shards in runs 50774993329, 50838424510
+// and 50864067078 (2026-12-21). The test file holds the same medians per test, for
+// split files whose tests differ too much for an even share of the file's time.
 export const durations = JSON.parse(readFileSync(new URL('./shard-durations.json', import.meta.url), 'utf8'));
+export const testDurations = JSON.parse(readFileSync(new URL('./shard-test-durations.json', import.meta.url), 'utf8'));
 
 // Opt in files whose tests can run independently in separate workers. The
 // JSON list reporter does not expose suite execution mode.
 const perTestFiles = new Set(['specs/routes.spec.mjs', 'mutation/matrix.spec.mjs']);
 
-export function planShards(files, shardCount, measured = durations) {
+export function planShards(files, shardCount, measured = durations, measuredTests = testDurations) {
   if (!Number.isInteger(shardCount) || shardCount < 1) {
     throw new Error('Shard count must be a positive integer');
   }
@@ -20,7 +22,11 @@ export function planShards(files, shardCount, measured = durations) {
   const units = files.flatMap(({ file, tests }) => {
     const seconds = Object.hasOwn(measured, file) ? measured[file] : median;
     if (perTestFiles.has(file)) {
-      return tests.map(test => ({ selector: test.selector, ids: [test.id], seconds: seconds / tests.length }));
+      return tests.map(test => ({
+        selector: test.selector,
+        ids: [test.id],
+        seconds: Object.hasOwn(measuredTests, test.selector) ? measuredTests[test.selector] : seconds / tests.length,
+      }));
     }
     return [{ selector: file, ids: tests.map(test => test.id).sort(), seconds }];
   });

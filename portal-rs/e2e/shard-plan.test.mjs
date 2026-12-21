@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { durations, planShard, planShards } from './shard-plan.mjs';
+import { durations, planShard, planShards, testDurations } from './shard-plan.mjs';
 
 const routes = 'specs/routes.spec.mjs';
 const matrix = 'mutation/matrix.spec.mjs';
@@ -39,6 +39,19 @@ test('keeps six shards within 15% of ideal', () => {
   for (const shard of shards) {
     assert.ok(shard.ids.length > 0);
     assert.ok(Math.abs(shard.seconds - ideal) <= 0.15 * ideal);
+  }
+});
+
+test('weighs split tests by their own measured time and unmeasured ones by the file average', () => {
+  const [slow, ...rest] = fixture(matrix, 5).tests;
+  const shards = planShards([{ file: matrix, tests: [slow, ...rest] }], 2, { [matrix]: 50 }, { [slow.selector]: 40 });
+  assert.deepEqual(shards.map(shard => [shard.ids, shard.seconds]), [
+    [[slow.id], 40],
+    [rest.map(({ id }) => id), 40],
+  ]);
+  for (const [selector, seconds] of Object.entries(testDurations)) {
+    assert.ok([routes, matrix].some(file => selector.startsWith(file + ' › ')));
+    assert.ok(seconds >= 0);
   }
 });
 
