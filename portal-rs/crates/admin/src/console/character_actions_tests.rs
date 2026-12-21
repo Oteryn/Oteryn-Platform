@@ -227,6 +227,7 @@ fn adm2_character_actions_localized_navigation_and_schema_controls() -> TestResu
             sanctions: false,
             enforcement: None,
             support_sanctions: false,
+            staff: None,
         }
         .render()?;
         for field in [

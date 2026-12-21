@@ -11,6 +11,9 @@ use uuid::Uuid;
 #[path = "scheduled_commands.rs"]
 pub(super) mod scheduled;
 pub(crate) use scheduled::Schedule;
+#[path = "staff_commands.rs"]
+pub(crate) mod staff;
+use staff::is_staff;
 
 async fn load_intent<'e>(
     executor: impl sqlx::PgExecutor<'e>,
@@ -48,6 +51,10 @@ pub(crate) enum CommandError {
     Sudo,
     #[error("command expired")]
     Expired,
+    #[error("a newer sanction decision supersedes this command")]
+    Superseded,
+    #[error("staff action limit reached")]
+    RateLimited,
     #[error("announcement has no successful receipt")]
     Announcement,
     #[error("access refused")]
@@ -156,7 +163,7 @@ impl Commands {
         op: &catalog::GameOperation,
         target: &Target,
     ) -> Result<(), CommandError> {
-        if self.agent_bindings.is_some() || CHARACTER_ACTIONS.contains(&op.name) {
+        if self.agent_bindings.is_some() || CHARACTER_ACTIONS.contains(&op.name) || is_staff(op) {
             ownership_lock(tx, true).await?;
             let agents = self.store.current_channel_agents(&mut **tx).await?;
             if let Some(reason) = self.disabled_reason(op, &agents, Some(target)) {
@@ -243,7 +250,7 @@ impl Commands {
             return Some("commands-signer-unavailable");
         }
         let bindings = self.agent_bindings.as_deref().or_else(|| {
-            (op.name == "node.drain" || CHARACTER_ACTIONS.contains(&op.name))
+            (op.name == "node.drain" || CHARACTER_ACTIONS.contains(&op.name) || is_staff(op))
                 .then_some(self.drain_bindings.as_slice())
         });
         (!Self::owner_available(op, agents, target, bindings))
@@ -497,7 +504,11 @@ impl Commands {
         if !generic_command(op) && self.console_admission {
             return Err(Error::InvalidInput.into());
         }
-        if !generic_command(op) || (due_at.is_some() && op.name.starts_with("sanction.")) {
+        // Staff commands need server-resolved ownership: only `preview_staff` admits them.
+        if !generic_command(op)
+            || is_staff(op)
+            || (due_at.is_some() && op.name.starts_with("sanction."))
+        {
             return Err(Error::Disabled.into());
         }
         let params = parse_params(op, raw)?;
@@ -672,7 +683,7 @@ impl Commands {
             context.account,
             "console.command.previewed",
             json!({
-                "operation": op.name, "target": target, "risk": op.minimum,
+                "operation": op.name, "target": target, "risk": catalog::risk(op, params),
                 "params_digest": digest(params)?, "due_at": due_at.map(|at| at.to_string()),
             }),
         )
@@ -755,9 +766,25 @@ impl Commands {
         action: Action,
         review: Review,
     ) -> Result<Uuid, CommandError> {
+        let stage = action.verb();
+        let result = self.decide(context, id, action, review).await;
+        if let Err(error) = &result {
+            self.audit_refused_decision(context, id, stage, error)
+                .await?;
+        }
+        result
+    }
+
+    async fn decide(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        action: Action,
+        review: Review,
+    ) -> Result<Uuid, CommandError> {
         let saved = self.intent(id).await?;
         let op = if matches!(action, Action::Cancel) {
-            definitions()
+            all_definitions()
                 .find(|op| op.name == saved.operation)
                 .ok_or(Error::NotFound)?
         } else {
@@ -767,7 +794,13 @@ impl Commands {
         let auth = self.authorizer();
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
-        rbac::authorize_mutation(&mut tx, &[saved.requester], &auth, context, &permissions).await?;
+        if is_staff(op) {
+            let accounts = [saved.requester, staff::target_account(&saved.target.0)?];
+            staff::authorize(self, &mut tx, context, &accounts, &permissions).await?;
+        } else {
+            rbac::authorize_mutation(&mut tx, &[saved.requester], &auth, context, &permissions)
+                .await?;
+        }
         sqlx::query("SELECT id FROM admin_control_command_intents WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_one(&mut *tx)
@@ -844,6 +877,9 @@ impl Commands {
         self.require_drain_owner(&mut tx, op, &intent.target.0)
             .await?;
         self.check_live_agent(&mut tx, op, &intent.target.0).await?;
+        if is_staff(op) && !matches!(action, Action::Reject) {
+            self.require_staff_intent(&mut tx, &intent, now).await?;
+        }
         let mut reviewed_owner = None;
         let approval = match action {
             Action::Confirm(reason) => {
@@ -920,7 +956,10 @@ impl Commands {
                 if rejecting {
                     None
                 } else {
-                    intent.params["preview_digest"] = receipt.preview["digest"].clone();
+                    // The staff profile carries the digest only when executing R4.
+                    if !is_staff(op) || catalog::risk(op, &intent.params) == signer::RiskClass::R4 {
+                        intent.params["preview_digest"] = receipt.preview["digest"].clone();
+                    }
                     reviewed_owner = Some((receipt.agent_id, receipt.owner_epoch));
                     Some(approval)
                 }
@@ -1012,6 +1051,10 @@ impl Commands {
             })
             .collect::<Result<_, Error>>()?;
         validate_target(op, &intent.target.0, &intent.params)?;
+        if is_staff(op) && !dry_run {
+            self.record_staff_dispatch(tx, intent, op, approved_by)
+                .await?;
+        }
         self.require_drain_owner(tx, op, &intent.target.0).await?;
         self.check_live_agent(tx, op, &intent.target.0).await?;
         let alert_owner: Option<Json<ReceiptOwner>> = if op.name == ALERT_ACK {
@@ -1081,7 +1124,7 @@ impl Commands {
             actor: actor.clone(),
             reason: Some(reason.clone()),
             approvals: wire_approvals,
-            risk_class: op.minimum,
+            risk_class: catalog::risk(op, &intent.params),
             issued_at: String::new(),
             expires_at: String::new(),
             nonce: String::new(),
@@ -1471,7 +1514,9 @@ pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Pe
     match op.name {
         "world.state.set" => scopes.push(Permission::GameWorldRead),
         "node.drain" => scopes.push(Permission::GameNodeRead),
-        name if CHARACTER_ACTIONS.contains(&name) => scopes.push(Permission::GamePlayerRead),
+        name if CHARACTER_ACTIONS.contains(&name) || is_staff(op) => {
+            scopes.push(Permission::GamePlayerRead);
+        }
         _ => (),
     }
     Ok(scopes)
@@ -1499,6 +1544,12 @@ pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperat
             && op.kind == signer::Kind::Command
             && result_schema::has_phase2_schemas(op.name)
     })
+}
+
+/// Every operation a stored browser intent can hold. The generic, typed and
+/// scheduled forms use `definitions`; staff commands have their own forms.
+pub(crate) fn all_definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
+    definitions().chain(catalog::STAFF_OPERATIONS)
 }
 
 pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> {
@@ -1591,6 +1642,8 @@ pub(crate) fn validate_target(
         }
         "sanction.revoke" => world && character && !account && params["profile"] == "ban_character",
         "sanction.notation.add" => world && (account || character),
+        // ACCOUNT scope has no character and stays with Platform sanctions.
+        _ if is_staff(op) => world && !node && character && account,
         _ => world && !node && !character && !account,
     };
     if !valid || !target.valid() {
@@ -1613,6 +1666,7 @@ fn validate_reason(
         || reason.text.trim().is_empty()
         || reason.text.len() > 2000
         || reason.text.chars().any(char::is_control)
+        || (is_staff(op) && reason.ticket_ref.is_none())
         || reason.ticket_ref.as_ref().is_some_and(|v| {
             v.trim().is_empty() || v.len() > 128 || v.chars().any(char::is_control)
         })

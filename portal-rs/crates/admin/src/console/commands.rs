@@ -155,6 +155,7 @@ struct Detail {
     related: Option<(Uuid, &'static str)>,
     announcement: Option<&'static str>,
     acknowledgement: Option<String>,
+    ticket_required: bool,
 }
 
 impl Detail {
@@ -478,7 +479,7 @@ async fn access(
     StatusCode,
 > {
     let intent = state.intent(id).await.map_err(|e| status(&e.into()))?;
-    let op = control::commands::definitions()
+    let op = control::commands::all_definitions()
         .find(|op| op.name == intent.operation)
         .ok_or(StatusCode::NOT_FOUND)?;
     let schedule = state.schedule(id).await.map_err(|e| status(&e))?;
@@ -839,7 +840,8 @@ async fn render_detail(
         id,
         op: op.name,
         effect: text(lang, &op.name.replace('.', "-")),
-        risk: format!("{:?}", op.minimum),
+        risk: format!("{:?}", control::catalog::risk(op, &intent.params)),
+        ticket_required: control::commands::staff::is_staff(op),
         target: pretty(&intent.target.0)?,
         confirm_target: target_confirmation(op, &intent).map(str::to_owned),
         params: pretty(&intent.params)?,
@@ -1395,9 +1397,11 @@ pub(super) fn status(error: &CommandError) -> StatusCode {
     match error {
         CommandError::Store(C::Disabled | C::NotFound) => StatusCode::NOT_FOUND,
         CommandError::Store(C::InvalidInput) => StatusCode::BAD_REQUEST,
-        CommandError::Store(C::Conflict) | CommandError::Expired | CommandError::Announcement => {
-            StatusCode::CONFLICT
-        }
+        CommandError::Store(C::Conflict)
+        | CommandError::Expired
+        | CommandError::Superseded
+        | CommandError::Announcement => StatusCode::CONFLICT,
+        CommandError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         CommandError::Store(C::SelfApproval)
         | CommandError::Sudo
         | CommandError::Denied
@@ -1412,6 +1416,8 @@ pub(super) fn error_key(error: &CommandError) -> &'static str {
         CommandError::Announcement => "world-ops-broadcast-waiting",
         CommandError::Unavailable(reason) => reason,
         CommandError::Expired => "commands-status-expired",
+        CommandError::Superseded => "commands-staff-superseded",
+        CommandError::RateLimited => "commands-staff-rate-limited",
         CommandError::Store(control::Error::SelfApproval) => "commands-self-approval",
         CommandError::Store(control::Error::InvalidInput) => "commands-invalid",
         CommandError::Store(control::Error::Conflict) => "commands-conflict",
@@ -1507,6 +1513,7 @@ mod tests {
             effect: String::new(),
             risk: "R3".into(),
             target: "world-a".into(),
+            ticket_required: false,
             params: "{}".into(),
             reason: None,
             can_confirm: false,

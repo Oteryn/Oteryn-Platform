@@ -471,6 +471,26 @@
       ]
     },
     {
+      "source": "templates/admin/character_sanctions.html:11",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ choice.op }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind",
+        "minutes",
+        "sanction_id",
+        "evidence_refs"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "{{ kind }}"
+        },
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/command_receipt.html:50",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}/sudo?lang={{ lang }}",
@@ -510,7 +530,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:74",
+      "source": "templates/admin/command_receipt.html:78",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -538,7 +558,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:95",
+      "source": "templates/admin/command_receipt.html:99",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -7776,7 +7796,7 @@
       "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:24",
+          "source": "crates/admin/src/console/character_actions.rs:28",
           "handler": "preview"
         }
       ]

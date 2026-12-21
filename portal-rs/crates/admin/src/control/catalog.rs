@@ -289,9 +289,47 @@ macro_rules! economy_queries {
 /// all use wire version 1.
 pub(crate) const PHASE2_VERSION: i32 = 1;
 
+/// Staff profile rows. They are Platform-composed profiles over the ADM envelope,
+/// not Game catalog rows, so they stay apart from `GAME_OPERATIONS`. The schemas
+/// are the pinned profile documents; `result_schema` selects the params part.
+/// `minimum` is the floor: `risk` derives the class of one request.
+pub const STAFF_OPERATIONS: &[GameOperation] = &[
+    staff_row(StaffOperation::Warning, signer::RiskClass::R1),
+    staff_row(StaffOperation::Notation, signer::RiskClass::R1),
+    staff_row(StaffOperation::Namelock, signer::RiskClass::R2),
+    staff_row(StaffOperation::Ban, signer::RiskClass::R3),
+    staff_row(StaffOperation::Unban, signer::RiskClass::R3),
+];
+
+const fn staff_row(op: StaffOperation, minimum: signer::RiskClass) -> GameOperation {
+    GameOperation {
+        name: op.name(),
+        phase: 2,
+        kind: op.kind(),
+        minimum,
+        permission: Permission::for_staff_operation(op).as_str(),
+        params_schema: include_str!("fixtures/staff-actions-v1/action.schema.json"),
+        result_schema: include_str!("fixtures/staff-actions-v1/result.schema.json"),
+    }
+}
+
+/// The class of one command. Only a permanent `staff.ban` exceeds its floor.
+pub(crate) fn risk(op: &GameOperation, params: &serde_json::Value) -> signer::RiskClass {
+    if op.name == StaffOperation::Ban.name()
+        && params
+            .get("expires_at")
+            .is_some_and(serde_json::Value::is_null)
+    {
+        signer::RiskClass::R4
+    } else {
+        op.minimum
+    }
+}
+
 pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
     GAME_OPERATIONS
         .iter()
+        .chain(STAFF_OPERATIONS)
         .find(|op| op.phase == 2 && op.name == name)
 }
 

@@ -1,0 +1,41 @@
+<section class="op-stack" aria-labelledby="staff-sanctions">
+  <h2 id="staff-sanctions">{{ self.label("character-sanctions-title") }}</h2>
+  <p>{{ self.label("character-sanctions-scope") }}</p>
+  {% for choice in staff.choices %}
+  <section class="op-stack">
+    <h3>{{ choice.label }}</h3>
+    {% if let Some(reason) = choice.disabled %}
+    <p>{{ self.label(reason) }}</p>
+    {% else %}
+    {% for kind in choice.kinds %}
+    <form method="post" action="/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ choice.op }}" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="kind" value="{{ kind }}">
+      <fieldset class="op-stack">
+        {% if *kind == "temporary" %}
+        <legend>{{ self.label("character-sanctions-temporary") }}</legend>
+        <label class="op-field">{{ self.label("character-sanctions-minutes") }}
+          <input class="op-input" type="number" name="minutes" min="1" max="{{ staff.max_minutes() }}" step="1" required>
+        </label>
+        {% else if *kind == "permanent" %}
+        <legend>{{ self.label("character-sanctions-permanent") }}</legend>
+        {% else if *kind == "lift" %}
+        <label class="op-field">{{ self.label("character-sanctions-ban") }}
+          <select class="op-input" name="sanction_id" required>
+            {% for ban in staff.bans %}
+            <option value="{{ ban.sanction_id }}">{{ ban.sanction_id }} · {% if let Some(until) = ban.expires_at %}{{ self.label("character-sanctions-until") }} {{ until }}{% else %}{{ self.label("character-sanctions-permanent") }}{% endif %}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% endif %}
+        <label class="op-field">{{ self.label("character-sanctions-evidence") }}
+          <input class="op-input" name="evidence_refs" maxlength="4096">
+        </label>
+        <button class="op-button" type="submit">{{ self.label("commands-preview") }}</button>
+      </fieldset>
+    </form>
+    {% endfor %}
+    {% endif %}
+  </section>
+  {% endfor %}
+</section>

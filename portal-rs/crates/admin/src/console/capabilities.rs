@@ -82,6 +82,7 @@ fn rows(commands: &control::commands::Commands, agents: &[control::Agent], now: 
     let phase2 = commands.store.phase2();
     catalog::GAME_OPERATIONS
         .iter()
+        .chain(catalog::STAFF_OPERATIONS)
         .filter(|op| matches!(op.phase, 2 | 3))
         .map(|op| {
             let supported = op.phase == 2;

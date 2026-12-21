@@ -567,3 +567,22 @@ metric-revision = Metric revision
 
 watermark = Watermark
 agent-connected = Connected
+
+commands-ticket-required = Ticket reference
+commands-staff-owner-unavailable = The owner of this character cannot be confirmed right now. Nothing was sent.
+commands-staff-superseded = A newer sanction decision exists for this account. Create a new preview.
+commands-staff-rate-limited = The staff action limit was reached. Wait a minute and try again.
+staff-warning = Record a warning for the selected character.
+staff-notation = Record a staff note for the selected character.
+staff-namelock = Lock the name of the selected character.
+staff-ban = Ban the selected character.
+staff-unban = Lift a ban from the selected character.
+character-sanctions-title = Staff sanctions
+character-sanctions-scope = These actions apply to this character only. Account bans are made in the support sanction journal.
+character-sanctions-no-bans = There is no ban from this panel to lift.
+character-sanctions-temporary = Temporary
+character-sanctions-permanent = Permanent
+character-sanctions-minutes = Duration in minutes
+character-sanctions-ban = Ban to lift
+character-sanctions-until = until
+character-sanctions-evidence = Evidence references, separated by spaces (optional)

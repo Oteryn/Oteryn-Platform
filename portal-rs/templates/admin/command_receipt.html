@@ -67,7 +67,11 @@
     {% endif %}
     <label>{{ self.label("commands-reason-code") }} <input class="op-input" name="code" maxlength="64" pattern="[A-Z0-9_]+" required></label>
     <label>{{ self.label("commands-reason") }} <input class="op-input" name="reason" maxlength="2000" required></label>
+    {% if ticket_required %}
+    <label>{{ self.label("commands-ticket-required") }} <input class="op-input" name="ticket_ref" maxlength="128" required></label>
+    {% else %}
     <label>{{ self.label("commands-ticket") }} <input class="op-input" name="ticket_ref" maxlength="128"></label>
+    {% endif %}
     <button class="op-button">{{ self.label("commands-confirm") }}</button>
   </form>
   {% else if can_approve %}

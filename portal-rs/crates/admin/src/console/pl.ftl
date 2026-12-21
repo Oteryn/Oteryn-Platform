@@ -569,3 +569,22 @@ metric-revision = Rewizja metryki
 
 watermark = Znacznik aktualności
 agent-connected = Połączony
+
+commands-ticket-required = Identyfikator zgłoszenia
+commands-staff-owner-unavailable = Nie można teraz potwierdzić właściciela tej postaci. Niczego nie wysłano.
+commands-staff-superseded = To konto ma już nowszą decyzję o sankcji. Utwórz nowy podgląd.
+commands-staff-rate-limited = Osiągnięto limit działań personelu. Odczekaj minutę i spróbuj ponownie.
+staff-warning = Zapisz ostrzeżenie dla wybranej postaci.
+staff-notation = Zapisz notatkę personelu o wybranej postaci.
+staff-namelock = Zablokuj imię wybranej postaci.
+staff-ban = Zablokuj wybraną postać.
+staff-unban = Zdejmij blokadę z wybranej postaci.
+character-sanctions-title = Sankcje personelu
+character-sanctions-scope = Te działania dotyczą tylko tej postaci. Blokady kont nakłada się w rejestrze sankcji pomocy technicznej.
+character-sanctions-no-bans = Nie ma blokady z tego panelu, którą można zdjąć.
+character-sanctions-temporary = Czasowa
+character-sanctions-permanent = Bezterminowa
+character-sanctions-minutes = Czas trwania w minutach
+character-sanctions-ban = Blokada do zdjęcia
+character-sanctions-until = do
+character-sanctions-evidence = Odnośniki do dowodów, rozdzielone spacjami (opcjonalnie)

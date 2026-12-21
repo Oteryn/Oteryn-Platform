@@ -50,6 +50,9 @@
     {% endif %}
   </section>
   {% endfor %}
+  {% if let Some(staff) = staff %}
+  {% include "admin/character_sanctions.html" %}
+  {% endif %}
 </main>
 </body>
 </html>

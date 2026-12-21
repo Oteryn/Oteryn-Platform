@@ -1,0 +1,571 @@
+use super::super::staff::{Expiry, StaffInput};
+use super::*;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct Fixture {
+    db: crate::control::tests::Database,
+    service: Commands,
+    store: Store,
+    owner: Uuid,
+    world: Uuid,
+    character: Uuid,
+}
+
+fn staff_reason() -> Action {
+    Action::Confirm(signer::Reason {
+        code: "RULE_BREAK".into(),
+        text: "Verified report".into(),
+        ticket_ref: Some("CASE-42".into()),
+    })
+}
+
+fn validity() -> signer::Validity {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    signer::Validity {
+        not_before: now - 60,
+        not_after: now + 3600,
+    }
+}
+
+fn binding(
+    world: Uuid,
+) -> Result<crate::control_http::AgentBinding, oteryn_internal_api::guard::ConfigError> {
+    Ok(crate::control_http::AgentBinding {
+        allowed_worlds: vec![world.to_string()],
+        ..test_binding()?
+    })
+}
+
+fn names() -> Vec<String> {
+    catalog::STAFF_OPERATIONS
+        .iter()
+        .map(|op| op.name.to_owned())
+        .collect()
+}
+
+fn ban(expiry: Expiry) -> StaffInput {
+    StaffInput {
+        expiry: Some(expiry),
+        evidence_refs: vec!["case:42".into()],
+        ..StaffInput::default()
+    }
+}
+
+impl Fixture {
+    async fn open() -> Result<Self, Box<dyn std::error::Error>> {
+        let db = crate::control::tests::Database::open()
+            .await
+            .ok_or("PostgreSQL required")?;
+        let pool = db.pool.clone();
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission)
+             SELECT id,p FROM roles, unnest(ARRAY['game.sanction.write','game.sanction.ban','game.player.read']) p
+             WHERE key='game_operator' ON CONFLICT DO NOTHING",
+        )
+        .execute(&pool)
+        .await?;
+        let owner: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+             VALUES($1,'test-only','active',clock_timestamp(),'en') RETURNING id",
+        )
+        .bind(format!("{}@example.invalid", Uuid::now_v7()))
+        .fetch_one(&pool)
+        .await?;
+        let (world, character) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO account_character_snapshots
+            (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+            VALUES ($1,'game','1','1',0,decode(repeat('00',32),'hex'))")
+            .bind(owner).execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+            VALUES ($1,$2,$3,'Test Character','AVAILABLE')",
+        )
+        .bind(owner)
+        .bind(character)
+        .bind(world)
+        .execute(&pool)
+        .await?;
+        sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+            from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+            VALUES ($1,$2,$3,1,1,1,1,1)")
+            .bind(character).bind(owner).bind(world).execute(&pool).await?;
+        let mut keys = signer::KeyRing::new(true);
+        keys.add(signer::AdminKey::new(
+            "platform-admin-signer-1".into(),
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            validity(),
+        )?)?;
+        let store = Store::new(pool.clone(), Config { enabled: true })
+            .with_phase2_allowlist(Phase2Allowlist::new(names())?);
+        let service = Commands::new(
+            pool.clone(),
+            store.clone(),
+            Some((std::sync::Arc::new(keys), "platform-admin-signer-1".into())),
+            true,
+        )
+        .with_agent_bindings(vec![binding(world)?]);
+        store
+            .register_agent(&AgentHello {
+                agent_id: "agent-a".into(),
+                build: "phase2".into(),
+                catalog_digest: vec![1; 32],
+                advertised_operations: names()
+                    .into_iter()
+                    .map(|operation| AdvertisedOperation {
+                        operation,
+                        operation_version: 1,
+                        kind: Kind::Command,
+                    })
+                    .collect(),
+                served_worlds: vec![world.to_string()],
+                served_nodes: vec![],
+                owner_epoch: 1,
+            })
+            .await?;
+        let fixture = Self {
+            db,
+            service,
+            store,
+            owner,
+            world,
+            character,
+        };
+        fixture.refresh().await?;
+        Ok(fixture)
+    }
+
+    /// Portfolio authority is live for 30 seconds only.
+    async fn refresh(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='game',
+            complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
+            observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
+            .execute(&self.db.pool).await?;
+        Ok(())
+    }
+
+    async fn preview(
+        &self,
+        actor: CheckContext,
+        operation: &str,
+        input: &StaffInput,
+    ) -> Result<Uuid, CommandError> {
+        self.refresh().await?;
+        self.service
+            .preview_staff(
+                actor,
+                operation,
+                &self.world.to_string(),
+                &self.character.to_string(),
+                input,
+            )
+            .await
+    }
+
+    async fn staff(&self, seed: u8) -> Result<CheckContext, CommandError> {
+        let actor = staff(&self.db.pool, seed, true).await?;
+        record_test_totp(&self.db.pool, actor).await?;
+        Ok(actor)
+    }
+
+    /// The agent claims one signed request.
+    async fn claim(&self, id: Uuid) -> TestResult {
+        self.store.heartbeat("agent-a", 1).await?;
+        let batch = self
+            .store
+            .claim_channel(
+                "agent-a",
+                1,
+                32,
+                ChannelDelivery {
+                    worlds: &[self.world.to_string()],
+                    nodes: &[],
+                    validity: validity(),
+                },
+            )
+            .await?;
+        assert!(batch.iter().any(|request| request.request_id == id));
+        Ok(())
+    }
+
+    /// The agent posts a signed success with this result or dry-run preview.
+    async fn post(
+        &self,
+        id: Uuid,
+        result: Value,
+        preview: Value,
+    ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+        let request = self.store.get(id).await?.ok_or(Error::NotFound)?;
+        // A dry run states the Game revision it was computed on.
+        let revision = request.dry_run.then_some("rev-1");
+        let receipt = crate::control_http::tests::sign_envelope(json!({
+            "request_id": id, "admin_operation_id": request.admin_operation_id,
+            "status": "succeeded", "error": null, "result": result,
+            "dry_run_preview": preview, "game_ledger_id": null, "audit_event_ids": [],
+            "effective_revision": revision, "progress": null,
+            "completed_at": stamp(OffsetDateTime::now_utc())?,
+            "agent_id": "agent-a", "agent_build": "phase2", "signature": "",
+        }));
+        let app = crate::control_http::router_with_phase2(
+            self.db.pool.clone(),
+            true,
+            vec![binding(self.world)?],
+            self.store.phase2().clone(),
+        )?;
+        let response = crate::control_http::tests::post(app, "results", receipt, true).await;
+        Ok(response.status())
+    }
+
+    async fn receipt(
+        &self,
+        id: Uuid,
+        enforcement: &str,
+    ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+        let params = self.service.intent(id).await?.params;
+        let result = json!({
+            "sanction_id": params["sanction_id"],
+            "sanction_revision": params["sanction_revision"],
+            "enforcement": enforcement,
+        });
+        self.post(id, result, Value::Null).await
+    }
+
+    async fn answer(&self, id: Uuid) -> TestResult {
+        self.claim(id).await?;
+        assert_eq!(self.receipt(id, "applied").await?, 200);
+        Ok(())
+    }
+
+    /// Requester confirms, Game previews, a second person approves.
+    async fn approve(
+        &self,
+        requester: CheckContext,
+        approver: CheckContext,
+        id: Uuid,
+    ) -> TestResult {
+        self.refresh().await?;
+        advance_test(&self.service, requester, id, staff_reason()).await?;
+        assert!(self.store.get(id).await?.is_none(), "waits for approval");
+        assert!(matches!(
+            advance_test(&self.service, requester, id, Action::Approve).await,
+            Err(CommandError::Store(Error::SelfApproval))
+        ));
+        let preview = self
+            .service
+            .initial_preview_id(id, None)
+            .await?
+            .ok_or(Error::NotFound)?;
+        self.claim(preview).await?;
+        let digest = json!({"digest": "preview-digest", "effects": []});
+        assert_eq!(self.post(preview, Value::Null, digest).await?, 200);
+        self.refresh().await?;
+        advance_test(&self.service, approver, id, Action::Approve).await?;
+        Ok(())
+    }
+
+    async fn status(&self, id: Uuid) -> Result<Status, Error> {
+        Ok(self.store.get(id).await?.ok_or(Error::NotFound)?.status)
+    }
+
+    async fn audits(
+        &self,
+        action: &str,
+        id: Option<Uuid>,
+    ) -> Result<Vec<(Value, Value)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT before,after FROM audit_log WHERE action=$1 AND ($2::uuid IS NULL OR request_id=$2)
+             ORDER BY id",
+        )
+        .bind(action)
+        .bind(id)
+        .fetch_all(&self.db.pool)
+        .await
+    }
+}
+
+#[tokio::test]
+async fn postgres_staff_commands_reach_a_signed_game_receipt() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let (requester, approver) = (f.staff(61).await?, f.staff(62).await?);
+
+    // R1 and R2 run on the requester's confirmation alone.
+    for (operation, risk, input) in [
+        ("staff.warning", "R1", StaffInput::default()),
+        ("staff.notation", "R1", StaffInput::default()),
+        ("staff.namelock", "R2", ban(Expiry::Permanent)),
+    ] {
+        let id = f.preview(requester, operation, &input).await?;
+        assert!(f.store.get(id).await?.is_none(), "{operation} preview only");
+        advance_test(&f.service, requester, id, staff_reason()).await?;
+        let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+        assert_eq!(request.operation, operation);
+        assert_eq!(request.target.account_ref, Some(f.owner.to_string()));
+        assert_eq!(request.target.character_id, Some(f.character.to_string()));
+        let admitted = f.audits("console.command.staff_admitted", Some(id)).await?;
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].1["risk"], risk);
+        assert_eq!(
+            admitted[0].0["sanction_revision"].as_i64().map(|v| v + 1),
+            admitted[0].1["sanction_revision"].as_i64()
+        );
+        assert_eq!(
+            f.audits("console.command.staff_dispatched", Some(id))
+                .await?
+                .len(),
+            1
+        );
+        f.answer(id).await?;
+        assert_eq!(f.status(id).await?, Status::Succeeded, "{operation}");
+    }
+
+    // R3 and R4 need a second person and the Game preview.
+    let temporary = f
+        .preview(requester, "staff.ban", &ban(Expiry::Minutes(60)))
+        .await?;
+    f.approve(requester, approver, temporary).await?;
+    let request = f.store.get(temporary).await?.ok_or(Error::NotFound)?;
+    assert!(
+        request.params.get("preview_digest").is_none(),
+        "R3 has no digest"
+    );
+    assert!(request.params["expires_at"].is_string());
+    // `pending` is not success.
+    f.claim(temporary).await?;
+    assert_ne!(f.receipt(temporary, "pending").await?, 200);
+    assert_ne!(f.status(temporary).await?, Status::Succeeded);
+    assert_eq!(f.receipt(temporary, "applied").await?, 200);
+    assert_eq!(f.status(temporary).await?, Status::Succeeded);
+
+    let permanent = f
+        .preview(requester, "staff.ban", &ban(Expiry::Permanent))
+        .await?;
+    f.approve(requester, approver, permanent).await?;
+    let request = f.store.get(permanent).await?.ok_or(Error::NotFound)?;
+    assert_eq!(request.params["preview_digest"], "preview-digest");
+    assert_eq!(request.params["expires_at"], Value::Null);
+    let dispatched = f
+        .audits("console.command.staff_dispatched", Some(permanent))
+        .await?;
+    assert_eq!(dispatched[0].1["risk"], "R4");
+    assert_eq!(dispatched[0].1["approver"], json!(approver.account));
+    f.answer(permanent).await?;
+    assert_eq!(f.status(permanent).await?, Status::Succeeded);
+
+    // Unban names the earlier ban and removes it from the candidates.
+    let bans = f.service.liftable_bans(f.world, f.character).await?;
+    assert_eq!(bans.len(), 2);
+    let sanction: Uuid = bans[0].sanction_id.parse()?;
+    let lift = StaffInput {
+        sanction: Some(sanction),
+        ..StaffInput::default()
+    };
+    let unban = f.preview(requester, "staff.unban", &lift).await?;
+    f.approve(requester, approver, unban).await?;
+    f.answer(unban).await?;
+    assert_eq!(f.status(unban).await?, Status::Succeeded);
+    let bans = f.service.liftable_bans(f.world, f.character).await?;
+    assert_eq!(bans.len(), 1);
+    assert_ne!(bans[0].sanction_id, sanction.to_string());
+    assert!(matches!(
+        f.preview(requester, "staff.unban", &lift).await,
+        Err(CommandError::Store(Error::InvalidInput))
+    ));
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_commands_refuse_and_audit() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.db.pool;
+    let requester = f.staff(63).await?;
+
+    // Bad input: expiry, sanction and evidence rules differ by operation.
+    for (operation, input) in [
+        ("staff.ban", StaffInput::default()),
+        ("staff.ban", ban(Expiry::Minutes(0))),
+        ("staff.ban", ban(Expiry::Minutes(staff::MAX_MINUTES + 1))),
+        ("staff.warning", ban(Expiry::Permanent)),
+        ("staff.unban", StaffInput::default()),
+        (
+            "staff.unban",
+            StaffInput {
+                sanction: Some(Uuid::now_v7()),
+                ..StaffInput::default()
+            },
+        ),
+        (
+            "staff.notation",
+            StaffInput {
+                evidence_refs: vec!["a b".into()],
+                ..StaffInput::default()
+            },
+        ),
+        (
+            "staff.notation",
+            StaffInput {
+                evidence_refs: vec!["a".into(); 33],
+                ..StaffInput::default()
+            },
+        ),
+        ("staff.notation", StaffInput::refused()),
+    ] {
+        assert!(
+            matches!(
+                f.preview(requester, operation, &input).await,
+                Err(CommandError::Store(Error::InvalidInput))
+            ),
+            "{operation} {input:?}"
+        );
+    }
+    let refused = f.audits("console.command.staff_refused", None).await?;
+    assert_eq!(refused.len(), 9);
+    assert!(
+        refused
+            .iter()
+            .all(|(_, after)| after["reason"] == "invalid_input")
+    );
+
+    // The generic paths never admit a staff operation, whatever the target.
+    for target in [
+        Target {
+            account_ref: Some(f.owner.to_string()),
+            ..Target::default()
+        },
+        Target {
+            world_id: Some(f.world.to_string()),
+            character_id: Some(f.character.to_string()),
+            account_ref: Some(f.owner.to_string()),
+            node_id: None,
+        },
+    ] {
+        assert!(matches!(
+            f.service
+                .preview(
+                    requester,
+                    "staff.warning",
+                    target,
+                    r#"{"sanction_id":"x","sanction_revision":1,"evidence_refs":[]}"#
+                )
+                .await,
+            Err(CommandError::Store(Error::Disabled))
+        ));
+    }
+
+    // Wrong world, unknown character and stale ownership authority.
+    let warning = StaffInput::default();
+    f.refresh().await?;
+    assert!(matches!(
+        f.service
+            .preview_staff(
+                requester,
+                "staff.warning",
+                &Uuid::now_v7().to_string(),
+                &f.character.to_string(),
+                &warning
+            )
+            .await,
+        Err(CommandError::Unavailable(
+            "commands-staff-owner-unavailable"
+        ))
+    ));
+    assert!(matches!(
+        f.service
+            .preview_staff(
+                requester,
+                "staff.warning",
+                &f.world.to_string(),
+                &Uuid::now_v7().to_string(),
+                &warning
+            )
+            .await,
+        Err(CommandError::Store(Error::NotFound))
+    ));
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through-120 WHERE id=1",
+    )
+    .execute(pool)
+    .await?;
+    assert!(matches!(
+        f.service
+            .preview_staff(
+                requester,
+                "staff.warning",
+                &f.world.to_string(),
+                &f.character.to_string(),
+                &warning
+            )
+            .await,
+        Err(CommandError::Unavailable(
+            "commands-staff-owner-unavailable"
+        ))
+    ));
+
+    // A ticket is mandatory; a newer decision supersedes an older preview.
+    let first = f.preview(requester, "staff.warning", &warning).await?;
+    let without_ticket = Action::Confirm(signer::Reason {
+        code: "RULE_BREAK".into(),
+        text: "Verified report".into(),
+        ticket_ref: None,
+    });
+    assert!(matches!(
+        advance_test(&f.service, requester, first, without_ticket).await,
+        Err(CommandError::Store(Error::InvalidInput))
+    ));
+    let second = f.preview(requester, "staff.warning", &warning).await?;
+    assert!(matches!(
+        advance_test(&f.service, requester, first, staff_reason()).await,
+        Err(CommandError::Superseded)
+    ));
+    assert!(f.store.get(first).await?.is_none());
+    advance_test(&f.service, requester, second, staff_reason()).await?;
+    let refused = f
+        .audits("console.command.staff_refused", Some(first))
+        .await?;
+    assert_eq!(refused.len(), 2);
+    assert_eq!(
+        refused[1].1,
+        json!({"operation":"staff.warning","stage":"confirm","reason":"superseded"})
+    );
+
+    // Ten admissions a minute for one actor; another actor is unaffected.
+    for _ in 2..10 {
+        f.preview(requester, "staff.warning", &warning).await?;
+    }
+    assert!(matches!(
+        f.preview(requester, "staff.warning", &warning).await,
+        Err(CommandError::RateLimited)
+    ));
+    let other = f.staff(64).await?;
+    f.preview(other, "staff.warning", &warning).await?;
+
+    // Each permission is checked on its own.
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE permission='game.sanction.ban'
+        AND role_id=(SELECT id FROM roles WHERE key='game_operator')",
+    )
+    .execute(pool)
+    .await?;
+    assert!(matches!(
+        f.preview(other, "staff.ban", &ban(Expiry::Permanent)).await,
+        Err(CommandError::Authorization(rbac::Error::Denied))
+    ));
+    f.preview(other, "staff.warning", &warning).await?;
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_commands_stay_disabled_and_unlisted_by_default() -> TestResult {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let store = Store::new(pool.clone(), Config { enabled: true });
+    let commands = Commands::new(pool, store, None, true);
+    for op in catalog::STAFF_OPERATIONS {
+        assert!(matches!(commands.operation(op.name), Err(Error::Disabled)));
+        assert!(definitions().all(|listed| listed.name != op.name));
+        assert!(all_definitions().any(|listed| listed.name == op.name));
+    }
+    Ok(())
+}
