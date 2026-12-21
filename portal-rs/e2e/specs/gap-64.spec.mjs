@@ -20,6 +20,7 @@ function publish(snapshot) {
   const body = JSON.stringify(snapshot);
   const options = {
     method: 'POST',
+    agent: false, // see gamePeer in ../outbox-helpers.mjs
     key: fs.readFileSync(path.join(dir, 'league-game.key')),
     cert: fs.readFileSync(path.join(dir, 'league-game.pem')),
     ca: fs.readFileSync(path.join(dir, '..', 'ca.pem')),

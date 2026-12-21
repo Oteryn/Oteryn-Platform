@@ -60,6 +60,7 @@ export class GamePublishers {
     return new Promise((resolve, reject) => {
       const req = https.request(new URL(route, this.internal), {
         method: 'POST',
+        agent: false, // see gamePeer in outbox-helpers.mjs
         ca: fs.readFileSync(this.report.caFile),
         cert: fs.readFileSync(cert),
         key: fs.readFileSync(key),

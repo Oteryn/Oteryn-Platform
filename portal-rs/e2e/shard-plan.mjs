@@ -1,15 +1,17 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-// Per-spec seconds averaged across four projects in PR #2088, run 47598250948
-// on 839266b1 (2026-12-06).
+// Per-spec seconds: medians of the en-1440 shards in runs 50774993329, 50838424510
+// and 50864067078 (2026-12-21). The test file holds the same medians per test, for
+// split files whose tests differ too much for an even share of the file's time.
 export const durations = JSON.parse(readFileSync(new URL('./shard-durations.json', import.meta.url), 'utf8'));
+export const testDurations = JSON.parse(readFileSync(new URL('./shard-test-durations.json', import.meta.url), 'utf8'));
 
 // Opt in files whose tests can run independently in separate workers. The
 // JSON list reporter does not expose suite execution mode.
 const perTestFiles = new Set(['specs/routes.spec.mjs', 'mutation/matrix.spec.mjs']);
 
-export function planShards(files, shardCount, measured = durations) {
+export function planShards(files, shardCount, measured = durations, measuredTests = testDurations) {
   if (!Number.isInteger(shardCount) || shardCount < 1) {
     throw new Error('Shard count must be a positive integer');
   }
@@ -19,8 +21,14 @@ export function planShards(files, shardCount, measured = durations) {
   const median = (samples[Math.floor((samples.length - 1) / 2)] + samples[middle]) / 2;
   const units = files.flatMap(({ file, tests }) => {
     const seconds = Object.hasOwn(measured, file) ? measured[file] : median;
-    if (perTestFiles.has(file)) {
-      return tests.map(test => ({ selector: test.selector, ids: [test.id], seconds: seconds / tests.length }));
+    // Playwright matches a listed test by the file that declares it, so a file selector
+    // misses the tests that a spec imports from another module.
+    if (perTestFiles.has(file) || tests.some(test => !test.selector.startsWith(`${file} › `))) {
+      return tests.map(test => ({
+        selector: test.selector,
+        ids: [test.id],
+        seconds: Object.hasOwn(measuredTests, test.selector) ? measuredTests[test.selector] : seconds / tests.length,
+      }));
     }
     return [{ selector: file, ids: tests.map(test => test.id).sort(), seconds }];
   });
@@ -54,7 +62,7 @@ function collectTests(suite, path, project) {
       if (test.projectName !== project) {
         throw new Error(`Expected a successful Playwright list for project ${project}`);
       }
-      return { id: spec.id, selector: [...path, spec.title].join(' › ') };
+      return { id: spec.id, selector: [spec.file, ...path, spec.title].join(' › ') };
     })),
     ...(suite.suites ?? []).flatMap(child => collectTests(child, [...path, child.title], project)),
   ];
@@ -70,7 +78,7 @@ export function planShard(project, shardIndex, shardCount, report) {
 
   const files = report.suites.map(suite => ({
     file: suite.file,
-    tests: collectTests(suite, [suite.file], project),
+    tests: collectTests(suite, [], project),
   })).filter(file => file.tests.length);
   const shard = planShards(files, shardCount)[shardIndex - 1];
   if (!shard.ids.length) {
@@ -85,5 +93,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const report = JSON.parse(readFileSync(0, 'utf8'));
   const plan = planShard(project, shardIndex, shardCount, report);
   process.stderr.write(`${project} ${shard}: ${plan.ids.length} tests, ${plan.seconds.toFixed(1)} estimated seconds\n`);
-  process.stdout.write(plan.selectors.join('\n') + '\n');
+  // Playwright skips the comment; the workflow compares its count with the tests that matched.
+  process.stdout.write([`# ${plan.ids.length} tests`, ...plan.selectors].join('\n') + '\n');
 }

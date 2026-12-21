@@ -23,6 +23,7 @@ async function publish(endpoint, fields) {
   const status = await new Promise((resolve, reject) => {
     const request = https.request(new URL('/internal/v1/game-auth/native-account-characters' + endpoint, origin), {
       method: 'POST',
+      agent: false, // see gamePeer in outbox-helpers.mjs
       ca: readFileSync(caFile),
       cert: readFileSync(join(scratch, 'closure-portfolio.pem')),
       key: readFileSync(join(scratch, 'closure-portfolio-key.pem')),

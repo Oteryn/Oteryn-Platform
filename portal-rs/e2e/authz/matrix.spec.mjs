@@ -180,6 +180,7 @@ function internalRequest(harness, route, client, query) {
   return new Promise((resolve, reject) => {
     const req = https.request(target, {
       method: route.method,
+      agent: false, // see gamePeer in ../outbox-helpers.mjs
       servername: harness.internalServerName,
       ca: readFileSync(harness.caFile),
       ...(client && { cert: readFileSync(client.cert), key: readFileSync(client.key) }),

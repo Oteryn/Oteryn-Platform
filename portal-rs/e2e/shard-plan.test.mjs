@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { durations, planShard, planShards } from './shard-plan.mjs';
+import { durations, planShard, planShards, testDurations } from './shard-plan.mjs';
 
 const routes = 'specs/routes.spec.mjs';
 const matrix = 'mutation/matrix.spec.mjs';
@@ -42,6 +42,19 @@ test('keeps six shards within 15% of ideal', () => {
   }
 });
 
+test('weighs split tests by their own measured time and unmeasured ones by the file average', () => {
+  const [slow, ...rest] = fixture(matrix, 5).tests;
+  const shards = planShards([{ file: matrix, tests: [slow, ...rest] }], 2, { [matrix]: 50 }, { [slow.selector]: 40 });
+  assert.deepEqual(shards.map(shard => [shard.ids, shard.seconds]), [
+    [[slow.id], 40],
+    [rest.map(({ id }) => id), 40],
+  ]);
+  for (const [selector, seconds] of Object.entries(testDurations)) {
+    assert.ok([routes, matrix].some(file => selector.startsWith(file + ' › ')));
+    assert.ok(seconds >= 0);
+  }
+});
+
 test('uses the median for new files, preserves zero timings and omits deleted files', () => {
   const measured = { 'zero.spec.mjs': 0, 'deleted.spec.mjs': 6, 'known.spec.mjs': 30, 'other-deleted.spec.mjs': 12 };
   const names = ['known.spec.mjs', 'new.spec.mjs', 'zero.spec.mjs'];
@@ -55,7 +68,7 @@ test('formats nested test titles, validates the project and rejects empty shards
     config: { projects: [{ name: 'en-1440' }, { name: 'pl-1440' }] },
     errors: [],
     suites: [{ file: routes, specs: [], suites: [{ title: 'nested', specs: [
-      { id: 'test-id', title: 'case', tests: [{ projectName: 'en-1440' }] },
+      { id: 'test-id', file: routes, title: 'case', tests: [{ projectName: 'en-1440' }] },
     ] }] }],
   };
   assert.deepEqual(planShard('en-1440', 1, 2, report).selectors, [`${routes} › nested › case`]);
@@ -63,10 +76,24 @@ test('formats nested test titles, validates the project and rejects empty shards
   assert.throws(() => planShard('pl-1440', 1, 2, report), /successful Playwright list/);
 });
 
+test('selects a test imported from another module by the file that declares it', () => {
+  const spec = (file, title) => ({ id: `${file}#${title}`, file, title, tests: [{ projectName: 'en-1440' }] });
+  const cases = 'mutation/invalid-field-cases.mjs';
+  const report = file => ({
+    config: { projects: [{ name: 'en-1440' }] },
+    errors: [],
+    suites: [{ file, specs: [spec(file, 'own'), spec(cases, 'imported')] }],
+  });
+  for (const file of [matrix, 'specs/account.spec.mjs']) {
+    assert.deepEqual(planShard('en-1440', 1, 1, report(file)).selectors.sort(),
+      [`${cases} › imported`, `${file} › own`].sort());
+  }
+});
+
 test('assigns a filtered smoke project to one shard using only the listed tests', () => {
   const file = 'specs/ui-consistency.spec.mjs';
   const suite = (file, specs) => ({ file, specs });
-  const spec = (id, title) => ({ id, title, tests: [{ projectName: 'en-390' }] });
+  const spec = (id, title) => ({ id, file, title, tests: [{ projectName: 'en-390' }] });
   const report = {
     config: { projects: [{ name: 'en-390' }] },
     errors: [],

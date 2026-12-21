@@ -1039,6 +1039,7 @@ async function publishGameFixture(route, fields, identity) {
   const { status, body } = await new Promise((resolve, reject) => {
     const request = https.request(new URL(route, base), {
       method: 'POST',
+      agent: false, // see gamePeer in ../outbox-helpers.mjs
       ca: fs.readFileSync(process.env.OTERYN_INTERNAL_TLS_CLIENT_CA_FILE),
       cert: fs.readFileSync(path.join(directory, `${identity}.pem`)),
       key: fs.readFileSync(path.join(directory, `${identity}-key.pem`)),
