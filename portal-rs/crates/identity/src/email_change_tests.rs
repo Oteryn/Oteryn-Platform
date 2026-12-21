@@ -4241,3 +4241,68 @@ async fn postgres_primary_revert_refuses_unclaimed_backup_and_keeps_link() -> Te
     );
     db.close().await
 }
+
+/// A revert waits only for a backup it restores: a holder of any other backup
+/// claim cannot delay the safety link.
+#[tokio::test]
+async fn postgres_primary_revert_ignores_claim_on_backup_it_keeps() -> TestResult {
+    for applied in [true, false] {
+        let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+        let prior = "first@example.invalid";
+        sqlx::query(
+            "INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES($1,$2,clock_timestamp())",
+        )
+        .bind(account)
+        .bind(prior)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            service.request(account, input(applied, false)).await?,
+            Outcome::Requested
+        );
+        let (confirm, revert) = latest_tokens(&db.pool).await?;
+        let kept = if applied {
+            assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
+            prior
+        } else {
+            // The backup was replaced later, but a pending change restores nothing.
+            let replacement = Request {
+                email: "replacement@example.invalid".into(),
+                email_confirmation: "replacement@example.invalid".into(),
+                ..input(false, true)
+            };
+            assert_eq!(
+                service.request(account, replacement).await?,
+                Outcome::Requested
+            );
+            let (confirm, _) = latest_tokens(&db.pool).await?;
+            assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+            "replacement@example.invalid"
+        };
+
+        let mut held = db.pool.begin().await?;
+        crate::accounts::claim_lock(&mut held, prior).await?;
+        let reverted = service.revert(&revert).await;
+        let expected = if applied {
+            Outcome::Reverted
+        } else {
+            Outcome::Cancelled
+        };
+        assert!(
+            matches!(&reverted, Ok(outcome) if *outcome == expected),
+            "applied {applied}: {reverted:?}"
+        );
+        held.rollback().await?;
+        let emails: (String, String) = sqlx::query_as(
+            "SELECT a.email,b.email FROM accounts a
+             JOIN account_backup_emails b ON b.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(emails, ("old@example.invalid".into(), kept.into()));
+        db.close().await?;
+    }
+    Ok(())
+}
