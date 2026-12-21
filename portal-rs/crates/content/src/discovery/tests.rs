@@ -338,6 +338,21 @@ async fn faq_details_apply_saved_discovery_settings() -> crate::last_wait_tests:
         assert_eq!(response.headers()["x-robots-tag"], "noindex");
         let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
         assert!(html.contains(&format!("<title>{title}</title>")));
+        // HEAD describes the decorated GET document.
+        let head = app
+            .clone()
+            .oneshot(
+                Request::head(&path)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            html.len().to_string()
+        );
+        assert!(to_bytes(head.into_body(), 100_000).await?.is_empty());
         let link_ends_with = |prefix: &str, suffix: &str| {
             html.split_once(prefix)
                 .and_then(|(_, tail)| tail.split_once('"'))

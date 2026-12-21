@@ -254,25 +254,42 @@ pub async fn with_chrome(
     language: Option<crate::surface::Language>,
     customize: impl Fn(&mut oteryn_ui::Chrome),
 ) -> Response {
-    use axum::body::HttpBody;
+    let head = head_as_get(&mut request);
+    let response = render_with_chrome(shell, request, next, language, customize).await;
+    if head {
+        finish_head(response)
+    } else {
+        response
+    }
+}
+
+/// Render a HEAD request as GET so that every document decorator sees the
+/// GET representation. Returns whether the request was HEAD; such a caller
+/// passes its final response through [`finish_head`].
+pub fn head_as_get(request: &mut Request) -> bool {
     let head = request.method() == axum::http::Method::HEAD;
     if head {
         *request.method_mut() = axum::http::Method::GET;
     }
-    let mut response = render_with_chrome(shell, request, next, language, customize).await;
-    if head {
-        if let Some(length) = response.body().size_hint().exact() {
-            response
-                .headers_mut()
-                .entry(header::CONTENT_LENGTH)
-                .or_insert(axum::http::HeaderValue::from(length));
-        }
-        *response.body_mut() = Body::empty();
+    head
+}
+
+/// Answer HEAD with the metadata of the finished GET response and no body.
+pub fn finish_head(mut response: Response) -> Response {
+    use axum::body::HttpBody;
+    if let Some(length) = response.body().size_hint().exact() {
+        response
+            .headers_mut()
+            .entry(header::CONTENT_LENGTH)
+            .or_insert(axum::http::HeaderValue::from(length));
     }
+    *response.body_mut() = Body::empty();
     response
 }
 
-async fn render_with_chrome(
+/// Wrap a response in the browser shell without HEAD handling; a caller that
+/// decorates the document further uses [`head_as_get`] and [`finish_head`].
+pub async fn render_with_chrome(
     shell: Shell,
     mut request: Request,
     next: Next,
