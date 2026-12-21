@@ -83,7 +83,7 @@ services:
   character-services:
     <<: *confined
     profiles: [character-services]
-    image: node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+    image: node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
     user: '1000:1000'
     cpus: 0.05
     mem_limit: 64m
@@ -169,7 +169,7 @@ services:
           psql -X -q -v ON_ERROR_STOP=1 -h postgres -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" > /dev/null
   ingress:
     <<: *confined
-    image: node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+    image: node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
     user: '1000:1000'
     cpus: 0.1
     mem_limit: 128m
