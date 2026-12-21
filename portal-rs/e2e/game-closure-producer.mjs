@@ -28,7 +28,7 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
   const raw=typeof body==='string'?body:JSON.stringify(body);
   const headers={'content-type':'application/json','content-length':Buffer.byteLength(raw)};
   if(publication&&faults.get(account)==='wrong_identity')identity=portfolio;
-  const req=https.request(new URL(route,baseURL),{method:'POST',headers,ca,cert:identity.cert,key:identity.key,minVersion:'TLSv1.3',maxVersion:'TLSv1.3',ALPNProtocols:['http/1.1'],timeout:3000},res=>{let result='';res.on('data',part=>{result+=part;});res.on('end',()=>resolve({status:res.statusCode,raw:result}));});
+  const req=https.request(new URL(route,baseURL),{method:'POST',agent:false,headers,ca,cert:identity.cert,key:identity.key,minVersion:'TLSv1.3',maxVersion:'TLSv1.3',ALPNProtocols:['http/1.1'],timeout:3000},res=>{let result='';res.on('data',part=>{result+=part;});res.on('end',()=>resolve({status:res.statusCode,raw:result}));});
   req.on('error',reject);req.on('timeout',()=>req.destroy(new Error('Game fixture exchange timeout')));req.end(raw);
  });
  const prefix='/internal/v1/game-auth';
