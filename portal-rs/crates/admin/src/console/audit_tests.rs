@@ -555,9 +555,17 @@ fn adm2_ops_history_labels_expiry_without_an_outcome() {
         after: serde_json::json!({"status": "expired"}),
         timed_out_without_result: true,
     };
-    assert!(event.details("en").contains("Timed out, outcome unknown"));
+    assert!(
+        event
+            .annotation("en")
+            .contains("Timed out, outcome unknown")
+    );
     event.timed_out_without_result = false;
-    assert!(!event.details("en").contains("Timed out, outcome unknown"));
+    assert!(
+        !event
+            .annotation("en")
+            .contains("Timed out, outcome unknown")
+    );
 }
 
 #[tokio::test]
@@ -689,4 +697,63 @@ async fn postgres_game_ledger_failure_preserves_authorized_platform_audit() -> T
     .await?;
     assert!(!recorded);
     cleanup(pool, root, schema).await
+}
+
+#[test]
+fn first_admin_bootstrap_audit_displays_only_typed_grant_fields() {
+    let action = "rbac.first_admin.bootstrapped";
+    let target = Uuid::now_v7().to_string();
+    let role = Uuid::now_v7();
+    let visible = changes(
+        "en",
+        action,
+        &target,
+        &json!({"role": role, "assigned": false}),
+        &json!({"role": role, "assigned": true, "unlisted": "hidden"}),
+    );
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].before, tr("en", "audit-diff-no"));
+    assert_eq!(visible[0].after, tr("en", "audit-diff-yes"));
+
+    let visible = changes(
+        "en",
+        action,
+        &target,
+        &Value::Null,
+        &json!({"role": role, "assigned": true}),
+    );
+    assert_eq!(visible.len(), 2);
+    assert_eq!(visible[1].after, role.to_string());
+    assert!(
+        changes(
+            "en",
+            action,
+            &target,
+            &Value::Null,
+            &json!({"role": "raw", "assigned": "true", "unlisted": "hidden"}),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn initial_approver_audit_displays_the_requesting_administrator() {
+    let target = Uuid::now_v7().to_string();
+    let requester = Uuid::now_v7();
+    let after = json!({"bootstrap": "second-admin", "requested_by": requester});
+    let visible = changes("en", "rbac.role.granted", &target, &Value::Null, &after);
+    assert_eq!(
+        visible,
+        [Change {
+            field: tr("en", "audit-field-requested-by"),
+            before: "—".into(),
+            after: requester.to_string(),
+        }]
+    );
+    for after in [
+        json!({"requested_by": requester}),
+        json!({"bootstrap": "second-admin", "requested_by": "raw"}),
+    ] {
+        assert!(changes("en", "rbac.role.granted", &target, &Value::Null, &after).is_empty());
+    }
 }

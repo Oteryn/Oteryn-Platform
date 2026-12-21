@@ -2,6 +2,7 @@
 
 use axum::{
     Router,
+    body::{Body, HttpBody},
     extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -139,7 +140,7 @@ pub fn document_language(uri: &axum::http::Uri, headers: &HeaderMap) -> Language
             .or_else(|| oteryn_ui::requested_language(headers).and_then(Language::parse))
             .unwrap_or(fallback);
     }
-    if let Some(lang) = path_language(uri.path()) {
+    if let Some(lang) = path_language(uri.path()).or_else(|| console_language(uri)) {
         return lang;
     }
     if (matches!(uri.path(), "/news" | "/today") || uri.path().starts_with("/news/"))
@@ -148,6 +149,15 @@ pub fn document_language(uri: &axum::http::Uri, headers: &HeaderMap) -> Language
         return Language::parse(&lang).unwrap_or(Language::Pl);
     }
     negotiate(headers)
+}
+
+pub(crate) fn console_language(uri: &axum::http::Uri) -> Option<Language> {
+    let path = uri.path();
+    if path == "/console" || path.starts_with("/console/") {
+        query_language(uri).as_deref().and_then(Language::parse)
+    } else {
+        None
+    }
 }
 
 fn query_language(uri: &axum::http::Uri) -> Option<String> {
@@ -369,6 +379,7 @@ async fn policy(mut request: Request, next: Next) -> Response {
     let representation = error_representation(request.headers());
     let json = matches!(representation, ErrorRepresentation::Json);
     let path = request.uri().path().to_owned();
+    let is_head = request.method() == axum::http::Method::HEAD;
     let mut random = [0_u8; 32];
     let nonce = if getrandom::fill(&mut random).is_ok() {
         random
@@ -447,8 +458,11 @@ async fn policy(mut request: Request, next: Next) -> Response {
             header::CONTENT_SECURITY_POLICY,
             header::REFERRER_POLICY,
         ] {
-            if let Some(value) = response.headers().get(&name) {
-                replacement.headers_mut().insert(name, value.clone());
+            if response.headers().contains_key(&name) {
+                replacement.headers_mut().remove(&name);
+                for value in response.headers().get_all(&name) {
+                    replacement.headers_mut().append(&name, value.clone());
+                }
             }
         }
         for name in [header::SET_COOKIE, header::CACHE_CONTROL] {
@@ -515,6 +529,15 @@ async fn policy(mut request: Request, next: Next) -> Response {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     } else {
         crate::chrome::ensure_no_store(headers);
+    }
+    if is_head {
+        if let Some(length) = response.body().size_hint().exact().filter(|&size| size > 0) {
+            response
+                .headers_mut()
+                .entry(header::CONTENT_LENGTH)
+                .or_insert(HeaderValue::from(length));
+        }
+        *response.body_mut() = Body::empty();
     }
     response
 }
@@ -739,28 +762,53 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_response_policy_survives_surface_rendering() -> TestResult {
-        const EXPLICIT_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+        const EXPLICIT_CSP: &str =
+            "default-src 'none'; frame-ancestors 'none'; font-src 'self'; img-src 'self'";
+        const SCRIPT_CSP: &str = "script-src 'none'; font-src 'self'; img-src 'self'";
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
         let app = finish(Router::new().route(
             "/en/{status}",
             get(|Path(status): Path<u16>| async move {
-                (
+                let mut response = (
                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
                     [
                         (header::CONTENT_SECURITY_POLICY, EXPLICIT_CSP),
                         (header::REFERRER_POLICY, "no-referrer"),
                     ],
+                    axum::response::Html("<html><body><main>Policy test</main></body></html>"),
                 )
+                    .into_response();
+                response.headers_mut().append(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(SCRIPT_CSP),
+                );
+                response
             }),
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            crate::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: crate::session::SessionLayer::new(pool),
+            },
+            crate::chrome::middleware,
         ));
         for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
             let response = app
                 .clone()
-                .oneshot(HttpRequest::get(format!("/en/{}", status.as_u16())).body(Body::empty())?)
+                .oneshot(
+                    HttpRequest::get(format!("/en/{}", status.as_u16()))
+                        .header(header::ACCEPT, "text/html")
+                        .body(Body::empty())?,
+                )
                 .await?;
             assert_eq!(response.status(), status);
             assert_eq!(
-                response.headers()[header::CONTENT_SECURITY_POLICY],
-                EXPLICIT_CSP
+                response
+                    .headers()
+                    .get_all(header::CONTENT_SECURITY_POLICY)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [EXPLICIT_CSP, SCRIPT_CSP]
             );
             assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
         }
@@ -800,6 +848,65 @@ mod tests {
                     .starts_with(content_type)
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn console_fallback_uses_its_explicit_language() -> TestResult {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = app()?.layer(axum::middleware::from_fn_with_state(
+            crate::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: crate::session::SessionLayer::new(pool),
+            },
+            crate::chrome::middleware,
+        ));
+        for (path, lang, title) in [
+            ("/console/missing?lang=en", "en", "Page not found"),
+            ("/console/missing?lang=pl", "pl", "Nie znaleziono strony"),
+            (
+                "/console/missing?lang=invalid",
+                "pl",
+                "Nie znaleziono strony",
+            ),
+            ("/other?lang=en", "pl", "Nie znaleziono strony"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(path)
+                        .header(header::ACCEPT, "text/html")
+                        .header(header::COOKIE, "portal_language=pl")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang, "{path}");
+            let body = html(response).await?;
+            assert!(body.contains(&format!(r#"<html lang="{lang}""#)), "{path}");
+            assert!(body.contains(title), "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_refusal_keeps_the_get_length_without_a_body() -> TestResult {
+        let app = finish(Router::new().route("/failure", get(|| async { StatusCode::FORBIDDEN })));
+        let get = app
+            .clone()
+            .oneshot(HttpRequest::get("/failure").body(Body::empty())?)
+            .await?;
+        let get = to_bytes(get.into_body(), 128 * 1024).await?;
+        let head = app
+            .oneshot(HttpRequest::head("/failure").body(Body::empty())?)
+            .await?;
+        assert_eq!(head.status(), StatusCode::FORBIDDEN);
+        assert!(!get.is_empty());
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            HeaderValue::from(get.len())
+        );
+        assert!(to_bytes(head.into_body(), 128 * 1024).await?.is_empty());
         Ok(())
     }
 
@@ -898,6 +1005,57 @@ mod tests {
             .oneshot(HttpRequest::get("/de/start").body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn console_fallback_uses_explicit_locale_in_chrome_and_response_headers() -> TestResult {
+        let app = app()?;
+        for (path, lang, title) in [
+            ("/console/missing?lang=en", "en", "Page not found"),
+            ("/console/missing?lang=pl", "pl", "Nie znaleziono strony"),
+            (
+                "/console/missing?lang=invalid",
+                "pl",
+                "Nie znaleziono strony",
+            ),
+            ("/other?lang=en", "pl", "Nie znaleziono strony"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(path)
+                        .header(header::ACCEPT, "text/html")
+                        .header(header::ACCEPT_LANGUAGE, "pl")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = html(response).await?;
+            assert!(body.contains(&format!("<html lang=\"{lang}\"")), "{path}");
+            assert!(body.contains(title), "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_refusal_keeps_content_length_without_a_body() -> TestResult {
+        let path = "/static/t31-missing.css";
+        let app = app()?;
+        let get = app
+            .clone()
+            .oneshot(HttpRequest::get(path).body(Body::empty())?)
+            .await?;
+        let head = app
+            .oneshot(HttpRequest::head(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(get.status(), StatusCode::NOT_FOUND);
+        assert_eq!(head.status(), get.status());
+        let length = html(get).await?.len();
+        assert!(length > 0);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], length.to_string());
+        assert!(html(head).await?.is_empty());
         Ok(())
     }
 

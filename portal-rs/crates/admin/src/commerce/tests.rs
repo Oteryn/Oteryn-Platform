@@ -1485,6 +1485,10 @@ async fn postgres_http_forms_localization_csrf_permissions_and_input() {
     assert!(polish.contains("Nadaj premium"));
     assert!(html.contains("Grant premium"));
     assert!(html.contains("op-input"));
+    for command in ["grant", "revoke", "adjust", "refund"] {
+        assert!(html.contains(&format!(r#"action="/admin/commerce/{command}""#)));
+    }
+    assert!(html.contains(r#"action="/admin/commerce#payment-qualification""#));
     let token = html
         .split("name=\"_csrf\" value=\"")
         .nth(1)

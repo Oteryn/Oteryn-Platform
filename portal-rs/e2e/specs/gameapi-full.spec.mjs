@@ -413,6 +413,7 @@ const checkoutCopy = {
     awaiting: 'Awaiting payment', paid: 'Paid', failed: 'Failed', refunded: 'Refunded', chargeback: 'Chargeback', processing: 'Processing',
     pay: 'Complete test payment', fail: 'Decline test payment',
     back: 'Back to sandbox orders',
+    gameReturn: 'You can return to the game. It reads the order status and your coin balance from Oteryn.',
   },
   pl: {
     title: 'Testowy zakup coinów',
@@ -421,6 +422,7 @@ const checkoutCopy = {
     awaiting: 'Oczekuje na płatność', paid: 'Opłacona', failed: 'Nieudana', refunded: 'Zwrócona', chargeback: 'Obciążenie zwrotne', processing: 'W trakcie przetwarzania',
     pay: 'Dokończ płatność testową', fail: 'Odrzuć płatność testową',
     back: 'Wróć do zamówień testowych',
+    gameReturn: 'Możesz wrócić do gry. Gra pobierze status zamówienia i saldo coinów z Oteryn.',
   },
 };
 
@@ -564,7 +566,7 @@ test('native coin catalogue, balance, order replay and both sandbox checkout act
     await submit(page, `main form:has([name=action][value=${action}])`);
     await expect(page.locator('main dd').last()).toHaveText(labels[expectedState]);
     // A character order returns to the game; a browser-only order links back to the sandbox orders.
-    await expect(page.locator('main > p')).toHaveText(character_id ? [labels.note] : [labels.note, labels.back]);
+    await expect(page.locator('main > p')).toHaveText(character_id ? [labels.note, labels.gameReturn] : [labels.note, labels.back]);
     await expect(page.locator('main form')).toHaveCount(0);
     const status = await orderStatus(data.request_id);
     expect(status.status()).toBe(200);

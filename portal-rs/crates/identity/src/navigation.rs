@@ -370,6 +370,61 @@ mod tests {
     }
 
     #[test]
+    fn closure_link_follows_intake_gate_in_both_locales() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const CASE: &str = "OTERYN_TEST_CLOSURE_LINK_STATE";
+        if let Ok(enabled) = std::env::var(CASE) {
+            let mut registry = Registry::default();
+            register(&mut registry);
+            for locale in ["en", "pl"] {
+                let path = format!("/{locale}/account/privacy/delete");
+                let chrome = registry.chrome(
+                    locale,
+                    &path,
+                    Account::SignedIn {
+                        csrf: String::new(),
+                        passkeys_eligible: false,
+                    },
+                );
+                let closure = chrome
+                    .entries
+                    .iter()
+                    .find(|link| link.section == "account-closure");
+                assert_eq!(closure.is_some(), enabled == "true", "{locale}");
+                if let Some(closure) = closure {
+                    assert_eq!(closure.url, path);
+                    assert!(!closure.label.is_empty());
+                }
+                assert!(
+                    chrome
+                        .entries
+                        .iter()
+                        .any(|link| link.section == "account-notifications")
+                );
+            }
+        } else {
+            for enabled in ["false", "true"] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "navigation::tests::closure_link_follows_intake_gate_in_both_locales",
+                    ])
+                    .env(CASE, enabled)
+                    .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", enabled)
+                    .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+                    .env("PORTAL_ACCOUNT_TERMINATION_GRACE_DAYS", "14")
+                    .env("OTERYN_ACCOUNT_LOGIN", "true")
+                    .env("OTERYN_LCFA_ENABLED", "true")
+                    .env("OTERYN_ENV", "testing")
+                    .env("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:portfolio")
+                    .status()?;
+                assert!(status.success(), "closure flag {enabled}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sudo_return_targets_are_localized() {
         assert_eq!(SudoReturn::default().path("pl"), "/pl/account/security");
         assert_eq!(SudoReturn::Export.path("en"), "/en/account/privacy/export");

@@ -60,6 +60,7 @@ sandbox-pay = Dokończ płatność testową
 stripe-continue = Przejdź do Stripe
 sandbox-fail = Odrzuć płatność testową
 sandbox-return = Wróć do zamówień testowych
+coin-checkout-return = Możesz wrócić do gry. Gra pobierze status zamówienia i saldo coinów z Oteryn.
 awaiting_payment = Oczekuje na płatność
 processing = W trakcie przetwarzania
 paid = Opłacona

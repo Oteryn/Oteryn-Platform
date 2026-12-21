@@ -911,17 +911,45 @@ impl Service {
         }
         let reversal = matches!(state, EventState::Refunded | EventState::Chargeback);
         // Full reversals must also account for any previous incremental effects.
+        // Journal a held loss so a later win can retire its exact capture reversal.
+        let lost_dispute = matches!(&effect.action, Action::Dispute(d) if d.status == "lost");
         let incremental = reversal
             && (effect.amount.minor_units != binding.minor_units
                 || binding.delivered
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT o.receipt_id IS NOT NULL OR EXISTS (
                          SELECT FROM coin_capture_reversals WHERE order_id=o.id
-                     ) FROM coin_purchase_orders o WHERE o.id=$1",
+                     ) OR ($2 AND o.state='processing' AND o.review_required)
+                     FROM coin_purchase_orders o WHERE o.id=$1",
                 )
                 .bind(binding.order_id)
+                .bind(lost_dispute)
                 .fetch_one(&mut **tx)
                 .await?);
+        // A signed full refund while a full held loss alone closes the order is
+        // a duplicate reversal, as it was before such losses were journaled: it
+        // is ignored, and the win that retires the loss requeues it. Booked
+        // refund readbacks keep the journal path that settles their payout.
+        if incremental
+            && matches!(&effect.action, Action::Refund { payout: None, .. })
+            && effect.amount.minor_units == binding.minor_units
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT o.receipt_id IS NULL AND o.state='chargeback'
+                     AND o.code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'
+                     AND NOT EXISTS (
+                         SELECT FROM coin_capture_reversals r WHERE r.order_id=o.id
+                           AND (r.phase<>'lost' OR r.minor_units<>$2 OR r.coins<>0
+                                OR EXISTS (SELECT FROM stripe_dispute_reinstatements w
+                                           WHERE w.order_id=r.order_id AND w.reversal_id=r.id)))
+                 FROM coin_purchase_orders o WHERE o.id=$1",
+            )
+            .bind(binding.order_id)
+            .bind(binding.minor_units)
+            .fetch_one(&mut **tx)
+            .await?
+        {
+            return Ok((Some(Outcome::Ignored), false));
+        }
         let coin_event = CoinEvent {
             event_id: scoped_event_id(environment, merchant, &event.event_id)?,
             intent_id: binding.intent,
@@ -1053,7 +1081,7 @@ impl Service {
         }
 
         let loss = scoped_event_id(environment, merchant, &loss)?;
-        let retired = sqlx::query(
+        let retired_loss = sqlx::query(
             "INSERT INTO stripe_dispute_reinstatements(environment,merchant,event_id,order_id,reversal_id,loss_record)
              SELECT $1,$2,$3,$4,r.id,to_jsonb(r) FROM coin_capture_reversals r
              WHERE r.order_id=$4 AND r.event_id=$5 AND r.phase='lost' AND r.dispute_id=$6
@@ -1062,7 +1090,9 @@ impl Service {
         ).bind(environment).bind(merchant).bind(&event.event_id).bind(binding.order_id)
             .bind(&loss).bind(&dispute.id).bind(effect.amount.minor_units)
             .execute(&mut *tx).await?.rows_affected();
-        let retired = if retired == 0 && effect.amount.minor_units == binding.minor_units {
+        // A backfilled loss can also have a native fence for the same event.
+        // When only a native fence exists, preserve it as the reinstatement record.
+        let recorded_native_loss = if effect.amount.minor_units == binding.minor_units {
             sqlx::query(
                 "WITH retired AS (
                      DELETE FROM coin_purchase_reversals r
@@ -1071,13 +1101,13 @@ impl Service {
                      RETURNING r.id,to_jsonb(r) AS record
                  )
                  INSERT INTO stripe_dispute_reinstatements(environment,merchant,event_id,order_id,reversal_id,loss_record)
-                 SELECT $1,$2,$3,$4,id,record FROM retired",
+                 SELECT $1,$2,$3,$4,id,record FROM retired WHERE $6",
             ).bind(environment).bind(merchant).bind(&event.event_id).bind(binding.order_id)
-                .bind(loss).execute(&mut *tx).await?.rows_affected()
+                .bind(loss).bind(retired_loss == 0).execute(&mut *tx).await?.rows_affected()
         } else {
-            retired
+            0
         };
-        if retired == 0 {
+        if retired_loss == 0 && recorded_native_loss == 0 {
             return Ok(false);
         }
         let (_, _, covered) =

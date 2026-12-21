@@ -1032,49 +1032,51 @@ async fn render<P: Permissions, C: Channel>(
             s.pool.clone(),
             web::PortalIdentity::configured(s.pool.clone()),
         );
-        if auth
-            .check(context, Permission::AdminAnalyticsView)
-            .await
-            .is_ok()
-        {
-            let section = dashboard::section(&s.pool, language).await;
+        let metrics = async {
+            if auth
+                .check(context, Permission::AdminAnalyticsView)
+                .await
+                .is_ok()
+            {
+                Some(dashboard::section(&s.pool, language).await)
+            } else {
+                None
+            }
+        };
+        let binding = async {
+            if auth
+                .check(context, Permission::ReadPlayerdataBindingAlerts)
+                .await
+                .is_ok()
+            {
+                let (alarms, creation) = tokio::join!(
+                    alerts::section(&s.pool, language),
+                    character_creation::section(&s.pool, language),
+                );
+                (Some(alarms), Some(creation))
+            } else {
+                (None, None)
+            }
+        };
+        let (metrics, (alarms, creation)) = tokio::join!(metrics, binding);
+        for (view, section) in [
+            ("dashboard.metrics", metrics),
+            ("dashboard.binding_alerts", alarms),
+            ("dashboard.character_creation", creation),
+        ] {
+            let Some(section) = section else { continue };
             if section.state == text(language, "fresh") {
                 record_console_view(
                     &s.pool,
                     context,
                     Uuid::now_v7(),
-                    "dashboard.metrics",
+                    view,
                     serde_json::Value::Null,
                 )
                 .await
                 .map_err(|_| Error::Unavailable)?;
             }
             sections.push(section);
-        }
-        if auth
-            .check(context, Permission::ReadPlayerdataBindingAlerts)
-            .await
-            .is_ok()
-        {
-            let alarms = alerts::section(&s.pool, language).await;
-            let creation = character_creation::section(&s.pool, language).await;
-            for (view, section) in [
-                ("dashboard.binding_alerts", alarms),
-                ("dashboard.character_creation", creation),
-            ] {
-                if section.state == text(language, "fresh") {
-                    record_console_view(
-                        &s.pool,
-                        context,
-                        Uuid::now_v7(),
-                        view,
-                        serde_json::Value::Null,
-                    )
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
-                }
-                sections.push(section);
-            }
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;

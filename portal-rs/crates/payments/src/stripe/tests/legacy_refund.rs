@@ -137,7 +137,7 @@ async fn evidence(h: &Harness, refund: &Refund) -> TestResult<(i64, i64, i64, i6
 
 #[tokio::test]
 async fn postgres_booked_legacy_refund_migrates_and_resumes_on_the_original_job() -> TestResult {
-    let mut h = Harness::in_mode_at(0, false, Schema::Without(20261220120330)).await?;
+    let mut h = Harness::in_mode_at(0, false, Schema::Without(&[20261220120330])).await?;
     let (order, refund) = book(&h).await?;
     let before = job(&h, &order).await?;
     oteryn_db::migrate(&h.pool).await?;

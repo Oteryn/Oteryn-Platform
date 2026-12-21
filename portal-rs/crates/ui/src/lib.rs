@@ -970,8 +970,36 @@ mod tests {
                     .join("../../static/thais")
                     .join(file);
                 let size = std::fs::metadata(asset)?.len();
-                assert!(size < 1_000_000, "{file} is {size} bytes");
+                let limit = match file {
+                    "brama-panorama-aee60a5b.webp" => 718_188,
+                    "brama-1692ad85.webp" => 628_654,
+                    "brama-6a5bc052.webp" => 118_986,
+                    _ => 1_000_000,
+                };
+                assert!(size < limit, "{file} is {size} bytes");
             }
+        }
+        let deferred = html.matches(r#"loading="lazy""#).count();
+        assert!(deferred > 0);
+        assert_eq!(
+            html.matches(r#"loading="lazy" fetchpriority="low" decoding="async""#)
+                .count(),
+            deferred
+        );
+        assert_eq!(
+            html.split("<img ")
+                .filter_map(|tag| tag.split_once('>').map(|(attributes, _)| attributes))
+                .filter(|attributes| attributes.contains(r#"fetchpriority="high""#))
+                .count(),
+            1
+        );
+        for (file, width) in [
+            ("brama-panorama-aee60a5b.webp", 1536),
+            ("brama-panorama-f4db61b9.webp", 2868),
+            ("brama-6a5bc052.webp", 416),
+            ("brama-1692ad85.webp", 824),
+        ] {
+            assert!(html.contains(&format!("/static/thais/{file} {width}w")));
         }
         let css = include_str!("../../../static/thais/home.css");
         assert!(!css.contains(".hero::after"));
@@ -983,6 +1011,19 @@ mod tests {
         let static_dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static/thais");
         let original = std::fs::metadata(static_dir.join("brama.webp"))?.len();
+        let interior = include_str!("../../../static/thais/interior.css");
+        for (standard, high_density) in [
+            ("brama-dee0c725.webp", "brama-8c66cbecc.webp"),
+            ("brama-0a5fa173.webp", "brama-1692ad85.webp"),
+        ] {
+            assert!(interior.contains(&format!(
+                r#"image-set(url("{standard}") 1x, url("{high_density}") 2x)"#
+            )));
+            assert!(
+                std::fs::metadata(static_dir.join(standard))?.len()
+                    < std::fs::metadata(static_dir.join(high_density))?.len()
+            );
+        }
         for (css, sources) in [
             (
                 include_str!("../../../static/thais/interior.css"),

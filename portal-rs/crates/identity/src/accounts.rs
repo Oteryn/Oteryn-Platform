@@ -106,6 +106,18 @@ pub async fn claim_lock(conn: &mut PgConnection, email: &str) -> Result<(), sqlx
         .await?;
     Ok(())
 }
+
+/// Claim an address without waiting behind an address-first writer.
+pub(crate) async fn try_claim_lock(
+    conn: &mut PgConnection,
+    email: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(normalize_email(email))
+        .fetch_one(conn)
+        .await
+}
+
 /// An address is taken while another account holds it as primary or backup,
 /// claims it in an owner-authorized pending change, or may still revert to it as the old
 /// primary address of an applied change.

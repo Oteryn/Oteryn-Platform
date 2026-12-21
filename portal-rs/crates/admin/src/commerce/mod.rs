@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::collections::BTreeSet;
 use std::future::Future;
 use uuid::Uuid;
 
@@ -211,6 +212,45 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             return Err(Error::Disabled);
         }
         Ok(())
+    }
+
+    // The GET page checks actor eligibility once, then checks each distinct action grant.
+    async fn page_permissions(
+        &self,
+        context: rbac::CheckContext,
+        permissions: BTreeSet<rbac::Permission>,
+    ) -> Result<BTreeSet<rbac::Permission>, Error> {
+        let mut granted = BTreeSet::new();
+        if permissions.is_empty() || !context.mfa_verified || !valid_id(context.account) {
+            return Ok(granted);
+        }
+        let context = rbac::CheckContext {
+            require_staff_mfa: true,
+            ..context
+        };
+        let mut connection = self.pool.acquire().await?;
+        self.auth
+            .check_in(&mut connection, context, rbac::Permission::Access)
+            .await?;
+        for permission in permissions {
+            if self.auth.check_permission_flag(permission).is_err() {
+                continue;
+            }
+            match rbac::Authorizer::<A>::check_permission(
+                &mut connection,
+                context.account,
+                permission,
+            )
+            .await
+            {
+                Ok(()) => {
+                    granted.insert(permission);
+                }
+                Err(rbac::Error::Denied) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(granted)
     }
 
     async fn authorize(&self, context: rbac::CheckContext, command: &Command) -> Result<(), Error> {

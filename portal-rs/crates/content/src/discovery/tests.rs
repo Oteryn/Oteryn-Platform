@@ -310,6 +310,10 @@ async fn faq_details_apply_saved_discovery_settings() -> crate::last_wait_tests:
             title_en: "Account access FAQ".into(),
             title_pl: "FAQ o dostępie do konta".into(),
             indexing: "noindex".into(),
+            placement: "community".into(),
+            menu_key: "access-help".into(),
+            menu_label_en: "Access help".into(),
+            menu_label_pl: "Pomoc w dostępie".into(),
             ..Settings::default()
         },
     )
@@ -328,9 +332,9 @@ async fn faq_details_apply_saved_discovery_settings() -> crate::last_wait_tests:
             .body(Body::empty())?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.clone().oneshot(request).await?)
     };
-    for (lang, alternate_lang, title) in [
-        ("en", "pl", "Account access FAQ"),
-        ("pl", "en", "FAQ o dostępie do konta"),
+    for (lang, alternate_lang, title, menu_label) in [
+        ("en", "pl", "Account access FAQ", "Access help"),
+        ("pl", "en", "FAQ o dostępie do konta", "Pomoc w dostępie"),
     ] {
         let path = format!("/{lang}/faq/account-access");
         let response = get(&path).await?;
@@ -338,6 +342,22 @@ async fn faq_details_apply_saved_discovery_settings() -> crate::last_wait_tests:
         assert_eq!(response.headers()["x-robots-tag"], "noindex");
         let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
         assert!(html.contains(&format!("<title>{title}</title>")));
+        assert!(html.contains(menu_label));
+        // HEAD describes the decorated GET document, editorial menu included.
+        let head = app
+            .clone()
+            .oneshot(
+                Request::head(&path)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            html.len().to_string()
+        );
+        assert!(to_bytes(head.into_body(), 100_000).await?.is_empty());
         let link_ends_with = |prefix: &str, suffix: &str| {
             html.split_once(prefix)
                 .and_then(|(_, tail)| tail.split_once('"'))

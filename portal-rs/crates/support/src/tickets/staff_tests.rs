@@ -184,6 +184,29 @@ async fn postgres_admin_support_starts_without_mail_when_tickets_and_reports_are
     .await
 }
 
+#[tokio::test]
+async fn postgres_appeal_mail_account_sanction() -> TestResult {
+    configured_staff_fixture(
+        "postgres_appeal_mail_account_sanction",
+        Some("mail_account"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_appeal_mail_exported_sanction() -> TestResult {
+    configured_staff_fixture(
+        "postgres_appeal_mail_exported_sanction",
+        Some("mail_export"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_appeal_mail_typed_sanction() -> TestResult {
+    configured_staff_fixture("postgres_appeal_mail_typed_sanction", Some("mail_typed")).await
+}
+
 async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> TestResult {
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
@@ -251,13 +274,34 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         })
         .connect(&url)
         .await?;
-    oteryn_db::migrate(&pool).await?;
+    let upgrade_typed = scenario == Some("mail_typed");
+    if upgrade_typed {
+        // Start just before the migration that adds nullable staff notes.
+        oteryn_db::MIGRATOR.run_to(20261202160707, &pool).await?;
+    } else {
+        oteryn_db::migrate(&pool).await?;
+    }
     let staff = Uuid::now_v7();
     let owner = Uuid::now_v7();
     for id in [staff, owner] {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active','en',now())")
             .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
     }
+    let pre_upgrade_sanction = if upgrade_typed {
+        let id = Uuid::now_v7();
+        seed_typed_appeal_sanction(&pool, id, owner).await?;
+        oteryn_db::migrate(&pool).await?;
+        let notes: Option<String> = sqlx::query_scalar(
+            "SELECT moderator_notes FROM support_enforcement_decisions WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(notes, None);
+        Some(id)
+    } else {
+        None
+    };
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key IN ('support','moderator')").bind(staff).execute(&pool).await?;
     if scenario == Some("game_sanction") {
         sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
@@ -454,6 +498,21 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         matches!(scenario, Some("typed" | "issue" | "character")),
     )
     .map_err(|error| error.to_string())?;
+    if let Some(kind) = scenario.filter(|kind| kind.starts_with("mail_")) {
+        let result = appeal_mail(
+            &pool,
+            app,
+            kind,
+            (staff, owner),
+            &cookie,
+            &csrf,
+            pre_upgrade_sanction,
+        )
+        .await;
+        pool.close().await;
+        oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+        return result;
+    }
     if matches!(
         scenario,
         Some("notes" | "typed" | "report-review" | "suspended-ticket")
@@ -1475,6 +1534,21 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     .bind(staff)
     .execute(&pool)
     .await?;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/admin/moderation/enforcement")
+                .header("host", &host)
+                .header("accept-language", "en")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&format!(
+        "/admin/moderation/enforcement/{lapsed}\">Lapsed sanction</a> <span>(Expired)</span>"
+    )));
     let response = app
         .clone()
         .oneshot(
@@ -3031,6 +3105,7 @@ async fn check_timed_sanction(
     let get = |path: String| async move {
         let request = Request::get(path)
             .header("host", host)
+            .header("accept-language", "en")
             .header("cookie", cookie)
             .body(Body::empty())?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.clone().oneshot(request).await?)
@@ -3092,6 +3167,23 @@ async fn check_timed_sanction(
             "support.enforcement_sanction_revoked"
         ]
     );
+    let expired: Uuid = sqlx::query_scalar(
+        "INSERT INTO sanctions (account_id,category,status,public_reason,effective_at,expires_at,created_by)
+         VALUES ($1,'warning','active','Elapsed warning',now()-interval '2 hours',
+                 now()-interval '1 hour',$1) RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    let queue = get(format!("/admin/{area}")).await?;
+    assert_eq!(queue.status(), StatusCode::OK);
+    let queue = String::from_utf8(to_bytes(queue.into_body(), 100_000).await?.to_vec())?;
+    let expired_record = queue
+        .split(&format!("/admin/{area}/{expired}"))
+        .nth(1)
+        .and_then(|row| row.split_once("</li>").map(|(row, _)| row))
+        .ok_or("elapsed sanction missing from staff queue")?;
+    assert!(expired_record.contains("Expired"), "{expired_record}");
     Ok(())
 }
 
@@ -4827,5 +4919,245 @@ async fn game_issuance(
     )
     .bind(key).bind(owner).fetch_one(pool).await?;
     assert_eq!((revision, audits, notices, emails), (9, 1, 1, 1));
+    Ok(())
+}
+
+async fn seed_typed_appeal_sanction(pool: &PgPool, id: Uuid, owner: Uuid) -> TestResult {
+    sqlx::query(
+        "INSERT INTO support_enforcement_decisions
+            (id,account_id,character_id,profile,revision,local_only,revoked,
+             effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+         VALUES($1,$2,$3,'MUTE',1,true,false,
+                (extract(epoch FROM now()-interval '1 minute')*1000)::bigint,
+                (extract(epoch FROM now()+interval '1 hour')*1000)::bigint,1,7,'Public reason')",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn appeal_mail(
+    pool: &PgPool,
+    app: Router,
+    kind: &str,
+    (staff, owner): (Uuid, Uuid),
+    cookie: &str,
+    csrf: &str,
+    mut pre_upgrade_sanction: Option<Uuid>,
+) -> TestResult {
+    use oteryn_db::outbox;
+    use oteryn_notify::{CaptureSender, Notifications, Unsubscribe};
+
+    let post = |id, version, status, outcome| {
+        let form = format!(
+            "lock_version={version}&action=appeal&appeal_status={status}&appeal_outcome={outcome}"
+        );
+        let app = app.clone();
+        async move {
+            staff_post(
+                app,
+                "staff.test",
+                cookie,
+                csrf,
+                "moderation/enforcement",
+                id,
+                &form,
+            )
+            .await
+        }
+    };
+    let mail = async || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT text_body FROM email_outbox WHERE account_id=$1 AND delivered_at IS NULL ORDER BY id",
+        )
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+    };
+    let sender = CaptureSender::default();
+    for (locale, review, rejection) in [
+        (
+            "en",
+            "Appeal under review:",
+            "Appeal rejected: Public decision",
+        ),
+        (
+            "pl",
+            "Odwołanie w trakcie rozpatrywania:",
+            "Odwołanie odrzucone: Public decision",
+        ),
+    ] {
+        sqlx::query("UPDATE accounts SET locale=$2 WHERE id=$1")
+            .bind(owner)
+            .bind(locale)
+            .execute(pool)
+            .await?;
+        let existing = pre_upgrade_sanction.take();
+        let id = existing.unwrap_or_else(Uuid::now_v7);
+        match kind {
+            "mail_account" => {
+                sqlx::query("INSERT INTO sanctions(id,account_id,category,status,public_reason,moderator_notes,effective_at,expires_at,created_by)
+                    VALUES($1,$2,'warning','active','Public reason','Private note',now()-interval '1 minute',now()+interval '1 hour',$3)")
+                    .bind(id).bind(owner).bind(staff).execute(pool).await?;
+            }
+            "mail_export" => {
+                sqlx::query(
+                    "SELECT support_sanction_export_append($1,$2,$3,1::smallint,7,'Public reason',
+                    (extract(epoch FROM now()-interval '1 minute')*1000)::bigint,
+                    (extract(epoch FROM now()+interval '1 hour')*1000)::bigint,false)",
+                )
+                .bind(id)
+                .bind(owner)
+                .bind(Uuid::now_v7())
+                .execute(pool)
+                .await?;
+            }
+            "mail_typed" if existing.is_none() => {
+                seed_typed_appeal_sanction(pool, id, owner).await?
+            }
+            "mail_typed" => {}
+            _ => return Err("unexpected appeal fixture".into()),
+        }
+        sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,status,message,typed_enforcement)
+            VALUES($1,$2,'requested','Private appeal',$3)")
+            .bind(id).bind(owner).bind(kind == "mail_typed").execute(pool).await?;
+        let initial_version: i64 =
+            sqlx::query_scalar("SELECT lock_version FROM support_staff_sanction_queue WHERE id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(
+            post(id, initial_version, "rejected", "").await?,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(mail().await?.is_empty());
+        assert_eq!(
+            post(id, initial_version, "reviewing", "").await?,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            post(id, initial_version, "reviewing", "").await?,
+            StatusCode::CONFLICT
+        );
+
+        let (status, version): (String, i64) = sqlx::query_as(
+            "SELECT appeal_status,lock_version FROM support_staff_sanction_queue WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(status, "reviewing");
+        let bodies = mail().await?;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]
+                .split_once("\n\n")
+                .ok_or("missing subject separator")?
+                .1,
+            format!("{review}\n")
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT body FROM notifications WHERE account_id=$1 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(owner)
+            .fetch_one(pool)
+            .await?,
+            bodies[0],
+        );
+
+        if kind == "mail_export" {
+            let detail = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/moderation/enforcement/{id}"))
+                        .header("host", "staff.test")
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(detail.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(detail.into_body(), 100_000).await?.to_vec())?;
+            assert!(html.contains("name=\"action\" value=\"appeal\""));
+            assert!(!html.contains("name=\"action\" value=\"character_sanction\""));
+        }
+        sqlx::query(
+            "ALTER TABLE audit_log ADD CONSTRAINT reject_appeal_mail
+            CHECK (action <> 'support.enforcement_appeal_updated') NOT VALID",
+        )
+        .execute(pool)
+        .await?;
+        assert_eq!(
+            post(id, version, "rejected", "Public+decision").await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(mail().await?, bodies);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM support_appeal_workflows WHERE sanction_id=$1"
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?,
+            "reviewing",
+        );
+        sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_appeal_mail")
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            post(id, version, "rejected", "Public+decision").await?,
+            StatusCode::SEE_OTHER
+        );
+        let bodies = mail().await?;
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies
+                .iter()
+                .any(|body| body.ends_with(&format!("\n\n{rejection}\n")))
+        );
+
+        // A new worker instance consumes the durable payload after the request returns.
+        let unsubscribe =
+            Unsubscribe::new(vec![b'k'; 32], "https://portal.test/unsubscribe".into())?;
+        let worker = || Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(web::NotifyAccounts(pool.clone())),
+            unsubscribe: unsubscribe.clone(),
+        };
+        let first = outbox::claim(pool, 10, 30).await?;
+        assert_eq!(first.len(), 2);
+        sqlx::query(
+            "UPDATE outbox SET leased_until=now()-interval '1 second' WHERE state='running'",
+        )
+        .execute(pool)
+        .await?;
+        let retried = outbox::claim(pool, 10, 30).await?;
+        assert_eq!(retried.len(), 2);
+        let before = sender.emails.lock().map_err(|_| "capture lock")?.len();
+        for job in retried {
+            let previous = first
+                .iter()
+                .find(|claim| claim.id == job.id)
+                .ok_or("missing original claim")?;
+            assert!(!outbox::finish(pool, previous, None, false).await?);
+            worker().deliver(&job, &sender).await?;
+            assert!(outbox::finish(pool, &job, None, false).await?);
+            worker().deliver(&job, &sender).await?;
+        }
+        let captured = sender.emails.lock().map_err(|_| "capture lock")?;
+        assert_eq!(captured.len(), before + 2);
+        for message in &captured[before..] {
+            assert!(message.unsubscribe.is_some());
+            assert!(bodies.contains(&message.text));
+        }
+        assert!(
+            captured[before..]
+                .iter()
+                .any(|message| message.text.ends_with(&format!("\n\n{review}\n")))
+        );
+    }
     Ok(())
 }

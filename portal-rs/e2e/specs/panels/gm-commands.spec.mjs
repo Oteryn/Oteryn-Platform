@@ -132,7 +132,9 @@ async function expectAudit(page, lang, id, requester, approver) {
     [requester, 'console.command.confirmed'],
     [approver, 'console.command.approved'],
   ]) {
-    const row = rows.filter({ has: page.getByText(`${id} · ${actor} · ${action} · ${id}`, { exact: true }) });
+    const row = rows
+      .filter({ has: page.getByText(`${id} · ${actor} · ${action}`, { exact: true }) })
+      .filter({ has: page.getByText(id, { exact: true }) });
     await expect(row).toHaveCount(1);
     await expect(row).toBeVisible();
   }

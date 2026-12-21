@@ -88,7 +88,7 @@ test('media rejects invalid uploads and serves normalized images until deletion'
   expect(resized.headers()['content-type']).toBe(mimeType);
   expect(await resized.body()).not.toEqual(await original.body());
   const deletion = formFor(page, `${asset}/delete`);
-  await send(deletion, { reason: "Remove resized fixture" }, 302, 'DELETE', asset);
+  await send(deletion, { reason: "Remove resized fixture" }, 303, 'DELETE', asset);
   await send(deletion, { reason: "Remove resized fixture" }, 404, 'DELETE', asset);
   await request(page, `${asset}/content`, 'GET', 404);
   await visit(page, base);

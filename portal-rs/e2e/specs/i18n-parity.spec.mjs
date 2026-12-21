@@ -1130,6 +1130,7 @@ async function publishOwnership(email, ownedCharacterName) {
   }, 'panel-public-projections');
   expect(profile, 'public profile snapshot').toEqual({ contract_version: 1, result: 'accepted' });
   await publishPublicProfileWatermark();
+  return character;
 }
 
 async function ownershipWatermark() {
@@ -1409,6 +1410,37 @@ test('Code redemption history uses the requested language', async ({ page }, inf
     ? 'Historia realizacji kodów' : 'Code redemption history');
   await expect(page.locator('main')).toContainText(locale === 'pl'
     ? 'Brak zrealizowanych kodów.' : 'No code redemptions.');
+});
+
+test('owner journal links show localized unavailable projections', async ({ page }, info) => {
+  const locale = info.project.metadata.locale;
+  const account = await register(page, locale);
+  await login(page, locale, account);
+  const name = `Parity ${uuid7()}`;
+  const { character_id: character, world_id: world } = await publishOwnership(account.email, name);
+  const index = `/${locale}/account/journal/items`;
+  await ensureFreshOwnership();
+  await assertRouteResponse(await page.goto(index), index);
+  await expect(page.locator('main').getByRole('heading', { name, exact: true })).toBeVisible();
+  await assertDocument(page, locale, index, 'player');
+
+  const destinations = [
+    `/${locale}/panel/items/${world}/${character}`,
+    `/${locale}/panel/history/${world}/bank`,
+    `/${locale}/panel/history/${world}/market/${character}`,
+    `/${locale}/panel/history/${world}/trades/${character}`,
+  ];
+  const links = [];
+  for (const path of destinations) {
+    const link = page.locator(`main a[href="${path}"]`);
+    await expect(link).toBeVisible();
+    links.push(await link.getAttribute('href'));
+  }
+  for (const path of links) {
+    await ensureFreshOwnership();
+    await assertRouteResponse(await page.goto(path), path, { status: 503, pathname: path });
+    await assertDocument(page, locale, path, 'player');
+  }
 });
 
 for (const { actor, group } of crawls) {

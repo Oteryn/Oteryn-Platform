@@ -431,6 +431,42 @@ async fn postgres_media_atomic_storage_references_and_integrity() {
     .await
     .unwrap();
     assert!(audited);
+    let disposable = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO media(id,alt_text,mime_type,width,height,content,sha256)
+         VALUES($1,'Delete with a localized response','image/png',10,10,$2,$3)",
+    )
+    .bind(disposable)
+    .bind(&processed.content)
+    .bind(Sha256::digest(&processed.content).to_vec())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let deleted = delete(
+        State(pool.clone()),
+        Extension(context),
+        Extension(auth.clone()),
+        Path(disposable),
+        (
+            Method::DELETE,
+            Query(Options {
+                lang: Some("en".into()),
+                ..Options::default()
+            }),
+        ),
+        Ok(Form(DeleteForm {
+            reason: "Review media change".into(),
+            ..DeleteForm::default()
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted.status(), StatusCode::SEE_OTHER);
+    assert_eq!(deleted.headers()[header::LOCATION], "/admin/media?lang=en");
+    assert_eq!(
+        read(&pool, disposable, false, false).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
     news_replacement(&pool, &auth, context, &processed).await;
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema)
@@ -716,6 +752,19 @@ async fn browser_lifecycle(pool: &PgPool) {
     let actor = Uuid::now_v7();
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(pool).await.unwrap();
     let app = test_app(pool.clone(), actor);
+    let preferred = app
+        .clone()
+        .oneshot(
+            Request::get("/admin/media")
+                .header("host", "staff.test")
+                .header("accept-language", "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preferred.status(), StatusCode::OK);
+    assert_eq!(preferred.headers()[header::CONTENT_LANGUAGE], "en");
     let page = app
         .clone()
         .oneshot(
@@ -727,6 +776,7 @@ async fn browser_lifecycle(pool: &PgPool) {
         .await
         .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::CONTENT_LANGUAGE], "en");
     let cookie = page.headers()[header::SET_COOKIE]
         .to_str()
         .unwrap()
@@ -1008,6 +1058,7 @@ async fn browser_lifecycle(pool: &PgPool) {
     assert!(read(pool, id, false, false).await.is_ok());
 
     let response = app
+        .clone()
         .oneshot(
             Request::post(format!("/admin/media/{id}/delete?lang=en"))
                 .header("host", "staff.test")
@@ -1024,6 +1075,26 @@ async fn browser_lifecycle(pool: &PgPool) {
     assert_eq!(response.headers()[header::LOCATION], "/admin/media?lang=en");
     assert_eq!(
         read(pool, id, false, false).await.err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+
+    let response = app
+        .oneshot(
+            Request::delete(format!("/admin/media/{header_id}?lang=en"))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("reason=Review+media+change"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/admin/media?lang=en");
+    assert_eq!(
+        read(pool, header_id, false, false).await.err(),
         Some(StatusCode::NOT_FOUND)
     );
 

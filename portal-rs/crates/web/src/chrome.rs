@@ -243,7 +243,55 @@ pub async fn middleware(State(shell): State<Shell>, request: Request, next: Next
 }
 
 /// Customize the rendered navigation before any handler extracts the shared shell.
+///
+/// A HEAD request is answered from the GET representation the shell would
+/// produce, so its metadata (including `Content-Length`) matches GET; the
+/// inner layers see GET and only this outer layer drops the body.
 pub async fn with_chrome(
+    shell: Shell,
+    mut request: Request,
+    next: Next,
+    language: Option<crate::surface::Language>,
+    customize: impl Fn(&mut oteryn_ui::Chrome),
+) -> Response {
+    let head = head_as_get(&mut request);
+    let response = render_with_chrome(shell, request, next, language, customize).await;
+    if head {
+        finish_head(response)
+    } else {
+        response
+    }
+}
+
+/// Render a HEAD request on a browser path as GET so that every document
+/// decorator sees the GET representation. API, internal and token routes
+/// keep their own HEAD handling. Returns whether the request was converted;
+/// such a caller passes its final response through [`finish_head`].
+pub fn head_as_get(request: &mut Request) -> bool {
+    let head = request.method() == axum::http::Method::HEAD
+        && crate::surface::browser_path(request.uri().path());
+    if head {
+        *request.method_mut() = axum::http::Method::GET;
+    }
+    head
+}
+
+/// Answer HEAD with the metadata of the finished GET response and no body.
+pub fn finish_head(mut response: Response) -> Response {
+    use axum::body::HttpBody;
+    if let Some(length) = response.body().size_hint().exact() {
+        response
+            .headers_mut()
+            .entry(header::CONTENT_LENGTH)
+            .or_insert(axum::http::HeaderValue::from(length));
+    }
+    *response.body_mut() = Body::empty();
+    response
+}
+
+/// Wrap a response in the browser shell without HEAD handling; a caller that
+/// decorates the document further uses [`head_as_get`] and [`finish_head`].
+pub async fn render_with_chrome(
     shell: Shell,
     mut request: Request,
     next: Next,
@@ -262,6 +310,7 @@ pub async fn with_chrome(
     } else {
         language
             .or_else(|| crate::surface::path_language(path))
+            .or_else(|| crate::surface::console_language(request.uri()))
             .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
     }
     .code();
@@ -530,15 +579,30 @@ pub async fn with_chrome(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/html"))
-        && let Some(policy) = response
-            .headers()
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|v| v.to_str().ok())
-        && let Ok(value) = shell_asset_policy(policy).parse()
     {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, value);
+        let headers = response.headers_mut();
+        let policies: Vec<_> = headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|policy| {
+                        let updated = policy
+                            .split(',')
+                            .map(shell_asset_policy)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        updated.parse().ok()
+                    })
+                    .unwrap_or_else(|| value.clone())
+            })
+            .collect();
+        headers.remove(header::CONTENT_SECURITY_POLICY);
+        for policy in policies {
+            headers.append(header::CONTENT_SECURITY_POLICY, policy);
+        }
     }
     response
 }
@@ -571,6 +635,33 @@ fn shell_asset_policy(policy: &str) -> String {
 
 /// Largest module document the shell adapter buffers; larger bodies pass through unchanged.
 const WRAP_LIMIT: usize = 4 * 1024 * 1024;
+const STATUS_NOTICE_SCRIPT: &str = r#"<script src="/static/status/status.js" defer></script>"#;
+
+fn permits_status_notices(policy: &str) -> bool {
+    fn sources<'a>(
+        policy: &'a str,
+        fallback: &[&str],
+    ) -> Option<std::str::SplitAsciiWhitespace<'a>> {
+        fallback.iter().find_map(|name| {
+            policy.split(';').find_map(|directive| {
+                let mut tokens = directive.split_ascii_whitespace();
+                tokens.next()?.eq_ignore_ascii_case(name).then_some(tokens)
+            })
+        })
+    }
+
+    policy.split(',').all(|policy| {
+        let script = sources(policy, &["script-src-elem", "script-src", "default-src"]);
+        let connect = sources(policy, &["connect-src", "default-src"]);
+        script.is_none_or(|mut sources| {
+            !sources
+                .clone()
+                .any(|source| source.eq_ignore_ascii_case("'strict-dynamic'"))
+                && sources.any(|source| source.eq_ignore_ascii_case("'self'"))
+        }) && connect
+            .is_none_or(|mut sources| sources.any(|source| source.eq_ignore_ascii_case("'self'")))
+    })
+}
 
 /// Give a module page that renders its own HTML document the shared header, footer and theme.
 /// Pages already built on the shared layout, non-HTML, encoded and oversized bodies pass through.
@@ -589,6 +680,11 @@ async fn wrap_document(
     if !html || response.headers().contains_key(header::CONTENT_ENCODING) {
         return response;
     }
+    let status_notices = response
+        .headers()
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .all(|value| value.to_str().is_ok_and(permits_status_notices));
     let (mut parts, body) = response.into_parts();
     let bytes = match crate::decoration::buffer(body, WRAP_LIMIT, None).await {
         Ok(bytes) => bytes,
@@ -618,8 +714,16 @@ async fn wrap_document(
             }
             chrome.groups.retain(|group| !group.links.is_empty());
         }
-        let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
-        Some((inject(page, &top, &bottom)?, lang))
+        let composed = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))
+            .and_then(|(top, bottom)| inject(page, &top, &bottom));
+        match composed {
+            Some(page) if !status_notices => Some((page.replace(STATUS_NOTICE_SCRIPT, ""), lang)),
+            Some(page) => Some((page, lang)),
+            None if !status_notices && page.contains(STATUS_NOTICE_SCRIPT) => {
+                Some((page.replace(STATUS_NOTICE_SCRIPT, ""), None))
+            }
+            None => None,
+        }
     });
     match wrapped {
         Some((page, lang)) => {
@@ -1232,6 +1336,84 @@ mod response_tests {
     }
 
     #[tokio::test]
+    async fn head_matches_get_metadata_for_shell_wrapped_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: &str = "<html><body><main>Feature</main></body></html>";
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = crate::surface::finish(
+            Router::new().route("/en/feature", get(|| async { axum::response::Html(PAGE) })),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Shell {
+                registry: Registry::default(),
+                sessions: SessionLayer::new(pool),
+            },
+            middleware,
+        ));
+        let get = app
+            .clone()
+            .oneshot(Request::get("/en/feature").body(Body::empty())?)
+            .await?;
+        let head = app
+            .oneshot(Request::head("/en/feature").body(Body::empty())?)
+            .await?;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), get.status());
+        assert_eq!(
+            head.headers().get(header::CONTENT_TYPE),
+            get.headers().get(header::CONTENT_TYPE)
+        );
+        let body = axum::body::to_bytes(get.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&body)?.contains("op-shell"));
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH].to_str()?,
+            body.len().to_string()
+        );
+        assert!(
+            axum::body::to_bytes(head.into_body(), 100_000)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_keeps_explicit_api_handlers() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = gets.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/feature",
+                get(move || async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "minted"
+                })
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        for accept in ["text/html", "application/json"] {
+            let head = app
+                .clone()
+                .oneshot(
+                    Request::head("/api/v1/feature")
+                        .header(header::ACCEPT, accept)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+        assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn static_html_uses_the_same_representation_for_full_and_range_requests()
     -> Result<(), Box<dyn std::error::Error>> {
         let path = "/static/design/index.html";
@@ -1273,6 +1455,48 @@ mod response_tests {
             axum::body::to_bytes(range.into_body(), 64).await?.as_ref(),
             &raw[..64]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shell_notices_respect_each_enforced_policy() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let registry = Registry::default();
+        let chrome = registry.chrome("en", "/en/", oteryn_ui::Account::Anonymous);
+        for (policies, visible) in [
+            (vec!["script-src 'self'; connect-src 'self'"], true),
+            (vec!["default-src 'self'", "script-src-elem 'none'"], false),
+            (vec!["default-src 'self', connect-src 'none'"], false),
+            (
+                vec!["script-src 'self' 'strict-dynamic'; connect-src 'self'"],
+                false,
+            ),
+        ] {
+            let page = format!(
+                "<html lang=\"en\"><body><main>Content</main>{}</body></html>",
+                super::STATUS_NOTICE_SCRIPT
+            );
+            let mut response = axum::response::Html(page).into_response();
+            for policy in &policies {
+                response.headers_mut().append(
+                    header::CONTENT_SECURITY_POLICY,
+                    header::HeaderValue::from_static(policy),
+                );
+            }
+            let response = wrap_document(response, &registry, "/en/", &chrome, |_| {}).await;
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::CONTENT_SECURITY_POLICY)
+                    .iter()
+                    .count(),
+                policies.len()
+            );
+            let body = axum::body::to_bytes(response.into_body(), WRAP_LIMIT).await?;
+            let body = std::str::from_utf8(&body)?;
+            assert!(body.contains("Content"));
+            assert_eq!(body.contains(super::STATUS_NOTICE_SCRIPT), visible);
+        }
         Ok(())
     }
 

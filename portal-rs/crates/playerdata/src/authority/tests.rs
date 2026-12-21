@@ -1434,6 +1434,375 @@ async fn restore_test_waiter(pool: &PgPool, blocker: i32) -> i32 {
     .expect("expected a PostgreSQL lock waiter")
 }
 
+async fn grant_restore_operator(db: &Db) {
+    db.exec(
+        "INSERT INTO roles (key) VALUES ('restore_test_operator')",
+        &[],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO role_permissions (role_id, permission)
+         SELECT id, permission FROM roles CROSS JOIN unnest(ARRAY['admin.access','game.player.manage']) permission
+         WHERE key='restore_test_operator'",
+        &[],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO account_roles (account_id, role_id)
+         SELECT $1::uuid, id FROM roles WHERE key='restore_test_operator'",
+        &[BUYER],
+    )
+    .await;
+}
+
+async fn across_disposition<T>(db: &Db, read: impl std::future::Future<Output = T>) -> T {
+    use oteryn_characters::restore::operator::{Decision, Operator, Recorded};
+    use std::time::Duration;
+
+    let operator = Operator::new(db.pool.clone(), true);
+    let actor = id(BUYER);
+    let queue_id: i64 = sqlx::query_scalar(
+        "INSERT INTO character_restore_queue (reason,restore_event_id)
+         VALUES ('character_authority.restore_notice_exchange_unavailable',uuidv7())
+         RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let review = operator
+        .inspect(actor, queue_id - 1, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(review.id, queue_id);
+
+    // Pause the real operator after it takes restore, before it takes issuance.
+    let mut pause = db.pool.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(actor)
+            .fetch_one(&mut *pause)
+            .await
+            .unwrap();
+    let version = review.version.clone();
+    let worker = tokio::spawn(async move {
+        operator
+            .record(actor, queue_id, &version, Decision::Retain)
+            .await
+    });
+    let restore_holder = restore_test_waiter(&db.pool, blocker).await;
+    let (result, (recorded, issuance_free, advisory_free, account_free)) =
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(read, async {
+                restore_test_waiter(&db.pool, restore_holder).await;
+                let issuance_free: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+                        .fetch_one(&mut *pause)
+                        .await
+                        .unwrap();
+                let advisory_free: bool =
+                    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,73))")
+                        .bind(SELLER)
+                        .fetch_one(&mut *pause)
+                        .await
+                        .unwrap();
+                let account_free =
+                    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+                        .bind(id(SELLER))
+                        .fetch_one(&mut *pause)
+                        .await;
+                pause.rollback().await.unwrap();
+                (
+                    worker.await.unwrap(),
+                    issuance_free,
+                    advisory_free,
+                    account_free,
+                )
+            })
+        })
+        .await
+        .expect("owner read and restore disposition did not finish");
+    assert!(matches!(recorded, Ok(Recorded::Applied)), "{recorded:?}");
+    assert!(
+        issuance_free,
+        "owner read held issuance while waiting for restore"
+    );
+    assert!(
+        advisory_free,
+        "owner read held the journal account lock while waiting for restore"
+    );
+    account_free.expect("owner read held the account row while waiting for restore");
+
+    let reopened = PgPool::connect_with(
+        db.pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", &db.schema)]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        Operator::new(reopened.clone(), true)
+            .record(actor, queue_id, &review.version, Decision::Retain)
+            .await,
+        Ok(Recorded::Replay)
+    ));
+    reopened.close().await;
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_dispositions")
+            .await,
+        db.count("SELECT count(*) FROM character_restore_queue")
+            .await
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM audit_log WHERE action='character.restore_queue.disposition'"
+        )
+        .await,
+        db.count("SELECT count(*) FROM character_restore_queue")
+            .await
+    );
+    result
+}
+
+#[tokio::test]
+async fn postgres_journal_requests_wait_for_restore_disposition_and_commit() {
+    use oteryn_characters::restore::operator::{
+        Decision, Error as OperatorError, Operator, Recorded,
+    };
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    db.exec(
+        "INSERT INTO roles (key) VALUES ('restore_test_operator')",
+        &[],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO role_permissions (role_id, permission)
+         SELECT id, permission FROM roles CROSS JOIN unnest(ARRAY['admin.access','game.player.manage']) permission
+         WHERE key='restore_test_operator'",
+        &[],
+    )
+    .await;
+    db.exec(
+        "INSERT INTO account_roles (account_id, role_id)
+         SELECT $1::uuid, id FROM roles WHERE key='restore_test_operator'",
+        &[BUYER],
+    )
+    .await;
+    let actor = id(BUYER);
+    let resolve_event = Uuid::now_v7().to_string();
+    db.exec(
+        "INSERT INTO character_restore_notices
+         (restore_event_id,notice_json,new_recovery_generation,acknowledged_at)
+         VALUES($1::uuid,'{}','00000000000000000003',now())",
+        &[&resolve_event],
+    )
+    .await;
+
+    let configured =
+        |on| crate::journal::configured_router(db.pool.clone(), &settings(on), identities());
+    let app = configured(true);
+    let off = configured(false);
+    let now = db_now(&db).await - 1_000;
+    let bank_request = |name| {
+        items(name)
+            .replace("019a0000-0000-7000-8000-000000000001", SELLER)
+            .replace(
+                r#""recovery_generation":"1""#,
+                r#""recovery_generation":"3""#,
+            )
+            .replace("1793836800", &(now / 1_000).to_string())
+    };
+    let bank = bank_request("record-bank-entry.valid.json");
+    let cursor = bank_request("cursor-request.valid.json");
+    let stamina = progress("record-stamina.valid.json").replace("1790000000000", &now.to_string());
+    let watermark =
+        progress("watermark-baseline.valid.json").replace("1790000000000", &now.to_string());
+    let login_event = Uuid::now_v7();
+    let login = login_record(SELLER, CHARACTER, ["12", "9"], 1, login_event, now);
+    let login_watermark = login_watermark_body(SELLER, 1, 1, now);
+    let requests = [
+        (ITEMS_SAN, http::RECORDS_PATH, &bank, Decision::Retain),
+        // Exact replay must also wait for restore before looking up its binding.
+        (ITEMS_SAN, http::RECORDS_PATH, &bank, Decision::Retain),
+        (ITEMS_SAN, http::CURSOR_PATH, &cursor, Decision::Resolve),
+        (
+            PROGRESS_SAN,
+            http::PROGRESS_RECORD_PATH,
+            &stamina,
+            Decision::Retain,
+        ),
+        (
+            PROGRESS_SAN,
+            http::PROGRESS_RECORD_PATH,
+            &login,
+            Decision::Retain,
+        ),
+        (
+            PROGRESS_SAN,
+            http::PROGRESS_RECORD_PATH,
+            &login,
+            Decision::Retain,
+        ),
+        (
+            PROGRESS_SAN,
+            http::PROGRESS_WATERMARK_PATH,
+            &watermark,
+            Decision::Retain,
+        ),
+        (
+            PROGRESS_SAN,
+            http::PROGRESS_WATERMARK_PATH,
+            &login_watermark,
+            Decision::Retain,
+        ),
+    ];
+
+    for (san, path, body, _) in requests {
+        let other_peer = if san == ITEMS_SAN {
+            PROGRESS_SAN
+        } else {
+            ITEMS_SAN
+        };
+        assert_eq!(
+            post(&off, san, path, body).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            post(&app, other_peer, path, body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(post(&app, san, path, "{}").await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(db.count("SELECT count(*) FROM pd_streams").await, 0);
+
+    let operator = Operator::new(db.pool.clone(), true);
+    let mut queue_id = 0;
+    let mut accepted = Vec::new();
+    for (san, path, body, decision) in requests {
+        let event = if decision == Decision::Resolve {
+            resolve_event.clone()
+        } else {
+            Uuid::now_v7().to_string()
+        };
+        db.exec(
+            "INSERT INTO character_restore_queue (reason,restore_event_id)
+             VALUES ('character_authority.restore_notice_exchange_unavailable',$1::uuid)",
+            &[&event],
+        )
+        .await;
+        let review = operator
+            .inspect(actor, queue_id, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        queue_id = review.id;
+        assert_eq!(review.releasable, decision == Decision::Resolve);
+        assert!(matches!(
+            operator.record(actor, queue_id, "invalid", decision).await,
+            Err(OperatorError::BadInput)
+        ));
+        assert!(matches!(
+            operator
+                .record(id(SELLER), queue_id, &review.version, decision)
+                .await,
+            Err(OperatorError::Denied)
+        ));
+        assert!(matches!(
+            Operator::new(db.pool.clone(), false)
+                .record(actor, queue_id, &review.version, decision)
+                .await,
+            Err(OperatorError::Disabled)
+        ));
+
+        // Hold the operator's account so the real CLI backend stops after
+        // acquiring restore and before requesting issuance.
+        let mut pause = db.pool.begin().await.unwrap();
+        let blocker: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+                .bind(actor)
+                .fetch_one(&mut *pause)
+                .await
+                .unwrap();
+        let version = review.version.clone();
+        let worker = Operator::new(db.pool.clone(), true);
+        let disposition =
+            tokio::spawn(async move { worker.record(actor, queue_id, &version, decision).await });
+        let restore_holder = restore_test_waiter(&db.pool, blocker).await;
+        let router = app.clone();
+        let sent = body.clone();
+        let request = tokio::spawn(async move { post(&router, san, path, &sent).await });
+        restore_test_waiter(&db.pool, restore_holder).await;
+        let account_free =
+            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+                .bind(id(SELLER))
+                .fetch_one(&mut *pause)
+                .await;
+        pause.rollback().await.unwrap();
+
+        let (disposition, response) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(disposition, request)
+        })
+        .await
+        .expect("disposition and journal request did not finish");
+        let disposition = disposition.unwrap();
+        let response = response.unwrap();
+        assert!(
+            matches!(disposition, Ok(Recorded::Applied)) && response.0 == StatusCode::OK,
+            "{path} {decision:?}: disposition={disposition:?}, response={response:?}"
+        );
+        account_free.expect("journal request held the account row while waiting for restore");
+        accepted.push(response);
+        let result = operator.inspect(actor, queue_id - 1, 1).await.unwrap();
+        match decision {
+            Decision::Retain => assert!(result[0].retained),
+            Decision::Resolve => assert!(result.is_empty()),
+        }
+    }
+
+    assert_eq!(accepted[0], accepted[1]);
+    assert_eq!(accepted[4], accepted[5]);
+    assert_eq!(
+        accepted[2].1,
+        r#"{"contract_version":1,"after_source_revision":"1","last_record_id":"019a0000-0000-7000-8000-000000000007"}"#
+    );
+    let reopened = PgPool::connect_with(
+        db.pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", &db.schema)]),
+    )
+    .await
+    .unwrap();
+    let restarted =
+        crate::journal::configured_router(reopened.clone(), &settings(true), identities());
+    for ((san, path, body, _), response) in requests.into_iter().zip(accepted) {
+        assert_eq!(post(&restarted, san, path, body).await, response);
+    }
+    reopened.close().await;
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_records WHERE payload IS NOT NULL")
+            .await,
+        3
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_streams WHERE baseline_complete AND published_through=1")
+            .await,
+        2
+    );
+    assert_eq!(history(&db, SELLER).await, vec![login_event]);
+    assert_eq!(db.count("SELECT count(*) FROM character_restore_dispositions d JOIN audit_log a ON a.id=d.audit_id WHERE a.action='character.restore_queue.disposition' AND a.after->>'decision'=d.decision").await, requests.len() as i64);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_login_watermark_waits_for_restore_disposition_and_commits() {
     use oteryn_characters::restore::operator::{Decision, Operator, Recorded};
@@ -1477,24 +1846,7 @@ async fn postgres_login_watermark_waits_for_restore_disposition_and_commits() {
     );
     assert_eq!(history(&db, SELLER).await, vec![old_event]);
 
-    db.exec(
-        "INSERT INTO roles (key) VALUES ('restore_test_operator')",
-        &[],
-    )
-    .await;
-    db.exec(
-        "INSERT INTO role_permissions (role_id, permission)
-         SELECT id, permission FROM roles CROSS JOIN unnest(ARRAY['admin.access','game.player.manage']) permission
-         WHERE key='restore_test_operator'",
-        &[],
-    )
-    .await;
-    db.exec(
-        "INSERT INTO account_roles (account_id, role_id)
-         SELECT $1::uuid, id FROM roles WHERE key='restore_test_operator'",
-        &[BUYER],
-    )
-    .await;
+    grant_restore_operator(&db).await;
     db.exec(
         "INSERT INTO character_restore_queue (reason,restore_event_id)
          VALUES ('character_authority.restore_notice_exchange_unavailable',uuidv7())",
@@ -3031,23 +3383,7 @@ async fn session_fixture_with_replay(
         )
         .await;
     }
-    let identities = Arc::new(
-        IdentityMap::new(vec![Binding {
-            identity: Identity::san("sessions.oteryn.internal").unwrap(),
-            group: crate::sessions::GROUP.into(),
-        }])
-        .unwrap(),
-    );
-    let app = crate::sessions::router_with_party(
-        db.pool.clone(),
-        crate::sessions::Settings {
-            ingest: true,
-            commands,
-            source: "game.test".into(),
-        },
-        identities,
-        true,
-    );
+    let app = session_router(db.pool.clone(), true, commands);
     let doc = fixture("..", "OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md");
     let golden = doc
         .lines()
@@ -3074,6 +3410,24 @@ async fn session_fixture_with_replay(
     (app, body)
 }
 
+fn session_router(pool: PgPool, ingest: bool, commands: bool) -> Router {
+    let identities = IdentityMap::new(vec![Binding {
+        identity: Identity::san("sessions.oteryn.internal").unwrap(),
+        group: crate::sessions::GROUP.into(),
+    }])
+    .unwrap();
+    crate::sessions::router_with_party(
+        pool,
+        crate::sessions::Settings {
+            ingest,
+            commands,
+            source: "game.test".into(),
+        },
+        Arc::new(identities),
+        true,
+    )
+}
+
 async fn publish_segment(app: &axum::Router, body: &str) -> StatusCode {
     post(
         app,
@@ -3096,6 +3450,121 @@ fn next_segment(body: &str) -> String {
             &Uuid::now_v7().to_string(),
         )
         .replace(r#""rare_drop_count":1"#, r#""rare_drop_count":0"#)
+}
+
+#[tokio::test]
+async fn postgres_g9_ingest_waits_for_restore_disposition_and_commits() {
+    use oteryn_characters::restore::operator::{Decision, Operator, Recorded};
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL must be set");
+    seller(&db).await;
+    let (app, first) = session_fixture_with_replay(&db, 9, true).await;
+    assert_eq!(publish_segment(&app, &first).await, StatusCode::OK);
+    let second = next_segment(&first);
+    assert_eq!(
+        publish_segment(&session_router(db.pool.clone(), false, false), &second).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        post(&app, ITEMS_SAN, crate::sessions::RECORDS, &second)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        publish_segment(
+            &app,
+            &second.replace(r#""source_revision":"2""#, r#""source_revision":"x""#)
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_records").await, 1);
+
+    sqlx::raw_sql(
+        "INSERT INTO roles (key) VALUES ('g9_restore_operator');
+         INSERT INTO role_permissions (role_id, permission)
+         SELECT id, permission FROM roles CROSS JOIN unnest(ARRAY['admin.access','game.player.manage']) permission
+         WHERE key='g9_restore_operator';
+         INSERT INTO character_restore_queue (reason,restore_event_id)
+         VALUES ('character_authority.restore_notice_exchange_unavailable',uuidv7());",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.exec(
+        "INSERT INTO account_roles (account_id, role_id)
+         SELECT $1::uuid, id FROM roles WHERE key='g9_restore_operator'",
+        &[BUYER],
+    )
+    .await;
+    let operator = Operator::new(db.pool.clone(), true);
+    let actor = id(BUYER);
+    let review = operator.inspect(actor, 0, 1).await.unwrap().remove(0);
+
+    // Pause the disposition after it locks restore and before it requests issuance.
+    let mut pause = db.pool.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(actor)
+            .fetch_one(&mut *pause)
+            .await
+            .unwrap();
+    let disposition = tokio::spawn(async move {
+        operator
+            .record(actor, review.id, &review.version, Decision::Retain)
+            .await
+    });
+    let restore_holder = restore_test_waiter(&db.pool, blocker).await;
+    let sent = second.clone();
+    let ingest = tokio::spawn(async move { publish_segment(&app, &sent).await });
+    restore_test_waiter(&db.pool, restore_holder).await;
+    let issuance_free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+        .fetch_one(&mut *pause)
+        .await
+        .unwrap();
+    pause.rollback().await.unwrap();
+
+    let (disposition, ingest) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(disposition, ingest)
+    })
+    .await
+    .expect("disposition and ingest did not finish");
+    let disposition = disposition.unwrap();
+    let accepted = ingest.unwrap();
+    assert!(
+        issuance_free && matches!(disposition, Ok(Recorded::Applied)) && accepted == StatusCode::OK,
+        "issuance free during restore wait: {issuance_free}; disposition: {disposition:?}; ingest: {accepted}"
+    );
+
+    let reopened = PgPool::connect_with(
+        db.pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", &db.schema)]),
+    )
+    .await
+    .unwrap();
+    let restarted = session_router(reopened.clone(), true, true);
+    assert_eq!(publish_segment(&restarted, &second).await, accepted);
+    assert_eq!(db.count("SELECT count(*) FROM pd_g9_records").await, 2);
+    assert_eq!(
+        db.count("SELECT stored_through::bigint FROM pd_g9_streams")
+            .await,
+        2
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_dispositions WHERE decision='retain'")
+            .await,
+        1
+    );
+    reopened.close().await;
+    db.close().await;
 }
 
 #[tokio::test]
@@ -4202,6 +4671,7 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
     };
     db.account(SELLER, "1", "1").await;
     db.account(BUYER, "1", "1").await;
+    grant_restore_operator(&db).await;
     db.exec("UPDATE accounts SET email_verified_at=now()", &[])
         .await;
     db.character(SELLER, CHARACTER, WORLD).await;
@@ -4222,9 +4692,8 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
     };
 
     assert_eq!(
-        across_restore(
-            &db.pool,
-            owner,
+        across_disposition(
+            &db,
             CollectionEvidence::characters(db.pool.begin().await.unwrap(), owner),
         )
         .await
@@ -4237,7 +4706,7 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
             .unwrap()
             .is_empty()
     );
-    let evidence = across_restore(&db.pool, owner, read(owner, character))
+    let evidence = across_disposition(&db, read(owner, character))
         .await
         .unwrap();
     assert_eq!(evidence.inventory_updated_ms, None);
@@ -4315,6 +4784,7 @@ async fn postgres_collection_bestiary_waits_for_restore() {
         .await
         .expect("PORTAL_TEST_DATABASE_URL must be set");
     seller(&db).await;
+    grant_restore_operator(&db).await;
     db.exec("UPDATE accounts SET email_verified_at=now()", &[])
         .await;
     let scope = Scope {
@@ -4330,11 +4800,6 @@ async fn postgres_collection_bestiary_waits_for_restore() {
         family: "bestiary".into(),
     };
     let key = crate::store::stream_key(&scope);
-    db.exec(
-        "INSERT INTO pd_streams(stream_key,authority,account_id,family,progress,baseline_complete,watermark_recovery,observed_ms)
-         VALUES($1,$2,$3,'bestiary',true,true,3,floor(extract(epoch FROM clock_timestamp())*1000)::bigint)",
-        &[&key, PROGRESS_AUTHORITY, SELLER],
-    ).await;
     let read = async |actor, character| {
         let mut tx = db.pool.begin().await.unwrap();
         let result =
@@ -4342,6 +4807,15 @@ async fn postgres_collection_bestiary_waits_for_restore() {
         tx.commit().await.unwrap();
         result
     };
+    assert!(matches!(
+        across_disposition(&db, read(id(SELLER), id(CHARACTER))).await,
+        Err(Error::Unavailable)
+    ));
+    db.exec(
+        "INSERT INTO pd_streams(stream_key,authority,account_id,family,progress,baseline_complete,watermark_recovery,observed_ms)
+         VALUES($1,$2,$3,'bestiary',true,true,3,floor(extract(epoch FROM clock_timestamp())*1000)::bigint)",
+        &[&key, PROGRESS_AUTHORITY, SELLER],
+    ).await;
     assert!(
         across_restore(&db.pool, id(SELLER), read(id(SELLER), id(CHARACTER)))
             .await
@@ -4418,6 +4892,12 @@ async fn postgres_item_roster_and_panels_wait_for_restore() {
         .await
         .expect("PORTAL_TEST_DATABASE_URL must be set");
     seller(&db).await;
+    grant_restore_operator(&db).await;
+    db.exec(
+        "INSERT INTO world_status(id,name) VALUES($1::uuid,'Journal world')",
+        &[WORLD],
+    )
+    .await;
     browser_session(&db, SELLER, "a").await;
     browser_session(&db, BUYER, "b").await;
     let app = |enabled| {
@@ -4438,11 +4918,12 @@ async fn postgres_item_roster_and_panels_wait_for_restore() {
     for lang in ["en", "pl"] {
         let index = format!("/{lang}/account/journal/items");
         let items = format!("/{lang}/panel/items/{WORLD}/{CHARACTER}");
-        let (status, body) =
-            across_restore(&db.pool, id(SELLER), browser_get(&enabled, &index, "a")).await;
+        let (status, body) = across_disposition(&db, browser_get(&enabled, &index, "a")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(&items));
-        assert!(!browser_get(&disabled, &index, "a").await.1.contains(&items));
+        let (status, disabled_body) = browser_get(&disabled, &index, "a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!disabled_body.contains("/panel/"));
         assert!(!browser_get(&enabled, &index, "b").await.1.contains(&items));
         for path in [
             items,
@@ -4450,6 +4931,7 @@ async fn postgres_item_roster_and_panels_wait_for_restore() {
             format!("/{lang}/panel/history/{WORLD}/market/{CHARACTER}"),
             format!("/{lang}/panel/history/{WORLD}/trades/{CHARACTER}"),
         ] {
+            assert!(body.contains(&path), "missing owner link {path}");
             assert_eq!(
                 browser_get(&disabled, &path, "a").await.0,
                 StatusCode::NOT_FOUND
@@ -4457,12 +4939,23 @@ async fn postgres_item_roster_and_panels_wait_for_restore() {
             // The ownership proof must serialize. The current production adapter
             // still requires an accepted G-10 baseline before exposing content.
             assert_eq!(
-                across_restore(&db.pool, id(SELLER), browser_get(&enabled, &path, "a"))
+                across_disposition(&db, browser_get(&enabled, &path, "a"))
                     .await
                     .0,
                 StatusCode::SERVICE_UNAVAILABLE
             );
+            if path.ends_with(CHARACTER) {
+                assert_eq!(
+                    browser_get(&enabled, &path, "b").await.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
         }
+        let invalid = format!("/{lang}/panel/items/{WORLD}/invalid");
+        assert_eq!(
+            browser_get(&enabled, &invalid, "a").await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
     let path = format!("/en/panel/items/{WORLD}/{CHARACTER}");
     assert_eq!(
@@ -4487,6 +4980,7 @@ async fn postgres_progress_journal_character_page_waits_for_restore() {
         .await
         .expect("PORTAL_TEST_DATABASE_URL must be set");
     seller(&db).await;
+    grant_restore_operator(&db).await;
     browser_session(&db, SELLER, "a").await;
     browser_session(&db, BUYER, "b").await;
     let now = db_now(&db).await;
@@ -4530,17 +5024,15 @@ async fn postgres_progress_journal_character_page_waits_for_restore() {
     for lang in ["en", "pl"] {
         let index = format!("/{lang}/account/journal");
         let character = format!("{index}?character={CHARACTER}");
-        let (status, body) =
-            across_restore(&db.pool, id(SELLER), browser_get(&enabled, &character, "a")).await;
+        let (status, body) = across_disposition(&db, browser_get(&enabled, &character, "a")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Hero"));
+        assert!(body.contains(&format!("value=\"{CHARACTER}\" selected")));
         assert!(body.contains("<dd>2400</dd>"), "{body}");
-        assert!(
-            !browser_get(&disabled, &index, "a")
-                .await
-                .1
-                .contains(CHARACTER)
-        );
+        let (status, body) = browser_get(&disabled, &index, "a").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("name=\"_csrf\""));
+        assert!(!body.contains(CHARACTER));
         assert_eq!(
             browser_get(&disabled, &character, "a").await.0,
             StatusCode::NOT_FOUND
@@ -4556,6 +5048,30 @@ async fn postgres_progress_journal_character_page_waits_for_restore() {
             StatusCode::BAD_REQUEST
         );
     }
+
+    let export = across_disposition(
+        &db,
+        crate::journal_export::assemble_from_lookup(&db.pool, id(SELLER), |key| match key {
+            crate::journal_export::ENABLED | "OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED" => {
+                Some("true".into())
+            }
+            PROGRESS_SOURCE => Some(PROGRESS_AUTHORITY.into()),
+            FAMILIES => Some("stamina".into()),
+            _ => None,
+        }),
+    )
+    .await
+    .unwrap();
+    let export = serde_json::to_value(export).unwrap();
+    let stamina = &export["g11"]["stamina"];
+    assert_eq!(stamina["availability"], "available");
+    assert_eq!(stamina["records"][0]["character_id"], CHARACTER);
+    assert_eq!(stamina["records"][0]["facts"]["stamina_minutes"], 2400);
+    assert_eq!(db.count("SELECT count(*) FROM pd_records").await, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM pd_streams WHERE family='stamina' AND baseline_complete AND published_through=1").await,
+        1
+    );
     db.close().await;
 }
 

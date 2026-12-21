@@ -11,7 +11,7 @@ use axum::{
 use oteryn_ui::{EditorialLink, EditorialMenu};
 use oteryn_web::{
     Language,
-    chrome::{Shell, with_chrome},
+    chrome::{Shell, finish_head, head_as_get, render_with_chrome},
     seo::{EditorialSitemap, Seo},
 };
 use serde::Deserialize;
@@ -370,6 +370,8 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
         };
     }
 
+    // Every read below, the menu included, must see the GET document.
+    let head = head_as_get(&mut request);
     let target = readable
         .then(|| editorial_path(request.uri(), request.headers()))
         .flatten();
@@ -407,7 +409,7 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
         Some("en") => Some(Language::En),
         _ => None,
     };
-    let response = with_chrome(shell, request, next, language, |chrome| {
+    let response = render_with_chrome(shell, request, next, language, |chrome| {
         chrome.editorial_menu = localized_menu(&rows, &chrome.lang, &current);
         if let Some(path) = &editor_path {
             chrome.alternate_url = format!("{path}?lang={}", chrome.alternate_lang);
@@ -449,8 +451,13 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
             );
         }
     }
-    if let Some(metadata) = &metadata {
+    let response = if let Some(metadata) = &metadata {
         decorate(response, metadata).await
+    } else {
+        response
+    };
+    if head {
+        finish_head(response)
     } else {
         response
     }

@@ -372,6 +372,8 @@ async fn postgres_signed_out_email_recovery_uses_key_and_confirms_without_wait()
         30,
     )
     .await?;
+    // The waits can outlast the presence sessions' idle timeout.
+    let _presence = db.advertise_email_change().await?;
     let response = app.clone().oneshot(submit("incorrect")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_changes)")
