@@ -1100,7 +1100,7 @@ async fn custody_status_table(executed: &mut Vec<String>) {
     for (status, event, expected) in status_rows() {
         eprintln!("status row: {status}, {event:?}");
         custody_status_event(&db, status, event, expected).await;
-        executed.push(format!("CP-{status}-{event:?}"));
+        executed.push(custody_status_id(status, event));
     }
     db.end().await;
 }
@@ -3657,29 +3657,179 @@ fn required_row_ids() -> std::collections::BTreeSet<&'static str> {
     required
 }
 
-#[tokio::test]
-async fn lifecycle_state_table_postgres() {
-    let mut executed = Vec::new();
-    listing_writer_table(&mut executed).await;
-    sale_status_table(&mut executed).await;
-    delivery_admission_table(&mut executed).await;
-    for &(state, event, expected) in LISTING_ROWS {
-        eprintln!("listing row: {state:?}, {event:?}");
-        listing_event(state, event, expected).await;
-        executed.push(format!("LC-{state:?}-{event:?}"));
-    }
-    custody_status_table(&mut executed).await;
-    for row in LIFECYCLE_SCENARIOS {
-        eprintln!("lifecycle row: {}", row.id);
-        (row.run)().await;
-        executed.push(row.id.to_owned());
-    }
-    crate::lifecycle_tests::bz07_bz13_guard_checks_nested_sql_in_macro_definitions().unwrap();
-    executed.push("BZ-13".to_owned());
+// Row IDs are built by one helper per table, so the IDs a part declares and
+// the IDs its loop records after the row's assertions come from one source.
+fn listing_writer_id(from: State, to: State) -> String {
+    format!("LW-{from:?}-{to:?}")
+}
 
+fn sale_status_id(state: SaleEvidenceState, event: SaleStatusEvent) -> String {
+    format!("SS-{state:?}-{event:?}")
+}
+
+fn delivery_admission_id(state: DeliveryAdmission, input: DeliveryInput) -> String {
+    format!("DA-{state:?}-{input:?}")
+}
+
+fn listing_id(state: State, event: ListingEvent) -> String {
+    format!("LC-{state:?}-{event:?}")
+}
+
+fn custody_status_id(status: &str, event: StatusEvent) -> String {
+    format!("CP-{status}-{event:?}")
+}
+
+const GUARD_ROW: &str = "BZ-13";
+const SCENARIO_CHUNK: usize = 4;
+
+fn scenario_chunk(chunk: usize) -> &'static [LifecycleScenario] {
+    LIFECYCLE_SCENARIOS
+        .chunks(SCENARIO_CHUNK)
+        .nth(chunk)
+        .unwrap_or(&[])
+}
+
+fn listing_rows(state: State) -> impl Iterator<Item = &'static ListingRow> {
+    LISTING_ROWS.iter().filter(move |row| row.0 == state)
+}
+
+// One part of the executable state table. Each part is its own PostgreSQL
+// test so nextest can spread the table across partitions; together the parts
+// must execute exactly `required_row_ids()`.
+#[derive(Clone, Copy, Debug)]
+enum TablePart {
+    ListingWriter,
+    SaleStatus(SaleEvidenceState),
+    DeliveryAdmission,
+    Listing(State),
+    CustodyStatus,
+    Scenarios(usize),
+    GuardMacros,
+}
+
+impl TablePart {
+    fn declared(self) -> Vec<String> {
+        match self {
+            Self::ListingWriter => listing_writer_rows()
+                .map(|(from, to, _)| listing_writer_id(from, to))
+                .collect(),
+            Self::SaleStatus(state) => sale_status_rows()
+                .filter(|(s, ..)| *s == state)
+                .map(|(s, event, _)| sale_status_id(s, event))
+                .collect(),
+            Self::DeliveryAdmission => delivery_admission_rows()
+                .map(|(state, input, ..)| delivery_admission_id(state, input))
+                .collect(),
+            Self::Listing(state) => listing_rows(state)
+                .map(|&(s, event, _)| listing_id(s, event))
+                .collect(),
+            Self::CustodyStatus => status_rows()
+                .map(|(status, event, _)| custody_status_id(status, event))
+                .collect(),
+            Self::Scenarios(chunk) => scenario_chunk(chunk)
+                .iter()
+                .map(|row| row.id.to_owned())
+                .collect(),
+            Self::GuardMacros => vec![GUARD_ROW.to_owned()],
+        }
+    }
+
+    async fn run(self, executed: &mut Vec<String>) {
+        match self {
+            Self::ListingWriter => listing_writer_table(executed).await,
+            Self::SaleStatus(state) => sale_status_table(state, executed).await,
+            Self::DeliveryAdmission => delivery_admission_table(executed).await,
+            Self::Listing(state) => {
+                for &(row_state, event, expected) in listing_rows(state) {
+                    eprintln!("listing row: {row_state:?}, {event:?}");
+                    listing_event(row_state, event, expected).await;
+                    executed.push(listing_id(row_state, event));
+                }
+            }
+            Self::CustodyStatus => custody_status_table(executed).await,
+            Self::Scenarios(chunk) => {
+                for row in scenario_chunk(chunk) {
+                    eprintln!("lifecycle row: {}", row.id);
+                    (row.run)().await;
+                    executed.push(row.id.to_owned());
+                }
+            }
+            Self::GuardMacros => {
+                crate::lifecycle_tests::bz07_bz13_guard_checks_nested_sql_in_macro_definitions()
+                    .unwrap();
+                executed.push(GUARD_ROW.to_owned());
+            }
+        }
+    }
+}
+
+async fn run_table_part(part: TablePart) {
+    let declared = part.declared();
+    assert!(!declared.is_empty(), "{part:?} declares no rows");
+    let mut executed = Vec::new();
+    part.run(&mut executed).await;
+    assert_eq!(executed, declared, "{part:?} executed rows");
+}
+
+// The registry the coverage test reads and the PostgreSQL tests that run each
+// part come from this one list, so no part is declared without a test.
+macro_rules! table_parts {
+    ($($name:ident => $part:expr;)*) => {
+        const TABLE_PARTS: &[TablePart] = &[$($part,)*];
+        $(
+            #[tokio::test]
+            async fn $name() {
+                run_table_part($part).await;
+            }
+        )*
+    };
+}
+
+table_parts! {
+    lifecycle_state_table_postgres_listing_writer => TablePart::ListingWriter;
+    lifecycle_state_table_postgres_sale_status_pending => TablePart::SaleStatus(SaleEvidenceState::Pending);
+    lifecycle_state_table_postgres_sale_status_committed => TablePart::SaleStatus(SaleEvidenceState::Committed);
+    lifecycle_state_table_postgres_sale_status_audited => TablePart::SaleStatus(SaleEvidenceState::Audited);
+    lifecycle_state_table_postgres_sale_status_rejected => TablePart::SaleStatus(SaleEvidenceState::Rejected);
+    lifecycle_state_table_postgres_sale_status_refunded => TablePart::SaleStatus(SaleEvidenceState::Refunded);
+    lifecycle_state_table_postgres_sale_status_drift => TablePart::SaleStatus(SaleEvidenceState::Drift);
+    lifecycle_state_table_postgres_delivery_admission => TablePart::DeliveryAdmission;
+    lifecycle_state_table_postgres_listing_draft => TablePart::Listing(State::Draft);
+    lifecycle_state_table_postgres_listing_active => TablePart::Listing(State::Active);
+    lifecycle_state_table_postgres_listing_matched => TablePart::Listing(State::Matched);
+    lifecycle_state_table_postgres_listing_awaiting_delivery => TablePart::Listing(State::AwaitingDelivery);
+    lifecycle_state_table_postgres_listing_completed => TablePart::Listing(State::Completed);
+    lifecycle_state_table_postgres_listing_cancelled => TablePart::Listing(State::Cancelled);
+    lifecycle_state_table_postgres_listing_expired => TablePart::Listing(State::Expired);
+    lifecycle_state_table_postgres_custody_status => TablePart::CustodyStatus;
+    lifecycle_state_table_postgres_scenarios_00 => TablePart::Scenarios(0);
+    lifecycle_state_table_postgres_scenarios_01 => TablePart::Scenarios(1);
+    lifecycle_state_table_postgres_scenarios_02 => TablePart::Scenarios(2);
+    lifecycle_state_table_postgres_scenarios_03 => TablePart::Scenarios(3);
+    lifecycle_state_table_postgres_scenarios_04 => TablePart::Scenarios(4);
+    lifecycle_state_table_postgres_scenarios_05 => TablePart::Scenarios(5);
+    lifecycle_state_table_postgres_scenarios_06 => TablePart::Scenarios(6);
+    lifecycle_state_table_postgres_scenarios_07 => TablePart::Scenarios(7);
+    lifecycle_state_table_postgres_scenarios_08 => TablePart::Scenarios(8);
+    lifecycle_state_table_postgres_scenarios_09 => TablePart::Scenarios(9);
+    lifecycle_state_table_postgres_scenarios_10 => TablePart::Scenarios(10);
+    lifecycle_state_table_postgres_scenarios_11 => TablePart::Scenarios(11);
+    lifecycle_state_table_postgres_scenarios_12 => TablePart::Scenarios(12);
+    lifecycle_state_table_postgres_scenarios_13 => TablePart::Scenarios(13);
+    lifecycle_state_table_postgres_guard_macros => TablePart::GuardMacros;
+}
+
+#[test]
+fn lifecycle_state_table_parts_cover_required_rows() {
+    let mut declared = Vec::new();
+    for &part in TABLE_PARTS {
+        let rows = part.declared();
+        assert!(!rows.is_empty(), "{part:?} declares no rows");
+        declared.extend(rows);
+    }
     let required = required_row_ids();
-    let observed: std::collections::BTreeSet<_> = executed.iter().map(String::as_str).collect();
-    assert_eq!(observed.len(), executed.len(), "duplicate executed row");
+    let observed: std::collections::BTreeSet<_> = declared.iter().map(String::as_str).collect();
+    assert_eq!(observed.len(), declared.len(), "duplicate declared row");
     let missing: Vec<_> = required.difference(&observed).collect();
     let unknown: Vec<_> = observed.difference(&required).collect();
     assert!(
@@ -3865,7 +4015,7 @@ async fn listing_writer_table(executed: &mut Vec<String>) {
             )
         );
         tx.rollback().await.unwrap();
-        executed.push(format!("LW-{from:?}-{to:?}"));
+        executed.push(listing_writer_id(from, to));
     }
     db.end().await;
 }
@@ -4158,73 +4308,70 @@ async fn apply_sale_status(
     );
 }
 
-async fn sale_status_table(executed: &mut Vec<String>) {
+async fn sale_status_table(state: SaleEvidenceState, executed: &mut Vec<String>) {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    for state in SALE_EVIDENCE_STATES {
-        let db = sale_with_evidence(state).await;
-        let before = sale_effects(&db).await;
-        let listing_before = item_state(&db).await;
-        let listing = uid("20");
-        let attempts_before = delivery_reports(&db, listing, "delivery_evidence_pending").await;
-        let delivery_key = format!("delivery-dirty:{listing}");
-        for (_, event, expected) in sale_status_rows().filter(|(s, ..)| *s == state) {
-            let mut tx = db.pool.begin().await.unwrap();
-            // Seed a restart at this fence. The event is applied by Game's
-            // projection writer and consumed by the same rebuild as Runtime.
-            super::super::authority::register_writer(&mut tx)
+    let db = sale_with_evidence(state).await;
+    let before = sale_effects(&db).await;
+    let listing_before = item_state(&db).await;
+    let listing = uid("20");
+    let attempts_before = delivery_reports(&db, listing, "delivery_evidence_pending").await;
+    let delivery_key = format!("delivery-dirty:{listing}");
+    for (_, event, expected) in sale_status_rows().filter(|(s, ..)| *s == state) {
+        let mut tx = db.pool.begin().await.unwrap();
+        // Seed a restart at this fence. The event is applied by Game's
+        // projection writer and consumed by the same rebuild as Runtime.
+        super::super::authority::register_writer(&mut tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE bazaar_resync_progress SET worlds='obsolete'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        apply_sale_status(&db, &mut tx, event).await;
+        let a = db.runtime.authority();
+        let outcome = a.finish_resync(&mut tx, &[uid("12")]).await;
+        let observed = match outcome {
+            Ok(()) if a.resynced(&mut tx).await.unwrap() => Recheck::Certified,
+            Err(Error::Unavailable | Error::DeliveryEvidencePending) => Recheck::Waiting,
+            Err(Error::CustodyDrift) => Recheck::Drift,
+            outcome => panic!("{state:?} × {event:?}: {outcome:?}"),
+        };
+        assert_eq!(observed, expected, "{state:?} × {event:?}");
+        let dirty: Option<Uuid> =
+            sqlx::query_scalar("SELECT cursor_id FROM bazaar_work_cursors WHERE queue=$1")
+                .bind(&delivery_key)
+                .fetch_optional(&mut *tx)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE bazaar_resync_progress SET worlds='obsolete'")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            apply_sale_status(&db, &mut tx, event).await;
-            let a = db.runtime.authority();
-            let outcome = a.finish_resync(&mut tx, &[uid("12")]).await;
-            let observed = match outcome {
-                Ok(()) if a.resynced(&mut tx).await.unwrap() => Recheck::Certified,
-                Err(Error::Unavailable | Error::DeliveryEvidencePending) => Recheck::Waiting,
-                Err(Error::CustodyDrift) => Recheck::Drift,
-                outcome => panic!("{state:?} × {event:?}: {outcome:?}"),
-            };
-            assert_eq!(observed, expected, "{state:?} × {event:?}");
-            let dirty: Option<Uuid> =
-                sqlx::query_scalar("SELECT cursor_id FROM bazaar_work_cursors WHERE queue=$1")
-                    .bind(&delivery_key)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .unwrap();
-            let attempts = delivery_reports_on(&mut tx, listing, "delivery_evidence_pending").await;
-            assert_eq!(dirty, (expected == Recheck::Waiting).then_some(listing));
-            assert_eq!(
-                attempts - attempts_before,
-                i64::from(expected == Recheck::Waiting)
-            );
-            assert_eq!(
-                a.resynced(&mut tx).await.unwrap(),
-                expected == Recheck::Certified
-            );
-            let reports: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM bazaar_audit WHERE row_id=$1 AND after_row->>'action'='delivery_custody_drift'",
-            ).bind(uid("20")).fetch_one(&mut *tx).await.unwrap();
-            assert_eq!(reports, i64::from(expected == Recheck::Drift));
-            let operations: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM bazaar_game_outbox WHERE listing_id=$1 AND command='DeliverBazaarItem'",
-            ).bind(uid("20")).fetch_one(&mut *tx).await.unwrap();
-            assert_eq!(operations, 1);
-            assert_eq!(sale_effects_on(&mut tx).await, before);
-            let listing: State =
-                sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
-                    .bind(uid("20"))
-                    .fetch_one(&mut *tx)
-                    .await
-                    .unwrap();
-            assert_eq!(listing, listing_before);
-            tx.rollback().await.unwrap();
-            executed.push(format!("SS-{state:?}-{event:?}"));
-        }
-        db.end().await;
+        let attempts = delivery_reports_on(&mut tx, listing, "delivery_evidence_pending").await;
+        assert_eq!(dirty, (expected == Recheck::Waiting).then_some(listing));
+        assert_eq!(
+            attempts - attempts_before,
+            i64::from(expected == Recheck::Waiting)
+        );
+        assert_eq!(
+            a.resynced(&mut tx).await.unwrap(),
+            expected == Recheck::Certified
+        );
+        let reports: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM bazaar_audit WHERE row_id=$1 AND after_row->>'action'='delivery_custody_drift'",
+        ).bind(uid("20")).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(reports, i64::from(expected == Recheck::Drift));
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM bazaar_game_outbox WHERE listing_id=$1 AND command='DeliverBazaarItem'",
+        ).bind(uid("20")).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(operations, 1);
+        assert_eq!(sale_effects_on(&mut tx).await, before);
+        let listing: State = sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
+            .bind(uid("20"))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(listing, listing_before);
+        tx.rollback().await.unwrap();
+        executed.push(sale_status_id(state, event));
     }
+    db.end().await;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4473,7 +4620,7 @@ async fn delivery_admission_table(executed: &mut Vec<String>) {
             "{label}",
         );
         tx.rollback().await.unwrap();
-        executed.push(format!("DA-{state:?}-{input:?}"));
+        executed.push(delivery_admission_id(state, input));
     }
     db.end().await;
 }
