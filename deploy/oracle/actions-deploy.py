@@ -2,9 +2,9 @@
 """Root-owned, component-bound SSH forced command; never a general shell.
 
 Install manually after review. A runner may observe its component or deploy the
-current protected main after its aggregate gate passes. Platform builds its image
-on the host from the qualified source; Game never builds here: its runner streams
-the arm64 image artifact of the same qualified Game run on stdin. Host
+current protected main after its aggregate gate passes. Nothing is built here: the
+runner streams an arm64 image artifact on stdin. Game's comes from the same
+qualified Game run, Platform's from the main run that scanned and attested it. Host
 secrets/configuration, World content, custody and the incarnation controller
 remain separately installed.
 """
@@ -35,7 +35,8 @@ BUILD = Path('/opt/oteryn-build')
 REPOS = {'platform': 'Oteryn-Platform', 'game': 'Oteryn-Game'}
 SHA = r'[0-9a-f]{40}'
 # The Game runtime image (Debian slim plus three release binaries) is a few
-# hundred MiB as `docker save` output. 1 GiB of zip stream and 3 GiB unpacked
+# hundred MiB as `docker save` output, and the Portal image is no larger. 1 GiB
+# of zip stream and 3 GiB unpacked
 # leave several times that headroom while bounding what one transfer may write
 # to the host disk before its digest is known.
 IMAGE_ZIP_LIMIT = 1 << 30
@@ -49,16 +50,11 @@ def parse(component, command):
         raise ValueError('unknown component')
     if command == 'status':
         return 'status', None, None, None, None
-    if component == 'game':
-        # Game is never built on this host: only a qualified CI image artifact.
-        match = re.fullmatch(r'deploy-image (' + SHA + r') ([1-9][0-9]{0,19}) ([1-9][0-9]{0,5}) ([1-9][0-9]{0,19})', command)
-        if not match:
-            raise ValueError('only status or deploy-image <full protected-main SHA> <run> <attempt> <artifact> is allowed')
-        return 'deploy', match[1], int(match[2]), int(match[3]), int(match[4])
-    match = re.fullmatch(r'(?:deploy|deploy-signup-legal-v1) (' + SHA + r') ([1-9][0-9]{0,19}) ([1-9][0-9]{0,5})', command)
+    # Neither component is built on this host: only a qualified CI image artifact.
+    match = re.fullmatch(r'deploy-image (' + SHA + r') ([1-9][0-9]{0,19}) ([1-9][0-9]{0,5}) ([1-9][0-9]{0,19})', command)
     if not match:
-        raise ValueError('Platform requires status or deploy-signup-legal-v1 <full protected-main SHA> <run> <attempt>')
-    return 'deploy', match[1], int(match[2]), int(match[3]), None
+        raise ValueError('only status or deploy-image <full protected-main SHA> <run> <attempt> <artifact> is allowed')
+    return 'deploy', match[1], int(match[2]), int(match[3]), int(match[4])
 
 
 def run(args, *, output=False, env=None, cwd=None, timeout=1800, umask=-1):
@@ -251,6 +247,9 @@ PORTAL_APPS = ('portal', 'portal-worker', 'portal-gateway')
 REVISION = 'org.opencontainers.image.revision'
 PORTAL_IMAGE_LINE = r'(?m)^([ \t]+image:[ \t]+)(oteryn-portal:[A-Za-z0-9_.-]+)[ \t]*$'
 PORTAL_MIGRATION = 'oteryn-portal-maintenance-migrate'
+SUPPLY_CHAIN_WORKFLOW = '.github/workflows/container-supply-chain.yml'
+PORTAL_IMAGE_ARTIFACT = 'oracle-portal-image'
+PORTAL_IMAGE_JOBS = {'build-deployed (oracle-portal)', 'scan (oracle-portal)', 'provenance'}
 
 DISPLAY_NAME_RECONCILIATION = 'reconciling_display_names'
 SIGNUP_CHECK = ['run', '--rm', '-T', '--no-deps', 'portal', 'check-signup-legal']
@@ -550,12 +549,62 @@ def platform_before(sha, path):
     return STATE / (sha + '-portal.' + path.name.split('.')[0] + '.before')
 
 
-def platform_deploy(directory, sha, run_id, attempt):
+def receive_portal_image(sha, run_id, attempt, artifact_id, stream, path):
+    """Store the streamed artifact zip and prove main scanned and attested it."""
+    digest, size = hashlib.sha256(), 0
+    with exclusive(path) as out:
+        while chunk := stream.read(CHUNK):
+            size += len(chunk)
+            if size > IMAGE_ZIP_LIMIT:
+                raise ValueError('Portal image artifact exceeds the size limit')
+            digest.update(chunk)
+            out.write(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    repo = REPOS['platform']
+    artifact = api(repo + '/actions/artifacts/' + str(artifact_id))
+    producer = artifact.get('workflow_run') or {}
+    expected = {'id': artifact_id, 'name': PORTAL_IMAGE_ARTIFACT, 'expired': False,
+                'digest': 'sha256:' + digest.hexdigest()}
+    if any(artifact.get(key) != value for key, value in expected.items()) \
+            or type(producer.get('id')) is not int or producer.get('head_sha') != sha:
+        raise ValueError('Portal image artifact differs from the CI upload for this commit')
+    workflow = api(repo + '/actions/runs/' + str(producer['id']))
+    expected = {'id': producer['id'], 'head_sha': sha, 'head_branch': 'main', 'path': SUPPLY_CHAIN_WORKFLOW,
+                'status': 'completed', 'conclusion': 'success'}
+    if any(workflow.get(key) != value for key, value in expected.items()) \
+            or workflow.get('event') not in ('push', 'workflow_dispatch') \
+            or any(workflow[key]['full_name'] != 'Oteryn/' + repo for key in ('repository', 'head_repository')):
+        raise ValueError('Portal image was not produced by a successful supply-chain run on main')
+    # A successful run can still have skipped the attestation, so name the jobs.
+    jobs = api(repo + '/actions/runs/' + str(producer['id']) + '/jobs?per_page=100')['jobs']
+    if not PORTAL_IMAGE_JOBS <= {job['name'] for job in jobs if job['conclusion'] == 'success'}:
+        raise ValueError('Portal image has not been scanned and attested')
+    # The hosted job of this deployment checked the attestation signature. The
+    # host has no verifier of its own and relies on that job's result.
+    jobs = api(repo + '/actions/runs/' + str(run_id) + '/attempts/' + str(attempt) + '/jobs')['jobs']
+    if not any(job['name'] == 'verify_image' and job['conclusion'] == 'success' for job in jobs):
+        raise ValueError('Portal image attestation has not been verified for this deployment')
+
+
+def load_portal_image(sha, run_id, attempt, artifact_id, stream):
+    archive, tarball = STATE / (sha + '-portal-image.zip'), STATE / (sha + '-portal-image.tar')
+    # The deployment lock is held: a leftover is an aborted transfer of this host.
+    for path in (archive, tarball):
+        path.unlink(missing_ok=True)
+    try:
+        receive_portal_image(sha, run_id, attempt, artifact_id, stream, archive)
+        unpack_image(archive, tarball, portal_image(sha))
+        run(['docker', 'load', '--input', str(tarball)])
+    finally:
+        for path in (archive, tarball):
+            path.unlink(missing_ok=True)
+
+
+def platform_deploy(directory, sha, run_id, attempt, artifact_id, stream):
     image = portal_image(sha)
     schema = contract(directory)
-    run(['docker', 'build', '--label', REVISION + '=' + sha,
-         '--build-arg', 'OTERYN_BUILD_COMMIT=' + sha,
-         '-f', 'deploy/oracle/portal.Dockerfile', '-t', image, 'portal-rs'], cwd=directory, timeout=7200)
+    load_portal_image(sha, run_id, attempt, artifact_id, stream)
     info = inspect_image(image)
     if info['Architecture'] != 'arm64' or info['Config']['Labels'].get(REVISION) != sha:
         raise ValueError('portal image provenance differs')
@@ -943,9 +992,10 @@ def main():
                 return
             if component == 'platform':
                 directory = source(component, sha)
-                # Recheck after a long build/source transfer before accepting effects.
+                # Recheck after the source transfer. platform_deploy reauthorizes
+                # again after the image transfer, before any effect.
                 qualify(component, sha)
-                platform_deploy(directory, sha, run_id, attempt)
+                platform_deploy(directory, sha, run_id, attempt, artifact, sys.stdin.buffer)
                 return
             else:
                 # game_deploy re-qualifies after the transfer, before any effect.

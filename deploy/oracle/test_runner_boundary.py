@@ -7,8 +7,16 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 WORKFLOW = Path(__file__).resolve().parents[2] / '.github/workflows/oracle-operations.yml'
+
+
+def workflow_script(job):
+    """Return the first shell step of a job exactly as the runner executes it."""
+    lines = WORKFLOW.read_text().split('\n  ' + job + ':\n', 1)[1].split('        run: |\n', 1)[1].splitlines()
+    end = next((index for index, line in enumerate(lines) if line and not line.startswith(' ' * 10)), len(lines))
+    return '\n'.join(line[10:] for line in lines[:end]) + '\n'
 
 
 class RunnerBoundary(unittest.TestCase):
@@ -218,9 +226,7 @@ fi
             self.assertNotIn('OTERYN_ORACLE_FIRST_INSTALL', services[service]['environment'])
 
     def test_reachable_alternative_docker_endpoint_stops_before_ssh(self):
-        text = WORKFLOW.read_text()
-        script = text.split('        run: |\n', 1)[1]
-        script = '\n'.join(line[10:] for line in script.splitlines())
+        script = workflow_script('operate')
         # Identity/socket facts are separate invariants. Start at the endpoint
         # probe so the test host's own Docker socket cannot determine this case.
         script = script[script.index('if command -v docker'):]
@@ -247,6 +253,96 @@ fi
             allowed = subprocess.run(['bash', '-c', script], env=environment, capture_output=True)
             self.assertEqual(allowed.returncode, 0, allowed.stderr)
             self.assertTrue((directory / 'ssh-called').exists())
+
+    def stub(self, directory, **commands):
+        for name, body in commands.items():
+            path = directory / name
+            path.write_text('#!/bin/bash\n' + body + '\n')
+            path.chmod(0o755)
+        return dict(os.environ, PATH=str(directory) + ':' + os.environ['PATH'])
+
+    def test_deploy_streams_the_verified_artifact_and_keeps_the_token_from_ssh(self):
+        script = workflow_script('operate')
+        script = script[script.index('case "$OPERATION"'):]
+        sha = 'a' * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            scratch = directory / 'scratch'
+            scratch.mkdir()
+            environment = self.stub(
+                directory,
+                curl='printf "%s\\n" "$@" > "$RECORD.curl"; cat > "$RECORD.header"; [ -z "$CURL_FAILS" ] || exit 22\n'
+                     'while [ "$1" != --output ]; do shift; done; printf archive > "$2"',
+                ssh='printf "%s" "${@: -1}" > "$RECORD.command"; cat > "$RECORD.stdin"; env > "$RECORD.env"')
+            environment.update(OPERATION='deploy', SOURCE_SHA=sha, ARTIFACT_ID='7', GITHUB_TOKEN='token-fixture',
+                               GITHUB_RUN_ID='100', GITHUB_RUN_ATTEMPT='2', TMPDIR=str(scratch),
+                               RECORD=str(directory / 'record'), CURL_FAILS='')
+            def record(name):
+                return (directory / ('record.' + name)).read_text()
+
+            for change in ({'ARTIFACT_ID': ''}, {'ARTIFACT_ID': '7; id'}, {'SOURCE_SHA': 'main'}, {'CURL_FAILS': '1'},
+                           {'OPERATION': 'status'}, {'OPERATION': 'other'}):
+                with self.subTest(change=change):
+                    result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=dict(environment, **change),
+                                            capture_output=True, stdin=subprocess.DEVNULL)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((directory / 'record.command').exists())
+            result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], env=environment, capture_output=True,
+                                    stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(record('command'), f'deploy-image {sha} 100 2 7')
+            self.assertEqual(record('stdin'), 'archive')
+            self.assertEqual(record('header'), 'Authorization: Bearer token-fixture\n')
+            self.assertTrue(record('curl').endswith('/repos/Oteryn/Oteryn-Platform/actions/artifacts/7/zip\n'))
+            self.assertNotIn('token-fixture', record('curl') + record('env'))
+            self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_only_an_attested_main_image_reaches_the_protected_job(self):
+        script = workflow_script('verify_image')
+        sha = 'a' * 40
+        runs = [{'id': 89, 'event': 'push'}, {'id': 90, 'event': 'workflow_dispatch'}, {'id': 91, 'event': 'schedule'}]
+        artifacts = [{'id': 6, 'expired': False}, {'id': 7, 'expired': False}, {'id': 8, 'expired': True}]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            image = directory / 'source.zip'
+            with zipfile.ZipFile(image, 'w') as archive:
+                archive.writestr('image.tar', 'image')
+            # Answers with real jq so the filters under test are the shipped ones.
+            environment = self.stub(directory, gh='''printf '%s\\n' "$*" >> "$CALLS"
+if [[ $1 == attestation ]]; then cat "$3" > /dev/null; exit "$VERIFY_STATUS"; fi
+case $2 in
+    */workflows/*) printf '%s' "$RUNS" | jq -r "$4" ;;
+    */artifacts\\?*) printf '%s' "$ARTIFACTS" | jq -r "$4" ;;
+    */zip) cat "$ZIP" ;;
+    *) exit 1 ;;
+esac''')
+            for change, allowed in (
+                ({}, True),
+                ({'VERIFY_STATUS': '1'}, False),
+                ({'SOURCE_SHA': 'main'}, False),
+                ({'RUNS': json.dumps({'workflow_runs': []})}, False),
+                ({'RUNS': json.dumps({'workflow_runs': runs[2:]})}, False),
+                ({'ARTIFACTS': json.dumps({'artifacts': artifacts[2:]})}, False),
+            ):
+                with self.subTest(change=change), tempfile.TemporaryDirectory(dir=directory) as runner:
+                    calls, output = Path(runner) / 'calls', Path(runner) / 'output'
+                    output.touch()
+                    current = dict(environment, SOURCE_SHA=sha, GITHUB_REPOSITORY='Oteryn/Oteryn-Platform',
+                                   RUNNER_TEMP=runner, GITHUB_OUTPUT=str(output), CALLS=str(calls), ZIP=str(image),
+                                   RUNS=json.dumps({'workflow_runs': runs}), VERIFY_STATUS='0',
+                                   ARTIFACTS=json.dumps({'artifacts': artifacts}))
+                    current.update(change)
+                    result = subprocess.run(['bash', '-c', script], env=current, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
+                    self.assertEqual(output.read_text(), 'artifact-id=7\n' if allowed else '')
+                    if allowed:
+                        steps = calls.read_text().splitlines()
+                        self.assertIn(f'head_sha={sha}&branch=main&status=success', steps[0])
+                        self.assertIn('/actions/runs/90/artifacts?name=oracle-portal-image', steps[1])
+                        self.assertIn('/actions/artifacts/7/zip', steps[2])
+                        self.assertEqual(steps[3], f'attestation verify {runner}/image.tar --repo Oteryn/Oteryn-Platform '
+                                         '--signer-workflow Oteryn/Oteryn-Platform/.github/workflows/container-supply-chain.yml '
+                                         f'--source-ref refs/heads/main --source-digest {sha} --deny-self-hosted-runners')
 
 
 class PrepareGameImage(unittest.TestCase):
