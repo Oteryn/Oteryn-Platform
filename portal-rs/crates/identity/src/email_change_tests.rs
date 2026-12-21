@@ -4059,3 +4059,250 @@ async fn issued_close_fences_signed_in_primary_backup_and_recovery_requests() ->
     assert!(live().await?);
     db.close().await
 }
+
+/// A primary revert and an address-first writer for the backup it restores
+/// share one order: address claims, then the account row.
+#[tokio::test]
+async fn postgres_primary_revert_claims_restored_backup_before_account_row() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    let prior = "first@example.invalid";
+    let verified_at: OffsetDateTime = sqlx::query_scalar(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at)
+         VALUES($1,$2,clock_timestamp()) RETURNING verified_at",
+    )
+    .bind(account)
+    .bind(prior)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, input(true, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, revert) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=clock_timestamp() WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let replacement = Request {
+        email: "replacement@example.invalid".into(),
+        email_confirmation: "replacement@example.invalid".into(),
+        ..input(false, true)
+    };
+    assert_eq!(
+        service.request(account, replacement).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+
+    // Park the revert on its change row, after it has taken the account row.
+    let mut gate = db.pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT id FROM account_email_changes WHERE kind='primary' FOR UPDATE")
+        .execute(&mut *gate)
+        .await?;
+    let reverting = tokio::spawn({
+        let service = service.clone();
+        async move { service.revert(&revert).await }
+    });
+    wait_for_claim(&db.pool, gate_pid).await?;
+    let revert_pid: i32 =
+        sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))")
+            .bind(gate_pid)
+            .fetch_one(&db.pool)
+            .await?;
+    // The owner asks for the same backup address while the revert is open.
+    let requesting = tokio::spawn({
+        let service = service.clone();
+        let request = Request {
+            email: prior.into(),
+            email_confirmation: prior.into(),
+            ..input(false, true)
+        };
+        async move { service.request(account, request).await }
+    });
+    wait_for_claim(&db.pool, revert_pid).await?;
+    gate.commit().await?;
+
+    let (reverted, requested) = (reverting.await?, requesting.await?);
+    assert!(
+        matches!(reverted, Ok(Outcome::Reverted)) && matches!(requested, Ok(Outcome::Refused)),
+        "revert: {reverted:?}, request: {requested:?}"
+    );
+    let restored: (String, String, OffsetDateTime) = sqlx::query_as(
+        "SELECT a.email,b.email,b.verified_at FROM accounts a
+         JOIN account_backup_emails b ON b.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        restored,
+        ("old@example.invalid".into(), prior.into(), verified_at)
+    );
+    db.close().await
+}
+
+/// A restored backup that changed after the claims is never waited for: the
+/// revert leaves the account as it was and the same link still works.
+#[tokio::test]
+async fn postgres_primary_revert_refuses_unclaimed_backup_and_keeps_link() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+    sqlx::query(
+        "INSERT INTO account_backup_emails(account_id,email,verified_at)
+         VALUES($1,'first@example.invalid',clock_timestamp())",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        service.request(account, input(true, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, revert) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=clock_timestamp() WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    let replacement = Request {
+        email: "replacement@example.invalid".into(),
+        email_confirmation: "replacement@example.invalid".into(),
+        ..input(false, true)
+    };
+    assert_eq!(
+        service.request(account, replacement).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = latest_tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at)
+         VALUES(decode(repeat('07',32),'hex'),$1,'test',repeat('c',64),now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let state = "SELECT a.email,b.email,
+            (SELECT count(*) FROM web_sessions WHERE account_id=a.id)
+         FROM accounts a JOIN account_backup_emails b ON b.account_id=a.id WHERE a.id=$1";
+    let before: (String, String, i64) = sqlx::query_as(state)
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+
+    let mut held = db.pool.begin().await?;
+    crate::accounts::claim_lock(&mut held, "other@example.invalid").await?;
+    let mut gate = db.pool.begin().await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *gate)
+        .await?;
+    let reverting = tokio::spawn({
+        let (service, revert) = (service.clone(), revert.clone());
+        async move { service.revert(&revert).await }
+    });
+    wait_for_claim(&db.pool, gate_pid).await?;
+    let changed = sqlx::query(
+        "UPDATE account_email_changes SET previous_backup_email='other@example.invalid'
+         WHERE account_id=$1 AND kind='backup' AND applied_at IS NOT NULL",
+    )
+    .bind(account)
+    .execute(&mut *gate)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    gate.commit().await?;
+    assert_eq!(reverting.await??, Outcome::Refused);
+    let after: (String, String, i64) = sqlx::query_as(state)
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(after, before);
+
+    held.rollback().await?;
+    assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
+    let after: (String, String, i64) = sqlx::query_as(state)
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(
+        after,
+        (
+            "old@example.invalid".into(),
+            "other@example.invalid".into(),
+            0
+        )
+    );
+    db.close().await
+}
+
+/// A revert waits only for a backup it restores: a holder of any other backup
+/// claim cannot delay the safety link.
+#[tokio::test]
+async fn postgres_primary_revert_ignores_claim_on_backup_it_keeps() -> TestResult {
+    for applied in [true, false] {
+        let (db, service, account) = setup().await?.ok_or("PostgreSQL required")?;
+        let prior = "first@example.invalid";
+        sqlx::query(
+            "INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES($1,$2,clock_timestamp())",
+        )
+        .bind(account)
+        .bind(prior)
+        .execute(&db.pool)
+        .await?;
+        assert_eq!(
+            service.request(account, input(applied, false)).await?,
+            Outcome::Requested
+        );
+        let (confirm, revert) = latest_tokens(&db.pool).await?;
+        let kept = if applied {
+            assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
+            prior
+        } else {
+            // The backup was replaced later, but a pending change restores nothing.
+            let replacement = Request {
+                email: "replacement@example.invalid".into(),
+                email_confirmation: "replacement@example.invalid".into(),
+                ..input(false, true)
+            };
+            assert_eq!(
+                service.request(account, replacement).await?,
+                Outcome::Requested
+            );
+            let (confirm, _) = latest_tokens(&db.pool).await?;
+            assert_eq!(service.confirm(&confirm).await?, Outcome::BackupConfirmed);
+            "replacement@example.invalid"
+        };
+
+        let mut held = db.pool.begin().await?;
+        crate::accounts::claim_lock(&mut held, prior).await?;
+        let reverted = service.revert(&revert).await;
+        let expected = if applied {
+            Outcome::Reverted
+        } else {
+            Outcome::Cancelled
+        };
+        assert!(
+            matches!(&reverted, Ok(outcome) if *outcome == expected),
+            "applied {applied}: {reverted:?}"
+        );
+        held.rollback().await?;
+        let emails: (String, String) = sqlx::query_as(
+            "SELECT a.email,b.email FROM accounts a
+             JOIN account_backup_emails b ON b.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(emails, ("old@example.invalid".into(), kept.into()));
+        db.close().await?;
+    }
+    Ok(())
+}
