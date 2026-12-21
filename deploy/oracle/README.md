@@ -27,10 +27,9 @@ includes `test_dockerfile_base_images.py`, which checks Dockerfiles across
 allows Docker's built-in `scratch` base and references to earlier stages.
 Set `OTERYN_EDGE_CADDY` to the pinned Caddy build described in the CI workflow
 for the edge integration tests.
-The Container supply chain workflow runs this check and
-`test_staging_deploy.py`. It also checks Compose image pins and builds, scans
-and attests the live and staging recipes. The host still builds the images it
-runs. [Container supply chain policy](../../docs/security/CONTAINER_SUPPLY_CHAIN.md)
+The Container supply chain workflow runs this check, checks Compose image pins
+and builds, scans and attests the live and staging recipes. The host still
+builds the images it runs. [Container supply chain policy](../../docs/security/CONTAINER_SUPPLY_CHAIN.md)
 describes the coverage and the remaining step.
 
 ## Host preparation
