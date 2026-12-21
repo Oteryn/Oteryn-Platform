@@ -1003,10 +1003,8 @@ impl Service {
         // The primary update takes the security revocation counter. Claim any
         // backup first because a correction can hold that claim while updating
         // the same counter.
-        if let Some((backup, _)) = &previous_backup
-            && !crate::accounts::try_claim_lock(tx, backup).await?
-        {
-            return Ok(false);
+        if let Some((backup, _)) = &previous_backup {
+            crate::accounts::claim_lock(tx, backup).await?;
         }
         sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
                      UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
