@@ -30,6 +30,9 @@ PRODUCTION_STATE = Path('/opt/oteryn-oracle/state/actions')
 PROJECT = 'oteryn-staging'
 REPO = 'https://github.com/Oteryn/Oteryn-Platform.git'
 REVISION = 'org.opencontainers.image.revision'
+# Labels are part of the image config, so the image ID covers both values.
+RECIPE = 'com.oteryn.staging.recipe-sha256'
+BUILD_EVIDENCE = 'runtime-image.json'
 PLAYWRIGHT_VERSION = '1.58.2'
 CARGO_REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 # Match the temporary upstream TOML parser fix pinned in portal-rs/Cargo.toml.
@@ -445,14 +448,39 @@ def verify_image(image, sha):
     info, = json.loads(run(['docker', 'image', 'inspect', image], output=True))
     if info['Architecture'] != 'arm64' or (info['Config']['Labels'] or {}).get(REVISION) != sha:
         raise Refusal('staging image provenance differs')
+    return info
+
+
+def recipe_digest():
+    return hashlib.sha256((ROOT / 'staging.Dockerfile').read_bytes()).hexdigest()
+
+
+def verify_build(directory, sha):
+    """Refuse unless the serving tag still names the image this deploy built."""
+    try:
+        evidence = json.loads((directory / BUILD_EVIDENCE).read_text())
+        recipe = recipe_digest()
+    except (OSError, ValueError):
+        raise Refusal('staging build evidence is missing or unreadable') from None
+    try:
+        info = verify_image(image_tag(sha), sha)
+        image = {'source_sha': sha, 'recipe_sha256': info['Config']['Labels'].get(RECIPE),
+                 'image_id': info['Id']}
+    except Refusal:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise Refusal('staging image could not be inspected') from None
+    if image != evidence or image['recipe_sha256'] != recipe:
+        raise Refusal('staging image differs from its build evidence')
 
 
 def build(directory, sha, target):
     portal = directory / 'portal-rs'
     image = image_tag(sha, target)
+    recipe = recipe_digest()
     args = ['docker', 'build', '--platform', 'linux/arm64', '--target', target,
             '--build-arg', 'CARGO_BUILD_JOBS=2', '--build-arg', f'OTERYN_BUILD_COMMIT={sha}',
-            '--label', f'{REVISION}={sha}',
+            '--label', f'{REVISION}={sha}', '--label', f'{RECIPE}={recipe}',
             '-f', str(ROOT / 'staging.Dockerfile'), '-t', image]
     if target in ('browser', 'builder'):
         args += ['--build-context', f'e2e={portal / "e2e"}',
@@ -461,11 +489,13 @@ def build(directory, sha, target):
         args += ['--build-context', f'architecture={directory / "docs/architecture"}',
                  '--build-context', f'oracle={directory / "deploy/oracle"}']
     run([*args, str(portal)], timeout=7200)
-    verify_image(image, sha)
+    info = verify_image(image, sha)
     if target == 'runtime':
         run(['docker', 'run', '--rm', '--network', 'none', '--read-only',
              '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true',
              '--cpus', '0.3', '--memory', '512m', image, 'check-image'], timeout=120)
+        write(ROOT / 'run' / sha / BUILD_EVIDENCE, json.dumps(
+            {'source_sha': sha, 'recipe_sha256': recipe, 'image_id': info['Id']}) + '\n')
 
 
 def browser_preflight(sha):
@@ -1056,6 +1086,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql, *, prepar
     # refusal leaves the serving stack and its configuration untouched.
     production_idle()
     qualify(sha)
+    verify_build(directory, sha)
     # Status observes the live stack under a shared lock, so it never reports
     # a SHA as current while its stack is being torn down or started.
     with host_lock('stack.lock'):

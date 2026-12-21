@@ -45,6 +45,11 @@ class StagingDeploy(unittest.TestCase):
             code = self.staging.main(argv)
         return subprocess.CompletedProcess(argv, code, stdout=output.getvalue())
 
+    def install_recipe(self):
+        recipe = self.root / 'staging.Dockerfile'
+        recipe.write_text('FROM scratch\n')
+        return recipe
+
     def worker_boundaries(self):
         return patch.multiple(
             self.staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
@@ -742,14 +747,17 @@ class StagingDeploy(unittest.TestCase):
 
     def test_build_uses_staging_cache_and_checks_provenance(self):
         staging = self.staging
+        self.install_recipe()
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
         for cache in ('oteryn-staging-cargo-registry', 'oteryn-staging-target'):
             self.assertIn('id=' + cache + ',', dockerfile)
         self.assertIn('ARG CARGO_BUILD_JOBS=2', dockerfile)
         self.assertIn('FROM sources AS builder\n', dockerfile)
         with patch.object(staging, 'run', side_effect=[
-            '', json.dumps([{'Architecture': 'arm64', 'Config': {'Labels': {staging.REVISION: SHA}}}]), '',
+            '', json.dumps([{'Id': 'sha256:' + 'c' * 64, 'Architecture': 'arm64',
+                             'Config': {'Labels': {staging.REVISION: SHA}}}]), '',
         ]) as run:
+            (self.root / 'run' / SHA).mkdir(parents=True)
             staging.build(self.root / 'src' / SHA, SHA, 'runtime')
         command = run.call_args_list[0].args[0]
         self.assertIn(str(self.root / 'staging.Dockerfile'), command)
@@ -764,6 +772,94 @@ class StagingDeploy(unittest.TestCase):
             with patch.object(staging, 'run', return_value=json.dumps([image])):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
                     staging.verify_image('oteryn-staging:aaaaaaaa-arm64', SHA)
+
+    def test_deploy_replaces_staging_only_with_the_image_it_built(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        evidence = directory / staging.BUILD_EVIDENCE
+        recipe = self.install_recipe()
+        original = recipe.read_bytes()
+        retained = 'b' * 40
+        mismatch = 'staging image differs from its build evidence'
+        missing = 'staging build evidence is missing or unreadable'
+        unreachable = 'staging image could not be inspected'
+
+        def rebuild(image):
+            image['Id'] = 'sha256:' + 'd' * 64
+
+        def relabel(image):
+            image['Config']['Labels'][staging.RECIPE] = 'd' * 64
+
+        def unlabel(image):
+            del image['Config']['Labels'][staging.RECIPE]
+
+        def other_revision(image):
+            image['Config']['Labels'][staging.REVISION] = retained
+
+        cases = (
+            ('success', lambda image: None, None),
+            ('retagged image', rebuild, mismatch),
+            ('other recipe label', relabel, mismatch),
+            ('no recipe label', unlabel, mismatch),
+            ('other source', other_revision, 'staging image provenance differs'),
+            ('recipe replaced', lambda image: recipe.write_text('FROM scratch AS other\n'), mismatch),
+            ('recipe missing', lambda image: recipe.unlink(), missing),
+            ('evidence missing', lambda image: evidence.unlink(), missing),
+            ('evidence malformed', lambda image: evidence.write_text('{'), missing),
+            ('evidence incomplete', lambda image: evidence.write_text('{}'), mismatch),
+            ('evidence not an object', lambda image: evidence.write_text('[]'), mismatch),
+            ('image removed', lambda image: image.update(error=subprocess.CalledProcessError(1, 'docker')),
+             unreachable),
+            ('daemon timeout', lambda image: image.update(error=subprocess.TimeoutExpired('docker', 1)),
+             unreachable),
+            ('image without an ID', lambda image: image.pop('Id'), unreachable),
+        )
+        for name, change, refusal in cases:
+            with self.subTest(name=name):
+                staging.write(directory.parent / 'current', retained + '\n')
+                recipe.write_bytes(original)
+                evidence.unlink(missing_ok=True)
+                image = {}
+
+                def run(args, **kwargs):
+                    if args[:2] == ['docker', 'build']:
+                        labels = [args[i + 1] for i, arg in enumerate(args) if arg == '--label']
+                        image.update(Id='sha256:' + 'c' * 64, Architecture='arm64',
+                                     Config={'Labels': dict(label.split('=', 1) for label in labels)})
+                    elif args[:3] == ['docker', 'image', 'inspect']:
+                        if 'error' in image:
+                            raise image['error']
+                        return json.dumps([image])
+
+                def compose(path, *args, **kwargs):
+                    # The tag, recipe or evidence changes after the build, before the replacement.
+                    if args[-2:] == ('portal-public', 'check-image'):
+                        change(image)
+
+                with patch.multiple(staging, qualify=DEFAULT, production_idle=DEFAULT, source=DEFAULT,
+                                    build_context=DEFAULT, require_capacity=DEFAULT, retain=DEFAULT,
+                                    replace_live_stack=DEFAULT) as methods, \
+                        patch.object(staging, 'git', return_value='sample SQL'), \
+                        patch.object(staging, 'configure', return_value=('', '', {}, [])), \
+                        patch.object(staging, 'tunnel_environment', return_value={}), \
+                        patch.object(staging, 'compose', side_effect=compose) as composed, \
+                        patch.object(staging, 'run', side_effect=run), \
+                        staging.deploy_lock() as lock:
+                    methods['source'].return_value = self.root / 'src' / SHA
+                    self.assertEqual(staging.deploy(directory, SHA, staging.DEPLOY_ONLY, [], lock),
+                                     refusal is None)
+                self.assertEqual((directory / 'summary.txt').read_text(),
+                                 (refusal or 'Deployed without test runs') + '\n')
+                if refusal:
+                    methods['replace_live_stack'].assert_not_called()
+                    self.assertNotIn('down', [entry.args[1] for entry in composed.call_args_list])
+                    self.assertEqual(staging.pointer('current'), retained)
+                else:
+                    methods['replace_live_stack'].assert_called_once()
+                    self.assertEqual(json.loads(evidence.read_text()), {
+                        'source_sha': SHA, 'recipe_sha256': hashlib.sha256(original).hexdigest(),
+                        'image_id': 'sha256:' + 'c' * 64})
 
     def test_release_build_stage_has_compile_time_static_assets(self):
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
@@ -785,6 +881,7 @@ class StagingDeploy(unittest.TestCase):
 
     def test_browser_build_copies_candidate_hunt_contract_and_refuses_missing_or_symlinked_input(self):
         staging = self.staging
+        self.install_recipe()
         name = 'OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md'
         checkout = self.root / 'src' / SHA
         e2e = checkout / 'portal-rs/e2e'
@@ -824,6 +921,7 @@ class StagingDeploy(unittest.TestCase):
 
     def test_builder_image_supplies_identity_compile_time_inputs(self):
         staging = self.staging
+        self.install_recipe()
         checkout = self.root / 'src' / SHA
         with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
             staging.build(checkout, SHA, 'builder')
@@ -839,6 +937,7 @@ class StagingDeploy(unittest.TestCase):
 
     def test_builder_image_supplies_bazaar_lifecycle_table(self):
         staging = self.staging
+        self.install_recipe()
         checkout = HERE.parents[1]
         spec = 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
         architecture = checkout / 'docs/architecture'
@@ -884,6 +983,7 @@ class StagingDeploy(unittest.TestCase):
             staging.build_context(checkout, pg=True, browser=False)
     def test_builder_image_supplies_admin_control_fixture(self):
         staging = self.staging
+        self.install_recipe()
         checkout = self.root / 'src' / SHA
         with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
             staging.build(checkout, SHA, 'builder')
@@ -897,6 +997,7 @@ class StagingDeploy(unittest.TestCase):
 
     def test_browser_build_carries_verified_revision(self):
         staging = self.staging
+        self.install_recipe()
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
         self.assertIn(
             'grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal \\\n'
@@ -1324,7 +1425,7 @@ class StagingDeploy(unittest.TestCase):
             (self.root / name).replace(prepared / name)
         with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                 patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
-                patch.object(staging, 'qualify'), \
+                patch.object(staging, 'qualify'), patch.object(staging, 'verify_build'), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'):
             staging.replace_stack(self.root, SHA, 'smtp', {}, b'sample SQL', prepared=prepared)
         compose.assert_any_call(self.root, *staging.STAGING_PSQL, data=staging.GAME_LCFA_HANDOFF)
@@ -1491,6 +1592,7 @@ class StagingDeploy(unittest.TestCase):
 
         with patch.object(staging, 'run', side_effect=run) as command, \
                 patch.object(staging, 'remote_heads', return_value=[('staging/current', SHA)]), \
+                patch.object(staging, 'verify_build'), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready') as ready:
             staging.replace_stack(directory, SHA, 'smtp', accounts, b'sample SQL', prepared=prepared)
         commands = [entry.args[0] for entry in command.call_args_list]
@@ -1561,6 +1663,7 @@ class StagingDeploy(unittest.TestCase):
         with patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                 patch.object(staging, 'compose') as compose, patch.object(staging, 'run'), \
                 patch.object(staging, 'remote_heads', return_value=[('staging/current', SHA)]), \
+                patch.object(staging, 'verify_build'), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready') as ready:
             ordering = Mock()
             ordering.attach_mock(compose, 'compose')
@@ -1784,6 +1887,7 @@ class StagingDeploy(unittest.TestCase):
                 patch.object(staging, 'compose', side_effect=compose), patch.object(staging, 'run'), \
                 patch.object(staging, 'install_tls'), patch.object(staging, 'wait_ready'), \
                 patch.object(staging, 'seed_accounts'), patch.object(staging, 'qualify'), \
+                patch.object(staging, 'verify_build'), \
                 patch.object(staging, 'character_profile', return_value={}), \
                 patch.object(staging, 'ready', return_value=True):
             staging.replace_stack(directory, 'b' * 40, 'smtp', {}, b'sample SQL', prepared=prepared)
@@ -2018,6 +2122,7 @@ class StagingDeploy(unittest.TestCase):
 
     def test_browser_provenance_preflight_refuses_before_replacement_and_can_retry(self):
         staging = self.staging
+        self.install_recipe()
         parent = self.root / 'run'
         directory = parent / SHA
         directory.mkdir(parents=True)
@@ -2030,7 +2135,7 @@ class StagingDeploy(unittest.TestCase):
             if args[:2] == ['docker', 'build']:
                 return
             if args[:3] == ['docker', 'image', 'inspect']:
-                return json.dumps([{'Architecture': 'arm64',
+                return json.dumps([{'Id': 'sha256:' + 'c' * 64, 'Architecture': 'arm64',
                                     'Config': {'Labels': {staging.REVISION: SHA}}}])
             if args[-1] == 'check-image':
                 return
@@ -2158,6 +2263,7 @@ class StagingDeploy(unittest.TestCase):
                  patch.object(staging, 'compose', side_effect=command) as compose, \
                  patch.object(staging, 'run', side_effect=run), \
                  patch.object(staging, 'install_tls'), patch.object(staging, 'qualify'), \
+                 patch.object(staging, 'verify_build'), \
                  patch.object(staging, 'tunnel_environment', return_value=tunnel), \
                  patch('sys.stdout', new=io.StringIO()) as output:
                 prepared = directory / '.prepare'
@@ -2230,7 +2336,7 @@ class StagingDeploy(unittest.TestCase):
 
             with patch.multiple(staging, production_idle=DEFAULT, source=DEFAULT, build_context=DEFAULT,
                                 require_capacity=DEFAULT, build=DEFAULT, install_tls=DEFAULT,
-                                wait_ready=DEFAULT) as methods, \
+                                verify_build=DEFAULT, wait_ready=DEFAULT) as methods, \
                  patch.object(staging, 'run', side_effect=command), \
                  patch.object(staging, 'git', return_value='sample SQL'), \
                  patch.object(staging, 'configure', side_effect=prepare), \

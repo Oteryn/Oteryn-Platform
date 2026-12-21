@@ -27,18 +27,11 @@ includes `test_dockerfile_base_images.py`, which checks Dockerfiles across
 allows Docker's built-in `scratch` base and references to earlier stages.
 Set `OTERYN_EDGE_CADDY` to the pinned Caddy build described in the CI workflow
 for the edge integration tests.
-For CI, add `python deploy/oracle/test_dockerfile_base_images.py` after the
-`test_staging_ssh.py` command at line 59 in
-`.github/workflows/ci.yml`, in the Oracle deployment validation step.
-
-The remaining workflow work for #1011 is:
-
-| Item | Workflow files and change |
-| --- | --- |
-| Base-pin update automation | Add a scheduled `.github/workflows/deploy-base-pin-updates.yml` to resolve current digests for the tagged bases in `deploy/` Dockerfiles and propose reviewed pin updates. |
-| Retained image SBOM | Update `.github/workflows/oracle-staging-deploy.yml` and `.github/workflows/oracle-operations.yml` to retain a machine-readable SBOM from the respective host build for each shipped Portal/Gateway image digest. |
-| Image scan and exceptions | Update `.github/workflows/oracle-staging-deploy.yml` and `.github/workflows/oracle-operations.yml` to require a scan decision for the exact built image before rollout and fail on exploitable high or critical findings without an approved, evidence-backed exception with an expiry. |
-| Provenance and attestation verification | Update `.github/workflows/oracle-staging-deploy.yml` and `.github/workflows/oracle-operations.yml` to require host build evidence binding the source SHA and Dockerfile/build inputs to the image digest. Make staging verify that evidence and any adopted attestation before activating the image. |
+The Container supply chain workflow runs this check and
+`test_staging_deploy.py`. It also checks Compose image pins and builds, scans
+and attests the live and staging recipes. The host still builds the images it
+runs. [Container supply chain policy](../../docs/security/CONTAINER_SUPPLY_CHAIN.md)
+describes the coverage and the remaining step.
 
 ## Host preparation
 
@@ -1183,7 +1176,10 @@ deployment when it starts, before building, and before replacing staging.
 Each check releases its shared read lock immediately.
 The deploy worker checks the remote branch heads again after configuration
 preparation and any Cloudflared pull, immediately before taking down the
-serving stack. A refusal preserves the serving stack and its configuration.
+serving stack. At the same point it checks that the image tag still names the
+image this deploy built, using the image ID and recipe digest in
+`run/<sha>/runtime-image.json`. A refusal preserves the serving stack and its
+configuration.
 
 ```sh
 python3 /opt/oteryn-staging/staging-deploy.py deploy <full-sha> --deploy-only

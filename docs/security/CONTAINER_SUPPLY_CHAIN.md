@@ -1,25 +1,52 @@
 # Container supply chain policy
 
 Workflow WF-1011 in [Container supply chain](../../.github/workflows/container-supply-chain.yml)
-checks every tracked Dockerfile and builds the standalone portal image with
-`portal-rs` as its context. It runs for container-related pull requests, pushes
-to `main`, weekly on Mondays at 06:23 UTC, and on manual dispatch. The base
-check requires SHA-256 digests for external images. It accepts `scratch` and
-previously declared stages, and checks the default of a global `ARG` used in
-`FROM`. This build supplies no base-image argument overrides.
+checks every tracked Dockerfile and Compose file and builds three images with
+`portal-rs` as the context. It runs for container-related pull requests, pushes
+to `main`, weekly on Mondays at 06:23 UTC, and on manual dispatch.
+
+| Artifact | Recipe | Architecture | Use |
+| --- | --- | --- | --- |
+| `portal` | `portal-rs/Dockerfile` | amd64 | Standalone image, not deployed |
+| `oracle-portal` | `deploy/oracle/portal.Dockerfile` | arm64 | Recipe of the live Portal and gateway image |
+| `oracle-staging` | `deploy/oracle/staging.Dockerfile`, target `runtime` | arm64 | Recipe of the staging image |
+
+**The deployed images are separate builds.** The Oracle host builds the live
+and staging images itself. Live uses the recipe of the deployed commit, staging
+the recipe last installed on the host. The build is not reproducible and
+installs current distribution packages. The SBOM, scan and attestation here
+describe the CI build of the recipe, not the bytes the host runs. See
+[Deployed images](#deployed-images).
+
+## Pins and updates
+
+The base check requires SHA-256 digests for external `FROM` images. It accepts
+`scratch` and previously declared stages, and checks the default of a global
+`ARG` used in `FROM`. For Compose files it requires a digest on every `image`
+value. It allows a variable without a default, which the deploy tooling
+supplies, and the locally built names in `LOCAL_IMAGES` of
+[check_pinned_bases.py](../../tests/ci/check_pinned_bases.py). Extending that
+list is the explicit allowlist for a new local image.
+
+[Dependabot](../../.github/dependabot.yml) proposes weekly updates for the
+Dockerfiles in `/deploy/oracle` and `/portal-rs` and for the Compose files in
+`/deploy/oracle`. PostgreSQL major versions are excluded because they need a
+data migration. A test requires an update entry for every directory with a
+Dockerfile or Compose file. Review version tags and digests together. A merged
+pin reaches a host only when the operator installs the updated file there.
 
 ## Scan and exceptions
 
-Syft generates an SPDX JSON SBOM from the local image archive. GitHub Actions
-retains `portal-sbom` for 90 days. Grype scans the same archive and fails the
-job on any critical finding without an active exception, including findings
-with no available fix. A second Grype pass fails the job on any high finding
+Syft generates an SPDX JSON SBOM from each local image archive. GitHub Actions
+retains `portal-sbom`, `oracle-portal-sbom` and `oracle-staging-sbom` for 90
+days. Grype scans the same archives and fails the job on any critical finding
+without an active exception, including findings with no available fix. A second Grype pass fails the job on any high finding
 that has an available fix. Other findings appear in the scan output.
 Scanner errors and invalid or expired exceptions also fail the job.
 
 Use [container-scan-exceptions.yaml](container-scan-exceptions.yaml) for a
 temporary, reviewed exception. The file uses JSON-compatible YAML. Each object
-in the list requires six string fields:
+in the list requires these string fields:
 
 | Field | Value |
 | --- | --- |
@@ -36,131 +63,81 @@ remediation owner in the tracking issue. Obtain repository owner approval in the
 that adds or extends the exception. Each approval lasts at most 30 days.
 Remove the entry when the finding is remediated or by its expiry. The workflow starts with zero exceptions.
 
-## Provenance and deploy follow-up
+## Provenance
 
-After a successful scan, GitHub attests the SHA-256 of `portal-image.tar` on
-pushes to `main` and manual dispatches. The Docker image carries the source
-commit in its OCI revision label. The archive is retained for seven days
-for job handoff and verification. Download `portal-image` from the run and
+After a successful scan of all three images, GitHub attests the SHA-256 of
+`portal-image.tar`, `oracle-portal.tar` and `oracle-staging.tar` on pushes to
+`main` and manual dispatches. Each image carries the source commit in its OCI
+revision label. The archives are retained for seven days for job handoff and
+verification. Download for example `oracle-portal-image` from the run and
 verify it with
-`gh attestation verify portal-image.tar --repo Oteryn/Oteryn-Platform --signer-workflow Oteryn/Oteryn-Platform/.github/workflows/container-supply-chain.yml`.
+`gh attestation verify oracle-portal.tar --repo Oteryn/Oteryn-Platform --signer-workflow Oteryn/Oteryn-Platform/.github/workflows/container-supply-chain.yml`.
 For release decisions, also verify the expected source ref and commit.
 PR and scheduled runs produce scan and SBOM evidence without attestations.
-GitHub artifact attestations require repository support for the feature.
-
-The archive attestation identifies this CI artifact. The deploy-side work
-includes publishing the release image to a registry, signing or attesting the
-published manifest digest, verifying its signature and identity before
-deployment, pinning the mutable monitoring Compose images, and OPS-42 artifact
-promotion. Those operations need a deploy-owned change.
-
-## Shipped-image scan policy
-
-Apply the fail policy to the exact shipped image. A patchable `HIGH` or
-`CRITICAL` finding fails the build unless an approved, unexpired exception
-matches the exact component, vulnerability, and package. The gate excludes
-other severities and findings without an available fix.
-[docs/security/CONTAINER_SUPPLY_CHAIN_POLICY.json:4–12](CONTAINER_SUPPLY_CHAIN_POLICY.json#L4-L12),
-[deploy/oracle/README.md:40](../../deploy/oracle/README.md#L40)
-
-Use the severity and fix status reported by the scan to apply the threshold.
-The component owner proposes an exception and the repository owner approves
-the risk decision. Record the accountable owner, the exact component,
-vulnerability ID and package, the reason for deferring remediation, the expiry
-date, and a link to the approval and supporting evidence in the exception
-record. Cap each approval at 30 days. At expiry the finding blocks again if it
-still meets the fail policy. Any extension requires a fresh review of the
-evidence and fix status. The exception register currently has zero entries.
-[.github/CODEOWNERS:1–5](../../.github/CODEOWNERS#L1-L5),
-[.github/CODEOWNERS:18–20](../../.github/CODEOWNERS#L18-L20),
-[docs/security/CONTAINER_SUPPLY_CHAIN_POLICY.json:10–12](CONTAINER_SUPPLY_CHAIN_POLICY.json#L10-L12),
-[docs/security/CONTAINER_VULNERABILITY_EXCEPTIONS.json:2–3](CONTAINER_VULNERABILITY_EXCEPTIONS.json#L2-L3)
-
-## Shipped-image SBOM, provenance, and attestation
-
-Generate an SPDX JSON SBOM from each shipped image, associate it with the exact
-image digest, and retain the release CI evidence artifacts for 14 days. For a
-multi-platform Portal release, inventory each published platform and bind the
-evidence to the digest selected for deployment.
-[docs/security/CONTAINER_SUPPLY_CHAIN_POLICY.json:14–17](CONTAINER_SUPPLY_CHAIN_POLICY.json#L14-L17),
-[deploy/oracle/README.md:39](../../deploy/oracle/README.md#L39),
-[docs/product/GAP68_SECRET_AND_IMAGE_POLICY.md:13–17](../product/GAP68_SECRET_AND_IMAGE_POLICY.md#L13-L17)
-
-Use the planned `oteryn-container-provenance-v1` record to bind the source
-commit SHA, Dockerfile and build-policy inputs, and SBOM and scan digests to
-the final image digest. Verify that binding against the selected image before
-staging activation.
-[docs/security/CONTAINER_SUPPLY_CHAIN_POLICY.json:17](CONTAINER_SUPPLY_CHAIN_POLICY.json#L17),
-[docs/agents/tasks/archive/OTERYN-20261005-container-supply-chain.md:22–24](../agents/tasks/archive/OTERYN-20261005-container-supply-chain.md#L22-L24),
-[deploy/oracle/README.md:41](../../deploy/oracle/README.md#L41)
-
-For Portal releases, including the gateway role, the approved release policy
-calls for a keyless Sigstore image signature and a signed SPDX attestation.
-Verify both against the exact image digest and the approved workflow identity
-before starting or replacing the container, including on rollback. Refuse the
-deployment if evidence is missing, invalid, or mismatched.
-[docs/product/GAP68_SECRET_AND_IMAGE_POLICY.md:15–22](../product/GAP68_SECRET_AND_IMAGE_POLICY.md#L15-L22)
-
-## Inventory at base ef66696125bd2e244af336bbf20a9f880892cd89
-
-Paths and line numbers below refer to the base commit. The tables show
-SHA-256 digest prefixes for readability. The referenced files contain the full pins.
-
-| Dockerfile | FROM references |
-| --- | --- |
-| `deploy/oracle/edge.Dockerfile` | :6 `caddy:2.11.8-builder-alpine` `e42a64b3bc70`, :9 `caddy:2-alpine` `003a97808e78` |
-| `deploy/oracle/game.Dockerfile` | :2 `rust:1.100.1-bookworm` `e8e9a2655740`, :11 and :14 internal `source`, :22 `scratch`, :25 `debian:bookworm-slim` `e67eeead736f` |
-| `deploy/oracle/portal.Dockerfile` | :14 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :35 `ubuntu:26.04` `a8417def3fc37` |
-| `deploy/oracle/runner.Dockerfile` | :1 `ghcr.io/actions/actions-runner:2.338.2` `6d0b2d80d80f` |
-| `deploy/oracle/staging.Dockerfile` | :1 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :15 and :27 internal `sources`, :46 `ubuntu:26.04` `a8417def3fc3`, :59 `mcr.microsoft.com/playwright:v1.58.2-noble` `6446946a1d9f` |
-| `portal-rs/Dockerfile` | :14 `rust:1.100.1-slim-trixie` `391b75c3f92c`, :35 `gcr.io/distroless/cc-debian13:nonroot` `cb87acc574ab` |
-
-| Compose file in `deploy/oracle/` | Image references |
-| --- | --- |
-| `edge.compose.yml` | :5 local edge tag |
-| `game-db.compose.yml` | :4 PostgreSQL `e3d24f6906d0`, :30 local Game tag |
-| `game-runtime.compose.yml` | :8 and :45 local Game tags |
-| `internal-mtls.compose.yml` | :3 network override |
-| `migrated-storage.compose.yml` | :3 volume override |
-| `monitoring.compose.yml` | :5 Prometheus, :31 Blackbox Exporter, :39 Alertmanager, :52 Python, :68 Grafana, all mutable tags |
-| `public-platform.compose.yml` | :5 platform and :53 gateway supplied via variables |
-| `runners.compose.yml` | :3 local Actions runner tag |
-| `staging.compose.yml` | :16 runtime, :219 browser, :246 builder supplied via variables. :26, :117, :186 and :196 PostgreSQL `e3d24f6906d0`. :45 Mailpit `6abc8e633df1`, :81 Cloudflared `89ee50efb1e9`, :131 Node `e9f565d32859` |
-| `tunnel.compose.yml` | :9 Cloudflared `89ee50efb1e9` |
-
-Review version tags and digests together when adopting an update.
-
-These Compose files declare no Compose build directives. The existing build
-and handoff paths are:
-
-- Live portal. `deploy/oracle/actions-deploy.py:471–480` builds from the
-  qualified checkout into a local ARM64 image using the Oracle portal recipe.
-  It verifies architecture and revision and runs `check-image`. The helper
-  replaces local Compose references and rolls out with pulls disabled
-  (`:481–556`). The host deployment lock serializes writes (`:690–691`).
-- Staging. `.github/workflows/oracle-staging-deploy.yml:10–24` serializes
-  the protected staging-runner job. Its host deploy calls at `:65–67` lead
-  to `deploy/oracle/staging-deploy.py:343–355`, which builds ARM64
-  targets using the installed recipe under `/opt/oteryn-staging` and candidate
-  source contexts. The runtime, browser and builder callers are at
-  `:1032`, `:1001` and `:1010`. Host deployment and qualification locks
-  are at `:214–238` and `:1125–1126`.
-- Edge, Game and runner. The Oracle edge build is a host command documented
-  at `deploy/oracle/README.md:163–164`. The Game recipe is handed off to the
-  Game repository (`:14`), and the platform deploy helper receives and
-  loads a qualified Game artifact (`deploy/oracle/actions-deploy.py:617–626`).
-  `deploy/oracle/runner.Dockerfile:1` provides the runner build input and
-  `deploy/oracle/runners.compose.yml:3` consumes its local tag.
-- Existing checks and updates. `deploy/oracle/test_dockerfile_base_images.py:10–45`
-  checks external pins under deploy. At base, `.github/dependabot.yml:3`
-  configured GitHub Actions at `/`, and `:19` configured Cargo at
-  `/portal-rs`. Both ran weekly and grouped minor and patch updates. The
-  workflow adds the repository-wide check, and Dependabot adds weekly Docker
-  updates for `/deploy/oracle` and `/portal-rs`.
 
 A newer PR run cancels its superseded run. Other events each have a separate
-concurrency group. The CI jobs run on isolated GitHub-hosted runners. Checkout
-uses read-only repository permissions and discards its credentials. The jobs write a local
-image and per-run artifacts. Only the provenance job can request an OIDC token
-and publish an attestation. The workflow uses no deployment environments or
-host locks.
+concurrency group. The jobs run on isolated GitHub-hosted runners. Checkout
+uses read-only repository permissions and discards its credentials. Only the
+provenance job can request an OIDC token and publish an attestation. The
+workflow uses no deployment environments or host locks.
+
+## Deployed images
+
+- Live Portal. `platform_deploy` in `deploy/oracle/actions-deploy.py` builds
+  the qualified `main` commit on the host. It checks architecture and revision
+  label, records the image ID in the journal and later requires the running
+  roles to use that ID. It does not consult the CI evidence.
+- Staging. `deploy/oracle/staging-deploy.py` builds a candidate branch with the
+  installed recipe. The build labels the image with the source commit and the
+  recipe SHA-256, both covered by the image ID, and writes
+  `run/<sha>/runtime-image.json` with those values and the ID. Immediately
+  before the running stack is stopped, the helper compares the image and the
+  installed recipe with that record. A mismatch, a missing or unreadable
+  record, or an image that cannot be inspected refuses the deploy and leaves
+  the running stack in place. This is a local consistency check, not a
+  signature: it does not protect against a change by host root. Candidates have
+  no CI attestation, because attestations are made only for `main`.
+- Edge. `edge.Dockerfile` is built by an operator command in
+  `deploy/oracle/README.md`. The Game image is built by the Game repository's
+  CI and transferred with a digest check. The runner image is built by an
+  operator. This workflow builds none of these three.
+
+### Remaining step: deploy the attested image
+
+The gap closes when the host runs the archive that CI scanned and attested. The
+smallest design reuses the existing Game transfer in `actions-deploy.py`
+(`receive_artifact`, `unpack_image`) and needs no registry or host credential:
+
+1. The deploy names the supply-chain run and artifact for the qualified `main`
+   commit. The runner downloads the `oracle-portal-image` artifact and streams
+   it to the host over the existing SSH command.
+2. Before the maintenance window opens, the host checks the artifact digest, its
+   run, workflow path, commit and successful `scan` and `provenance` jobs
+   through the GitHub API it already uses, then loads the image. Any missing or
+   unreachable answer refuses the deploy.
+3. The existing revision, architecture, `check-image`, backup, migration and
+   rollback steps continue unchanged with the loaded image instead of the host
+   build.
+
+This changes the production flow, so it needs an owner decision on: replacing
+the host build, `actions: read` for the deploy job, archive retention longer
+than seven days, and installing the updated helper. Cryptographic verification
+of the attestation on the host, as the release policy below calls for,
+additionally needs a pinned verifier on the host and access to its trust root.
+Staging needs a separate decision, since candidate branches would first have to
+produce CI images.
+
+## Release policy targets
+
+The approved policy asks for more than the workflow enforces today. These are
+targets, not current behaviour:
+
+- [GAP-68](../product/GAP68_SECRET_AND_IMAGE_POLICY.md) calls for a registry
+  digest with a keyless Sigstore signature and a signed SPDX attestation,
+  verified before a container is started or replaced, including on rollback.
+- [CONTAINER_SUPPLY_CHAIN_POLICY.json](CONTAINER_SUPPLY_CHAIN_POLICY.json) and
+  [CONTAINER_VULNERABILITY_EXCEPTIONS.json](CONTAINER_VULNERABILITY_EXCEPTIONS.json)
+  are not read by any tool. They differ from the workflow in two points: 14
+  instead of 90 days of evidence retention, and unfixed critical findings are
+  ignored instead of failing. The workflow is stricter, and
+  `container-scan-exceptions.yaml` is the only active exception file.

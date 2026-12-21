@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject mutable external FROM references in tracked Dockerfiles."""
+"""Reject mutable external image references in tracked Dockerfiles and Compose files."""
 
 import argparse
 import re
@@ -10,6 +10,11 @@ from pathlib import Path
 
 PIN = re.compile(r"[^@\s$'\"\\]+@sha256:[0-9a-f]{64}\Z")
 VARIABLE = re.compile(r"\$(?:\{([a-zA-Z_][a-zA-Z_0-9]*)\}|([a-zA-Z_][a-zA-Z_0-9]*))")
+COMPOSE_FILE = re.compile(r"(?:.*[.-])?compose(?:[.-].*)?\.ya?ml")
+COMPOSE_IMAGE = re.compile(r"""(?:^|[\s{,])["']?image["']?\s*:(?:\s+(.*))?$""")
+COMPOSE_VARIABLE = re.compile(r"\$\{[a-zA-Z_][a-zA-Z_0-9]*(?::?\?[^{}]*)?\}")
+# Built or loaded on the host by the deploy tooling, never pulled by tag.
+LOCAL_IMAGES = {"oteryn-actions-runner", "oteryn-edge", "oteryn-game", "oteryn-portal"}
 HEREDOC = re.compile(r"""^\d*<<(-?)(?:'([^']+)'|"([^"]+)"|([^<'"\s]+))$""")
 
 
@@ -106,24 +111,43 @@ def problems(source):
         yield 1, "missing FROM instruction"
 
 
+def compose_problems(source):
+    for line, raw in enumerate(source.splitlines(), 1):
+        if raw.lstrip().startswith("#"):
+            continue
+        match = COMPOSE_IMAGE.search(raw)
+        if not match:
+            continue
+        image = re.sub(r"\s+#.*$", "", match[1] or "").strip()
+        if len(image) > 1 and image[0] == image[-1] and image[0] in "'\"":
+            image = image[1:-1]
+        name, separator, tag = image.partition(":")
+        local = name in LOCAL_IMAGES and separator and re.fullmatch(r"[\w.-]+", tag)
+        # A variable without a default is supplied by the deploy tooling.
+        if not (local or PIN.fullmatch(image) or COMPOSE_VARIABLE.fullmatch(image)):
+            yield line, f"image {image or '(empty)'} must be pinned by @sha256"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", nargs="?", type=Path, default=Path(__file__).resolve().parents[2])
     root = parser.parse_args().root
     tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"])
+    names = [Path(name) for name in tracked.decode().split("\0") if name]
     files = [
-        Path(name) for name in tracked.decode().split("\0")
-        if Path(name).name.startswith("Dockerfile") or "Dockerfile" in Path(name).name.split(".")
+        name for name in names
+        if name.name.startswith("Dockerfile") or "Dockerfile" in name.name.split(".")
     ]
     if not files:
         sys.exit("No tracked Dockerfiles found")
+    composes = [name for name in names if COMPOSE_FILE.fullmatch(name.name)]
     failed = False
-    for file in files:
+    for file, check in [(file, problems) for file in files] + [(file, compose_problems) for file in composes]:
         path = root / file
         try:
             if path.is_symlink():
-                raise ValueError("Dockerfile must be a regular tracked file")
-            for line, message in problems(path.read_text(encoding="utf-8")):
+                raise ValueError("must be a regular tracked file")
+            for line, message in check(path.read_text(encoding="utf-8")):
                 print(f"{file}:{line}: {message}", file=sys.stderr)
                 failed = True
         except (OSError, ValueError) as error:
@@ -131,7 +155,8 @@ def main():
             failed = True
     if failed:
         return 1
-    print(f"Checked {len(files)} Dockerfiles: all external FROM images are SHA-256 pinned.")
+    print(f"Checked {len(files)} Dockerfiles and {len(composes)} Compose files: "
+          "all external images are SHA-256 pinned.")
     return 0
 
 
