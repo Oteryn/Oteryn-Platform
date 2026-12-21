@@ -75,6 +75,9 @@ services:
       GF_SECURITY_ADMIN_PASSWORD__FILE: /run/monitoring/grafana-admin-password
       GF_AUTH_ANONYMOUS_ENABLED: 'false'
       GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      # Without this Grafana downloads the newest plugins at every start, past the
+      # image digest. The Prometheus data source is bundled in the image.
+      GF_PLUGINS_PREINSTALL_DISABLED: 'true'
     volumes:
       - ./monitoring/grafana-provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/dashboard.json:/var/lib/oteryn/dashboards/portal.json:ro
