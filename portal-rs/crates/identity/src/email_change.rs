@@ -714,15 +714,28 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        let id: Option<(Uuid, String, bool)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END,kind='primary' FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
-        let Some((account, address, primary)) = id else {
+        let id: Option<(Uuid, String, bool, Uuid)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END,kind='primary',id FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
+        let Some((account, address, primary, change)) = id else {
             return Ok(Outcome::Refused);
         };
         if primary && delivery_dispositions_enabled() {
             oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         }
-        // Claim the immutable target address before locking the account row.
-        crate::accounts::claim_lock(&mut tx, &address).await?;
+        // Claim the immutable target address before locking the account row. A
+        // primary revert can also restore an earlier backup, so claim both in a
+        // stable order. The backup is read again under the account lock.
+        let mut claims = vec![normalize_email(&address)];
+        if revert
+            && primary
+            && let Some((email, verified_at)) = backup_since(&mut tx, change).await?
+            && let Some((backup, _)) = backup_before(&mut tx, change, &email, verified_at).await?
+        {
+            claims.push(normalize_email(&backup));
+        }
+        claims.sort_unstable();
+        for claim in &claims {
+            crate::accounts::claim_lock(&mut tx, claim).await?;
+        }
         // Every path locks account first, then the change, including the worker.
         // Keep the old-address safety link usable during staff suspension.
         let eligible: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
@@ -943,50 +956,18 @@ impl Service {
         }
         let mut previous_backup: Option<(String, OffsetDateTime)> = None;
         if revert {
-            // Legacy requests used the transaction start timestamp for both
-            // the change and its mail. The database generated those mail IDs
-            // after acquiring the account lock. Their truncated timestamp is
-            // a lower bound, so it only preserves demonstrably earlier backups.
             // The swap itself and mark_applied share the installation timestamp.
-            let removed: Option<(String, OffsetDateTime)> = sqlx::query_as(
-                "DELETE FROM account_backup_emails WHERE account_id=$1
-                 AND verified_at > GREATEST($2, (
-                    SELECT min(uuid_extract_timestamp(id))
-                    FROM account_email_change_mail
-                    WHERE change_id=$5 AND created_at=$2
-                 ))
-                 AND NOT (email=$3 AND verified_at IS NOT DISTINCT FROM $4)
-                 RETURNING email,verified_at",
-            )
-            .bind(c.account_id)
-            .bind(c.created_at)
-            .bind(&c.old_email)
-            .bind(c.applied_at)
-            .bind(c.id)
-            .fetch_optional(&mut **tx)
-            .await?;
-            if let Some((email, verified_at)) = removed {
-                // Follow the verified installations back to the start of the
-                // primary change. Legacy gaps terminate the chain.
-                previous_backup = sqlx::query_as(
-                    "WITH RECURSIVE history(email,verified_at) AS (
-                        SELECT $2::text,$3::timestamptz
-                        UNION ALL
-                        SELECT c.previous_backup_email,c.previous_backup_verified_at
-                        FROM history h JOIN account_email_changes c
-                          ON c.account_id=$1 AND c.applied_at=h.verified_at
-                         AND CASE WHEN c.kind='backup' THEN c.new_email ELSE c.old_email END=h.email
-                        WHERE h.verified_at>$4 AND c.previous_backup_verified_at<h.verified_at
-                    )
-                    SELECT email,verified_at FROM history WHERE verified_at<=$4
-                    ORDER BY verified_at DESC LIMIT 1",
+            if let Some((email, verified_at)) = backup_since(tx, c.id).await? {
+                sqlx::query(
+                    "DELETE FROM account_backup_emails
+                     WHERE account_id=$1 AND email=$2 AND verified_at=$3",
                 )
                 .bind(c.account_id)
-                .bind(email)
+                .bind(&email)
                 .bind(verified_at)
-                .bind(c.created_at)
-                .fetch_optional(&mut **tx)
+                .execute(&mut **tx)
                 .await?;
+                previous_backup = backup_before(tx, c.id, &email, verified_at).await?;
             }
         }
         if !revert {
@@ -1000,11 +981,13 @@ impl Service {
             .execute(&mut **tx)
             .await?;
         }
-        // The primary update takes the security revocation counter. Claim any
-        // backup first because a correction can hold that claim while updating
-        // the same counter.
-        if let Some((backup, _)) = &previous_backup {
-            crate::accounts::claim_lock(tx, backup).await?;
+        // The caller claimed this backup before the account row. Address-first
+        // writers wait for that row and for the security revocation counter, so
+        // never wait here if the backup changed in between.
+        if let Some((backup, _)) = &previous_backup
+            && !crate::accounts::try_claim_lock(tx, backup).await?
+        {
+            return Ok(false);
         }
         sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
                      UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
@@ -1199,6 +1182,63 @@ async fn invalidate_backup_reset(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// The current backup, if it was installed after an applied primary change was
+/// requested and is not that change's own swap. A revert replaces only this one.
+async fn backup_since(
+    tx: &mut Transaction<'_, Postgres>,
+    change: Uuid,
+) -> Result<Option<(String, OffsetDateTime)>, sqlx::Error> {
+    // Legacy requests used the transaction start timestamp for both the change
+    // and its mail. The database generated those mail IDs after acquiring the
+    // account lock. Their truncated timestamp is a lower bound, so it only
+    // preserves demonstrably earlier backups.
+    sqlx::query_as(
+        "SELECT b.email,b.verified_at
+         FROM account_email_changes c JOIN account_backup_emails b ON b.account_id=c.account_id
+         WHERE c.id=$1 AND c.applied_at IS NOT NULL
+           AND b.verified_at > GREATEST(c.created_at, (
+                SELECT min(uuid_extract_timestamp(m.id))
+                FROM account_email_change_mail m
+                WHERE m.change_id=c.id AND m.created_at=c.created_at
+           ))
+           AND NOT (b.email=c.old_email AND b.verified_at=c.applied_at)",
+    )
+    .bind(change)
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+/// Follow the verified installations from a backup back to the one in place when
+/// a primary change was requested. Legacy gaps terminate the chain.
+async fn backup_before(
+    tx: &mut Transaction<'_, Postgres>,
+    change: Uuid,
+    email: &str,
+    verified_at: OffsetDateTime,
+) -> Result<Option<(String, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE target AS (
+            SELECT account_id,created_at FROM account_email_changes WHERE id=$1
+        ), history(email,verified_at) AS (
+            SELECT $2::text,$3::timestamptz
+            UNION ALL
+            SELECT c.previous_backup_email,c.previous_backup_verified_at
+            FROM history h CROSS JOIN target t JOIN account_email_changes c
+              ON c.account_id=t.account_id AND c.applied_at=h.verified_at
+             AND CASE WHEN c.kind='backup' THEN c.new_email ELSE c.old_email END=h.email
+            WHERE h.verified_at>t.created_at AND c.previous_backup_verified_at<h.verified_at
+        )
+        SELECT h.email,h.verified_at FROM history h CROSS JOIN target t
+        WHERE h.verified_at<=t.created_at
+        ORDER BY h.verified_at DESC LIMIT 1",
+    )
+    .bind(change)
+    .bind(email)
+    .bind(verified_at)
+    .fetch_optional(&mut **tx)
+    .await
 }
 
 // The caller holds the predecessor address claim.
