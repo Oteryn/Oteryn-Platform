@@ -42,6 +42,24 @@ updates:
         update-types:
           - minor
           - patch
+  - package-ecosystem: docker-compose
+    directory: "/deploy/oracle"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:15"
+      timezone: Europe/Warsaw
+    open-pull-requests-limit: 5
+    ignore:
+      # A PostgreSQL major upgrade needs a data migration, not a tag bump.
+      - dependency-name: postgres
+        update-types:
+          - version-update:semver-major
+    groups:
+      docker-compose-minor-patch:
+        update-types:
+          - minor
+          - patch
   - package-ecosystem: docker
     directory: "/portal-rs"
     schedule:

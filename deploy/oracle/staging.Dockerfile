@@ -45,9 +45,12 @@ USER 10001:10001
 ENTRYPOINT ["cargo"]
 
 FROM docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
+# The pinned base can lag behind published security fixes, so apply them here.
+# No package owns or updates its service manager and the portal never starts it.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/lib/apt/lists/* /usr/bin/pebble /var/lib/pebble \
     && useradd -r -u 10001 portal
 WORKDIR /app
 COPY --from=build /out/oteryn-portal /app/oteryn-portal

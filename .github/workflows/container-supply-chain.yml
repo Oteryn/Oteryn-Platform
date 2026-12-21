@@ -9,6 +9,8 @@ on:
       - '**/Dockerfile*'
       - '**/*.Dockerfile'
       - '**/*.Dockerfile.*'
+      - '**/*compose*.yml'
+      - '**/*compose*.yaml'
       - 'deploy/**'
       - 'portal-rs/Dockerfile'
       - '.github/workflows/container-supply-chain.yml'
@@ -38,6 +40,7 @@ jobs:
           persist-credentials: false
       - run: python3 tests/ci/check_pinned_bases.py
       - run: python3 -B -m unittest discover -s tests/ci -p test_check_pinned_bases.py
+      - run: python3 -B deploy/oracle/test_dockerfile_base_images.py
 
   build-sbom:
     needs: mutable-base
@@ -77,19 +80,93 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # The Oracle host builds the live and staging images from these recipes. CI
+  # builds the same recipe on the same architecture; the host image is a
+  # separate build, see docs/security/CONTAINER_SUPPLY_CHAIN.md.
+  build-deployed:
+    name: build-deployed (${{ matrix.image }})
+    needs: mutable-base
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: oracle-portal
+            recipe: portal.Dockerfile
+            target: ''
+          - image: oracle-staging
+            recipe: staging.Dockerfile
+            target: runtime
+    env:
+      IMAGE: ${{ matrix.image }}
+      RECIPE: deploy/oracle/${{ matrix.recipe }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and export the deployed recipe
+        run: |
+          docker buildx build --load --platform linux/arm64 --tag "$IMAGE:ci" \
+            ${TARGET:+--target "$TARGET"} \
+            --build-arg "OTERYN_BUILD_COMMIT=$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --file "$RECIPE" portal-rs
+          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:ci")" = arm64
+          docker run --rm --network none "$IMAGE:ci" check-image
+          docker image save --output "$RUNNER_TEMP/$IMAGE.tar" "$IMAGE:ci"
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: docker-archive:${{ runner.temp }}/${{ matrix.image }}.tar
+          format: spdx-json
+          output-file: ${{ matrix.image }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.image }}-sbom
+          path: ${{ matrix.image }}.spdx.json
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.image }}-image
+          path: ${{ runner.temp }}/${{ matrix.image }}.tar
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
   scan:
-    needs: build-sbom
+    name: scan (${{ matrix.image }})
+    # Each image is scanned even when another image did not build. A leg whose
+    # own image is missing fails on the download.
+    needs: [mutable-base, build-sbom, build-deployed]
+    if: ${{ !cancelled() && needs.mutable-base.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: portal
+            archive: portal-image.tar
+          - image: oracle-portal
+            archive: oracle-portal.tar
+          - image: oracle-staging
+            archive: oracle-staging.tar
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: portal-image
-          path: ${{ runner.temp }}/portal-image
+          name: ${{ matrix.image }}-image
+          path: ${{ runner.temp }}/image
       - name: Validate scan exceptions and generate Grype config
         run: |
           python3 - <<'PY'
@@ -140,10 +217,10 @@ jobs:
           config = Path(os.environ["RUNNER_TEMP"]) / "portal-grype.yaml"
           config.write_text(json.dumps({"ignore": rules}), encoding="utf-8")
           PY
-      - name: Scan the portal image with Grype
+      - name: Scan the image with Grype
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: docker-archive:${{ runner.temp }}/portal-image/portal-image.tar
+          image: docker-archive:${{ runner.temp }}/image/${{ matrix.archive }}
           config: ${{ runner.temp }}/portal-grype.yaml
           severity-cutoff: critical
           fail-build: true
@@ -153,7 +230,7 @@ jobs:
         # cannot be patched here, so this gate fails only when a fix exists.
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: docker-archive:${{ runner.temp }}/portal-image/portal-image.tar
+          image: docker-archive:${{ runner.temp }}/image/${{ matrix.archive }}
           config: ${{ runner.temp }}/portal-grype.yaml
           severity-cutoff: high
           only-fixed: true
@@ -161,8 +238,8 @@ jobs:
           output-format: table
 
   provenance:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
-    needs: [build-sbom, scan]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [build-sbom, build-deployed, scan]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -172,9 +249,20 @@ jobs:
         with:
           name: portal-image
           path: ${{ runner.temp }}/portal-image
-      - name: Attest the scanned image archive
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oracle-portal-image
+          path: ${{ runner.temp }}/oracle-portal-image
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oracle-staging-image
+          path: ${{ runner.temp }}/oracle-staging-image
+      - name: Attest the scanned image archives
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ runner.temp }}/portal-image/portal-image.tar
+          subject-path: |
+            ${{ runner.temp }}/portal-image/portal-image.tar
+            ${{ runner.temp }}/oracle-portal-image/oracle-portal.tar
+            ${{ runner.temp }}/oracle-staging-image/oracle-staging.tar
           push-to-registry: false
           create-storage-record: false

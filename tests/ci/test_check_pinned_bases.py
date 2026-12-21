@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_pinned_bases import problems
+from check_pinned_bases import compose_problems, problems
 
 PINNED = "example:1@sha256:" + "a" * 64
 
@@ -42,6 +42,39 @@ class PinnedBaseTest(unittest.TestCase):
         for source, expected_line in cases:
             with self.subTest(source=source):
                 self.assertEqual([line for line, _ in problems(source)], [expected_line])
+
+    def test_compose_accepts_pinned_supplied_and_local_images(self):
+        for image in (PINNED, f"'{PINNED}'", f"{PINNED}  # reviewed", "${IMAGE}",
+                      "${IMAGE:?set the reviewed image}", "oteryn-edge:2.11.7-l4"):
+            with self.subTest(image=image):
+                self.assertEqual(list(compose_problems(f"services:\n  app:\n    image: {image}\n")), [])
+
+    def test_compose_rejects_mutable_images(self):
+        for image in ("example:latest", "example", "example@sha256:abcd", "${IMAGE:-example:latest}",
+                      "example:${TAG:?set}", "registry.example/oteryn-edge:1", "oteryn-other:1",
+                      "oteryn-edge", "*shared", ""):
+            with self.subTest(image=image):
+                source = f"services:\n  # image: example:latest\n  app:\n    image: {image}\n"
+                self.assertEqual([line for line, _ in compose_problems(source)], [4])
+        for source in ("services: {app: {image: example:latest}}", "  - image: example:latest",
+                       "  'image' : example:latest"):
+            with self.subTest(source=source):
+                self.assertEqual([line for line, _ in compose_problems(source)], [1])
+
+    def test_cli_checks_compose_file_name_variants(self):
+        script = Path(__file__).with_name("check_pinned_bases.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", root], check=True)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            names = ("compose.yaml", "docker-compose.yml", "compose.override.yml", "app.compose.yml")
+            for name in names:
+                (root / name).write_text("services:\n  app:\n    image: example:latest\n", encoding="utf-8")
+            subprocess.run(["git", "-C", root, "add", "."], check=True)
+            result = subprocess.run([sys.executable, script, root], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            for name in names:
+                self.assertIn(f"{name}:3:", result.stderr)
 
     def test_cli_checks_dockerfile_name_variants(self):
         script = Path(__file__).with_name("check_pinned_bases.py")

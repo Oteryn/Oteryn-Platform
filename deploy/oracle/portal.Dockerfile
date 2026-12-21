@@ -25,6 +25,7 @@ COPY bin ./bin
 COPY crates ./crates
 COPY migrations ./migrations
 COPY templates ./templates
+COPY static/css/forum.css static/css/events-calendar.css ./static/css/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     test "${#OTERYN_BUILD_COMMIT}" = 40 \
@@ -33,9 +34,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && grep -aFq -- "$OTERYN_BUILD_COMMIT" /out/oteryn-portal
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+# The pinned base can lag behind published security fixes, so apply them here.
+# No package owns or updates its service manager and the portal never starts it.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/lib/apt/lists/* /usr/bin/pebble /var/lib/pebble \
     && useradd -r -u 10001 portal
 WORKDIR /app
 COPY --from=build /out/oteryn-portal /app/oteryn-portal

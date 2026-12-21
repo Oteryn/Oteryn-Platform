@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -60,6 +61,21 @@ class DependencyUpdateContractTest(unittest.TestCase):
             r"(?ms)^      codeql-actions:\s*$.*?^        patterns:\s*$.*?^          - [\"']github/codeql-action/\*[\"']\s*$",
             "github/codeql-action/* must be updated as one atomic Dependabot group",
         )
+
+    def test_dependabot_updates_every_container_pin(self) -> None:
+        config = DEPENDABOT_CONFIG.read_text(encoding="utf-8")
+        entries = set(re.findall(
+            r'(?m)^  - package-ecosystem: (\S+)\n    directory: "([^"]+)"$', config))
+        tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files"], text=True).splitlines()
+        needed = set()
+        for path in map(Path, tracked):
+            directory = "/" + path.parent.as_posix().removeprefix(".")
+            if path.name.startswith("Dockerfile") or "Dockerfile" in path.name.split("."):
+                needed.add(("docker", directory))
+            elif re.search(r"(^|[.-])compose([.-].*)?\.ya?ml$", path.name):
+                needed.add(("docker-compose", directory))
+        self.assertTrue(needed)
+        self.assertLessEqual(needed, entries)
 
     def test_all_codeql_steps_share_one_immutable_revision(self) -> None:
         refs = _codeql_action_refs()
