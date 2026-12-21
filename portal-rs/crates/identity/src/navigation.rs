@@ -372,7 +372,7 @@ mod tests {
     #[test]
     fn closure_link_follows_intake_gate_in_both_locales() -> Result<(), Box<dyn std::error::Error>>
     {
-        const CASE: &str = "OTERYN_TEST_CLOSURE_LINK_ENABLED";
+        const CASE: &str = "OTERYN_TEST_CLOSURE_LINK_STATE";
         if let Ok(enabled) = std::env::var(CASE) {
             let mut registry = Registry::default();
             register(&mut registry);
