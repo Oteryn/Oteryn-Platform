@@ -53,6 +53,9 @@ export function gamePeer(identity) {
   const client = report.clients[identity];
   const options = {
     method: 'POST',
+    // The listener closes idle connections after five seconds, the same time Node
+    // keeps them, so a reused socket can hang up under the next request.
+    agent: false,
     servername: report.internalServerName,
     ca: fs.readFileSync(report.caFile),
     cert: fs.readFileSync(client.cert),
