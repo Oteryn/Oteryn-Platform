@@ -35,6 +35,11 @@ data migration. A test requires an update entry for every directory with a
 Dockerfile or Compose file. Review version tags and digests together. A merged
 pin reaches a host only when the operator installs the updated file there.
 
+The live and staging runtime stages also install pending distribution updates
+and delete the base image's service manager, which no package owns and the
+portal never starts. A host with a cached layer reuses it until the recipe or
+the base pin changes.
+
 ## Scan and exceptions
 
 Syft generates an SPDX JSON SBOM from each local image archive. GitHub Actions
