@@ -10528,10 +10528,36 @@
     {
       "listener": "public",
       "path": "/characters",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -10544,11 +10570,101 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -10558,7 +10674,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -10571,11 +10687,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/characters/{name}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -11935,12 +12115,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -11955,13 +12129,32 @@
             "kind": "anonymous"
           },
           "implicitFrom": "GET"
-        },
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "CONNECT",
+      "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -11971,7 +12164,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -11984,11 +12177,101 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -11998,7 +12281,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12011,11 +12294,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/download/{slug}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -12025,7 +12372,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12038,7 +12385,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12057,7 +12404,7 @@
           }
         },
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12077,7 +12424,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12090,7 +12437,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12103,7 +12450,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12122,7 +12469,7 @@
           }
         },
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12135,7 +12482,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12148,7 +12495,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12198,10 +12545,36 @@
     {
       "listener": "public",
       "path": "/email-change/recover/{token}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12214,11 +12587,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/email-change/recover/{token}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -12228,7 +12665,7 @@
       "method": "CONNECT",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12241,7 +12678,7 @@
       "method": "DELETE",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12260,7 +12697,7 @@
           }
         },
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12280,7 +12717,7 @@
           "implicitFrom": "GET"
         },
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12293,7 +12730,7 @@
       "method": "OPTIONS",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12306,7 +12743,7 @@
       "method": "PATCH",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12325,7 +12762,7 @@
           }
         },
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12338,7 +12775,7 @@
       "method": "PUT",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -12351,7 +12788,7 @@
       "method": "TRACE",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:206",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -13343,12 +13780,44 @@
     {
       "listener": "public",
       "path": "/en/email-change/confirm/{token}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/confirm/{token}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/confirm/{token}",
       "method": "GET",
       "registrations": [
         {
           "source": "crates/identity/src/email_change_http.rs:63",
           "guard": {
             "kind": "signed-link"
+          }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
           }
         }
       ]
@@ -13364,6 +13833,38 @@
             "kind": "signed-link"
           },
           "implicitFrom": "GET"
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/confirm/{token}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/confirm/{token}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -13377,6 +13878,38 @@
           "guard": {
             "kind": "signed-link"
           }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/confirm/{token}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/confirm/{token}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -13423,12 +13956,44 @@
     {
       "listener": "public",
       "path": "/en/email-change/revert/{token}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/revert/{token}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/revert/{token}",
       "method": "GET",
       "registrations": [
         {
           "source": "crates/identity/src/email_change_http.rs:67",
           "guard": {
             "kind": "signed-link"
+          }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
           }
         }
       ]
@@ -13444,6 +14009,38 @@
             "kind": "signed-link"
           },
           "implicitFrom": "GET"
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/revert/{token}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/revert/{token}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -13456,6 +14053,38 @@
           "source": "crates/identity/src/email_change_http.rs:67",
           "guard": {
             "kind": "signed-link"
+          }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/revert/{token}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/en/email-change/revert/{token}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
           }
         }
       ]
@@ -14823,12 +15452,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -14843,13 +15466,6 @@
             "kind": "anonymous"
           },
           "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
         }
       ]
     },
@@ -14890,12 +15506,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -14906,13 +15516,6 @@
       "registrations": [
         {
           "source": "crates/content/src/events/web.rs:58",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -14957,12 +15560,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -14973,13 +15570,6 @@
       "registrations": [
         {
           "source": "crates/identity/src/reset_http.rs:126",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -15057,10 +15647,36 @@
     {
       "listener": "public",
       "path": "/getting-started",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -15073,11 +15689,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/getting-started",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -15088,12 +15768,6 @@
       "registrations": [
         {
           "source": "crates/community/src/guilds_pages.rs:64",
-          "guard": {
-            "kind": "anonymous"
-          }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           }
@@ -15111,13 +15785,6 @@
             "kind": "anonymous"
           },
           "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
         }
       ]
     },
@@ -15131,12 +15798,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -15147,13 +15808,6 @@
       "registrations": [
         {
           "source": "crates/community/src/guilds_pages.rs:65",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -15191,10 +15845,36 @@
     {
       "listener": "public",
       "path": "/highscores",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -15207,11 +15887,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/highscores",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -15326,10 +16070,36 @@
     {
       "listener": "public",
       "path": "/legal/cookies",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -15342,11 +16112,101 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/cookies",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -15356,7 +16216,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -15369,11 +16229,101 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/privacy",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -15383,7 +16333,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -15396,11 +16346,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/legal/terms",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -15414,12 +16428,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -15430,13 +16438,6 @@
       "registrations": [
         {
           "source": "crates/identity/src/login_http.rs:59",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -15536,12 +16537,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -15552,13 +16547,6 @@
       "registrations": [
         {
           "source": "crates/identity/src/mfa_http.rs:183",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -15935,12 +16923,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -15955,13 +16937,6 @@
             "kind": "anonymous"
           },
           "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
         }
       ]
     },
@@ -16002,12 +16977,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -16018,13 +16987,6 @@
       "registrations": [
         {
           "source": "crates/content/src/news.rs:253",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -16135,12 +17097,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -16155,13 +17111,32 @@
             "kind": "anonymous"
           },
           "implicitFrom": "GET"
-        },
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "CONNECT",
+      "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -16171,7 +17146,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -16184,11 +17159,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pages/{slug}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -17230,12 +18269,44 @@
     {
       "listener": "public",
       "path": "/pl/email-change/confirm/{token}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/confirm/{token}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/confirm/{token}",
       "method": "GET",
       "registrations": [
         {
           "source": "crates/identity/src/email_change_http.rs:63",
           "guard": {
             "kind": "signed-link"
+          }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
           }
         }
       ]
@@ -17251,6 +18322,38 @@
             "kind": "signed-link"
           },
           "implicitFrom": "GET"
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/confirm/{token}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/confirm/{token}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -17264,6 +18367,38 @@
           "guard": {
             "kind": "signed-link"
           }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/confirm/{token}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/confirm/{token}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -17310,12 +18445,44 @@
     {
       "listener": "public",
       "path": "/pl/email-change/revert/{token}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/revert/{token}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/revert/{token}",
       "method": "GET",
       "registrations": [
         {
           "source": "crates/identity/src/email_change_http.rs:67",
           "guard": {
             "kind": "signed-link"
+          }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
           }
         }
       ]
@@ -17331,6 +18498,38 @@
             "kind": "signed-link"
           },
           "implicitFrom": "GET"
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/revert/{token}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/revert/{token}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -17343,6 +18542,38 @@
           "source": "crates/identity/src/email_change_http.rs:67",
           "guard": {
             "kind": "signed-link"
+          }
+        },
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/revert/{token}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/pl/email-change/revert/{token}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
           }
         }
       ]
@@ -18737,12 +19968,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -18753,13 +19978,6 @@
       "registrations": [
         {
           "source": "crates/identity/src/recovery_key_http.rs:39",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -18786,12 +20004,6 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
-        },
-        {
           "source": "crates/web/src/routes/register.rs:44",
           "guard": {
             "kind": "anonymous"
@@ -18804,13 +20016,6 @@
       "path": "/register",
       "method": "HEAD",
       "registrations": [
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
         {
           "source": "crates/web/src/routes/register.rs:44",
           "guard": {
@@ -18970,10 +20175,36 @@
     {
       "listener": "public",
       "path": "/reset-password/{token}",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -18986,11 +20217,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/reset-password/{token}",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19024,10 +20319,36 @@
     {
       "listener": "public",
       "path": "/rules",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -19040,11 +20361,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/rules",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19078,10 +20463,36 @@
     {
       "listener": "public",
       "path": "/server-information",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -19094,11 +20505,101 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/server-information",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19108,7 +20609,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -19121,11 +20622,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/servers",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19186,10 +20751,36 @@
     {
       "listener": "public",
       "path": "/start",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -19202,11 +20793,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/start",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19428,10 +21083,36 @@
     {
       "listener": "public",
       "path": "/support",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -19444,11 +21125,101 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "CONNECT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "DELETE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19458,7 +21229,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
           }
@@ -19471,11 +21242,75 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/web/src/lib.rs:630",
           "guard": {
             "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "OPTIONS",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "PATCH",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "PUT",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/support/report-a-bug",
+      "method": "TRACE",
+      "registrations": [
+        {
+          "source": "crates/web/src/lib.rs:630",
+          "guard": {
+            "kind": "anonymous"
+          }
         }
       ]
     },
@@ -19489,12 +21324,6 @@
           "guard": {
             "kind": "anonymous"
           }
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
         }
       ]
     },
@@ -19505,13 +21334,6 @@
       "registrations": [
         {
           "source": "crates/content/src/today.rs:248",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
-          "source": "crates/web/src/redirects.rs:203",
           "guard": {
             "kind": "anonymous"
           },
@@ -19807,12 +21629,6 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
-        },
-        {
           "source": "crates/wiki/src/web.rs:57",
           "guard": {
             "kind": "anonymous"
@@ -19826,13 +21642,6 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
-        {
           "source": "crates/wiki/src/web.rs:57",
           "guard": {
             "kind": "anonymous"
@@ -19874,7 +21683,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:426",
           "guard": {
             "kind": "anonymous"
           }
@@ -19887,7 +21696,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:426",
           "guard": {
             "kind": "anonymous"
           },
@@ -19901,7 +21710,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:422",
           "guard": {
             "kind": "anonymous"
           }
@@ -19914,7 +21723,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:422",
           "guard": {
             "kind": "anonymous"
           },
@@ -19928,7 +21737,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:426",
           "guard": {
             "kind": "anonymous"
           }
@@ -19941,7 +21750,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:426",
           "guard": {
             "kind": "anonymous"
           },
@@ -19955,7 +21764,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:422",
           "guard": {
             "kind": "anonymous"
           }
@@ -19968,7 +21777,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/redirects.rs:203",
+          "source": "crates/wiki/src/entities.rs:422",
           "guard": {
             "kind": "anonymous"
           },
@@ -19981,12 +21790,6 @@
       "path": "/wiki/search",
       "method": "GET",
       "registrations": [
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          }
-        },
         {
           "source": "crates/wiki/src/web.rs:58",
           "guard": {
@@ -20000,13 +21803,6 @@
       "path": "/wiki/search",
       "method": "HEAD",
       "registrations": [
-        {
-          "source": "crates/web/src/redirects.rs:203",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        },
         {
           "source": "crates/wiki/src/web.rs:58",
           "guard": {
