@@ -268,8 +268,11 @@ jobs:
           test_list="$PORTAL_E2E_SCRATCH/shard-tests.txt"
           node shard-plan.mjs "$PROJECT" "$SHARD" < "$PORTAL_E2E_SCRATCH/full-list.json" > "$test_list"
           listed="$(node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --test-list "$test_list" --list | grep -oE '^Total: [0-9]+' | grep -oE '[0-9]+' || true)"
-          echo "tests listed: $listed"
+          planned="$(sed -n 's/^# \([0-9]*\) tests$/\1/p' "$test_list")"
+          echo "tests planned: $planned, listed: $listed"
+          # A selector that matches nothing would drop its tests without an error.
           test "${listed:-0}" -gt 0
+          test "$listed" = "$planned"
           started=$SECONDS
           status=0
           node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --test-list "$test_list" || status=$?

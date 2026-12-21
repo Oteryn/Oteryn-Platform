@@ -21,7 +21,9 @@ export function planShards(files, shardCount, measured = durations, measuredTest
   const median = (samples[Math.floor((samples.length - 1) / 2)] + samples[middle]) / 2;
   const units = files.flatMap(({ file, tests }) => {
     const seconds = Object.hasOwn(measured, file) ? measured[file] : median;
-    if (perTestFiles.has(file)) {
+    // Playwright matches a listed test by the file that declares it, so a file selector
+    // misses the tests that a spec imports from another module.
+    if (perTestFiles.has(file) || tests.some(test => !test.selector.startsWith(`${file} › `))) {
       return tests.map(test => ({
         selector: test.selector,
         ids: [test.id],
@@ -60,7 +62,7 @@ function collectTests(suite, path, project) {
       if (test.projectName !== project) {
         throw new Error(`Expected a successful Playwright list for project ${project}`);
       }
-      return { id: spec.id, selector: [...path, spec.title].join(' › ') };
+      return { id: spec.id, selector: [spec.file, ...path, spec.title].join(' › ') };
     })),
     ...(suite.suites ?? []).flatMap(child => collectTests(child, [...path, child.title], project)),
   ];
@@ -76,7 +78,7 @@ export function planShard(project, shardIndex, shardCount, report) {
 
   const files = report.suites.map(suite => ({
     file: suite.file,
-    tests: collectTests(suite, [suite.file], project),
+    tests: collectTests(suite, [], project),
   })).filter(file => file.tests.length);
   const shard = planShards(files, shardCount)[shardIndex - 1];
   if (!shard.ids.length) {
@@ -91,5 +93,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const report = JSON.parse(readFileSync(0, 'utf8'));
   const plan = planShard(project, shardIndex, shardCount, report);
   process.stderr.write(`${project} ${shard}: ${plan.ids.length} tests, ${plan.seconds.toFixed(1)} estimated seconds\n`);
-  process.stdout.write(plan.selectors.join('\n') + '\n');
+  // Playwright skips the comment; the workflow compares its count with the tests that matched.
+  process.stdout.write([`# ${plan.ids.length} tests`, ...plan.selectors].join('\n') + '\n');
 }
