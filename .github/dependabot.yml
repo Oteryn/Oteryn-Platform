@@ -37,6 +37,10 @@ updates:
       time: "06:15"
       timezone: Europe/Warsaw
     open-pull-requests-limit: 5
+    ignore:
+      # Must equal the @playwright/test version in portal-rs/e2e, so the image
+      # and the npm packages are upgraded together by hand.
+      - dependency-name: playwright
     groups:
       docker-minor-patch:
         update-types:
@@ -55,6 +59,13 @@ updates:
       - dependency-name: postgres
         update-types:
           - version-update:semver-major
+      # Stay on a Node LTS line; the next one is chosen by hand.
+      - dependency-name: node
+        update-types:
+          - version-update:semver-major
+      # Built by an operator, no registry holds them.
+      - dependency-name: oteryn-edge
+      - dependency-name: oteryn-actions-runner
     groups:
       docker-compose-minor-patch:
         update-types:
