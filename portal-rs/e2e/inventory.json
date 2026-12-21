@@ -3462,7 +3462,7 @@
         "GET"
       ],
       "sources": [
-        "crates/content/src/discovery/public.rs:461"
+        "crates/content/src/discovery/public.rs:468"
       ]
     },
     {

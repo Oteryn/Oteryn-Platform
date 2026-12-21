@@ -60,6 +60,7 @@ sandbox-pay = Complete test payment
 stripe-continue = Continue to Stripe
 sandbox-fail = Decline test payment
 sandbox-return = Back to sandbox orders
+coin-checkout-return = You can return to the game. It reads the order status and your coin balance from Oteryn.
 awaiting_payment = Awaiting payment
 processing = Processing
 paid = Paid

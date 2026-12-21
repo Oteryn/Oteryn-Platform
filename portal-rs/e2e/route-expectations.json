@@ -57,6 +57,46 @@
   },
   {
     "crate": "admin",
+    "route": "/admin/{lang}/bazaar/readiness",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "page, redirect alias or resource read"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/data",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "OTERYN_ADMIN_DATA_BROWSER is off in the harness, so the data browser is not mounted"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/data/{table}",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "OTERYN_ADMIN_DATA_BROWSER is off in the harness, so the data browser is not mounted"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/data/{table}/row",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "OTERYN_ADMIN_DATA_BROWSER is off in the harness, so the data browser is not mounted"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/data/{table}/insert",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "OTERYN_ADMIN_DATA_BROWSER is off in the harness, so the data browser is not mounted"
+  },
+  {
+    "crate": "admin",
     "route": "/admin/commerce",
     "actor": "staff",
     "method": "GET",
@@ -515,6 +555,14 @@
     "method": "GET",
     "status": 200,
     "reason": "page, redirect alias or resource read"
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/bazaar/readiness",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "public qualification page, visible while trading is unavailable"
   },
   {
     "crate": "bazaar",
