@@ -72,7 +72,7 @@ Remove the entry when the finding is remediated or by its expiry. The workflow s
 
 After a successful scan of all three images, GitHub attests the SHA-256 of
 `portal-image.tar`, `oracle-portal.tar` and `oracle-staging.tar` on pushes to
-`main` and manual dispatches. Each image carries the source commit in its OCI
+`main` and manual dispatches of `main`. Each image carries the source commit in its OCI
 revision label. The archives are retained for seven days for job handoff and
 verification. Download for example `oracle-portal-image` from the run and
 verify it with

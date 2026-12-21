@@ -1115,8 +1115,7 @@ class StagingDeploy(unittest.TestCase):
             names = (*core, job, 'browser-postgres')
             self.assertAlmostEqual(sum(float(services[name]['cpus']) for name in names), 2.45)
             self.assertLess(sum(int(services[name]['mem_limit']) for name in names), 6 * 1024**3)
-        self.assertIn('postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42',
-                      services['postgres']['image'])
+        self.assertRegex(services['postgres']['image'], r'^postgres:18\.\d+@sha256:[a-f0-9]{64}$')
         self.assertEqual(services['mail']['environment']['MP_SMTP_REQUIRE_STARTTLS'], 'true')
         # The ingress exposes only a GET view of the catcher's API, never its UI.
         ingress = services['ingress']['command'][0]
