@@ -13,7 +13,8 @@ previously declared stages, and checks the default of a global `ARG` used in
 Syft generates an SPDX JSON SBOM from the local image archive. GitHub Actions
 retains `portal-sbom` for 90 days. Grype scans the same archive and fails the
 job on any critical finding without an active exception, including findings
-with no available fix. Findings below critical appear in the scan output.
+with no available fix. A second Grype pass fails the job on any high finding
+that has an available fix. Other findings appear in the scan output.
 Scanner errors and invalid or expired exceptions also fail the job.
 
 Use [container-scan-exceptions.yaml](container-scan-exceptions.yaml) for a
