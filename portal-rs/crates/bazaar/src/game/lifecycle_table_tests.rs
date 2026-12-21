@@ -3830,6 +3830,29 @@ fn lifecycle_state_table_parts_cover_required_rows() {
     let required = required_row_ids();
     let observed: std::collections::BTreeSet<_> = declared.iter().map(String::as_str).collect();
     assert_eq!(observed.len(), declared.len(), "duplicate declared row");
+    // Every executable row in the source tables belongs to a registered part,
+    // so a row added without a part test (a new scenario chunk or evidence
+    // state) fails here instead of silently never running.
+    let mut source: Vec<String> = Vec::new();
+    source.extend(listing_writer_rows().map(|(from, to, _)| listing_writer_id(from, to)));
+    source.extend(sale_status_rows().map(|(state, event, _)| sale_status_id(state, event)));
+    source.extend(
+        delivery_admission_rows().map(|(state, input, ..)| delivery_admission_id(state, input)),
+    );
+    source.extend(
+        LISTING_ROWS
+            .iter()
+            .map(|&(state, event, _)| listing_id(state, event)),
+    );
+    source.extend(status_rows().map(|(status, event, _)| custody_status_id(status, event)));
+    source.extend(LIFECYCLE_SCENARIOS.iter().map(|row| row.id.to_owned()));
+    source.push(GUARD_ROW.to_owned());
+    let source: std::collections::BTreeSet<_> = source.iter().map(String::as_str).collect();
+    let unregistered: Vec<_> = source.difference(&observed).collect();
+    assert!(
+        unregistered.is_empty(),
+        "rows without a part test: {unregistered:?}"
+    );
     let missing: Vec<_> = required.difference(&observed).collect();
     let unknown: Vec<_> = observed.difference(&required).collect();
     assert!(
