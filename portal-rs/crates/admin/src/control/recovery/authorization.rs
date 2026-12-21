@@ -71,7 +71,7 @@ impl Target {
         }
         let signed: signer::RequestEnvelope =
             serde_json::from_slice(signed_request).map_err(|_| Refusal::Forbidden)?;
-        let operation = catalog::phase2_operation(&signed.operation)
+        let operation = catalog::dispatched_operation(&signed.operation)
             .filter(|op| op.kind == signer::Kind::Command)
             .ok_or(Refusal::Forbidden)?;
         if signed.contract != "oteryn.admin-control.v1"

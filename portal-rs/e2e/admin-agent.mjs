@@ -57,6 +57,11 @@ const results = {
   'staff.namelock': staffSanction,
   'staff.ban': staffSanction,
   'staff.unban': staffSanction,
+  'character.rename.staff': ({ params }) => ({
+    previous_name: characterName, name: params.requested_name,
+    character_revision: String(Number(params.expected_character_revision) + 1),
+    projection_epoch: '1', projection_revision: '2',
+  }),
   'world.restart': request => ({
     restarted_node_ids: [nodeId],
     save_receipt: { save_receipt_id: restartSaveReceipt, saved_at: request.issued_at },

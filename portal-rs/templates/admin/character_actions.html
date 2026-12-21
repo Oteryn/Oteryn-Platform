@@ -53,6 +53,9 @@
   {% if let Some(staff) = staff %}
   {% include "admin/character_sanctions.html" %}
   {% endif %}
+  {% if let Some(rename) = rename %}
+  {% include "admin/character_rename.html" %}
+  {% endif %}
 </main>
 </body>
 </html>

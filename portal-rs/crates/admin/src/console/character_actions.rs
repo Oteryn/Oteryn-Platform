@@ -17,6 +17,9 @@ use serde_json::{Map, Value};
 #[path = "character_sanctions.rs"]
 mod staff_forms;
 use staff_forms::StaffForms;
+#[path = "character_rename.rs"]
+mod rename_form;
+use rename_form::RenameForm;
 
 const PATH: &str = "/{lang}/admin/console/characters/{world_id}/{character_id}";
 
@@ -86,6 +89,7 @@ struct Page<'a> {
     enforcement: Option<String>,
     support_sanctions: bool,
     staff: Option<StaffForms>,
+    rename: Option<RenameForm>,
 }
 
 impl Page<'_> {
@@ -246,7 +250,7 @@ fn disabled(
     owner: Option<&control::Agent>,
     op: &GameOperation,
 ) -> Option<&'static str> {
-    if state.operation(op.name).is_err() {
+    if state.command(op.name).is_err() {
         Some("character-actions-not-allowed")
     } else if !owner.is_some_and(|agent| offers_character_action(agent, op)) {
         Some("character-actions-agent-unavailable")
@@ -303,6 +307,7 @@ async fn page(
         });
     }
     let staff = staff_forms::forms(&state, actor, lang, owner.as_ref(), (world, character)).await?;
+    let rename = rename_form::form(&state, actor, owner.as_ref(), (world, character)).await?;
     let query =
         serde_urlencoded::to_string([("lang", lang), ("world", world), ("character", character)])
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -339,6 +344,7 @@ async fn page(
         sanctions: sanction_read,
         enforcement,
         staff,
+        rename,
         csrf: commands::csrf(&session).await?,
         support_sanctions: std::env::var("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED").as_deref()
             == Ok("true")
@@ -377,6 +383,9 @@ async fn preview(
         .find(|op| op.name == selection.operation)
     {
         return staff_forms::preview(&state, actor, lang, op, &target, form).await;
+    }
+    if selection.operation == control::catalog::RENAME {
+        return rename_form::preview(&state, actor, lang, &target, form).await;
     }
     let op = operations()
         .find(|op| op.name == selection.operation)

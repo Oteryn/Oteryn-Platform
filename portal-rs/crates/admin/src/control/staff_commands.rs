@@ -49,13 +49,16 @@ impl StaffInput {
             && self.expiry.is_some() == matches!(op, Ban | Namelock)
             && self.sanction.is_some() == (op == Unban)
             && self.evidence_refs.len() <= catalog::MAX_EVIDENCE_REFS
-            && self.evidence_refs.iter().all(|value| {
-                (1..=MAX_EVIDENCE_REF).contains(&value.len())
-                    && value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
-            })
+            && self.evidence_refs.iter().all(|value| valid_ref(value))
     }
+}
+
+/// An opaque evidence reference: never player text.
+pub(super) fn valid_ref(value: &str) -> bool {
+    (1..=MAX_EVIDENCE_REF).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
 pub(crate) fn is_staff(op: &catalog::GameOperation) -> bool {
@@ -96,7 +99,7 @@ async fn lock_ownership(connection: &mut sqlx::PgConnection) -> Result<(), Comma
     Ok(())
 }
 
-const OWNER_UNAVAILABLE: CommandError =
+pub(super) const OWNER_UNAVAILABLE: CommandError =
     CommandError::Unavailable("commands-staff-owner-unavailable");
 
 /// Lock the target account with the actors, then ownership authority, then RBAC.
@@ -126,7 +129,7 @@ pub(super) fn target_account(target: &Target) -> Result<Uuid, Error> {
         .ok_or(Error::InvalidInput)
 }
 
-async fn prove_owner(tx: &mut Tx<'_>, target: &Target) -> Result<(), CommandError> {
+pub(super) async fn prove_owner(tx: &mut Tx<'_>, target: &Target) -> Result<(), CommandError> {
     use oteryn_characters::ownership::{Ownership, ownership};
     let parse = |id: &Option<String>| id.as_deref().and_then(|id| id.parse::<Uuid>().ok());
     let world = parse(&target.world_id).ok_or(Error::InvalidInput)?;
@@ -137,7 +140,31 @@ async fn prove_owner(tx: &mut Tx<'_>, target: &Target) -> Result<(), CommandErro
     }
 }
 
-async fn within_limits(tx: &mut Tx<'_>, action: &str, actor: Uuid) -> Result<(), CommandError> {
+/// The one active account the portfolio names. `prove_owner` settles ownership.
+pub(super) async fn owner_of(
+    connection: &mut sqlx::PgConnection,
+    character: Uuid,
+) -> Result<Uuid, CommandError> {
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT c.account_id FROM account_characters c
+         JOIN accounts a ON a.id=c.account_id AND a.status='active'
+         WHERE c.character_id=$1 ORDER BY c.account_id LIMIT 2",
+    )
+    .bind(character)
+    .fetch_all(connection)
+    .await?;
+    match owners.as_slice() {
+        [account] => Ok(*account),
+        [] => Err(Error::NotFound.into()),
+        _ => Err(OWNER_UNAVAILABLE),
+    }
+}
+
+pub(super) async fn within_limits(
+    tx: &mut Tx<'_>,
+    action: &str,
+    actor: Uuid,
+) -> Result<(), CommandError> {
     // The RBAC fence is held, so concurrent staff commands cannot both pass.
     let (own, all): (i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE actor=$2), count(*) FROM audit_log
@@ -153,7 +180,7 @@ async fn within_limits(tx: &mut Tx<'_>, action: &str, actor: Uuid) -> Result<(),
     Ok(())
 }
 
-async fn staff_audit(
+pub(super) async fn staff_audit(
     tx: &mut Tx<'_>,
     id: Uuid,
     actor: Uuid,
@@ -196,7 +223,7 @@ fn refusal(error: &CommandError) -> &'static str {
 
 impl Commands {
     /// Evidence for a refused staff action. Its own failure stays an error.
-    async fn audit_refusal(
+    pub(super) async fn audit_refusal(
         &self,
         context: CheckContext,
         id: Uuid,
@@ -211,7 +238,11 @@ impl Commands {
             &mut tx,
             id,
             context.account,
-            REFUSED,
+            if catalog::StaffOperation::lookup(operation).is_some() {
+                REFUSED
+            } else {
+                correction::REFUSED
+            },
             target,
             Value::Null,
             json!({"operation": operation, "stage": stage, "reason": refusal(error)}),
@@ -233,7 +264,10 @@ impl Commands {
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
-        match operation.filter(|name| catalog::StaffOperation::lookup(name).is_some()) {
+        match operation.filter(|name| {
+            catalog::StaffOperation::lookup(name).is_some()
+                || catalog::correction_operation(name).is_some()
+        }) {
             Some(name) => {
                 self.audit_refusal(context, id, &name, &id.to_string(), stage, error)
                     .await
@@ -286,19 +320,7 @@ impl Commands {
         }
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
-        let owners: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT c.account_id FROM account_characters c
-             JOIN accounts a ON a.id=c.account_id AND a.status='active'
-             WHERE c.character_id=$1 ORDER BY c.account_id LIMIT 2",
-        )
-        .bind(character)
-        .fetch_all(&mut *tx)
-        .await?;
-        let account = match owners.as_slice() {
-            [account] => *account,
-            [] => return Err(Error::NotFound.into()),
-            _ => return Err(OWNER_UNAVAILABLE),
-        };
+        let account = owner_of(&mut tx, character).await?;
         authorize(self, &mut tx, context, &[account], &permissions).await?;
         let target = Target {
             world_id: Some(world.to_string()),

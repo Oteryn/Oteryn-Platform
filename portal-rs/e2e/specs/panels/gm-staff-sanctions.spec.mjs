@@ -1,10 +1,11 @@
 // staff.* from the character page to a signed Game receipt (Game side: the signed fixture agent).
-import { adminAgent, publishStaffPortfolio, worldId } from '../../admin-agent.mjs';
+import { adminAgent } from '../../admin-agent.mjs';
 import { expect } from '../../fixtures.mjs';
-import { uuid7 } from '../../game-sim-helpers.mjs';
-import { isolatedClientSourceHeaders, submit } from '../../helpers.mjs';
-import { freshTotpCode, query, seedAccount } from '../../staff-rbac-helpers.mjs';
-import { clickDecision, commandTest, operator } from './gm-command-helpers.mjs';
+import { submit } from '../../helpers.mjs';
+import { query } from '../../staff-rbac-helpers.mjs';
+import {
+  approve, audits, commandTest, confirm, execution, operator, ownedCharacter, proveIdentity, stored, withReviewer,
+} from './gm-command-helpers.mjs';
 
 const operations = ['staff.warning', 'staff.notation', 'staff.namelock', 'staff.ban', 'staff.unban'];
 const copy = {
@@ -20,28 +21,6 @@ const copy = {
   },
 };
 
-/** A character whose current owner Platform can prove. */
-async function ownedCharacter(settings, lang) {
-  const { accountId: account } = await seedAccount(lang);
-  const character = uuid7();
-  await query(
-    `INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
-       from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at)
-     VALUES($1,$2,$3,1,1,1,1,1,clock_timestamp()-interval '1 hour')`,
-    [character, account, worldId],
-  );
-  const [{ epoch }] = await query(
-    'SELECT (COALESCE(highest_epoch::numeric,0)+1)::text epoch FROM account_character_feed WHERE id=1',
-  );
-  await publishStaffPortfolio(settings.portfolio, [{ account, character }], epoch);
-  return {
-    account, character,
-    path: `/${lang}/admin/console/characters/${worldId}/${character}`,
-    // Ownership evidence is current for 30 seconds only.
-    refresh: () => publishStaffPortfolio(settings.portfolio, [], epoch),
-  };
-}
-
 const form = (operation, kind) =>
   `main form[action$="?operation=${operation}"]:has(input[name=kind][value=${kind}])`;
 
@@ -53,88 +32,6 @@ async function preview(page, subject, game, operation, kind, fields = {}) {
   await expect(page.getByRole('heading', { name: operation, exact: true })).toBeVisible();
   const { pathname, search } = new URL(page.url());
   return { id: pathname.split('/').at(-1), path: pathname + search, url: page.url() };
-}
-
-/** Load the receipt while the agent and the ownership evidence are current. */
-async function openLive(page, receipt, subject, game) {
-  await subject.refresh();
-  await game.heartbeat();
-  expect((await page.goto(receipt.url)).status()).toBe(200);
-}
-
-/** Prove identity only as far as this receipt still asks for it. A new code can take 30 seconds. */
-async function proveIdentity(page, account, receipt, subject, game) {
-  await openLive(page, receipt, subject, game);
-  const totp = page.locator('a[href^="/console/commands/step-up?"]');
-  if (await totp.count()) {
-    await totp.click();
-    await submit(page, 'main form', { code: await freshTotpCode(account) });
-    await openLive(page, receipt, subject, game);
-  }
-  const sudo = page.locator('main form[action*="/sudo?"]');
-  if (await sudo.count()) {
-    const fields = { password: account.password };
-    if (await sudo.locator('[name=totp]').count()) fields.totp = await freshTotpCode(account);
-    await subject.refresh();
-    await game.heartbeat();
-    await submit(page, 'main form[action*="/sudo?"]', fields);
-    await expect(page).toHaveURL(receipt.url);
-  }
-}
-
-async function confirm(page, receipt, subject, game, target) {
-  const decision = page.locator('main form:has(input[name=action][value=confirm])');
-  if (await decision.locator('[name=acknowledge]').count()) await decision.locator('[name=acknowledge]').check();
-  if (await decision.locator('[name=confirmation]').count()) await decision.locator('[name=confirmation]').fill(target);
-  await decision.locator('[name=code]').fill('RULE_BREAK');
-  await decision.locator('[name=reason]').fill('Verified player report');
-  // The ticket is mandatory for staff sanctions.
-  await expect(decision.locator('[name=ticket_ref]')).toHaveAttribute('required', '');
-  await decision.locator('[name=ticket_ref]').fill('CASE-42');
-  await clickDecision(page, decision.getByRole('button'), receipt.path);
-}
-
-/** Second person: checks the Game preview, then sends the command. */
-async function approve(reviewer, account, receipt, subject, game) {
-  const [dryRun, ...rest] = await game.poll();
-  expect(rest).toEqual([]);
-  expect(dryRun).toMatchObject({ dry_run: true, target: { character_id: subject.character, account_ref: subject.account } });
-  expect(dryRun.request_id).not.toBe(receipt.id);
-  await game.answer(dryRun, 'success');
-  await proveIdentity(reviewer, account, receipt, subject, game);
-  const decision = reviewer.locator('main form:has(button[value=approve])');
-  await decision.locator('[name=acknowledge]').check();
-  await decision.locator('[name=confirmation]').fill(subject.character);
-  await clickDecision(reviewer, decision.locator('button[value=approve]'), receipt.path);
-}
-
-async function execution(game, receipt, subject, expected) {
-  const requests = await game.poll();
-  expect(requests).toHaveLength(1);
-  expect(requests[0]).toMatchObject({
-    request_id: receipt.id, dry_run: false,
-    target: { world_id: worldId, character_id: subject.character, account_ref: subject.account },
-    reason: { code: 'RULE_BREAK', ticket_ref: 'CASE-42' },
-    ...expected,
-  });
-  return requests[0];
-}
-
-const audits = (id, action) => query(
-  'SELECT actor,before,after FROM audit_log WHERE request_id=$1 AND action=$2', [id, action],
-);
-const stored = id => query('SELECT status FROM admin_control_requests WHERE request_id=$1', [id]);
-
-async function withReviewer(browser, settings, info, run) {
-  const context = await browser.newContext({
-    baseURL: settings.origin, locale: info.project.metadata.locale, viewport: info.project.use.viewport,
-    extraHTTPHeaders: isolatedClientSourceHeaders(),
-  });
-  try {
-    await run(await context.newPage());
-  } finally {
-    await context.close();
-  }
 }
 
 commandTest(operations)('staff record a warning and lock a name on their own confirmation @i18n @layout', async ({

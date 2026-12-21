@@ -337,12 +337,29 @@ pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
 pub(crate) const PHASE3_VERSION: i32 = 1;
 
 /// A pinned phase-3 operation. Hello and the operation allowlist know these so
-/// that an agent advertising one still registers, but none executes yet:
-/// commands, replay and recovery select phase-2 operations only.
+/// that an agent advertising one still registers. Only `CORRECTIONS` execute,
+/// each through its own typed form; replay selects phase-2 operations only.
 pub(super) fn phase3_operation(name: &str) -> Option<&'static GameOperation> {
     GAME_OPERATIONS
         .iter()
         .find(|op| op.phase == 3 && op.name == name)
+}
+
+/// Accepted staff corrections of one character that the panel dispatches
+/// (`docs/contracts/PANEL_PROPOSED_GAME_OPERATIONS.md`).
+pub(crate) const CORRECTIONS: [&str; 1] = [RENAME];
+pub(crate) const RENAME: &str = "character.rename.staff";
+
+pub(crate) fn correction_operation(name: &str) -> Option<&'static GameOperation> {
+    CORRECTIONS
+        .contains(&name)
+        .then(|| phase3_operation(name))
+        .flatten()
+}
+
+/// Every operation Platform may sign and send. The allowlist decides separately.
+pub(super) fn dispatched_operation(name: &str) -> Option<&'static GameOperation> {
+    phase2_operation(name).or_else(|| correction_operation(name))
 }
 
 /// Named forms of `analytics.query` from the pinned Game `phase2.rs`.

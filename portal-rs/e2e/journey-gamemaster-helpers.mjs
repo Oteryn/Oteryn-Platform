@@ -18,6 +18,7 @@ const seniorPermissions = [
   'game.player.manage',
   'game.player.moderate',
   'game.player.read',
+  'game.player.rename.staff',
   'game.player.value.write',
   'game.sanction.ban',
   'game.sanction.enforce',

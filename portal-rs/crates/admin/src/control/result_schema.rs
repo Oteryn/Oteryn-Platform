@@ -293,6 +293,9 @@ pub(crate) fn valid_operation_result(
     if staff && result.get("enforcement").and_then(Value::as_str) != Some("applied") {
         return false;
     }
+    if operation == super::catalog::RENAME && !renamed(params, result) {
+        return false;
+    }
     let echoes: &[(&str, &str)] = match operation {
         "analytics.query" => {
             return query_form(operation, params).is_some_and(|form| {
@@ -330,6 +333,21 @@ pub(crate) fn valid_operation_result(
                 .get(expected)
                 .is_some_and(|value| result.get(actual) == Some(value))
         })
+}
+
+/// Game returns the canonical spelling of the requested name at a later revision.
+fn renamed(params: &Value, result: &Value) -> bool {
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let number = |value: &Value, key: &str| text(value, key)?.parse::<u64>().ok();
+    text(params, "requested_name")
+        .zip(text(result, "name"))
+        .is_some_and(|(asked, name)| asked.eq_ignore_ascii_case(&name))
+        && number(params, "expected_character_revision")
+            .zip(number(result, "character_revision"))
+            .is_some_and(|(before, after)| before < after)
+        && ["projection_epoch", "projection_revision"]
+            .iter()
+            .all(|key| number(result, key).is_some())
 }
 
 // Game reports completion in whole seconds. Legacy Platform queries could

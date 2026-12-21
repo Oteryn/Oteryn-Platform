@@ -11,6 +11,8 @@ use uuid::Uuid;
 #[path = "scheduled_commands.rs"]
 pub(super) mod scheduled;
 pub(crate) use scheduled::Schedule;
+#[path = "correction_commands.rs"]
+pub(crate) mod correction;
 #[path = "staff_commands.rs"]
 pub(crate) mod staff;
 use staff::is_staff;
@@ -114,6 +116,7 @@ pub(crate) struct Commands {
     enabled: bool,
     agent_bindings: Option<Vec<crate::control_http::AgentBinding>>,
     drain_bindings: Vec<crate::control_http::AgentBinding>,
+    services: oteryn_characters::services::Settings,
     console_admission: bool,
 }
 
@@ -131,6 +134,7 @@ impl Commands {
             enabled,
             agent_bindings: None,
             console_admission: false,
+            services: oteryn_characters::services::configured(),
             drain_bindings: crate::control_http::configured_bindings().unwrap_or_default(),
         }
     }
@@ -163,7 +167,8 @@ impl Commands {
         op: &catalog::GameOperation,
         target: &Target,
     ) -> Result<(), CommandError> {
-        if self.agent_bindings.is_some() || CHARACTER_ACTIONS.contains(&op.name) || is_staff(op) {
+        if self.agent_bindings.is_some() || CHARACTER_ACTIONS.contains(&op.name) || owner_bound(op)
+        {
             ownership_lock(tx, true).await?;
             let agents = self.store.current_channel_agents(&mut **tx).await?;
             if let Some(reason) = self.disabled_reason(op, &agents, Some(target)) {
@@ -193,6 +198,18 @@ impl Commands {
                     && (!self.console_admission || !op.name.starts_with("sanction."))
             })
             .ok_or(Error::Disabled)
+    }
+
+    /// Any command with a stored intent: `operation` or an allowlisted correction.
+    pub(crate) fn command(&self, name: &str) -> Result<&'static catalog::GameOperation, Error> {
+        self.operation(name).or_else(|error| {
+            self.enabled()?;
+            self.store
+                .phase2()
+                .dispatched(name, catalog::PHASE3_VERSION)
+                .filter(|op| correction::is_correction(op))
+                .ok_or(error)
+        })
     }
 
     pub(crate) async fn character_agent<'e>(
@@ -243,14 +260,14 @@ impl Commands {
         if op.name == "sanction.ban.account" {
             return Some("commands-platform-account");
         }
-        if self.operation(op.name).is_err() {
+        if self.command(op.name).is_err() {
             return Some("commands-not-allowlisted");
         }
         if self.signer.is_none() {
             return Some("commands-signer-unavailable");
         }
         let bindings = self.agent_bindings.as_deref().or_else(|| {
-            (op.name == "node.drain" || CHARACTER_ACTIONS.contains(&op.name) || is_staff(op))
+            (op.name == "node.drain" || CHARACTER_ACTIONS.contains(&op.name) || owner_bound(op))
                 .then_some(self.drain_bindings.as_slice())
         });
         (!Self::owner_available(op, agents, target, bindings))
@@ -725,7 +742,7 @@ impl Commands {
         op: &catalog::GameOperation,
         viewer: Uuid,
     ) -> Result<bool, CommandError> {
-        if self.operation(op.name).is_err() {
+        if self.command(op.name).is_err() {
             return Ok(false);
         }
         let now = OffsetDateTime::now_utc();
@@ -788,13 +805,13 @@ impl Commands {
                 .find(|op| op.name == saved.operation)
                 .ok_or(Error::NotFound)?
         } else {
-            self.operation(&saved.operation)?
+            self.command(&saved.operation)?
         };
         let permissions = required_permissions(op)?;
         let auth = self.authorizer();
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
-        if is_staff(op) {
+        if owner_bound(op) {
             let accounts = [saved.requester, staff::target_account(&saved.target.0)?];
             staff::authorize(self, &mut tx, context, &accounts, &permissions).await?;
         } else {
@@ -877,8 +894,13 @@ impl Commands {
         self.require_drain_owner(&mut tx, op, &intent.target.0)
             .await?;
         self.check_live_agent(&mut tx, op, &intent.target.0).await?;
-        if is_staff(op) && !matches!(action, Action::Reject) {
-            self.require_staff_intent(&mut tx, &intent, now).await?;
+        if !matches!(action, Action::Reject) {
+            if is_staff(op) {
+                self.require_staff_intent(&mut tx, &intent, now).await?;
+            } else if correction::is_correction(op) {
+                self.require_correction(&mut tx, &intent.target.0, &intent.params)
+                    .await?;
+            }
         }
         let mut reviewed_owner = None;
         let approval = match action {
@@ -1053,6 +1075,10 @@ impl Commands {
         validate_target(op, &intent.target.0, &intent.params)?;
         if is_staff(op) && !dry_run {
             self.record_staff_dispatch(tx, intent, op, approved_by)
+                .await?;
+        }
+        if correction::is_correction(op) && !dry_run {
+            self.record_correction_dispatch(tx, intent, op, approved_by)
                 .await?;
         }
         self.require_drain_owner(tx, op, &intent.target.0).await?;
@@ -1514,7 +1540,7 @@ pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Pe
     match op.name {
         "world.state.set" => scopes.push(Permission::GameWorldRead),
         "node.drain" => scopes.push(Permission::GameNodeRead),
-        name if CHARACTER_ACTIONS.contains(&name) || is_staff(op) => {
+        name if CHARACTER_ACTIONS.contains(&name) || owner_bound(op) => {
             scopes.push(Permission::GamePlayerRead);
         }
         _ => (),
@@ -1549,7 +1575,17 @@ pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperat
 /// Every operation a stored browser intent can hold. The generic, typed and
 /// scheduled forms use `definitions`; staff commands have their own forms.
 pub(crate) fn all_definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
-    definitions().chain(catalog::STAFF_OPERATIONS)
+    definitions().chain(catalog::STAFF_OPERATIONS).chain(
+        catalog::CORRECTIONS
+            .iter()
+            .filter_map(|name| catalog::correction_operation(name)),
+    )
+}
+
+/// Commands on one character whose current owner Platform must prove. They name
+/// the account, and their reason names the case.
+pub(crate) fn owner_bound(op: &catalog::GameOperation) -> bool {
+    is_staff(op) || correction::is_correction(op)
 }
 
 pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> {
@@ -1643,7 +1679,7 @@ pub(crate) fn validate_target(
         "sanction.revoke" => world && character && !account && params["profile"] == "ban_character",
         "sanction.notation.add" => world && (account || character),
         // ACCOUNT scope has no character and stays with Platform sanctions.
-        _ if is_staff(op) => world && !node && character && account,
+        _ if owner_bound(op) => world && !node && character && account,
         _ => world && !node && !character && !account,
     };
     if !valid || !target.valid() {
@@ -1666,7 +1702,7 @@ fn validate_reason(
         || reason.text.trim().is_empty()
         || reason.text.len() > 2000
         || reason.text.chars().any(char::is_control)
-        || (is_staff(op) && reason.ticket_ref.is_none())
+        || (owner_bound(op) && reason.ticket_ref.is_none())
         || reason.ticket_ref.as_ref().is_some_and(|v| {
             v.trim().is_empty() || v.len() > 128 || v.chars().any(char::is_control)
         })
