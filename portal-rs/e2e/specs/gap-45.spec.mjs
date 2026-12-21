@@ -165,6 +165,8 @@ test('owner reviews completed party hunts and reopens the private link', async (
     await owner.page.locator('#prices').fill('loot item:ruby=100');
     await owner.page.locator('form:has(#prices) button').click();
     await expect(owner.page.locator('main dd').filter({ hasText: /^1 → 0: 100$/ })).toBeVisible();
+    // The dd exists as soon as the submitted page is parsed; measure only after its stylesheets load.
+    await owner.page.waitForLoadState('load');
     expect(await owner.page.evaluate(() => document.documentElement.scrollWidth))
       .toBeLessThanOrEqual(info.project.use.viewport.width);
     await owner.page.locator('main a[href$="/share"]').click();
