@@ -714,15 +714,35 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        let id: Option<(Uuid, String, bool)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END,kind='primary' FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
-        let Some((account, address, primary)) = id else {
+        let id: Option<(Uuid, String, bool, OffsetDateTime)> = sqlx::query_as("SELECT account_id,CASE WHEN $2 THEN old_email ELSE new_email END,kind='primary',created_at FROM account_email_changes WHERE (NOT $2 AND confirmation_hash=$1) OR ($2 AND revert_hash=$1)").bind(token_hash(token)).bind(revert).fetch_optional(&mut *tx).await?;
+        let Some((account, address, primary, created_at)) = id else {
             return Ok(Outcome::Refused);
         };
         if primary && delivery_dispositions_enabled() {
             oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         }
-        // Claim the immutable target address before locking the account row.
-        crate::accounts::claim_lock(&mut tx, &address).await?;
+        // Claim the immutable target address before locking the account row. A
+        // primary revert can also restore an earlier backup, so claim both in a
+        // stable order. The backup is read again under the account lock.
+        let mut claims = vec![normalize_email(&address)];
+        if revert && primary {
+            let current: Option<(String, OffsetDateTime)> = sqlx::query_as(
+                "SELECT email,verified_at FROM account_backup_emails WHERE account_id=$1",
+            )
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((email, verified_at)) = current
+                && let Some((backup, _)) =
+                    backup_at(&mut tx, account, &email, verified_at, created_at).await?
+            {
+                claims.push(normalize_email(&backup));
+            }
+        }
+        claims.sort_unstable();
+        for claim in &claims {
+            crate::accounts::claim_lock(&mut tx, claim).await?;
+        }
         // Every path locks account first, then the change, including the worker.
         // Keep the old-address safety link usable during staff suspension.
         let eligible: Option<(String, OffsetDateTime, bool)> = sqlx::query_as(
@@ -966,27 +986,8 @@ impl Service {
             .fetch_optional(&mut **tx)
             .await?;
             if let Some((email, verified_at)) = removed {
-                // Follow the verified installations back to the start of the
-                // primary change. Legacy gaps terminate the chain.
-                previous_backup = sqlx::query_as(
-                    "WITH RECURSIVE history(email,verified_at) AS (
-                        SELECT $2::text,$3::timestamptz
-                        UNION ALL
-                        SELECT c.previous_backup_email,c.previous_backup_verified_at
-                        FROM history h JOIN account_email_changes c
-                          ON c.account_id=$1 AND c.applied_at=h.verified_at
-                         AND CASE WHEN c.kind='backup' THEN c.new_email ELSE c.old_email END=h.email
-                        WHERE h.verified_at>$4 AND c.previous_backup_verified_at<h.verified_at
-                    )
-                    SELECT email,verified_at FROM history WHERE verified_at<=$4
-                    ORDER BY verified_at DESC LIMIT 1",
-                )
-                .bind(c.account_id)
-                .bind(email)
-                .bind(verified_at)
-                .bind(c.created_at)
-                .fetch_optional(&mut **tx)
-                .await?;
+                previous_backup =
+                    backup_at(tx, c.account_id, &email, verified_at, c.created_at).await?;
             }
         }
         if !revert {
@@ -1000,11 +1001,13 @@ impl Service {
             .execute(&mut **tx)
             .await?;
         }
-        // The primary update takes the security revocation counter. Claim any
-        // backup first because a correction can hold that claim while updating
-        // the same counter.
-        if let Some((backup, _)) = &previous_backup {
-            crate::accounts::claim_lock(tx, backup).await?;
+        // The caller claimed this backup before the account row. Address-first
+        // writers wait for that row and for the security revocation counter, so
+        // never wait here if the backup changed in between.
+        if let Some((backup, _)) = &previous_backup
+            && !crate::accounts::try_claim_lock(tx, backup).await?
+        {
+            return Ok(false);
         }
         sqlx::query("WITH stamp AS (SELECT clock_timestamp() AS applied)
                      UPDATE accounts SET email=$2,email_verified_at=stamp.applied,
@@ -1199,6 +1202,36 @@ async fn invalidate_backup_reset(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Follow the verified installations from a backup back to the one in place at
+/// `at`. Legacy gaps terminate the chain.
+async fn backup_at(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    email: &str,
+    verified_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> Result<Option<(String, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE history(email,verified_at) AS (
+            SELECT $2::text,$3::timestamptz
+            UNION ALL
+            SELECT c.previous_backup_email,c.previous_backup_verified_at
+            FROM history h JOIN account_email_changes c
+              ON c.account_id=$1 AND c.applied_at=h.verified_at
+             AND CASE WHEN c.kind='backup' THEN c.new_email ELSE c.old_email END=h.email
+            WHERE h.verified_at>$4 AND c.previous_backup_verified_at<h.verified_at
+        )
+        SELECT email,verified_at FROM history WHERE verified_at<=$4
+        ORDER BY verified_at DESC LIMIT 1",
+    )
+    .bind(account)
+    .bind(email)
+    .bind(verified_at)
+    .bind(at)
+    .fetch_optional(&mut **tx)
+    .await
 }
 
 // The caller holds the predecessor address claim.
