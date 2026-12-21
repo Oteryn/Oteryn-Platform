@@ -243,7 +243,36 @@ pub async fn middleware(State(shell): State<Shell>, request: Request, next: Next
 }
 
 /// Customize the rendered navigation before any handler extracts the shared shell.
+///
+/// A HEAD request is answered from the GET representation the shell would
+/// produce, so its metadata (including `Content-Length`) matches GET; the
+/// inner layers see GET and only this outer layer drops the body.
 pub async fn with_chrome(
+    shell: Shell,
+    mut request: Request,
+    next: Next,
+    language: Option<crate::surface::Language>,
+    customize: impl Fn(&mut oteryn_ui::Chrome),
+) -> Response {
+    use axum::body::HttpBody;
+    let head = request.method() == axum::http::Method::HEAD;
+    if head {
+        *request.method_mut() = axum::http::Method::GET;
+    }
+    let mut response = render_with_chrome(shell, request, next, language, customize).await;
+    if head {
+        if let Some(length) = response.body().size_hint().exact() {
+            response
+                .headers_mut()
+                .entry(header::CONTENT_LENGTH)
+                .or_insert(axum::http::HeaderValue::from(length));
+        }
+        *response.body_mut() = Body::empty();
+    }
+    response
+}
+
+async fn render_with_chrome(
     shell: Shell,
     mut request: Request,
     next: Next,
@@ -1283,6 +1312,48 @@ mod response_tests {
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 100_000).await?,
             PAGE
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_matches_get_metadata_for_shell_wrapped_pages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PAGE: &str = "<html><body><main>Feature</main></body></html>";
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = crate::surface::finish(
+            Router::new().route("/en/feature", get(|| async { axum::response::Html(PAGE) })),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            Shell {
+                registry: Registry::default(),
+                sessions: SessionLayer::new(pool),
+            },
+            middleware,
+        ));
+        let get = app
+            .clone()
+            .oneshot(Request::get("/en/feature").body(Body::empty())?)
+            .await?;
+        let head = app
+            .oneshot(Request::head("/en/feature").body(Body::empty())?)
+            .await?;
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(head.status(), get.status());
+        assert_eq!(
+            head.headers().get(header::CONTENT_TYPE),
+            get.headers().get(header::CONTENT_TYPE)
+        );
+        let body = axum::body::to_bytes(get.into_body(), 100_000).await?;
+        assert!(std::str::from_utf8(&body)?.contains("op-shell"));
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH].to_str()?,
+            body.len().to_string()
+        );
+        assert!(
+            axum::body::to_bytes(head.into_body(), 100_000)
+                .await?
+                .is_empty()
         );
         Ok(())
     }
