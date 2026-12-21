@@ -28,9 +28,9 @@ supplies, and the locally built names in `LOCAL_IMAGES` of
 [check_pinned_bases.py](../../tests/ci/check_pinned_bases.py). Extending that
 list is the explicit allowlist for a new local image.
 
-[Dependabot](../../.github/dependabot.yml) proposes weekly updates for the
-Dockerfiles in `/deploy/oracle` and `/portal-rs` and for the Compose files in
-`/deploy/oracle`. PostgreSQL major versions are excluded because they need a
+[Dependabot](../../.github/dependabot.yml) is configured to propose weekly
+updates for the Dockerfiles in `/deploy/oracle` and `/portal-rs` and for the
+Compose files in `/deploy/oracle`. PostgreSQL major versions are excluded because they need a
 data migration. A test requires an update entry for every directory with a
 Dockerfile or Compose file. Review version tags and digests together. A merged
 pin reaches a host only when the operator installs the updated file there.

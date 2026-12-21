@@ -1331,6 +1331,16 @@ class LivePortalDeployment(unittest.TestCase):
                     deploy.verify_current_release('platform', self.sha)
             self.assertIn('oteryn-portal-portal-gateway-1', seen)
 
+    def test_portal_image_build_stage_has_the_standalone_build_inputs(self):
+        checkout = Path(__file__).resolve().parents[2]
+        def inputs(path):
+            stage = (checkout / path).read_text().split(' AS build\n', 1)[1].split('\nFROM ', 1)[0]
+            return [line for line in stage.splitlines() if line.startswith('COPY ')]
+        standalone = inputs('portal-rs/Dockerfile')
+        self.assertTrue(standalone)
+        # A source file embedded at compile time must reach both build stages.
+        self.assertEqual(inputs('deploy/oracle/portal.Dockerfile'), standalone)
+
     def test_portal_image_recipe_matches_the_live_runtime_and_its_inputs_exist(self):
         checkout = Path(__file__).resolve().parents[2]
         recipe = (checkout / 'deploy/oracle/portal.Dockerfile').read_text()
