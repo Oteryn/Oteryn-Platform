@@ -263,11 +263,13 @@ pub async fn with_chrome(
     }
 }
 
-/// Render a HEAD request as GET so that every document decorator sees the
-/// GET representation. Returns whether the request was HEAD; such a caller
-/// passes its final response through [`finish_head`].
+/// Render a HEAD request on a browser path as GET so that every document
+/// decorator sees the GET representation. API, internal and token routes
+/// keep their own HEAD handling. Returns whether the request was converted;
+/// such a caller passes its final response through [`finish_head`].
 pub fn head_as_get(request: &mut Request) -> bool {
-    let head = request.method() == axum::http::Method::HEAD;
+    let head = request.method() == axum::http::Method::HEAD
+        && crate::surface::browser_path(request.uri().path());
     if head {
         *request.method_mut() = axum::http::Method::GET;
     }
@@ -1372,6 +1374,42 @@ mod response_tests {
                 .await?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_keeps_explicit_api_handlers() -> Result<(), Box<dyn std::error::Error>> {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = gets.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/feature",
+                get(move || async move {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "minted"
+                })
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        for accept in ["text/html", "application/json"] {
+            let head = app
+                .clone()
+                .oneshot(
+                    Request::head("/api/v1/feature")
+                        .header(header::ACCEPT, accept)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+        assert_eq!(gets.load(std::sync::atomic::Ordering::SeqCst), 0);
         Ok(())
     }
 

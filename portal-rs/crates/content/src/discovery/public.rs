@@ -370,6 +370,8 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
         };
     }
 
+    // Every read below, the menu included, must see the GET document.
+    let head = head_as_get(&mut request);
     let target = readable
         .then(|| editorial_path(request.uri(), request.headers()))
         .flatten();
@@ -407,7 +409,6 @@ pub async fn shell(State(shell): State<Shell>, mut request: Request, next: Next)
         Some("en") => Some(Language::En),
         _ => None,
     };
-    let head = head_as_get(&mut request);
     let response = render_with_chrome(shell, request, next, language, |chrome| {
         chrome.editorial_menu = localized_menu(&rows, &chrome.lang, &current);
         if let Some(path) = &editor_path {
