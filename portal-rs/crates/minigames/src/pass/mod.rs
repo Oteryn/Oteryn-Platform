@@ -240,6 +240,9 @@ pub trait Authority: Send + Sync {
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Whether this person may publish. A season with Premium rewards also needs
+    /// `products.premium.manage`, and this call does not see the season, so an
+    /// implementation must require it unless its seasons never give Premium.
     fn publish(
         &self,
         tx: &mut Transaction<'_, Postgres>,

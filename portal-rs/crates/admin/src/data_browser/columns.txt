@@ -279,13 +279,6 @@ outbox: id kind state attempts max_attempts run_after leased_until last_error cr
 outbox_schedule_success: kind completed_at
 page_legal_versions: page_id locale version content created_at
 pages: id slug created_at updated_at
-pass_challenge_progress: account_id season_id challenge_id
-pass_challenges: id season_id source metric target xp
-pass_claims: id account_id season_id reward_id delivery_id created_at updated_at
-pass_events: account_id season_id challenge_id event_id amount occurred_at created_at
-pass_progress: account_id season_id created_at updated_at
-pass_rewards: id season_id track xp grant_revision kind premium_days
-pass_seasons: id starts_at ends_at price created_at updated_at
 passkey_ceremonies: account_id purpose expires_at created_at updated_at
 payment_events: id provider provider_event_id intent_id state created_at updated_at
 payment_intents: id account_id provider provider_reference amount currency state created_at updated_at tax_expires_at
@@ -375,7 +368,6 @@ public_projection_conflicts: family subject epoch revision
 public_projection_state: id highest_epoch
 public_snapshots: family subject is_watermark epoch version watermark payload previous_snapshot profile_name_observed_at
 puzzle_browser_publication_receipts: actor puzzle_id
-puzzles_answers: id account_id puzzle_id choice correct created_at updated_at
 puzzles_daily: id day kind world_version definition created_at updated_at publication_id
 puzzles_publications: id
 puzzles_streaks: account_id last_completed current_streak best_streak created_at updated_at

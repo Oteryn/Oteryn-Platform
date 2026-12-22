@@ -26,8 +26,12 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
             Err(Error::Disabled)
         }
     }
-    fn deliverable(&self, rewards: &[Reward]) -> bool {
-        self.flags.rewards && rewards.iter().all(|r| self.rewards.delivers(r.kind))
+    /// A season that gives nothing cannot be published or sold.
+    fn deliverable<'a>(&self, rewards: impl Iterator<Item = &'a Reward>) -> bool {
+        let mut rewards = rewards.peekable();
+        self.flags.rewards
+            && rewards.peek().is_some()
+            && rewards.all(|r| self.rewards.delivers(r.kind))
     }
     /// Staff authority is checked inside the same transaction. Published
     /// definitions cannot be updated through this service.
@@ -39,7 +43,7 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         }
         let mut tx = crate::browser::begin(&self.pool).await?;
         self.authority.publish(&mut tx, actor).await?;
-        if !self.deliverable(&season.rewards) {
+        if !self.deliverable(season.rewards.iter()) {
             return Err(Error::RewardsUnavailable);
         }
         publish_definition(&mut tx, season).await?;
@@ -151,10 +155,7 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
             .bind(season).bind(account).fetch_all(&mut *tx).await? {
             rewards.push(self.reward_view(&row, progress)?);
         }
-        let deliverable = self.flags.rewards
-            && rewards
-                .iter()
-                .all(|view| self.rewards.delivers(view.definition.kind));
+        let deliverable = self.deliverable(rewards.iter().map(|view| &view.definition));
         let result = Overview {
             can_buy: self.flags.paid && !progress.paid && deliverable,
             deliverable,
@@ -389,7 +390,7 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         } else {
             self.live(&mut tx, season).await?;
             // Rewards never change after publication, so this holds until commit.
-            if !self.deliverable(&stored_rewards(&mut tx, season).await?) {
+            if !self.deliverable(stored_rewards(&mut tx, season).await?.iter()) {
                 return Err(Error::RewardsUnavailable);
             }
             self.payment

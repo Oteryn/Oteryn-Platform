@@ -7,9 +7,9 @@ import { pool } from '../helpers.mjs';
 const fixture = '019a541b-a000-7000-8000-000000000001';
 const cases = [
   { method: 'POST', path: '/{lang}/pass/{season}/buy', anonymous: 401, signed: 403,
-    source: 'crates/minigames/src/pass/repository.rs:71', form: { operation: fixture } },
+    source: 'crates/minigames/src/pass/repository.rs:75', form: { operation: fixture } },
   { method: 'POST', path: '/{lang}/pass/{season}/claim', anonymous: 401, signed: 403,
-    source: 'crates/minigames/src/pass/repository.rs:71', form: { operation: fixture, reward: fixture } },
+    source: 'crates/minigames/src/pass/repository.rs:75', form: { operation: fixture, reward: fixture } },
   { method: 'POST', path: '/{lang}/collection-pvp', anonymous: 403, signed: 503, restricted: 403,
     source: 'crates/minigames/src/collection_pvp/mod.rs:127', form: { op: 'create', capacity: '2' },
     charge: 'collection-pvp-action' },

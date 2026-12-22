@@ -1746,6 +1746,29 @@ async fn postgres_undeliverable_rewards_stop_publication_and_purchase() -> TestR
 }
 
 #[tokio::test]
+async fn postgres_season_without_rewards_is_not_sold() -> TestResult {
+    let db = Db::required().await?;
+    db.use_premium_rewards().await?;
+    let service = db.premium(true);
+    assert!(service.overview(db.account).await?.can_buy);
+    let mut tx = db.edit_published().await?;
+    sqlx::query("DELETE FROM pass_rewards WHERE season_id=$1")
+        .bind(db.season.id)
+        .execute(&mut *tx)
+        .await?;
+    db.commit_published(tx).await?;
+    let view = service.overview(db.account).await?;
+    assert!(view.rewards.is_empty() && !view.can_buy && !view.deliverable);
+    assert!(matches!(
+        service.buy(db.account, db.season.id, Uuid::now_v7()).await,
+        Err(Error::RewardsUnavailable)
+    ));
+    assert_eq!(db.balance().await?, 200);
+    assert!(!service.progress(db.account, db.season.id).await?.paid);
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_earned_premium_waits_for_the_flag_and_outlives_the_season() -> TestResult {
     let db = Db::required().await?;
     db.use_premium_rewards().await?;
@@ -1860,7 +1883,10 @@ async fn postgres_database_enforces_premium_reward_limits() -> TestResult {
     const SEASON: &str = "INSERT INTO pass_seasons (id,starts_at,ends_at,price) VALUES ($1,now()+interval '100 days',now()+interval '142 days',50)";
     const INSERT: &str = "INSERT INTO pass_rewards (id,season_id,track,xp,kind,grant_key,grant_revision,premium_days) VALUES (uuidv7(),$1,'free',5,$2,$3,'1',$4)";
     let refused = |result: std::result::Result<_, sqlx::Error>| match result {
-        Err(sqlx::Error::Database(error)) => error.code().as_deref() == Some("23514"),
+        // The guards of a published season use the same code without a constraint.
+        Err(sqlx::Error::Database(error)) => {
+            error.code().as_deref() == Some("23514") && error.constraint().is_some()
+        }
         _ => false,
     };
     // Each case publishes its own season, because rewards arrive only with it.
@@ -1936,11 +1962,13 @@ async fn postgres_published_season_never_changes() -> TestResult {
     };
     let before = facts().await?;
     let message = |result: std::result::Result<_, sqlx::Error>| match result {
-        Err(sqlx::Error::Database(error)) => error.message().to_owned(),
+        Err(sqlx::Error::Database(error)) => {
+            format!("{}: {}", error.code().unwrap_or_default(), error.message())
+        }
         Err(error) => format!("{error}"),
         Ok(()) => "accepted".to_owned(),
     };
-    let immutable = "published pass seasons are immutable";
+    let immutable = "23514: published pass seasons are immutable";
     for change in [
         "UPDATE pass_seasons SET price=1",
         "UPDATE pass_challenges SET target=1",
@@ -1952,7 +1980,7 @@ async fn postgres_published_season_never_changes() -> TestResult {
         let result = sqlx::query(change).execute(&db.pool).await.map(|_| ());
         assert_eq!(message(result), immutable, "{change}");
     }
-    let late = "challenges and rewards are added only when a season is published";
+    let late = "23514: challenges and rewards are added only when a season is published";
     for addition in [
         "INSERT INTO pass_challenges (id,season_id,source,metric,target,xp) VALUES (uuidv7(),$1,'portal','synthetic',1,1)",
         "INSERT INTO pass_rewards (id,season_id,track,xp,grant_key,grant_revision) VALUES (uuidv7(),$1,'paid',1,'synthetic.late','1')",

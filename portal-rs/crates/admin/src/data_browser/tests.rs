@@ -144,13 +144,29 @@ fn unlisted_columns_are_masked_and_read_only() {
     assert!(!masked("accounts", "status"));
     assert!(masked("accounts", "added_by_a_later_migration"));
     assert!(masked("table_added_by_a_later_migration", "status"));
-    // Season points and the paid track are worth Premium days.
-    for (table, column) in [
-        ("pass_progress", "xp"),
-        ("pass_progress", "paid"),
-        ("pass_challenge_progress", "amount"),
-    ] {
-        assert!(masked(table, column), "{table}.{column}");
+    // The season pass takes no staff edit at all: a deleted row could be earned
+    // or claimed again. Correct answers earn its points.
+    let season_pass: [(&str, &[&str]); 8] = [
+        ("puzzles_answers", &["account_id", "correct", "created_at"]),
+        ("pass_seasons", &["id", "starts_at", "ends_at", "price"]),
+        ("pass_challenges", &["id", "season_id", "target", "xp"]),
+        (
+            "pass_rewards",
+            &["id", "season_id", "track", "premium_days"],
+        ),
+        ("pass_progress", &["account_id", "season_id", "xp", "paid"]),
+        ("pass_challenge_progress", &["challenge_id", "amount"]),
+        ("pass_events", &["event_id", "amount", "occurred_at"]),
+        ("pass_claims", &["id", "reward_id", "delivery_id"]),
+    ];
+    for (table, columns) in season_pass {
+        for column in columns {
+            assert!(masked(table, column), "{table}.{column}");
+        }
+        assert!(
+            catalog::listed_columns().all(|(listed, _)| listed != table),
+            "{table} takes edits, inserts and deletes"
+        );
     }
 
     let mut previous = None;
