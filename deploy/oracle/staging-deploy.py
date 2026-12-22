@@ -60,22 +60,55 @@ STAGING_PSQL = ('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
                 '-U', 'portal', '-d', PORTAL_DB)
 MAIL_TLS_RENEWAL_SECONDS = 5 * 24 * 60 * 60
 MAIL_TLS_RECEIPT = 'mail-tls-renewed'
+# Features this stack cannot finish stay off:
+# - Season Pass rewards cannot be claimed yet, so passes are not sold.
+# - Bazaar needs its own Game peer, keys and fence files.
+# - The Store refuses services with coin maturity or coin operation
+#   authorization on. Sandbox refunds and staff commerce need coin maturity.
+# - Sex change is sold through the Store, not as a free portal service.
 OFF = (
     'GATEWAY_NATIVE_LOGIN_ENABLED', 'GATEWAY_NATIVE_PROTOCOL3_ENABLED',
     'GAME_AUTH_NATIVE_EVIDENCE_ENABLED', 'OTERYN_CHARACTER_COMMANDS_ENABLED',
     'OTERYN_CHARACTER_COMMAND_CREATE_ENABLED', 'OTERYN_CHARACTER_CREATE_WEB_ENABLED',
-    'OTERYN_ACCOUNT_BALANCE_ENABLED',
-    'OTERYN_SHOP_ENABLED', 'OTERYN_SHOP_TOP_UPS_ENABLED', 'OTERYN_SHOP_TEST_PAYMENTS_ENABLED',
-    'OTERYN_STORE_ENABLED', 'OTERYN_PAYMENTS_ENABLED', 'OTERYN_REFUNDS_ENABLED',
+    'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED', 'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
+    'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED', 'OTERYN_COINS_V2_WIRE',
+    'OTERYN_STORE_ENABLED', 'OTERYN_REFUNDS_ENABLED',
     'OTERYN_ADMIN_COMMERCE', 'OTERYN_SEASON_PASS_ENABLED', 'OTERYN_SEASON_PASS_WALLET_ENABLED',
     'OTERYN_BAZAAR_ENABLED', 'OTERYN_BAZAAR_MODERATION', 'OTERYN_BAZAAR_PROFILES',
     'OTERYN_BAZAAR_PROMOTIONS', 'OTERYN_GAME_WORLD_EVENT_GUILD_SEASON',
     'OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED', 'PORTAL_GAME_RESTORE_NOTICE_ENABLED',
     'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
-    'PANEL_PREMIUM_PAYMENTS', 'PORTAL_NATIVE_PROTOCOL3_ENABLED', 'PORTAL_NATIVE_RECOVERY_ENABLED',
+    'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED',
+    'PORTAL_NATIVE_PROTOCOL3_ENABLED', 'PORTAL_NATIVE_RECOVERY_ENABLED',
     'PORTAL_PLAYERDATA_G9_INGEST_ENABLED', 'PORTAL_PLAYERDATA_G10_INGEST_ENABLED',
     'PORTAL_PLAYERDATA_PROGRESS_INGEST_ENABLED', 'PORTAL_ACCOUNT_CLOSURE_ENABLED',
 )
+# Paid services run on the portal's built-in dummy payment provider, which it
+# accepts only outside production (owner decision 2026-12-22).
+SANDBOX_SALES_FLAGS = (
+    'OTERYN_PAYMENTS_ENABLED', 'OTERYN_WALLET_ENABLED', 'OTERYN_ACCOUNT_BALANCE_ENABLED',
+    'OTERYN_SHOP_ENABLED', 'OTERYN_SHOP_TOP_UPS_ENABLED', 'OTERYN_SHOP_TEST_PAYMENTS_ENABLED',
+    'OTERYN_SHOP_TRANSFERS_ENABLED', 'OTERYN_STORE_CODES_ENABLED',
+    'PORTAL_COIN_PURCHASES_ENABLED', 'PANEL_PREMIUM_PAYMENTS',
+)
+# Sandbox examples, not commercial prices: (key, UUIDv7, coins, price in grosze).
+SANDBOX_PACKAGES = (
+    ('test-coins-100', '019a0000-0000-7000-8000-0000000c0100', 100, 499),
+    ('test-coins-500', '019a0000-0000-7000-8000-0000000c0500', 500, 1999),
+)
+STORE_AUTHORITY = 'PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY'
+STORE_IDENTITY = 'PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY'
+PREMIUM_IDENTITY = 'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY'
+STORE_GAME_KEYS = (STORE_AUTHORITY, STORE_IDENTITY, PREMIUM_IDENTITY)
+STORE_KINDS = 'PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS'
+# SERVICE needs the Game catalogue and scenarios first, so only an explicit
+# host-file value adds it. The portal refuses COSMETIC purchases.
+STORE_DEFAULT_KINDS = ('ITEM', 'PREMIUM_TIME')
+STORE_ALLOWED_KINDS = (*STORE_DEFAULT_KINDS, 'SERVICE')
+STORE_CATALOG = 'store-catalog.json'
+STORE_CATALOG_MOUNT = '/run/store-catalog.json'
+STORE_CATALOG_MAX_BYTES = 16 * 1024 * 1024
+STORE_STATUS = 'store-status'
 CHARACTER_TLS_FILES = (
     'OTERYN_INTERNAL_TLS_CERT_FILE', 'OTERYN_INTERNAL_TLS_KEY_FILE',
     'OTERYN_INTERNAL_TLS_CLIENT_CA_FILE',
@@ -125,9 +158,10 @@ CHARACTER_KEYS = frozenset((
     'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_ENABLED', 'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES',
     'GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED', 'GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES',
     CUSTODY, WRAPPING_KEY, WITNESS, NATIVE_TLS_BIND, *NATIVE_TLS_FILES,
+    *STORE_GAME_KEYS, STORE_KINDS,
 ))
-# The deployed staging profile keeps the read-only public features. By design,
-# it has no Game or payment fixture configuration.
+# The deployed staging profile keeps the read-only public features. Sales run
+# on SANDBOX_SALES_FLAGS; the Game side comes only from the host file.
 PUBLIC_FLAGS = (
     'OTERYN_ACCOUNT_BADGES_ENABLED', 'OTERYN_ACCOUNT_EXPORT_ENABLED',
     'OTERYN_ATLAS_ENABLED', 'OTERYN_ATLAS_BESTIARY_ENABLED', 'OTERYN_ATLAS_DELIVERY_ENABLED',
@@ -741,6 +775,131 @@ def character_compose(values):
     return {'services': services, 'x-game-lcfa': game_lcfa} if services or game_lcfa else {}
 
 
+def valid_dns_san(value):
+    # The portal's rule for a client certificate identity.
+    return len(value) <= 253 and all(
+        re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?', label)
+        for label in value.split('.'))
+
+
+def character_identities(values):
+    """Yields each peer identity in the host file with the key that holds it."""
+    for key, value in values.items():
+        if key.endswith('_IDENTITY'):
+            yield key, value
+        elif key.endswith('_IDENTITIES'):
+            try:
+                grants = json.loads(value)
+            except ValueError:
+                grants = None
+            if not isinstance(grants, dict):
+                raise Refusal(f'character-services.env: {key} must be a JSON object')
+            for identity in grants:
+                yield key, identity
+
+
+def store_kinds(values):
+    if STORE_KINDS not in values:
+        return STORE_DEFAULT_KINDS
+    try:
+        kinds = json.loads(values[STORE_KINDS])
+    except ValueError:
+        kinds = None
+    if (not isinstance(kinds, list) or not kinds
+            or any(kind not in STORE_ALLOWED_KINDS for kind in kinds)
+            or len(set(kinds)) != len(kinds)):
+        raise Refusal(f'character-services.env: {STORE_KINDS} must be a JSON list of distinct '
+                      f'kinds from {", ".join(STORE_ALLOWED_KINDS)}')
+    return tuple(kinds)
+
+
+def store_catalogue():
+    """Returns the host's Store catalogue bytes, or None when the file is absent."""
+    refusal = f'{STORE_CATALOG} must be a root-owned regular file of 1 byte to 16 MiB, writable by root only'
+    try:
+        fd = os.open(ROOT / STORE_CATALOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refusal(refusal) from None
+    try:
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                    or (info.st_uid, info.st_gid) != (0, 0)
+                    or not 0 < info.st_size <= STORE_CATALOG_MAX_BYTES):
+                raise Refusal(refusal)
+            content = stream.read(STORE_CATALOG_MAX_BYTES + 1)
+    except OSError:
+        raise Refusal(refusal) from None
+    try:
+        catalogue = json.loads(content)
+    except (ValueError, RecursionError):
+        catalogue = None
+    # The portal's importer checks the offers. This only stops a wrong file
+    # before the serving stack is taken down.
+    if len(content) > STORE_CATALOG_MAX_BYTES or not isinstance(catalogue, dict):
+        raise Refusal(f'{STORE_CATALOG} must contain a JSON object')
+    return content
+
+
+def store_profile(values):
+    """Returns the Store settings, the catalogue to load and the status line."""
+    if values.get('OTERYN_WALLET_ENABLED', 'true') != 'true':
+        raise Refusal('character-services.env: OTERYN_WALLET_ENABLED must be on, sandbox sales use the wallet')
+    if not any(key in values for key in (*STORE_GAME_KEYS, STORE_KINDS)):
+        return {}, None, 'Store purchase off: no Game Store keys in character-services.env'
+    # The portal turns the Store off, or every internal route, without a clear
+    # error when one of these is missing or wrong, so refuse here instead.
+    require_character_keys(values, (*STORE_GAME_KEYS, CHARACTER_TLS_BIND, *CHARACTER_TLS_FILES,
+                                    'PORTAL_LCFA_INTERNAL_IDENTITY', 'OTERYN_LCFA_SOURCE_AUTHORITY'))
+    if values.get('OTERYN_LCFA_ENABLED', 'true') != 'true':
+        raise Refusal('character-services.env: OTERYN_LCFA_ENABLED must be on for the Store')
+    if values.get('PORTAL_GAME_RESTORE_NOTICE_ENABLED') == 'true':
+        require_character_keys(values, ('PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY',))
+    if not re.fullmatch(r'[A-Za-z0-9._:/-]{1,128}', values[STORE_AUTHORITY]):
+        raise Refusal(f'character-services.env: invalid value for {STORE_AUTHORITY}')
+    identities = list(character_identities(values))
+    for key in (STORE_IDENTITY, PREMIUM_IDENTITY):
+        if not valid_dns_san(values[key]):
+            raise Refusal(f'character-services.env: {key} must be one DNS name')
+        for other, identity in identities:
+            if other != key and identity.lower() == values[key].lower():
+                raise Refusal(f'character-services.env: {key} and {other} must be different')
+    kinds = store_kinds(values)
+    catalogue = store_catalogue()
+    status = (f'Store purchase on: {", ".join(kinds)}' if catalogue is not None
+              else f'Store purchase off: {STORE_CATALOG} is absent')
+    return {
+        STORE_KINDS: json.dumps(kinds, separators=(',', ':')),
+        # Accepted orders can still be delivered while purchase is off.
+        'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED': 'true',
+        'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED': 'true',
+        'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED': 'false' if catalogue is None else 'true',
+    }, catalogue, status
+
+
+def sandbox_sales(sha):
+    """Settings that need neither a host file nor a Game peer."""
+    def packages(rows):
+        return json.dumps(rows, separators=(',', ':'))
+
+    return {
+        **dict.fromkeys(SANDBOX_SALES_FLAGS, 'true'),
+        'OTERYN_SHOP_TEST_PAYMENT_KEY': random_hex_key(),
+        'OTERYN_SHOP_TOP_UP_PACKAGES': packages([
+            {'key': key, 'coins': coins, 'minor_units': price, 'currency': 'PLN'}
+            for key, _, coins, price in SANDBOX_PACKAGES]),
+        'PORTAL_COIN_PACKAGES': packages([
+            {'id': identifier, 'title': f'TEST {coins} coins', 'coins': coins,
+             'price': {'minor_units': price, 'currency': 'PLN', 'exponent': 2},
+             'valid_for_seconds': 300}
+            for _, identifier, coins, price in SANDBOX_PACKAGES]),
+        # Premium snapshots name the build that produced them.
+        'PLATFORM_BUILD_REVISION': sha,
+    }
+
+
 def random_hex_key():
     return hashlib.sha256(secrets.token_urlsafe(32).encode()).hexdigest()
 
@@ -802,6 +961,14 @@ def test_accounts():
 def configure(directory, sha):
     character = character_services_environment()
     listener = character_compose(character)
+    store, catalogue, store_status = store_profile(character)
+    write(directory / STORE_STATUS, store_status + '\n')
+    catalogue_path = directory / STORE_CATALOG
+    catalogue_path.unlink(missing_ok=True)
+    if catalogue is not None:
+        catalogue_path.write_bytes(catalogue)
+        # The portal container reads it as an unprivileged user.
+        catalogue_path.chmod(0o444)
     overlay = directory / CHARACTER_COMPOSE
     if listener:
         write(overlay, json.dumps(listener) + '\n')
@@ -850,7 +1017,9 @@ def configure(directory, sha):
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{ORIGIN}/en/unsubscribe', 'SSL_CERT_FILE': '/trust/ca.pem',
         'OTERYN_DATABASE_URL': f'postgres://portal:{db_password}@postgres:5432/{PORTAL_DB}',
     })
+    portal.update(sandbox_sales(sha))
     portal.update(character)
+    portal.update(store)
     if listener.get('x-game-lcfa'):
         portal['OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'] = character['OTERYN_LCFA_SOURCE_AUTHORITY']
     origin = public_origin()
@@ -883,7 +1052,7 @@ def configure(directory, sha):
     accounts = test_accounts()
     sensitive = [db_password, smtp_password, test_password, browser_password,
                  portal['OTERYN_MFA_KEY'], portal['OTERYN_RESET_DELIVERY_KEY'],
-                 portal['OTERYN_NOTIFY_UNSUBSCRIBE_KEY']]
+                 portal['OTERYN_NOTIFY_UNSUBSCRIBE_KEY'], portal['OTERYN_SHOP_TEST_PAYMENT_KEY']]
     sensitive.extend(value for entry in accounts.values() for value in entry.values())
     sensitive.extend(character.values())
     return smtp_password, test_password, accounts, sensitive
@@ -1070,6 +1239,18 @@ def seed_accounts(directory, accounts):
             raise Refusal(f'account seed failed for {email}') from None
 
 
+def seed_store_catalogue(directory):
+    catalogue = directory / STORE_CATALOG
+    if not catalogue.is_file():
+        return
+    try:
+        compose(directory, 'run', '--rm', '--no-deps', '-T', '--volume',
+                f'{catalogue}:{STORE_CATALOG_MOUNT}:ro', 'portal', 'seed', 'store-catalog', '-',
+                data=json.dumps({'file': STORE_CATALOG_MOUNT}).encode())
+    except subprocess.SubprocessError:
+        raise Refusal(f'the portal did not accept {STORE_CATALOG}') from None
+
+
 def seed(directory, entity, args, *, output=False):
     return compose(directory, 'run', '--rm', '--no-deps', '-T', 'portal',
                    'seed', entity, '-', data=json.dumps(args).encode(), output=output)
@@ -1100,7 +1281,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     compose(prepared, 'down', '--remove-orphans', '--timeout', '15',
             env={'COMPOSE_PROFILES': 'edge-tunnel,character-services'})
     # Optional files that the new configuration omits must not survive a replay.
-    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV):
+    for name in (CHARACTER_COMPOSE, CHARACTER_GATEWAY_ENV, STORE_CATALOG):
         if not (prepared / name).exists():
             (directory / name).unlink(missing_ok=True)
     for path in prepared.iterdir():
@@ -1118,6 +1299,7 @@ def replace_live_stack(directory, sha, smtp_password, accounts, sample_sql, tunn
     compose(directory, *oneoff, 'migrate')
     compose(directory, *oneoff, 'install-legal-pages')
     seed_accounts(directory, accounts)
+    seed_store_catalogue(directory)
     compose(directory, *STAGING_PSQL, data=REGISTRATION_POLICY, timeout=600)
     try:
         compose(directory, *STAGING_PSQL, data=sample_sql)
@@ -1548,6 +1730,7 @@ def deploy(directory, sha, spec, crates, lock, attempt=None):
         with tempfile.TemporaryDirectory(prefix='.prepare-', dir=directory) as temporary:
             prepared = Path(temporary)
             smtp_password, test_password, accounts, sensitive = configure(prepared, sha)
+            summary.extend(optional_text(prepared / STORE_STATUS).splitlines())
             replace_stack(directory, sha, smtp_password, accounts, sample_sql, prepared=prepared)
         outcome = 'passed'
         if spec == DEPLOY_ONLY:

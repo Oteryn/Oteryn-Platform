@@ -766,6 +766,9 @@ async fn sudo(
         return Ok(*response);
     }
     let hash = session_hash(&parts.headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let proof = credentials::prove_password(&service.pool, &hash, input.current_password)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut tx = service
         .pool
         .begin()
@@ -790,8 +793,8 @@ async fn sudo(
         &service.pool,
         &mut tx,
         id,
-        input.current_password,
-        password,
+        &proof,
+        &password,
         input.totp.as_deref(),
         false,
     )

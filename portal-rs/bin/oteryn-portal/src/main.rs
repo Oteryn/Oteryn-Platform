@@ -324,6 +324,8 @@ async fn run_configured(
         }
         Role::Serve => {
             use oteryn_identity::abuse::turnstile::Verifier;
+            let password_hash_limit = oteryn_identity::password::configure()?;
+            tracing::info!(password_hash_limit, "password hashing bounded");
             #[cfg(not(test))]
             let turnstile = Verifier::from_env()?;
             #[cfg(test)]

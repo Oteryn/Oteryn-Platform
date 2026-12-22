@@ -87,17 +87,8 @@ pub async fn consume(
     let Some((id, password_hash)) = pending else {
         return Ok(None);
     };
-    let password = password.to_owned();
-    let candidate = password_hash.clone();
-    let unavailable = |_| sqlx::Error::Protocol("password verification unavailable".into());
-    let argon2 = crate::recovery_key::Argon2Slot::acquire()
-        .await
-        .map_err(unavailable)?;
-    let verified = argon2
-        .run(move || crate::password::verify(&password, &candidate))
-        .await
-        .map_err(unavailable)?;
-    drop(argon2);
+    let verified =
+        crate::password::verify_blocking(password.to_owned(), password_hash.clone()).await?;
     if !verified {
         return Ok(None);
     }

@@ -444,10 +444,7 @@ pub async fn complete_with(
         Err(crate::breach::BreachError::Breached) => return Ok(Completion::Breached),
         Err(crate::breach::BreachError::Unavailable) => return Ok(Completion::Unavailable),
     }
-    let hash = tokio::task::spawn_blocking(move || password::hash(&input.password))
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(sqlx::Error::Protocol)?;
+    let hash = password::hash_blocking(input.password).await?;
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
     let id = lock_reset_owner(&mut tx, &normalize_email(&input.email)).await?;

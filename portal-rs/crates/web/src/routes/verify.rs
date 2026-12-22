@@ -715,13 +715,12 @@ async fn correct_pending_email(
     .bind(email)
     .fetch_optional(pool)
     .await?;
-    let account = tokio::task::spawn_blocking(move || match account {
+    let account = password::run_blocking(move || match account {
         Some((id, hash)) => Ok(password::verify(&password, &hash).then_some((id, hash))),
         // Spend the same policy-cost work for absent and ineligible accounts.
         None => password::hash(&password).map(|_| None),
     })
-    .await
-    .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))?
+    .await?
     .map_err(sqlx::Error::Protocol)?;
     let Some((id, hash)) = account else {
         return Ok(false);
