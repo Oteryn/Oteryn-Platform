@@ -56,6 +56,24 @@ row locks; account sets and wallet sets are ordered by UUID.
 | hash `0` of `admin-control-ownership`, `admin-control-http`; hash `17` | Control ownership → HTTP ownership → scope/request serialization; no RBAC acquired by workers. Staff console revalidates after ownership waits. |
 | `71140001`, `71140002` | Analytics ingest/retention and migration schema serialization before analytics fence/watermark rows; SQL up/down migrations included. |
 | hash `15120016` reminder JSON array | Reminder idempotency trigger in `20261115120016_fix_a2-15-migrations_reminders_and_expiry.sql`, before reminder uniqueness checks. |
+| `(20261124, day)` | Audit evidence day: sealing (`admin/audit_evidence/store.rs`) takes it exclusively; the evidence triggers in `20261124130006_gap66_audit_evidence.sql` try it shared. |
+| hash `20261207` | Operator command request by operation ID, after RBAC and before the command rows (`control/commands.rs`). |
+| hash `0` of `admin-control-delivery-identities` | Delivery identity writers, before the logical and transport tables are checked, including identities with no row yet. |
+| hash `93` | Collection PvP fixed-set purchase by account and set, before the purchase row. |
+| hash `431` | Wallet operation key shared by the coin and Store routes, before the first effect; `20261201150000_market_recovery_admission.sql` tries it and reports the key busy. |
+| hash `0` of `season-pass-buy:` / `season-pass-claim:` | Season pass purchase and claim by operation ID, before the progress and claim rows. |
+| hash `0` of `coin-refund:` | Refund request ID across both booking tables, after the purchase is prepared. |
+| hash `64601`, `64602` | Stripe evidence for one payment intent; reconciliation scan per environment and merchant (try lock). |
+| hash `64007` | Bazaar ending-soon notification boundary per listing, also taken by the notice trigger in `20261128124400_gap_store_9_bazaar_portal_notices.sql`. |
+| hash `0` of `native-world-routes:` | World route publication (exclusive) and admission readers (shared), before channel rows. |
+| hash `0` of `outbox-schedule:` | Outbox scheduler per schema and job kind. |
+| hash `22005162001` | Account export preparation, one at a time per owner (try lock). |
+| `('puzzles_daily' oid, day)` | Daily puzzle day: publication exclusive, readers shared. |
+| Session `(29, 'store_active_catalog' oid)` | A native Store listener holds it shared; writers of the active revision try the exclusive form (`20261218160040_store_native_catalog_pin.sql`). |
+| Session `(121250, 'pd_report_preferences' oid)` | Weekly report worker presence, shared. |
+| Session hash `0` of the schema and email-change role | Web and worker presence for email change, shared. |
+| Session migration keys (`db/lib.rs`) | One migrator at a time: the portal key and the SQLx key. |
+| Signed 64-bit source key; `(1467, hashtext(operation))` | Entitlement issuance: operation, then source (`20261209120000_ent_6_entitlement_issuance_functions.sql`, `store/entitlement_ledger.rs`). |
 | Test-only `600`, `64006`, `326787645`, hash `90101`, `hashtext` webhook keys | Fixture barriers/ledger serialization; not production lock participants. Tests that deliberately hold `71010` are blockers, not mutation implementations. |
 
 ## Authorization after waits
