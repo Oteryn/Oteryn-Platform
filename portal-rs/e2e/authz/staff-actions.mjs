@@ -25,14 +25,21 @@ export async function exercisePublication(request, locale, token, definition, ro
   const [version] = await query(`
     INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id
   `);
-  const [previous] = await query('SELECT version_id,previous_version_id FROM world_active_version WHERE singleton');
+  const [previous] = await query(`
+    SELECT version_id, previous_version_id, uuidv7() AS publication,
+           (extract(epoch FROM updated_at) * 1000000)::bigint::text AS revision
+    FROM world_active_version WHERE singleton
+  `);
   for (const [method, path] of publicationRoutes) {
     const { guard, source } = routes.find(r => r.listener === 'public' && r.method === method && r.path === path)
       .registrations[0];
     const world = path === '/admin/world';
     const allowed = guard.all.every(permission => definition.permissions.includes(permission))
       && (!world || definition.permissions.includes(guard.actions.publish));
-    const form = world ? { action: 'publish', version: version.id } : {
+    const form = world ? {
+      action: 'publish', version: version.id, publication_id: previous.publication,
+      expected_active: previous.version_id ?? '', expected_revision: previous.revision,
+    } : {
       action: 'fees', id: fee, coin_bps: '1000', gold_bps: '250', listing_fee: '0',
       promotion_price: '1', reason: 'Disposable authorization fixture',
     };

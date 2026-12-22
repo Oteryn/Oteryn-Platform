@@ -63,8 +63,10 @@ export async function exerciseNativeCheckout(request, locale, token, accountId, 
           }
           expect(await orderState(order)).toBe('awaiting_payment');
         }
-        const blocked = ownership && restricted;
-        const before = blocked || (method === 'POST' && !ownership) ? await snapshot() : null;
+        // A restricted payer still reads the order, without its payment actions.
+        const barred = ownership && restricted;
+        const blocked = barred && method === 'POST';
+        const before = barred || (method === 'POST' && !ownership) ? await snapshot() : null;
         const response = await request.fetch(target, {
           method, headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,
           ...(method === 'POST' && { form: { action: 'fail' } }),
@@ -74,13 +76,14 @@ export async function exerciseNativeCheckout(request, locale, token, accountId, 
           expect(response.status(), source).toBe(status);
           if (!accountId) expect(response.headers().location).toBe(`/${locale}/login`);
           if (method === 'HEAD') expect((await response.body()).length).toBe(0);
-          if (ownership && !blocked && method === 'GET') {
+          if (ownership && method === 'GET') {
             const html = await response.text();
             expect(/<html\b[^>]*\blang="(pl|en)"/.exec(html)?.[1], "checkout document locale").toBe(locale);
             const heading = locale === 'pl' ? 'Zakup monet w trybie testowym' : 'Sandbox coin checkout';
             expect(html.includes(`<h1>${heading}</h1>`), 'localized checkout heading').toBe(true);
             const payment = locale === 'pl' ? 'Zakończ płatność testową' : 'Complete test payment';
-            expect(html.includes(payment), 'awaiting order exposes the localized payment action').toBe(true);
+            expect(html.includes(payment), 'an eligible payer sees the localized payment action').toBe(!barred);
+            expect(html.includes('name="action"'), 'payment forms need an eligible payer').toBe(!barred);
           }
           if (ownership && !blocked && method === 'POST') {
             expect(response.headers().location).toBe(target);
@@ -91,7 +94,7 @@ export async function exerciseNativeCheckout(request, locale, token, accountId, 
             `, [order]);
             expect(intent).toEqual({ state: 'failed', code: 'COIN_ORDER_FAILED' });
           }
-          if (blocked) expect(await orderState(order)).toBe('awaiting_payment');
+          if (barred) expect(await orderState(order)).toBe('awaiting_payment');
           if (before) await verifyRefusal(before, blocked ? ['coin_purchase.payment_refused'] : []);
         } finally {
           await response.dispose();
