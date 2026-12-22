@@ -259,6 +259,11 @@ fn configuration_is_default_off_and_fails_closed() {
     let mut s = settings();
     s.max_pending_operations = 100001;
     cases.push(s);
+    for limit in [0, 100001] {
+        let mut s = settings();
+        s.max_pending_services = limit;
+        cases.push(s);
+    }
     let mut s = settings();
     s.source_authority.clear();
     cases.push(s);
@@ -3185,3 +3190,6 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     );
     db.finish().await;
 }
+
+#[path = "service_tests.rs"]
+mod service_tests;

@@ -112,6 +112,7 @@ status-reopened = Awaiting a new Game receipt after restore
 status-store-committed = Game receipt accepted
 status-store-rejected = Game recorded a rejection
 status-unit-state = Fulfilment unit state
+status-refund-owed = Refund owed to the player (coins)
 status-order = Store order
 status-revision = Source revision
 status-binding = Intent digest

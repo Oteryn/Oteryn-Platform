@@ -16,8 +16,9 @@ const EXEMPT: &[(&str, usize, &str)] = &[
     ),
     (
         "delivery.rs",
-        2,
-        "begin through Delivery::begin, which sets lock_timeout 3s and statement_timeout 5s",
+        4,
+        "three begin through Delivery::begin, which sets lock_timeout 3s and statement_timeout 5s; \
+         one is the refund savepoint inside such a transaction",
     ),
     (
         "premium_profile_b.rs",

@@ -3485,6 +3485,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "http",
+ "oteryn-characters",
  "oteryn-db",
  "oteryn-identity",
  "oteryn-internal-api",
