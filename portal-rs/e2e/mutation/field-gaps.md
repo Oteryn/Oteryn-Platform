@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 644 | 631 |
+| admin | 646 | 633 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -101,6 +101,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/character_cases.html:59` · `POST /admin/character-cases` · `character`, `destination`, `evidence`, `expected_revision`, `id`, `name`, `operation`, `reviewer`, `schedule`, `sex`, `ticket`, `vocation`, `world`
 - `templates/admin/character_cases.html:161` · `POST /admin/character-cases/review` · `decision`, `note`, `revision`
 - `templates/admin/character_corrections.html:10` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `{{ field.name }}`
+- `templates/admin/character_deletion.html:21` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `case_ref`, `schedule_operation_id`
 - `templates/admin/character_rename.html:9` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `evidence_ref`, `expected_revision`, `namelock_revision`, `namelock_stream`, `requested_name`
 - `templates/admin/character_sanctions.html:11` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `evidence_refs`, `kind`, `minutes`, `sanction_id`
 - `templates/admin/charts/index.html:19` · `GET /admin/charts` · `from`, `lang`, `range`, `to`, `world`

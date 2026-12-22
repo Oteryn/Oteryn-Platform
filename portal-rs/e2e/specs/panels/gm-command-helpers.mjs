@@ -177,14 +177,15 @@ export async function publishedCharacter(settings, lang, name, characterRevision
   const source_authority = settings.services.authority;
   const now = () => String(Math.floor(Date.now() / 1000));
   let revision = 0;
-  const publish = (current, atRevision) => {
+  const publish = (current, atRevision, deletion = null) => {
     revision += 1;
     return publishServices(settings.services, [['state', {
       contract_version: 2, operation: 'PublishCharacterServiceStateV2', source_authority,
       account_id: subject.account, character_id: subject.character, projection_epoch: subject.epoch,
       projection_revision: String(revision), source_observed_at: now(), character_revision: String(atRevision),
-      world_id: worldId, name: current, sex: null, lifecycle: 'ACTIVE',
-      deletion_operation_id: null, deletion_scheduled_at: null, deletion_effective_at: null,
+      world_id: worldId, name: current, sex: null, lifecycle: deletion ? 'DELETION_PENDING' : 'ACTIVE',
+      deletion_operation_id: deletion?.schedule ?? null, deletion_scheduled_at: deletion?.scheduled ?? null,
+      deletion_effective_at: deletion?.effective ?? null,
     }]]);
   };
   const refresh = async () => {

@@ -1,5 +1,7 @@
 //! ADM-01 receipts selected by the stored operation and version.
-use super::catalog::{ECONOMY_QUERIES, GAME_OPERATIONS, GameOperation, STAFF_OPERATIONS};
+use super::catalog::{
+    ECONOMY_QUERIES, GAME_OPERATIONS, GPO_OPERATIONS, GameOperation, STAFF_OPERATIONS,
+};
 use super::{signer, store};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock};
@@ -47,6 +49,7 @@ fn operation_schemas(
 ) -> Option<Validators> {
     GAME_OPERATIONS
         .iter()
+        .chain(GPO_OPERATIONS)
         .map(|op| ((op.name, None), operation_schema(op), ""))
         .chain(
             ECONOMY_QUERIES
@@ -88,7 +91,7 @@ pub(super) fn query_form<'a>(operation: &str, params: &'a Value) -> Option<&'a s
         .flatten()
 }
 
-pub(super) fn valid_phase2_params(operation: &str, params: &Value) -> bool {
+pub(crate) fn valid_phase2_params(operation: &str, params: &Value) -> bool {
     let form = query_form(operation, params);
     (operation != "analytics.query" || form.is_some())
         && (operation != "player.kick"
@@ -303,6 +306,9 @@ pub(crate) fn valid_operation_result(
     if !corrected(operation, params, result) {
         return false;
     }
+    if operation == super::catalog::DELETION_STATUS && !deletion_status(params, result) {
+        return false;
+    }
     let echoes: &[(&str, &str)] = match operation {
         "analytics.query" => {
             return query_form(operation, params).is_some_and(|form| {
@@ -409,6 +415,41 @@ fn previewed(request: &store::Request, preview: &Value, body: &Value) -> bool {
         })
 }
 
+/// A tombstone belongs to the schedule that was asked about.
+fn deletion_status(params: &Value, result: &Value) -> bool {
+    result.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| match key.as_str() {
+            "lifecycle" => true,
+            "tombstone_ref" => Some(value) == params.get("schedule_operation_id"),
+            "deletion_effective_at" | "finalized_at" | "source_observed_at" => decimal(value)
+                .and_then(|at| i64::try_from(at).ok())
+                .is_some_and(|at| OffsetDateTime::from_unix_timestamp(at).is_ok()),
+            _ => decimal(value).is_some(),
+        })
+    })
+}
+
+/// A positive number in the one spelling Game sends.
+fn decimal(value: &Value) -> Option<u64> {
+    let text = value.as_str()?;
+    text.parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0 && number.to_string() == text)
+}
+
+/// Whether the pinned envelope names this refusal.
+pub(super) fn known_error(code: &str) -> bool {
+    static CODES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        serde_json::from_str::<Value>(PINNED)
+            .ok()
+            .and_then(|schema| {
+                serde_json::from_value(schema.pointer("/$defs/ErrorCode/enum")?.clone()).ok()
+            })
+            .unwrap_or_default()
+    });
+    CODES.iter().any(|known| known == code)
+}
+
 /// Game returns the canonical spelling of the requested name at a later revision.
 fn renamed(params: &Value, result: &Value) -> bool {
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -471,6 +512,54 @@ pub(crate) fn matches_detail_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_status_result_belongs_to_the_schedule() -> Result<(), serde_json::Error> {
+        const OPERATION: &str = "character.deletion.status.get";
+        let read = |fixture: &str| serde_json::from_str::<Value>(fixture);
+        let request = read(include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-6/request.json"
+        ))?;
+        let params = &request["params"];
+        let pending = read(include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-6/succeeded-pending.json"
+        ))?["result"]
+            .clone();
+        let deleted = read(include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-6/succeeded-deleted.json"
+        ))?["result"]
+            .clone();
+        assert!(valid_phase2_params(OPERATION, params));
+        for result in [&pending, &deleted] {
+            assert!(valid_operation_result(OPERATION, 1, params, result));
+        }
+        for (result, field, wrong) in [
+            (
+                &deleted,
+                "tombstone_ref",
+                json!("019a5620-0000-7000-8000-000000000015"),
+            ),
+            (&deleted, "tombstone_ref", Value::Null),
+            (&deleted, "finalized_at", json!("9223372036854775807")),
+            (
+                &pending,
+                "tombstone_ref",
+                params["schedule_operation_id"].clone(),
+            ),
+            (&pending, "character_revision", json!("0")),
+            (&pending, "projection_epoch", json!("18446744073709551616")),
+            (&pending, "source_observed_at", json!("01")),
+            (&pending, "lifecycle", json!("ACTIVE")),
+        ] {
+            let mut changed = result.clone();
+            changed[field] = wrong;
+            assert!(
+                !valid_operation_result(OPERATION, 1, params, &changed),
+                "{field}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn adm2_receipt_requires_matching_effects_and_filters() -> Result<(), serde_json::Error> {

@@ -15,6 +15,7 @@ const seniorPermissions = [
   'game.node.read',
   'game.ops.logs.read',
   'game.ops.read',
+  'game.player.deletion.status.read',
   'game.player.item.compensate',
   'game.player.item.confiscate',
   'game.player.manage',

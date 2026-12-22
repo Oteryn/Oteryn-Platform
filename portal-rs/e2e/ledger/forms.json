@@ -2059,6 +2059,22 @@
     ]
   },
   {
+    "template": "templates/admin/character_deletion.html",
+    "line": 21,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "case_ref",
+      "schedule_operation_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/character_rename.html",
     "line": 9,
     "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",

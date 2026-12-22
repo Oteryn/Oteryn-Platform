@@ -484,6 +484,20 @@
       ]
     },
     {
+      "source": "templates/admin/character_deletion.html:21",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.deletion.status.get",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "schedule_operation_id",
+        "case_ref"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/character_rename.html:9",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.rename.staff",
@@ -6836,7 +6850,7 @@
       "route": "/console/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "handler": "preview"
         }
       ]
@@ -6866,7 +6880,7 @@
       "route": "/console/commands/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "handler": "advance"
         }
       ]
@@ -6876,7 +6890,7 @@
       "route": "/console/commands/{id}/sudo",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:34",
+          "source": "crates/admin/src/console/commands.rs:35",
           "handler": "sudo"
         }
       ]
@@ -6956,7 +6970,7 @@
       "route": "/console/integrity/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "handler": "typed_preview"
         }
       ]
@@ -7826,7 +7840,7 @@
       "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:34",
+          "source": "crates/admin/src/console/character_actions.rs:37",
           "handler": "preview"
         }
       ]
