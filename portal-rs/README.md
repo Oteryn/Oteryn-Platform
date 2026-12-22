@@ -265,7 +265,8 @@ page states no figure; the sign-in burst test on CI supplies one for its runner.
 `portal_password_hash_wait_seconds_total`. The average wait is the rate of the
 last one divided by the rate of `portal_password_hashes_total`. The small
 separate bounds on recovery-key work still apply inside this one, so recovery
-requests cannot fill the queue used by sign-in.
+requests cannot fill the queue used by sign-in. Recovery work waits in the same
+queue, so it slows down while many players sign in.
 
 ## Staff invitations
 

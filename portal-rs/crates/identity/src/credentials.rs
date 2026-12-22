@@ -111,19 +111,17 @@ impl Credentials {
         // `step_up::verify` rechecks the stored key under the account lock.
         let prepared = self.prepare_step_up(session_hash, &input.step_up).await?;
         // Password hashing may queue, so it also ends before the transaction starts.
+        // Every refusal costs the same work, whichever proof was wrong.
         let current = prove_password(&self.pool, session_hash, input.current_password).await?;
-        let replacement = match current {
-            PasswordProof(None) => None,
-            PasswordProof(Some(_)) => Some(password::hash_blocking(input.password).await?),
-        };
+        let replacement = password::hash_blocking(input.password).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let Some((account, hash)) = authenticated(&mut tx, session_hash).await? else {
             return Ok(Outcome::Refused);
         };
-        let Some(replacement) = replacement.filter(|_| current.proves(&hash)) else {
+        if !current.proves(&hash) {
             return Ok(Outcome::Refused);
-        };
+        }
         // The change revokes the recovery key, so while one is confirmed the
         // password alone (which the mailbox can reset) is not enough.
         let mfa = mfa::Mfa::configured(self.pool.clone()).ok();
