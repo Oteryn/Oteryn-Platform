@@ -109,8 +109,18 @@ export const profiles = [
     env: {
       PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY: 'store.money.e2e.oteryn.test',
       PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY: 'oteryn-game/store-consumer',
-      PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS: '["ITEM"]',
+      PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS: '["ITEM","SERVICE","COSMETIC"]',
       PRODUCTS_ENTITLEMENTS_STORE_PURCHASES_PER_ACCOUNT_PER_MINUTE: '60',
+      // The portal checkout checks the buyer's character only when a Game roster producer is known.
+      PORTAL_LCFA_INTERNAL_IDENTITY: 'roster.money.e2e.oteryn.test',
+      // The portal rename that excludes a Store rename of the same character.
+      OTERYN_CHARACTER_SERVICES_ENABLED: 'true',
+      OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY: characterSourceAuthority,
+      OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY: 'money-e2e',
+      OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '1',
+      OTERYN_CHARACTER_RENAME_PRODUCT_ID: 'character.rename',
+      OTERYN_CHARACTER_RENAME_PRODUCT_VERSION: '1',
+      OTERYN_CHARACTER_RENAME_PRICE: '70',
     },
   },
   {

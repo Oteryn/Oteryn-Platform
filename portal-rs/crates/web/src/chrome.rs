@@ -521,7 +521,13 @@ pub async fn render_with_chrome(
                         &chrome.text("error-403-ticket-sign-in-unavailable"),
                     )
                 }
-                _ => oteryn_ui::error(&chrome, status),
+                _ => response
+                    .extensions()
+                    .get::<oteryn_ui::RefusalMessage>()
+                    .map_or_else(
+                        || oteryn_ui::error(&chrome, status),
+                        |message| oteryn_ui::error_with_message(&chrome, status, &message.0),
+                    ),
             };
             for name in [
                 header::ALLOW,

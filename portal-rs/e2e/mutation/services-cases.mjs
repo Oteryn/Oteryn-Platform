@@ -103,7 +103,7 @@ test('Game publication drives character deletion scheduling and cancellation exa
     const pathname = `/${lang}/account/characters/${characterId}/services`;
     const status = lang === 'pl' ? 'Zgłoszenie oczekuje na potwierdzenie przez grę.'
       : 'Your request is pending confirmation by the game.';
-    const error = lang === 'pl' ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.';
+    const error = lang === 'pl' ? 'Sprawdź dane formularza i potwierdzenie.' : 'Check your form input and confirmation.';
     const commandRoute = '/internal/v2/game-auth/character-commands';
     const commandAuthority = game.env.PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY;
     const operationState = request => query(
