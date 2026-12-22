@@ -823,9 +823,12 @@ def guard_for(files, file, url, method, permission, permissions):
             result["all"].append(permissions[required])
             if method == "post":
                 actions = section(files[file], r'let permission = match form.action.as_str\(\) \{(.*?)_ =>')
+                arms = re.findall(r'((?:"[^"]+"\s*\|\s*)*"[^"]+")\s*=>\s*Permission::(\w+)', actions)
+                if len(arms) != actions.count("=>"):
+                    raise ValueError("unresolved world action permission arm")
                 result["actions"] = {
                     action: permissions[name]
-                    for action, name in re.findall(r'"([^"]+)" => Permission::(\w+)', actions)
+                    for alternatives, name in arms for action in re.findall(r'"([^"]+)"', alternatives)
                 }
         if group == "admin/src/console/mod.rs" and path != "/console":
             feature = path.rsplit("/", 1)[1]

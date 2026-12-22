@@ -9570,6 +9570,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9760,6 +9761,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9783,6 +9785,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9843,6 +9846,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"

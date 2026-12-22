@@ -198,6 +198,9 @@ class AuthorizationInventory(unittest.TestCase):
         )
         approval = routes["POST", "/admin/commerce/approvals/{id}"]["actions"]
         self.assertEqual(approval["refund-coins"], permissions["ReconcilePayments"])
+        world = routes["POST", "/admin/world"]["actions"]
+        self.assertEqual(world["publish"], permissions["ActivateGameCatalogSnapshots"])
+        self.assertEqual(world["rollback"], permissions["ActivateGameCatalogSnapshots"])
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 
