@@ -54,7 +54,7 @@ The kind is part of the catalogue bytes, so the change gives a new `catalog_revi
 - Platform refuses with `PURCHASE_DISABLED` unless `SERVICE` is in `enabled_unit_kinds`.
 - Funding uses the rule of `ITEM` units: matured coins only. (r2) Where [coin maturity](OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md) is active, `SERVICE` is not sold yet: the answer is `PURCHASE_DISABLED`, with no debit, never an endless `503`. Its v2 purchase route needs a later amendment.
 - (r2) The purchase transaction reserves incoming Wallet capacity for the full price, so that a later refund always fits under the balance limit. The reservation also blocks closing the account through Platform. A refund consumes it, a `COMMITTED` receipt releases it. Without capacity the answer is `OFFER_UNAVAILABLE`, with no debit.
-- (r2) Pending `SERVICE` deliveries can wait for the player, so they do not count towards `max_pending_operations`. Instead one account may have at most 32 undecided `SERVICE` units. Above that the answer is `OFFER_UNAVAILABLE`, with no debit.
+- (r2) Pending `SERVICE` deliveries can wait for the player, so they do not count towards `max_pending_operations`. Instead they have two limits of their own: at most 32 undecided `SERVICE` units for one account, and `max_pending_services` (default 10000) for all accounts together, so that the shared feed stays bounded. Above either limit a `SERVICE` purchase gets `OFFER_UNAVAILABLE`, with no debit.
 - (r2) Character name and sex change also exist as Character Authority commands (portal). Only one of the two paths may be open for a character. In the purchase transaction Platform answers `OFFER_UNAVAILABLE`, with no debit, for `store:character-name-change` and `store:character-sex-change` while such a command is undecided for that character. Platform also refuses to issue one while a `SERVICE` unit with `grant_key` `store:character-name-change` or `store:character-sex-change` is undecided for it. If a portal command still arrives while Game holds a Store name or sex change, Game finally refuses it with `CHAR_CMD_LIFECYCLE_CONFLICT`, so the two never wait for each other. Delivery contract §3 keeps Profile D for the portal commands. The Store offers follow this amendment. The two paths have separate prices, and the portal sex change is free today: the owner decides about that before the offer goes on sale.
 
 The check before purchase does not replace the decision at delivery. The state can change between the two (§4).
@@ -193,7 +193,7 @@ Rollback: remove `SERVICE` from `enabled_unit_kinds`. Paid operations keep being
 17. (r2) Restore Game to before a refund request that was already settled: Game publishes no second receipt for either operation.
 18. (r2) Portal rename and Store rename for the same character: only one is open at a time.
 19. (r2) A refused purchase releases the reserved name.
-20. (r2) The 33rd undecided service of one account is refused with no debit. The purchases of other accounts go on.
+20. (r2) The 33rd undecided service of one account is refused with no debit. The purchases of other accounts go on. At `max_pending_services` only `SERVICE` purchases are refused.
 21. (r2) Refund request and rejection in both orders, also across a restore: no operation stays pending or outstanding.
 22. (r2) Chargeback of the funding purchase while the delivery is pending: the reversed coins do not become spendable again.
 23. (r2) Coin maturity active, or a revision that still holds the offer as another kind: terminal refusal, no debit.
