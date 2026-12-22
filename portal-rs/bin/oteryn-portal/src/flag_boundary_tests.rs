@@ -2062,6 +2062,7 @@ mod flag_boundary {
         "OTERYN_REFUNDS_ENABLED",
         "OTERYN_REPORTS_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED",
         "OTERYN_SECURITY_WIZARD_ENABLED",
         "OTERYN_SHOP_ENABLED",
@@ -2239,7 +2240,15 @@ mod flag_boundary {
                     ),
                     (
                         "{commerce_action}",
-                        &["grant", "revoke", "adjust", "reconcile", "refund"],
+                        &[
+                            "grant",
+                            "revoke",
+                            "adjust",
+                            "reconcile",
+                            "refund",
+                            "service-refund",
+                            "service-refund-payout",
+                        ],
                     ),
                     (
                         "{agent_op}",

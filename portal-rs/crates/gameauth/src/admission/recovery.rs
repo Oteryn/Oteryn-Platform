@@ -671,11 +671,7 @@ pub(super) async fn prepare_recovery(
     let signer = issuer.signer()?;
     // Read the committed route records after acquiring the World fence.
     let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    sqlx::query("SET LOCAL lock_timeout = '2s'")
-        .execute(&mut *tx)
+        .begin_with(store::BEGIN)
         .await
         .map_err(|_| Error::Unavailable)?;
     store::lock(&mut tx, request.attempt_ref.as_bytes()).await?;
@@ -783,16 +779,15 @@ pub(super) async fn prepare_recovery(
     let candidate = target(&mut tx, issuer, runtime, request, &bound, now).await?;
     // The trust self-check is refreshed before the issuer clock is read.
     signer.prepare_on(&mut tx).await?;
-    let iat = u64::try_from(store::now(&mut tx).await? / 1000).map_err(|_| Error::Unavailable)?;
-    grant::revalidate(
+    let checked_at = grant::revalidate(
         &mut tx,
         runtime,
         bound.world,
         &candidate.route,
         &candidate.report,
-        iat as i64,
     )
     .await?;
+    let iat = u64::try_from(checked_at).map_err(|_| Error::Unavailable)?;
     grant::unshared(
         &mut tx,
         bound.world,
@@ -813,14 +808,12 @@ pub(super) async fn prepare_recovery(
     })?;
     let exp = iat + u64::from(issuer.ttl_seconds);
     let token = signer.sign_async(&payload, exp, iat).await?;
-    let signed_at = store::now(&mut tx).await?.div_euclid(1000);
     grant::revalidate(
         &mut tx,
         runtime,
         bound.world,
         &candidate.route,
         &candidate.report,
-        signed_at,
     )
     .await?;
     grant::unshared(

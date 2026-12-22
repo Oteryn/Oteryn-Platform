@@ -107,7 +107,8 @@ impl ServiceTokens {
 pub struct AdmissionConfig {
     pub enabled: bool,
     pub tokens: Option<ServiceTokens>,
-    /// Authenticated service requests per minute, bounded to 1..=600.
+    /// Authenticated service requests per minute, from 1 to
+    /// [`AdmissionConfig::MAX_REQUESTS_PER_MINUTE`]. Every other value refuses all requests.
     pub requests_per_minute: u32,
     /// The grant signer the authority signs with, for replay re-signing (§6.2).
     /// When set, attempt records keep the signing input, never the token.
@@ -123,6 +124,14 @@ impl AdmissionConfig {
     /// Login contract §10. All players share this budget: they reach the issuer
     /// through one Gateway credential.
     pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 600;
+    /// The highest budget a deployment may set (login contract §10).
+    pub const MAX_REQUESTS_PER_MINUTE: u32 = 2000;
+
+    /// Whether the budget is inside its range. The routes and the readiness
+    /// check share this rule, so a release is not ready when it would refuse logins.
+    pub fn budget_in_range(&self) -> bool {
+        (1..=Self::MAX_REQUESTS_PER_MINUTE).contains(&self.requests_per_minute)
+    }
 
     /// Shared issuer budget refusals served by this process.
     pub fn budget_refusals() -> u64 {
@@ -264,20 +273,33 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
     } else {
         2
     };
-    if !app.config.enabled || !(1..=600).contains(&app.config.requests_per_minute) {
+    if !app.config.enabled || !app.config.budget_in_range() {
         return refusal_for(Error::Unavailable, attempt.as_deref(), protocol, &[]);
     }
-    if let Err(error) = tokio::time::timeout_at(
+    let charged = tokio::time::timeout_at(
         deadline,
         store::budget(&app.db, app.config.requests_per_minute),
     )
     .await
-    .unwrap_or(Err(Error::Unavailable))
-    {
-        record_budget_refusal(&BUDGET_REFUSALS, &error);
-        return refusal_for(error, attempt.as_deref(), protocol, &[]);
+    .unwrap_or(Err(Error::Unavailable));
+    let decoded = AdmissionRequest::decode_with(&raw, app.config.protocol3.is_some());
+    if let Err(error) = charged {
+        // A login can commit after its caller stopped waiting. Its repeat still
+        // gets the stored answer when the budget is spent. Every other request
+        // gets the same refusal, whatever the read found.
+        let repeated = match (error, &decoded) {
+            (Error::RateLimited, Ok(request)) => matches!(
+                tokio::time::timeout_at(deadline, store::is_live_repeat(&app.db, request)).await,
+                Ok(Ok(true))
+            ),
+            _ => false,
+        };
+        if !repeated {
+            record_budget_refusal(&BUDGET_REFUSALS, &error);
+            return refusal_for(error, attempt.as_deref(), protocol, &[]);
+        }
     }
-    let decoded = match AdmissionRequest::decode_with(&raw, app.config.protocol3.is_some()) {
+    let decoded = match decoded {
         Ok(decoded) => decoded,
         Err(error) => return refusal_for(error, attempt.as_deref(), protocol, &[]),
     };
@@ -345,7 +367,7 @@ async fn recovery_front(
             None,
         )));
     };
-    if !app.config.enabled || !(1..=600).contains(&app.config.requests_per_minute) {
+    if !app.config.enabled || !app.config.budget_in_range() {
         return Err(Box::new(recovery_refusal(
             RecoveryError::Unavailable,
             attempt.as_deref(),

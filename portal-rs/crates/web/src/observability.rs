@@ -141,6 +141,20 @@ impl Telemetry {
             u8::from(recent_import_failure),
             oteryn_gameauth::admission::AdmissionConfig::budget_refusals(),
         );
+        let hashing = oteryn_identity::password::hash_stats();
+        let _ = writeln!(
+            output,
+            "# TYPE portal_password_hash_limit gauge\nportal_password_hash_limit {}\n\
+             # TYPE portal_password_hash_in_use gauge\nportal_password_hash_in_use {}\n\
+             # TYPE portal_password_hash_waiting gauge\nportal_password_hash_waiting {}\n\
+             # TYPE portal_password_hashes_total counter\nportal_password_hashes_total {}\n\
+             # TYPE portal_password_hash_wait_seconds_total counter\nportal_password_hash_wait_seconds_total {}",
+            hashing.limit,
+            hashing.in_use,
+            hashing.waiting,
+            hashing.started,
+            hashing.waited.as_secs_f64(),
+        );
         let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writeln!(output, "# TYPE portal_http_requests_total counter");
         for (route, stats) in routes.iter() {

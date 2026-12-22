@@ -1407,6 +1407,13 @@ async fn sudo(
         .await
         .map_err(|e| e.status())?;
     let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
+    let password = oteryn_identity::credentials::prove_password(
+        &state.pool,
+        &proof.session_hash,
+        form.password,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut tx = state
         .pool
         .begin()
@@ -1440,8 +1447,8 @@ async fn sudo(
         &state.pool,
         &mut tx,
         account,
-        form.password,
-        hash,
+        &password,
+        &hash,
         code,
         requires_totp,
     )

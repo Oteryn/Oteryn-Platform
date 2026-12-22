@@ -417,10 +417,10 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/{lang}/league` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/league/prediction` | minigames | OTERYN_LEAGUE_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/admin/pass/operator` | minigames | OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
-| `/{lang}/pass` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/pass/{season}/buy` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/pass/{season}/claim` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
-| `/{lang}/pass/{season}/progress` | minigames | OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/pass` | minigames | OTERYN_PREMIUM_ENABLED, OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_REWARDS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/pass/{season}/buy` | minigames | OTERYN_PREMIUM_ENABLED, OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_REWARDS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/pass/{season}/claim` | minigames | OTERYN_PREMIUM_ENABLED, OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_REWARDS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/pass/{season}/progress` | minigames | OTERYN_PREMIUM_ENABLED, OTERYN_SEASON_PASS_ENABLED, OTERYN_SEASON_PASS_REWARDS_ENABLED, OTERYN_SEASON_PASS_WALLET_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/puzzles` | minigames | OTERYN_DAILY_PUZZLES_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/puzzles/{id}/answer` | minigames | OTERYN_DAILY_PUZZLES_ENABLED | anonymous/player | pending | NOT_RUN |
 | `/{lang}/puzzles/{id}/image` | minigames | OTERYN_DAILY_PUZZLES_ENABLED | anonymous/player | pending | NOT_RUN |

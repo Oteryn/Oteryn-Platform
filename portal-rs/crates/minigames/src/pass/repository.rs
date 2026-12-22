@@ -1,5 +1,5 @@
 use super::*;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Row, postgres::PgRow};
 
 #[derive(Debug)]
 pub struct Passes<A, P, R> {
@@ -26,6 +26,13 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
             Err(Error::Disabled)
         }
     }
+    /// A season that gives nothing cannot be published or sold.
+    fn deliverable<'a>(&self, rewards: impl Iterator<Item = &'a Reward>) -> bool {
+        let mut rewards = rewards.peekable();
+        self.flags.rewards
+            && rewards.peek().is_some()
+            && rewards.all(|r| self.rewards.delivers(r.kind))
+    }
     /// Staff authority is checked inside the same transaction. Published
     /// definitions cannot be updated through this service.
     pub async fn publish(&self, actor: Uuid, season: &Season) -> Result<()> {
@@ -36,6 +43,9 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         }
         let mut tx = crate::browser::begin(&self.pool).await?;
         self.authority.publish(&mut tx, actor).await?;
+        if !self.deliverable(season.rewards.iter()) {
+            return Err(Error::RewardsUnavailable);
+        }
         publish_definition(&mut tx, season).await?;
         tx.commit().await?;
         Ok(())
@@ -141,19 +151,14 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
             challenges.push(ChallengeView { definition: Challenge { id:row.try_get("id")?, source, metric:row.try_get("metric")?, target:row.try_get("target")?, xp:row.try_get("xp")? }, amount:row.try_get("amount")? });
         }
         let mut rewards = Vec::new();
-        for row in sqlx::query("SELECT r.id,r.track,r.xp,r.grant_key,r.grant_revision,c.id AS operation,c.delivery_id AS delivery FROM pass_rewards r LEFT JOIN pass_claims c ON c.reward_id=r.id AND c.season_id=r.season_id AND c.account_id=$2 WHERE r.season_id=$1 ORDER BY r.xp,r.track,r.id")
+        for row in sqlx::query("SELECT r.id,r.track,r.xp,r.kind,r.grant_key,r.grant_revision,r.premium_days,c.id AS operation,c.delivery_id AS delivery FROM pass_rewards r LEFT JOIN pass_claims c ON c.reward_id=r.id AND c.season_id=r.season_id AND c.account_id=$2 WHERE r.season_id=$1 ORDER BY r.xp,r.track,r.id")
             .bind(season).bind(account).fetch_all(&mut *tx).await? {
-            let paid=match row.try_get::<String,_>("track")?.as_str() { "paid"=>true,"free"=>false,_=>return Err(Error::Denied) };
-            let definition=Reward { id:row.try_get("id")?, paid, xp:row.try_get("xp")?, grant_key:row.try_get("grant_key")?, grant_revision:row.try_get("grant_revision")? };
-            let claim = row.try_get::<Option<Uuid>, _>("operation")?
-                .map(|operation| row.try_get("delivery").map(|delivery| Claim { operation, delivery }))
-                .transpose()?;
-            let eligible=self.flags.rewards && claim.is_none() && progress.xp>=definition.xp && (!paid || (self.flags.paid && progress.paid));
-            rewards.push(RewardView {
-                operation: Uuid::now_v7(),definition,claim,eligible});
+            rewards.push(self.reward_view(&row, progress)?);
         }
+        let deliverable = self.deliverable(rewards.iter().map(|view| &view.definition));
         let result = Overview {
-            can_buy: self.flags.paid && !progress.paid,
+            can_buy: self.flags.paid && !progress.paid && deliverable,
+            deliverable,
             season,
             ends_at: row.try_get("ends_at")?,
             price: row.try_get("price")?,
@@ -163,6 +168,50 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         };
         tx.commit().await?;
         Ok(result)
+    }
+    /// A purchase already recorded keeps its paid rewards, whatever the sales
+    /// flag says now.
+    fn reward_view(&self, row: &PgRow, progress: Progress) -> Result<RewardView> {
+        let definition = stored_reward(row)?;
+        let claim = row
+            .try_get::<Option<Uuid>, _>("operation")?
+            .map(|operation| {
+                row.try_get("delivery").map(|delivery| Claim {
+                    operation,
+                    delivery,
+                })
+            })
+            .transpose()?;
+        let eligible = self.flags.rewards
+            && self.rewards.delivers(definition.kind)
+            && claim.is_none()
+            && progress.xp >= definition.xp
+            && (!definition.paid || progress.paid);
+        Ok(RewardView {
+            operation: Uuid::now_v7(),
+            definition,
+            claim,
+            eligible,
+        })
+    }
+    /// Premium rewards the account earned in seasons that have ended. They stay
+    /// claimable, so an outage at the end of a season cannot cost earned days.
+    /// Unclaimed rewards come first, so the limit drops only old receipts.
+    pub async fn past_rewards(&self, account: Uuid) -> Result<Vec<PastReward>> {
+        self.enabled()?;
+        if !valid_id(account) {
+            return Err(Error::Invalid);
+        }
+        let mut tx = crate::browser::begin_read_snapshot(&self.pool).await?;
+        self.authority.account_snapshot(&mut tx, account).await?;
+        let mut past = Vec::new();
+        for row in sqlx::query("SELECT p.season_id,p.xp AS earned,p.paid,r.id,r.track,r.xp,r.kind,r.grant_key,r.grant_revision,r.premium_days,c.id AS operation,c.delivery_id AS delivery FROM pass_progress p JOIN pass_seasons s ON s.id=p.season_id JOIN pass_rewards r ON r.season_id=p.season_id LEFT JOIN pass_claims c ON c.reward_id=r.id AND c.season_id=r.season_id AND c.account_id=p.account_id WHERE p.account_id=$1 AND s.ends_at<=statement_timestamp() AND r.kind='PREMIUM_TIME' AND p.xp>=r.xp AND (r.track='free' OR p.paid) ORDER BY c.id IS NOT NULL,s.ends_at DESC,r.xp,r.track,r.id LIMIT 200")
+            .bind(account).fetch_all(&mut *tx).await? {
+            let progress = Progress { xp: row.try_get("earned")?, paid: row.try_get("paid")? };
+            past.push(PastReward { season: row.try_get("season_id")?, reward: self.reward_view(&row, progress)? });
+        }
+        tx.commit().await?;
+        Ok(past)
     }
     /// Only a trusted producer invokes this method; it is never mounted as a
     /// browser endpoint. Duplicate immutable facts contribute at most once.
@@ -340,6 +389,10 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
             }
         } else {
             self.live(&mut tx, season).await?;
+            // Rewards never change after publication, so this holds until commit.
+            if !self.deliverable(stored_rewards(&mut tx, season).await?.iter()) {
+                return Err(Error::RewardsUnavailable);
+            }
             self.payment
                 .debit(&mut tx, account, operation, price)
                 .await?;
@@ -411,21 +464,10 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
             });
         }
         let (progress, _) = Self::lock_progress(&mut tx, account, season).await?;
-        let row = sqlx::query("SELECT track,xp,grant_key,grant_revision FROM pass_rewards WHERE id=$1 AND season_id=$2")
+        let row = sqlx::query("SELECT id,track,xp,kind,grant_key,grant_revision,premium_days FROM pass_rewards WHERE id=$1 AND season_id=$2")
             .bind(reward).bind(season).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
-        let track: String = row.try_get("track")?;
-        if !matches!(track.as_str(), "free" | "paid") {
-            return Err(Error::Denied);
-        }
-        let definition = Reward {
-            id: reward,
-            paid: track == "paid",
-            xp: row.try_get("xp")?,
-            grant_key: row.try_get("grant_key")?,
-            grant_revision: row.try_get("grant_revision")?,
-        };
-        if progress.xp < definition.xp || (definition.paid && (!self.flags.paid || !progress.paid))
-        {
+        let definition = stored_reward(&row)?;
+        if progress.xp < definition.xp || (definition.paid && !progress.paid) {
             return Err(Error::Denied);
         }
         let already_claimed: bool = sqlx::query_scalar(
@@ -439,12 +481,16 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         if already_claimed {
             return Err(Error::Conflict);
         }
-        self.live(&mut tx, season).await?;
+        // Points stop at the end of the season. Premium days earned before then
+        // stay claimable; a cosmetic keeps the season limit.
+        if definition.kind != RewardKind::PremiumTime {
+            self.live(&mut tx, season).await?;
+        }
         let delivery = self
             .rewards
-            .enqueue(&mut tx, account, operation, &definition)
+            .enqueue(&mut tx, account, season, operation, &definition)
             .await?;
-        if !valid_id(delivery) {
+        if !delivery_id(delivery) {
             return Err(Error::Unavailable);
         }
         sqlx::query("INSERT INTO pass_claims (id,account_id,season_id,reward_id,delivery_id) VALUES ($1,$2,$3,$4,$5)")
@@ -490,10 +536,40 @@ pub(super) async fn publish_definition(
                 .bind(c.id).bind(season.id).bind(c.source.key()).bind(&c.metric).bind(c.target).bind(c.xp).execute(&mut **tx).await?;
     }
     for r in &season.rewards {
-        sqlx::query("INSERT INTO pass_rewards (id,season_id,track,xp,grant_key,grant_revision) VALUES ($1,$2,$3,$4,$5,$6)")
-                .bind(r.id).bind(season.id).bind(if r.paid {"paid"} else {"free"}).bind(r.xp).bind(&r.grant_key).bind(&r.grant_revision).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO pass_rewards (id,season_id,track,xp,kind,grant_key,grant_revision,premium_days) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+                .bind(r.id).bind(season.id).bind(if r.paid {"paid"} else {"free"}).bind(r.xp).bind(r.kind.key()).bind(&r.grant_key).bind(&r.grant_revision).bind(r.premium_days).execute(&mut **tx).await?;
     }
     Ok(())
+}
+
+fn stored_reward(row: &PgRow) -> Result<Reward> {
+    Ok(Reward {
+        id: row.try_get("id")?,
+        paid: match row.try_get::<String, _>("track")?.as_str() {
+            "paid" => true,
+            "free" => false,
+            _ => return Err(Error::Denied),
+        },
+        xp: row.try_get("xp")?,
+        kind: match row.try_get::<String, _>("kind")?.as_str() {
+            "COSMETIC" => RewardKind::Cosmetic,
+            "PREMIUM_TIME" => RewardKind::PremiumTime,
+            _ => return Err(Error::Denied),
+        },
+        grant_key: row.try_get("grant_key")?,
+        grant_revision: row.try_get("grant_revision")?,
+        premium_days: row.try_get("premium_days")?,
+    })
+}
+
+async fn stored_rewards(tx: &mut Transaction<'_, Postgres>, season: Uuid) -> Result<Vec<Reward>> {
+    sqlx::query("SELECT id,track,xp,kind,grant_key,grant_revision,premium_days FROM pass_rewards WHERE season_id=$1")
+        .bind(season)
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .map(stored_reward)
+        .collect()
 }
 
 /// The caller holds the account's season progress lock.

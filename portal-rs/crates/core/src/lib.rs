@@ -59,6 +59,8 @@ pub struct Config {
     pub bind: SocketAddr,
     /// PostgreSQL connection string.
     database_url: String,
+    /// Connection limit of the process's main pool; `None` keeps the default.
+    pub database_max_connections: Option<u32>,
 }
 
 impl std::fmt::Debug for Config {
@@ -67,6 +69,7 @@ impl std::fmt::Debug for Config {
             .field("environment", &self.environment)
             .field("bind", &self.bind)
             .field("database_url", &"<redacted>")
+            .field("database_max_connections", &self.database_max_connections)
             .finish()
     }
 }
@@ -99,10 +102,22 @@ impl Config {
         })?;
         let database_url =
             lookup("OTERYN_DATABASE_URL").ok_or(ConfigError::Missing("OTERYN_DATABASE_URL"))?;
+        let database_max_connections = lookup("OTERYN_DATABASE_MAX_CONNECTIONS")
+            .map(|raw| {
+                raw.parse::<u32>()
+                    .ok()
+                    .filter(|n| raw == n.to_string() && (2..=256).contains(n))
+                    .ok_or(ConfigError::Invalid {
+                        key: "OTERYN_DATABASE_MAX_CONNECTIONS",
+                        value: raw,
+                    })
+            })
+            .transpose()?;
         Ok(Self {
             environment,
             bind,
             database_url,
+            database_max_connections,
         })
     }
 
@@ -160,6 +175,47 @@ mod tests {
             ])),
             Err(ConfigError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn database_max_connections_is_optional_and_bounded() -> Result<(), ConfigError> {
+        let read = |value: Option<&str>| {
+            Config::from_lookup(|key| match key {
+                "OTERYN_DATABASE_URL" => Some("x".to_owned()),
+                "OTERYN_DATABASE_MAX_CONNECTIONS" => value.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert_eq!(read(None)?.database_max_connections, None);
+        for (raw, expected) in [("2", 2), ("16", 16), ("256", 256)] {
+            assert_eq!(read(Some(raw))?.database_max_connections, Some(expected));
+        }
+        for raw in [
+            "",
+            "0",
+            "1",
+            "257",
+            "-1",
+            "+16",
+            "016",
+            " 16",
+            "16 ",
+            "1.5",
+            "many",
+            "4294967297",
+        ] {
+            assert!(
+                matches!(
+                    read(Some(raw)),
+                    Err(ConfigError::Invalid {
+                        key: "OTERYN_DATABASE_MAX_CONNECTIONS",
+                        ..
+                    })
+                ),
+                "{raw:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

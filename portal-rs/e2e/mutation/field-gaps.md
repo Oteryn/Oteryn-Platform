@@ -8,14 +8,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 660 | 647 |
+| admin | 666 | 653 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
 | web | 91 | 91 |
 | bazaar | 90 | 90 |
 | wiki | 68 | 68 |
-| minigames | 52 | 52 |
+| minigames | 59 | 59 |
 | community | 47 | 47 |
 | world | 34 | 34 |
 | support | 32 | 32 |
@@ -31,6 +31,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 ## admin
 
 - `crates/admin/src/commerce/operation_status.html:14` · `GET /admin/commerce/operation-status` · `id`, `source`
+- `crates/admin/src/commerce/operation_status.html:50` · `POST /admin/commerce/service-refund` · `reason`, `request_id`, `target`
+- `crates/admin/src/commerce/operation_status.html:50` · `POST /admin/commerce/service-refund-payout` · `reason`, `request_id`, `target`
 - `crates/admin/src/commerce/page.html:8` · `GET /admin/commerce/wallet` · `account`
 - `crates/admin/src/commerce/page.html:17` · `GET /admin/commerce` · `lang`, `premium_account`
 - `crates/admin/src/commerce/page.html:38` · `POST /admin/commerce/adjust` · `amount`, `days`, `reason`, `reason_code`, `request_id`, `target`
@@ -390,10 +392,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/collection/pvp.html:161` · `POST /{lang}/collection-pvp` · `id`, `op`
 - `templates/collection/pvp.html:205` · `POST /{lang}/collection-pvp` · `id`, `op`, `price`, `request`, `version`
 - `templates/minigames/league.html:38` · `POST /{lang}/league/prediction` · `choice`, `epoch`, `event`, `generation`, `revision`, `world`
-- `templates/pass/operator.html:43` · `POST /{lang}/admin/pass/operator` · `definition`
+- `templates/pass/operator.html:45` · `POST /{lang}/admin/pass/operator` · `action`, `definition`, `reward_days`, `reward_kind`, `reward_points`, `reward_track`
 - `templates/pass/page.html:24` · `POST /{lang}/pass/{season}/buy` · `operation`
-- `templates/pass/page.html:43` · `POST /{lang}/pass/{season}/progress` · `challenge`
-- `templates/pass/page.html:73` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`
+- `templates/pass/page.html:46` · `POST /{lang}/pass/{season}/progress` · `challenge`
+- `templates/pass/page.html:76` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`
+- `templates/pass/page.html:111` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`
 
 ## community
 

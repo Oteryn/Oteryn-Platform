@@ -28,12 +28,40 @@
   <section class="op-stack" aria-labelledby="record-title">
     <h2 id="record-title">{{ locale.text("status-record") }}</h2>
     <dl>
-      {% for fact in evidence.0 %}
+      {% for fact in evidence.facts %}
       <dt>{{ locale.text(fact.label) }}</dt>
       <dd>{{ fact.value }}</dd>
       {% endfor %}
     </dl>
   </section>
+  {% if let Some(refund) = evidence.refund %}
+  <section class="op-stack" aria-labelledby="service-refund-title">
+    {% if refund.payout %}
+    <h2 id="service-refund-title">{{ locale.text("service-refund-payout") }}</h2>
+    <p>{{ locale.text("service-refund-payout-note") }}</p>
+    {% else %}
+    <h2 id="service-refund-title">{{ locale.text("service-refund") }}</h2>
+    <p>{{ locale.text("service-refund-note") }}</p>
+    {% endif %}
+    <p>{{ locale.text("status-amount") }}: {{ refund.coins }}</p>
+    {% if let Some(waiting) = refund.waiting %}
+    <p role="status">{{ locale.text(waiting) }}</p>
+    {% else %}
+    <form class="op-stack" method="post" action="/admin/commerce/{% if refund.payout %}service-refund-payout{% else %}service-refund{% endif %}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="target" value="{{ refund.unit }}">
+      <input type="hidden" name="request_id" value="{{ request }}">
+      <label class="op-field">{{ locale.text("reason-choice") }}
+        <select class="op-input" name="reason" required>
+          <option value=""></option>
+          <option value="refund_requested">{{ locale.text("reason-refund-requested") }}</option>
+        </select>
+      </label>
+      <button class="op-button" type="submit">{{ locale.text("submit") }}</button>
+    </form>
+    {% endif %}
+  </section>
+  {% endif %}
   {% else if lookup.is_some() %}
   <p role="status">{{ locale.text("status-absent") }}</p>
   {% endif %}

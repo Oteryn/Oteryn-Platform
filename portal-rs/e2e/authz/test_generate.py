@@ -201,6 +201,10 @@ class AuthorizationInventory(unittest.TestCase):
         world = routes["POST", "/admin/world"]["actions"]
         self.assertEqual(world["publish"], permissions["ActivateGameCatalogSnapshots"])
         self.assertEqual(world["rollback"], permissions["ActivateGameCatalogSnapshots"])
+        season_pass = routes["POST", "/{lang}/admin/pass/operator"]
+        self.assertEqual(season_pass["all"], ["admin.access", "events.publish"])
+        self.assertEqual(season_pass["actions"], {"publish-premium": permissions["ManagePremiumTime"]})
+        self.assertNotIn("actions", routes["GET", "/{lang}/admin/pass/operator"])
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 

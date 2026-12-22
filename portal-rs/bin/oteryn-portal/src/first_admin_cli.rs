@@ -250,9 +250,8 @@ async fn create_account(pool: &PgPool, email: &str, locale: &str) -> Result<Uuid
     breach::check(&breach::Checker::from_env(pool.clone()), &password)
         .await
         .map_err(Error::Breach)?;
-    let hash = tokio::task::spawn_blocking(move || password::hash(&password))
+    let hash = password::hash_blocking(password)
         .await
-        .map_err(|_| Error::HashUnavailable)?
         .map_err(|_| Error::HashUnavailable)?;
 
     let mut tx = pool

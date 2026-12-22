@@ -87,6 +87,9 @@ impl AdmissionAuthority for Unavailable {
         Box::pin(async { Err(Error::Unavailable) })
     }
 }
+/// One round trip for the transaction and its lock wait limit.
+pub(super) const BEGIN: &str =
+    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '2s'";
 pub(super) async fn lock(connection: &mut PgConnection, key: &[u8]) -> Result<(), Error> {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&key[..8]);
@@ -149,29 +152,31 @@ pub(super) async fn prepare_admission(
     // The route reads must see a publisher that committed while we waited
     // for the World fence, even if the connection has a different default.
     let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    sqlx::query("SET LOCAL lock_timeout = '2s'")
-        .execute(&mut *tx)
+        .begin_with(BEGIN)
         .await
         .map_err(|_| Error::Unavailable)?;
     // A transaction lock also covers the absent-row case across all processes.
     lock(&mut tx, request.attempt_ref.as_bytes()).await?;
     // Locate without a row lock; account/security writers always lock the account first.
-    let located = sqlx::query_scalar::<_, Uuid>(
-        "SELECT account_id FROM native_admissions WHERE attempt_ref=$1",
+    // One attempt_ref namespace with §19.4 recoveries: every writer of either
+    // table holds the attempt lock, so no row can appear after this read.
+    let (located, recovered): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT (SELECT account_id FROM native_admissions WHERE attempt_ref=$1), EXISTS(SELECT 1 FROM native_recoveries WHERE attempt_ref=$1)",
     )
     .bind(request.attempt_ref)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|_| Error::Unavailable)?;
     let account_lock = match located {
         Some(account) => accounts.state(&mut tx, account).await.map(Some),
         None => Ok(None),
     };
-    let existing = sqlx::query("SELECT account_id, security_generation, ticket_hash, request_digest, response_body, expires_at_ms FROM native_admissions WHERE attempt_ref = $1 FOR UPDATE")
-        .bind(request.attempt_ref).fetch_optional(&mut *tx).await.map_err(|_| Error::Unavailable)?;
+    let existing = if located.is_some() {
+        sqlx::query("SELECT account_id, security_generation, ticket_hash, request_digest, response_body, expires_at_ms FROM native_admissions WHERE attempt_ref = $1 FOR UPDATE")
+            .bind(request.attempt_ref).fetch_optional(&mut *tx).await.map_err(|_| Error::Unavailable)?
+    } else {
+        None
+    };
     if let Some(row) = existing {
         let ticket: Vec<u8> = row
             .try_get("ticket_hash")
@@ -250,13 +255,6 @@ pub(super) async fn prepare_admission(
             response,
         });
     }
-    // One attempt_ref namespace with §19.4 recoveries, under the same lock.
-    let recovered: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_recoveries WHERE attempt_ref = $1)")
-            .bind(request.attempt_ref)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| Error::Unavailable)?;
     if recovered {
         return Err(Error::AttemptConflict.into());
     }
@@ -431,6 +429,9 @@ async fn refusal_channels(
         None => Ok(Vec::new()),
     }
 }
+/// Charges every request, a repeated login included. To spare the repeat, the
+/// charge would have to wait for a lookup or hold the shared row during one. A
+/// later refund could not take back a refusal that the extra charge had caused.
 pub(super) async fn budget(pool: &PgPool, limit: u32) -> Result<(), Error> {
     use sha2::Digest;
     let count: i64 = sqlx::query_scalar("INSERT INTO native_admission_budgets (credential_hash, window_start, requests) VALUES ($1, clock_timestamp(), 1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE native_admission_budgets.requests + 1 END, window_start = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE native_admission_budgets.window_start END RETURNING requests")
@@ -440,6 +441,25 @@ pub(super) async fn budget(pool: &PgPool, limit: u32) -> Result<(), Error> {
     } else {
         Ok(())
     }
+}
+/// The primary key is the only condition, so any request costs one index probe.
+pub(super) const LIVE_REPEAT: &str = "SELECT ticket_hash, request_digest, expires_at_ms, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint FROM native_admissions WHERE attempt_ref = $1";
+/// Whether this exact request is a committed admission that can still be
+/// replayed. It takes no lock and decides nothing else: the admission
+/// transaction repeats these checks under its locks, with all others.
+pub(super) async fn is_live_repeat(
+    pool: &PgPool,
+    request: &AdmissionRequest,
+) -> Result<bool, Error> {
+    let stored: Option<(Vec<u8>, Vec<u8>, i64, i64)> = sqlx::query_as(LIVE_REPEAT)
+        .bind(request.attempt_ref)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok(stored.is_some_and(|(ticket, digest, expires, now)| {
+        bool::from(ticket.ct_eq(request.ticket_hash()) & digest.ct_eq(request.digest()))
+            && wire::replay_validity(expires, now).is_ok()
+    }))
 }
 
 async fn final_validity(

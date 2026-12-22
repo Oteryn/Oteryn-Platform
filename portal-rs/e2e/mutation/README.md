@@ -121,7 +121,7 @@ Temporary Game producers supply the profile, character-service and recruitment
 prerequisites through the existing internal ingress. The cases run from
 `matrix.spec.mjs` under the publisher configuration.
 
-The documented unavailable views cover collection deck creation/deletion, battle start/turn/forfeit, season-pass purchase/claim, daily puzzle answers, and collection PvP and set purchases. The harness has no accepted collection ownership/progress adapter, season-pass authority adapters, daily puzzle catalogue, or the collection PvP gameplay and wallet adapters. The standard matrix proves that the character creation form persists one pending command. The publisher matrix proves the terminal receipt, durable portfolio, and visible creation result.
+The documented unavailable views cover collection deck creation/deletion, battle start/turn/forfeit, season-pass purchase/claim without a season, daily puzzle answers, and collection PvP and set purchases. The harness has no accepted collection ownership/progress adapter, active season, daily puzzle catalogue, or the collection PvP gameplay and wallet adapters. The standard matrix proves that the character creation form persists one pending command. The publisher matrix proves the terminal receipt, durable portfolio, and visible creation result.
 
 Additional refusal boundaries were verified in all four projects. Hunt sharing
 returns 503 because the browser composition closes the share route pending its

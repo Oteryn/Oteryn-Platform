@@ -222,6 +222,42 @@ impl Ledger {
         )
         .await
     }
+    /// An earned season pass reward is the authority for this grant: the caller
+    /// names the reward and the stored row gives the days. The request identity
+    /// is fixed by account, season, reward and track, so a repeat returns the
+    /// first grant. The result pairs that identity with the entitlement.
+    pub async fn grant_pass_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account: Uuid,
+        season: Uuid,
+        reward: Uuid,
+    ) -> Result<(Uuid, Entitlement), Error> {
+        if !self.enabled {
+            return Err(Error::Disabled);
+        }
+        let row = sqlx::query("SELECT r.track,r.premium_days FROM pass_progress p JOIN pass_rewards r ON r.season_id=p.season_id WHERE p.account_id=$1 AND p.season_id=$2 AND r.id=$3 AND r.kind='PREMIUM_TIME' AND p.xp>=r.xp AND (r.track='free' OR (r.track='paid' AND p.paid)) FOR UPDATE OF p")
+            .bind(account).bind(season).bind(reward).fetch_optional(&mut **tx).await?.ok_or(Error::Denied)?;
+        let track: String = row.try_get("track")?;
+        let days: i32 = row.try_get("premium_days")?;
+        if !(1..=PASS_REWARD_MAX_DAYS).contains(&days) {
+            return Err(Error::Denied);
+        }
+        let request = pass_request(account, season, reward, &track);
+        let entitlement = self
+            .authorized_in(
+                tx,
+                account,
+                &Mutation {
+                    account,
+                    request,
+                    change: Change::Grant(u16::try_from(days).map_err(|_| Error::Denied)?),
+                    reason: format!("season-pass:{season}:{reward}"),
+                },
+            )
+            .await?;
+        Ok((request, entitlement))
+    }
     pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
@@ -469,6 +505,17 @@ impl Ledger {
         })
         .await
     }
+}
+fn pass_request(account: Uuid, season: Uuid, reward: Uuid, track: &str) -> Uuid {
+    let mut digest = Sha256::new();
+    digest.update(b"season-pass:premium:v1");
+    for id in [account, season, reward] {
+        digest.update(id.as_bytes());
+    }
+    digest.update(track.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest.finalize()[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 fn timestamp(value: i64) -> Result<OffsetDateTime, Error> {
     OffsetDateTime::from_unix_timestamp(value).map_err(|_| Error::Unavailable)

@@ -730,3 +730,259 @@ async fn rotated_credentials_share_budget_row() -> TestResult {
     assert_eq!(rows, 1, "one gateway budget");
     db.close().await
 }
+
+/// Login contract §10: the highest budget a deployment may set.
+const HIGHEST_BUDGET: u32 = 2000;
+
+impl Database {
+    fn budget_router(&self, requests_per_minute: u32) -> axum::Router {
+        router(
+            self.pool.clone(),
+            AdmissionConfig {
+                enabled: true,
+                tokens: Some(self.tokens.clone()),
+                requests_per_minute,
+                protocol3: Some(Protocol3 {
+                    runtime: Default::default(),
+                    handles: Handles::Off,
+                }),
+                ..Default::default()
+            },
+            Arc::new(TestAccounts),
+            Arc::new(TestAuthority(None)),
+        )
+    }
+    /// A window that starts now and has already counted `requests`.
+    async fn set_budget(&self, requests: i64) -> TestResult {
+        let updated = sqlx::query(
+            "UPDATE native_admission_budgets SET window_start = clock_timestamp(), requests = $1",
+        )
+        .bind(requests)
+        .execute(&self.pool)
+        .await?;
+        assert_eq!(updated.rows_affected(), 1);
+        Ok(())
+    }
+    /// The counter of every budget row.
+    async fn budgets(&self) -> Result<Vec<i64>, sqlx::Error> {
+        sqlx::query_scalar("SELECT requests FROM native_admission_budgets")
+            .fetch_all(&self.pool)
+            .await
+    }
+}
+async fn post_to(
+    app: axum::Router,
+    route: &str,
+    raw: Vec<u8>,
+) -> Result<(StatusCode, Option<String>, Vec<u8>), Box<dyn std::error::Error>> {
+    let response = app
+        .oneshot(
+            Request::post(format!("/internal/v1/game-auth/{route}"))
+                .header("Authorization", format!("Bearer {CURRENT}"))
+                .body(Body::from(raw))?,
+        )
+        .await?;
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()?;
+    let body = to_bytes(response.into_body(), 8192).await?.to_vec();
+    Ok((status, retry_after, body))
+}
+/// A success body without the only member that changes with the clock.
+fn without_validity(raw: &[u8]) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut value: serde_json::Value = serde_json::from_slice(raw)?;
+    assert!(value["grant"]["valid_for_seconds"].is_i64());
+    value["grant"]["valid_for_seconds"] = serde_json::Value::Null;
+    Ok(value)
+}
+
+#[tokio::test]
+async fn db_login_budget_accepts_2000_and_refuses_2001() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    // Above the range the route answers before it counts anything.
+    assert_eq!(
+        send(db.budget_router(HIGHEST_BUDGET + 1), CURRENT, body()).await?,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Error::Unavailable.body(Some(ATTEMPT))
+        )
+    );
+    assert!(db.budgets().await?.is_empty());
+    // A malformed request creates the row; the login is request 2000.
+    let highest = db.budget_router(HIGHEST_BUDGET);
+    assert_eq!(
+        send(highest.clone(), CURRENT, b"{".to_vec()).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    db.set_budget(1999).await?;
+    assert_eq!(
+        send(highest.clone(), CURRENT, body()).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(db.budgets().await?, [2000]);
+    let next = body().replace_bytes(ATTEMPT.as_bytes(), Uuid::now_v7().to_string().as_bytes());
+    assert_eq!(
+        send(highest, CURRENT, next).await?.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn db_recovery_budget_accepts_2000_and_refuses_2001() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let recover = include_bytes!(
+        "../../../../../docs/contracts/fixtures/native-gateway-protocol3-v1/recover-request.json"
+    );
+    let revoke = include_bytes!(
+        "../../../../../docs/contracts/fixtures/native-gateway-protocol3-v1/recover-revoke-request.json"
+    );
+    for (route, raw) in [
+        ("native-recoveries", &recover[..]),
+        ("native-recoveries/revoke", &revoke[..]),
+    ] {
+        let (status, _, _) =
+            post_to(db.budget_router(HIGHEST_BUDGET + 1), route, raw.to_vec()).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{route}");
+        assert!(db.budgets().await?.is_empty(), "{route}");
+    }
+    // Recovery is off in this composition, so its own answer is also 503. The
+    // charge shows that the request passed the range check.
+    let (status, _, _) = post_to(
+        db.budget_router(HIGHEST_BUDGET),
+        "native-recoveries",
+        recover.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(db.budgets().await?, [1]);
+    let (status, _, _) = post_to(
+        db.budget_router(HIGHEST_BUDGET),
+        "native-recoveries/revoke",
+        revoke.to_vec(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(db.budgets().await?, [2]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn db_spent_budget_still_answers_a_committed_login() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let first = send(db.router(), CURRENT, body()).await?;
+    assert_eq!(first.0, StatusCode::OK);
+    db.set_budget(600).await?;
+    let repeat = send(db.router(), CURRENT, body()).await?;
+    assert_eq!(repeat.0, StatusCode::OK);
+    assert_eq!(without_validity(&repeat.1)?, without_validity(&first.1)?);
+    assert_eq!(db.count().await?, 1);
+    // The repeat is charged too, in the same row.
+    assert_eq!(db.budgets().await?, [601]);
+    // The transaction still decides: a suspended account is refused.
+    sqlx::query("UPDATE accounts SET state = 'suspended'")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        send(db.router(), CURRENT, body()).await?,
+        (
+            StatusCode::UNAUTHORIZED,
+            Error::SecurityDenied.body(Some(ATTEMPT))
+        )
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn db_spent_budget_refuses_every_other_request_alike() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    assert_eq!(send(db.router(), CURRENT, body()).await?.0, StatusCode::OK);
+    db.set_budget(600).await?;
+    let unknown = Uuid::now_v7().to_string();
+    let refused = |attempt: Option<&str>| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("60".to_owned()),
+            Error::RateLimited.body(attempt),
+        )
+    };
+    let requests = [
+        (
+            "different ticket",
+            body().replace_bytes(TICKET.as_bytes(), b"another-synthetic-ticket"),
+            Some(ATTEMPT),
+        ),
+        (
+            "different digest",
+            body().replace_bytes(b"0.1.0+test", b"0.1.1+test"),
+            Some(ATTEMPT),
+        ),
+        (
+            "unknown attempt",
+            body().replace_bytes(ATTEMPT.as_bytes(), unknown.as_bytes()),
+            Some(unknown.as_str()),
+        ),
+        (
+            "malformed with the stored attempt",
+            body().replace_bytes(b"\"channel_id\":null,", b""),
+            Some(ATTEMPT),
+        ),
+        ("not JSON", b"{".to_vec(), None),
+    ];
+    let mut charged: i64 = 600;
+    for (name, raw, attempt) in requests {
+        let answer = post_to(db.router(), "native-admissions", raw).await?;
+        assert_eq!(answer, refused(attempt), "{name}");
+        charged += 1;
+        assert_eq!(db.budgets().await?, [charged], "{name}");
+    }
+    // Expired, and with less than the one second that a replay needs.
+    for expires in [
+        "0",
+        "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint + 900",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE native_admissions SET expires_at_ms = {expires}"
+        )))
+        .execute(&db.pool)
+        .await?;
+        let answer = post_to(db.router(), "native-admissions", body()).await?;
+        assert_eq!(answer, refused(Some(ATTEMPT)), "{expires}");
+    }
+    assert_eq!(db.count().await?, 1);
+    db.close().await
+}
+
+#[tokio::test]
+async fn db_spent_budget_lookup_uses_the_primary_key() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut tx = db.pool.begin().await?;
+    // The table is empty here; without this the planner may prefer to scan it.
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await?;
+    let query = store::LIVE_REPEAT.replace("$1", &format!("'{ATTEMPT}'::uuid"));
+    let plan: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {query}")))
+            .fetch_all(&mut *tx)
+            .await?;
+    let plan = plan.join("\n");
+    assert!(plan.contains("native_admissions_pkey"), "{plan}");
+    assert!(plan.contains("attempt_ref = "), "{plan}");
+    assert!(!plan.contains("Filter"), "{plan}");
+    tx.rollback().await?;
+    db.close().await
+}

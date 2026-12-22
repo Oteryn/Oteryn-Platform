@@ -100,7 +100,7 @@ impl Tickets {
         let principal = self.oauth.verify(&mut tx, bearer, true).await?;
         let family: Option<Uuid> = sqlx::query_scalar("SELECT d.id FROM device_sessions d JOIN oauth_tokens t ON d.enrollment_token_id=t.id::text WHERE t.access_hash=$1 AND d.account_id=$2 AND d.game_generation::text=$3 AND d.native_generation::text=$4 AND d.revoked_at IS NULL AND d.absolute_expires_at>extract(epoch FROM clock_timestamp()) AND d.idle_expires_at>extract(epoch FROM clock_timestamp()) FOR SHARE OF d")
             .bind(&Sha256::digest(bearer.as_bytes())[..]).bind(principal.account_id).bind(principal.game_generation.to_string()).bind(principal.native_generation.to_string()).fetch_optional(&mut *tx).await.map_err(|_| Error::Unavailable)?;
-        let issued = issue_on_connection(&mut tx, principal, family).await?;
+        let (issued, _) = issue_on_connection(&mut tx, principal, family).await?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         Ok(issued)
     }
@@ -192,22 +192,26 @@ impl std::fmt::Debug for Issued {
 }
 
 /// Shared issuer for already locked native authority; all effects belong to the caller.
+/// Returns the ticket and its stored expiry in Unix seconds.
 pub(crate) async fn issue_on_connection(
     db: &mut PgConnection,
     principal: Principal,
     family: Option<Uuid>,
-) -> Result<Issued, Error> {
+) -> Result<(Issued, i64), Error> {
     validate(principal)?;
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|_| Error::Unavailable)?;
     let ticket = URL_SAFE_NO_PAD.encode(secret);
-    sqlx::query("INSERT INTO game_login_tickets (ticket_hash, account_id, game_generation, native_generation, audience, expires_at, device_family_id) VALUES ($1,$2,$3,$4,'oteryn-native-game-gateway',clock_timestamp() + interval '60 seconds',$5)")
+    let expires_at: i64 = sqlx::query_scalar("INSERT INTO game_login_tickets (ticket_hash, account_id, game_generation, native_generation, audience, expires_at, device_family_id) VALUES ($1,$2,$3,$4,'oteryn-native-game-gateway',clock_timestamp() + interval '60 seconds',$5) RETURNING floor(extract(epoch FROM expires_at))::bigint")
         .bind(&Sha256::digest(ticket.as_bytes())[..]).bind(principal.account_id)
         .bind(principal.game_generation.to_string()).bind(principal.native_generation.to_string()).bind(family)
-        .execute(db).await.map_err(|_| Error::Unavailable)?;
-    Ok(Issued {
-        protocol_version: 1,
-        ticket,
-        expires_in: 60,
-    })
+        .fetch_one(db).await.map_err(|_| Error::Unavailable)?;
+    Ok((
+        Issued {
+            protocol_version: 1,
+            ticket,
+            expires_in: 60,
+        },
+        expires_at,
+    ))
 }

@@ -11,6 +11,10 @@ pub mod repository;
 pub mod wire;
 
 pub const MAX_REVISION: i64 = 9_007_199_254_740_991;
+/// One season pass reward gives at most as many days as the 30-day Store pack.
+pub const PASS_REWARD_MAX_DAYS: i32 = 30;
+/// All rewards of a season together never exceed the longest season (56 days).
+pub const PASS_SEASON_MAX_DAYS: i32 = 56;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {

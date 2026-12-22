@@ -553,7 +553,7 @@ Zasada: gracz płaci za konkretną rzecz, którą widzi przed zakupem, a nie za 
 | Funkcja | Opis | Przychód | Zadanie | Dane z gry |
 | --- | --- | --- | --- | --- |
 | Pomocnik w domu | Gracz kupuje pomocnika do swojego domu za stałą cenę w sklepie (jak hireling). Pomocnik ma zawody (np. górnik, zielarz, rybak, kupiec) i poziom. Gracz wysyła go na wyprawy (1–12 h) z portalu, telefonu albo w grze, rozmawiając z nim w domu. Po powrocie łup trafia do skrzyni pomocnika w domu. Powiadomienie o powrocie (T36) | Pomocnik, kolejne zawody, dodatkowy pomocnik (limit 3 na konto), wygląd pomocnika | T92 | G-14 |
-| Przepustka sezonowa | Sezon 6–8 tygodni, wyzwania w grze (z dziennika, §5.8) i na portalu, ścieżka darmowa i płatna, nagrody kosmetyczne | Płatna ścieżka za coiny | T89 | G-9, G-11 |
+| Przepustka sezonowa | Sezon 6–8 tygodni, wyzwania w grze (z dziennika, §5.8) i na portalu, ścieżka darmowa i płatna, nagrody: dni Premium (decyzja właściciela 2026-12-22) i kosmetyczne | Płatna ścieżka za coiny | T89 | G-9, G-11 |
 | Kolekcja potworów | Karty potworów ze sprite'ami gry, odblokowywane postępem bestiariusza; talia, turowe walki PvE i PvP, rankingi, turnieje. Własna mechanika, bez nazwy i wyglądu Pokémona | Skórki kart, dodatkowe talie, zestawy o znanej zawartości | T90, T91 | G-11 |
 | Codzienne zagadki | „Zgadnij potwora” po sylwetce, „Gdzie to jest?” na kaflach Atlasu, quiz wiedzy o świecie; serie dni i odznaki | Brak; ruch na portalu | T93 | – |
 | Rozgrywki | Rankingi gildii w wyzwaniach sezonu, typer wydarzeń świata bez stawek | Brak | T94 | G-12 |
@@ -565,6 +565,7 @@ Reguły:
 - Cele wyprawy mają jawną tabelę nagród. Łup z wypraw ma tygodniowy limit na konto, a zakup pomocnika nie daje przewagi w walce, żeby nie było pay-to-win ani inflacji.
 - Waluty, karty, odznaki i nagrody minigier są niezbywalne: nie da się ich przekazać, wymienić na coiny lub złoto ani wystawić na Bazarze. Wyjątkiem jest łup pomocnika: to zwykłe przedmioty gry, objęte limitem.
 - Nic z minigier nie daje przewagi w walce w grze.
+- Przepustka sezonowa może dawać dni Premium jako nagrody (decyzja właściciela 2026-12-22): 1–30 dni na nagrodę i najwyżej 56 dni na sezon na obu ścieżkach razem. Gracz widzi dokładne nagrody przed zakupem. Coiny, przedmioty i złoto nie są nagrodami. Dni trafiają do rejestru Premium według `docs/contracts/OTERYN_V2_PREMIUM_TIME_SEASON_PASS_AMENDMENT_2026-12-22.md`. Dopóki nagrody nie da się wydać, sezonu nie można opublikować ani kupić jego płatnej ścieżki.
 - Nagrody kosmetyczne wymagają rodzaju COSMETIC w kontrakcie sklepu. Właściciel zgodził się go włączyć (D21); zmianę kontraktu z grą robimy przed T89.
 
 ## 6. Integracja z grą

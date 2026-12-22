@@ -621,7 +621,13 @@ def guard_for(files, file, url, method, permission, permissions):
     path = re.sub(r'^/(?:pl|en|\{lang(?:uage)?\}|\{locale\})(?=/)', '', url)
     if group == "minigames/src/pass/operator.rs":
         grants = section(files[file], r"const ACCESS:.*?= \[([^\]]+)\]")
-        return "public", {"kind": "staff", "all": strings(grants)}
+        guard = {"kind": "staff", "all": strings(grants)}
+        if method == "post":
+            # A season with Premium rewards needs one more permission.
+            guard["actions"] = {
+                "publish-premium": section(files[file], r'const PREMIUM: &str = "([^"]+)"'),
+            }
+        return "public", guard
     if (group == "content/src/news/discussion/web.rs" and method == "post" and "/admin/" not in path
             or group == "minigames/src/league/web.rs" and path.endswith("/prediction")):
         return "public", {"kind": "logged-in"}

@@ -14,14 +14,13 @@ With the host file absent, the standard staging configuration and fixtures apply
 
 Every staging deployment sells with the portal's built-in dummy payment
 provider. No host file, Game peer or payment provider account is needed for
-coin top-up, account coin purchase, coin gifts, coin and Premium-day codes, and
-the wallet and payment history. The staging CLI creates a new test payment key on
+coin top-up, account coin purchase, coin gifts, coin and Premium-day codes, the
+season pass with its Premium-day rewards, and the wallet and payment history. The staging CLI creates a new test payment key on
 each deploy and sets two example packages named as tests. Their prices are
 examples. The portal accepts this provider only outside production.
 
 The CLI owns these switches and refuses them in the host file. Still off:
 
-- Season Pass: its rewards cannot be claimed yet.
 - Bazaar: it needs its own Game peer, keys and fence files.
 - Coin maturity and coin operation authorization: with either on, the Store
   refuses services.
@@ -43,10 +42,11 @@ Store purchase needs the Game keys below and a catalogue file.
 The first three are all or none. With them, the four `OTERYN_INTERNAL_TLS_*`
 keys, `PORTAL_LCFA_INTERNAL_IDENTITY` and `OTERYN_LCFA_SOURCE_AUTHORITY` are
 required, and also `PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY` when the
-restore-notice switch is on. The Store and Premium identities must differ from
-each other and from every other identity in the file. The CLI refuses anything
-incomplete before it touches the running stack. It then turns on purchase,
-delivery and Premium snapshots itself.
+restore-notice switch is on. Every identity in the file, also in the JSON maps,
+must be a DNS name that is used once. `PORTAL_CHARACTER_COMMAND_IDENTITIES` needs
+lowercase names of at most 128 characters. The CLI refuses anything incomplete
+or wrong before it touches the running stack. It then turns on purchase, delivery
+and Premium snapshots itself.
 
 Add `SERVICE` only after the rollout steps in section 9 of
 `docs/contracts/OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`: the Game
@@ -161,6 +161,11 @@ devices, also supply its native HTTPS listener address and trust roots.
 | `GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES` | Scope-assignment peer grants | One-line JSON object mapping DNS SANs to arrays of `<world UUID>/<channel UUID>` | Game coordinator and peer certificate SANs |
 | `GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED` | Game runtime-status ingress switch | Boolean | Owner and Game coordinator |
 | `GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES` | Runtime-status peer grants | One-line JSON object mapping DNS SANs to arrays of `<world UUID>/<channel UUID>` | Game coordinator and peer certificate SANs |
+
+`PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` is not a key of this file, so
+staging uses the default of 600 game login requests a minute. The
+[order for raising it](README.md#game-login-budget) applies to every portal
+that sets it.
 
 ### Files and networking
 

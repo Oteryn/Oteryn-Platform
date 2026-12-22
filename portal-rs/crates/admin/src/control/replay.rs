@@ -465,9 +465,24 @@ pub(crate) struct StaffReplay<'a> {
 
 const ACTOR_CONFIRMED: &str = "console.command.replay_actor_confirmed";
 
+/// Password hashing may queue, so callers run this before their transaction.
+async fn prove_staff(
+    pool: &PgPool,
+    session: &SessionProof,
+    staff: &mut StaffReplay<'_>,
+) -> Result<credentials::PasswordProof, Error> {
+    match staff.password.take() {
+        Some(password) => {
+            Ok(credentials::prove_password(pool, &session.session_hash, password).await?)
+        }
+        None => Ok(credentials::PasswordProof::default()),
+    }
+}
+
 async fn confirm_staff(
     tx: &mut Transaction<'_, Postgres>,
     reader: CheckContext,
+    password: &credentials::PasswordProof,
     staff: StaffReplay<'_>,
 ) -> Result<(), Error> {
     let proof = reader.session_proof.ok_or(Error::Forbidden)?;
@@ -475,7 +490,7 @@ async fn confirm_staff(
         .await?
         .ok_or(Error::Forbidden)?;
     if account != reader.account
-        || !credentials::verify(staff.password.ok_or(Error::Forbidden)?, hash).await?
+        || !password.proves(&hash)
         || !staff
             .mfa
             .ok_or(Error::Forbidden)?
@@ -492,13 +507,14 @@ async fn confirm_staff(
 pub(crate) async fn confirm_actor(
     pool: &PgPool,
     input: Authorization<'_>,
-    staff: StaffReplay<'_>,
+    mut staff: StaffReplay<'_>,
 ) -> Result<(), Error> {
     if !dispatch::enabled() {
         return Err(Error::Disabled);
     }
     decoded::<32>(input.history_ref)?;
     let proof = input.reader.session_proof.ok_or(Error::Forbidden)?;
+    let password = prove_staff(pool, &proof, &mut staff).await?;
     let mut tx = pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     shared_fences(&mut tx).await?;
@@ -523,7 +539,7 @@ pub(crate) async fn confirm_actor(
         &scope(operation(&work)?, &work.target.0)?,
     )
     .await?;
-    confirm_staff(&mut tx, input.reader, staff).await?;
+    confirm_staff(&mut tx, input.reader, &password, staff).await?;
     audit::append(
         &mut tx,
         audit::Entry {
@@ -668,6 +684,10 @@ async fn issue(
     let staff_request = staff.is_some();
     decoded::<32>(input.history_ref)?;
     let proof = input.reader.session_proof.ok_or(Error::Forbidden)?;
+    let password = match staff.as_mut() {
+        Some(staff) => prove_staff(pool, &proof, staff).await?,
+        None => credentials::PasswordProof::default(),
+    };
     let mut tx = pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     shared_fences(&mut tx).await?;
@@ -782,7 +802,7 @@ async fn issue(
             return Err(Error::Forbidden);
         }
         let confirmation = staff.take().ok_or(Error::Forbidden)?;
-        confirm_staff(&mut tx, input.reader, confirmation).await?;
+        confirm_staff(&mut tx, input.reader, &password, confirmation).await?;
         let approval_id = Uuid::now_v7();
         request.approvals = vec![signer::Approval {
             admin_id: input.reader.account.to_string(),
@@ -795,7 +815,7 @@ async fn issue(
         // One person is enough: the reader proves its identity as before but
         // approves nothing, and an approval of an older request is not repeated.
         let confirmation = staff.take().ok_or(Error::Forbidden)?;
-        confirm_staff(&mut tx, input.reader, confirmation).await?;
+        confirm_staff(&mut tx, input.reader, &password, confirmation).await?;
         request.approvals.clear();
     }
 
