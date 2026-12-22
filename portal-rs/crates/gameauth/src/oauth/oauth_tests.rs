@@ -1883,12 +1883,11 @@ async fn postgres_sign_in_uses_the_account_as_it_is_after_the_lock_wait() -> Tes
             .bind(account)
             .fetch_one(&db.pool)
             .await?;
-            let all_families: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM oauth_token_families WHERE account_id=$1",
-            )
-            .bind(account)
-            .fetch_one(&db.pool)
-            .await?;
+            let all_families: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM oauth_token_families WHERE account_id=$1")
+                    .bind(account)
+                    .fetch_one(&db.pool)
+                    .await?;
             assert_eq!(
                 (families, all_families),
                 if allowed && step == "exchange" {
