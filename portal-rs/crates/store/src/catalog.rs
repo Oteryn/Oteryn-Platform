@@ -9,6 +9,8 @@ use uuid::Uuid;
 #[path = "catalog_runtime.rs"]
 mod runtime;
 
+/// Every `SERVICE` unit has this product, version 1 and grant revision 1.
+const SERVICE_PRODUCT: &str = "oteryn.store.character_service";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OFFERS: usize = 10_000;
 const UNIT: Shape = Shape::Object(&[
@@ -127,6 +129,32 @@ pub struct Offer {
     pub purchasable: bool,
     pub units: Vec<Unit>,
 }
+/// Offer and grant keys that the service contract lists in section 1.
+fn service_key(key: &str) -> bool {
+    matches!(
+        key,
+        "store:xp-boost-1"
+            | "store:xp-boost-2"
+            | "store:xp-boost-3"
+            | "store:xp-boost-4"
+            | "store:xp-boost-5"
+            | "store:prey-wildcards-5"
+            | "store:prey-wildcards-20"
+            | "store:permanent-prey-slot"
+            | "permanent-prey-slot"
+            | "prey-list-expansion"
+            | "store:charm-expansion"
+            | "charm-expansion"
+            | "store:character-name-change"
+            | "store:character-sex-change"
+    ) || key.starts_with("store:blessing:")
+        || key.starts_with("store-blessing:")
+        || key
+            .strip_prefix("store:hireling:")
+            .and_then(|id| id.parse::<u32>().ok())
+            .is_some_and(|id| matches!(id, 1001..=1004 | 2001..=2009 | 25437 | 25438))
+}
+
 impl Offer {
     /// S-5 Premium Time v1 grants account-wide days through the Premium
     /// snapshot fence. Account-wide Premium stays with the buyer on handoff.
@@ -136,9 +164,35 @@ impl Offer {
     }
 
     pub(crate) fn has_supported_grants(&self) -> bool {
-        self.units
-            .iter()
-            .all(|unit| unit.unit_kind != "PREMIUM_TIME" || unit.is_premium_time_v1())
+        self.has_valid_service()
+            && self
+                .units
+                .iter()
+                .all(|unit| unit.unit_kind != "PREMIUM_TIME" || unit.is_premium_time_v1())
+    }
+
+    /// Whether the offer sells a service that Game applies to a character.
+    pub(crate) fn is_service(&self) -> bool {
+        self.units.iter().any(|unit| unit.unit_kind == "SERVICE")
+    }
+
+    /// Whether the contract makes this offer a service although its revision was
+    /// stored with another kind, for example by an import before the kind existed.
+    pub(crate) fn is_outdated_service(&self) -> bool {
+        !self.is_service()
+            && (service_key(&self.offer_key)
+                || self.units.iter().any(|unit| service_key(&unit.grant_key)))
+    }
+
+    /// A service is sold alone and once. Its receipt refunds the whole order.
+    fn has_valid_service(&self) -> bool {
+        !self.is_service()
+            || self.max_quantity == 1
+                && matches!(self.units.as_slice(), [unit]
+                    if unit.product_id == SERVICE_PRODUCT
+                        && unit.product_version == "1"
+                        && unit.grant_revision == "1"
+                        && unit.quantity == 1)
     }
 
     /// Owner-approved rollout kinds; importing provenance never enables purchases.
@@ -200,6 +254,7 @@ impl Catalog {
                 || positive(&offer.unit_price).is_none_or(|v| v > i64::MAX as u64)
                 || !(1..=100).contains(&offer.max_quantity)
                 || !(1..=8).contains(&offer.units.len())
+                || !offer.has_valid_service()
             {
                 return Err(Error::InvalidDocument);
             }
@@ -217,7 +272,7 @@ impl Catalog {
                     || positive(&unit.grant_revision).is_none()
                     || !matches!(
                         unit.unit_kind.as_str(),
-                        "PREMIUM_TIME" | "COSMETIC" | "ITEM"
+                        "PREMIUM_TIME" | "COSMETIC" | "ITEM" | "SERVICE"
                     )
                     || !grant_key(&unit.grant_key)
                     || unit.quantity == 0

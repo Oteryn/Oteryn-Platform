@@ -152,6 +152,12 @@ async fn gpo2_staff_rename_replay_postgres() -> Result<(), Box<dyn std::error::E
     postgres_replay_fixture("rename").await
 }
 
+/// A rename that two people sent earlier is read without repeating its approval.
+#[tokio::test]
+async fn gpo2_approved_staff_rename_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("rename-approved").await
+}
+
 #[tokio::test]
 async fn gpo7_item_compensation_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
     postgres_replay_fixture("compensate").await
@@ -361,7 +367,12 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     }
     request["issued_at"] = json!(signing_time(issued)?);
     request["expires_at"] = json!(signing_time(expiry)?);
-    let approvals = if world.is_some() {
+    let single = operation == "character.rename.staff";
+    let approvals = if single && vector == "rename" {
+        // The request of the one-person flow carries no approval.
+        request["approvals"] = json!([]);
+        Vec::new()
+    } else if world.is_some() {
         request["approvals"][0] = json!({"admin_id":approver.account,"approved_at":signing_time(issued)?,"approval_id":approval_id});
         vec![store::Approval {
             approval_id,
@@ -659,7 +670,9 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     let signed_at = timestamp(new["issued_at"].as_str().ok_or(Error::Invalid)?)?;
     assert!((Duration::ZERO..=Duration::minutes(5)).contains(&(signed_at - signed_step)));
     assert_ne!(new["actor"]["step_up_at"], request["actor"]["step_up_at"]);
-    if world.is_some() {
+    if single {
+        assert_eq!(new["approvals"], json!([]));
+    } else if world.is_some() {
         assert_ne!(new["approvals"], request["approvals"]);
         assert_eq!(new["approvals"][0]["admin_id"], reader.account.to_string());
         assert_eq!(new["approvals"][0]["approved_at"], new["issued_at"]);

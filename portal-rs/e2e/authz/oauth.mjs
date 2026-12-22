@@ -31,7 +31,7 @@ export async function exerciseOAuth(request, accountId, csrf, routes, db, sessio
     try {
       expect(response.status(), source).toBe(accountId ? 200 : 303);
       await mirrorHead(request, path, target, response);
-      if (!accountId) expect(response.headers().location).toMatch(/^\/(pl|en)\/login$/);
+      if (!accountId) expect(response.headers().location).toMatch(/^\/(pl|en)\/login\?native_login=[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     } finally {
       await response.dispose();
     }

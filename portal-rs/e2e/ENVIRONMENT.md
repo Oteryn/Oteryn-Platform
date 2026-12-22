@@ -202,11 +202,13 @@ public result verification key.
 | `PRODUCTS_ENTITLEMENTS_LOYALTY_SNAPSHOT_REQUESTS_PER_MINUTE` | `crates/store/src/loyalty_http.rs:37` |
 | `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED` | `crates/store/src/premium_http.rs:33` |
 | `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` | `crates/store/src/premium_http.rs:43` |
-| `PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED` | `crates/store/src/purchase.rs:73` |
-| `PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS` | `crates/store/src/purchase.rs:80` |
-| `PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY` | `crates/store/src/purchase.rs:78` |
-| `PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED` | `crates/store/src/purchase.rs:71` |
-| `PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY` | `crates/store/src/purchase.rs:76` |
+| `PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED` | `crates/store/src/purchase.rs:104` |
+| `PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS` | `crates/store/src/purchase.rs:114` |
+| `PRODUCTS_ENTITLEMENTS_STORE_MAX_PENDING_SERVICES` | `crates/store/src/purchase.rs:138` |
+| `PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY` | `crates/store/src/purchase.rs:112` |
+| `PRODUCTS_ENTITLEMENTS_STORE_PREY_V2_WORLDS` | `crates/store/src/purchase.rs:119` |
+| `PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED` | `crates/store/src/purchase.rs:102` |
+| `PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY` | `crates/store/src/purchase.rs:110` |
 | `UPDATE_DESIGN_GALLERY` | `crates/web/tests/design_system.rs:254` |
 
 ## Enabled local flags

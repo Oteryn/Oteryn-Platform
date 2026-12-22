@@ -359,7 +359,9 @@ async fn store_needs_exchange(
             SELECT 1 FROM store_operations o
             LEFT JOIN store_receipts r ON r.operation_id=o.operation_id
                 AND r.superseded_by_restore_event_id IS NULL
-            WHERE o.state='REOPENED' OR r.recovery_generation >= $1::text::numeric
+            WHERE ((o.state='REOPENED' OR r.recovery_generation >= $1::text::numeric)
+                    AND NOT EXISTS (SELECT FROM store_fulfilment_units refunded
+                        WHERE refunded.entitlement_id=o.entitlement_id AND refunded.state='REFUNDED'))
                 OR (o.state IN ('COMMITTED','REJECTED')) IS DISTINCT FROM (r.receipt_id IS NOT NULL)
                 OR (r.receipt_id IS NOT NULL AND o.state<>r.outcome)
         )",
