@@ -1402,11 +1402,25 @@ class StagingDeploy(unittest.TestCase):
                           for package in coins],
                          [(package['coins'], package['minor_units'], package['currency']) for package in topups])
 
+    def test_sandbox_sales_reach_every_portal_service_unchanged(self):
+        staging = self.staging
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        (self.root / 'public-origin').write_text('https://staging.example.com\n')
+        staging.configure(self.root, SHA)
+        portal = self.rendered()
+        services = json.loads(staging.compose(self.root, 'config', '--format', 'json', output=True))['services']
+        for service in ('portal', 'portal-public', 'worker'):
+            environment = services[service]['environment']
+            for key in staging.sandbox_sales(SHA):
+                self.assertEqual(environment[key], portal[key], (service, key))
+            self.assertEqual(environment['OTERYN_ENV'], 'testing')
+
     def test_production_files_have_no_sandbox_sales_settings(self):
         staging = self.staging
+        # The build revision is not a sales setting and may serve production too.
         settings = {*staging.sandbox_sales(SHA), *staging.STORE_GAME_KEYS, staging.STORE_KINDS,
                     'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED',
-                    'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED'}
+                    'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED'} - {'PLATFORM_BUILD_REVISION'}
         production = [path for path in HERE.iterdir()
                       if path.suffix in ('.py', '.sh', '.yml', '.Dockerfile')
                       and not path.name.startswith(('staging', 'test_'))]
@@ -1563,13 +1577,17 @@ class StagingDeploy(unittest.TestCase):
             staging.configure(self.root, SHA)
         self.assertEqual(self.rendered()['OTERYN_WALLET_ENABLED'], 'true')
 
-    def test_store_catalogue_refuses_unsafe_files(self):
+    def test_store_catalogue_accepts_the_contract_shape_and_refuses_unsafe_files(self):
         staging = self.staging
         for content, mode in (('{}', 0o620), ('{}', 0o602), ('', 0o600), ('not json', 0o600), ('[]', 0o600)):
             with self.subTest(content=content, mode=oct(mode)), self.root_catalogue():
                 self.catalogue_file(content, mode)
                 with self.assertRaisesRegex(staging.Refusal, 'store-catalog.json'):
                     staging.store_catalogue()
+        contract = HERE.parents[1] / 'docs/contracts/fixtures/store-price-list-v1/price-list.valid.json'
+        self.catalogue_file(contract.read_text())
+        with self.root_catalogue():
+            self.assertEqual(staging.store_catalogue(), contract.read_bytes())
         path = self.catalogue_file()
         with patch.object(staging, 'STORE_CATALOG_MAX_BYTES', 4), self.root_catalogue(), \
                 self.assertRaisesRegex(staging.Refusal, 'store-catalog.json'):
