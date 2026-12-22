@@ -815,7 +815,7 @@ async fn issue(
         // One person is enough: the reader proves its identity as before but
         // approves nothing, and an approval of an older request is not repeated.
         let confirmation = staff.take().ok_or(Error::Forbidden)?;
-        confirm_staff(&mut tx, input.reader, confirmation).await?;
+        confirm_staff(&mut tx, input.reader, &password, confirmation).await?;
         request.approvals.clear();
     }
 
