@@ -50,12 +50,20 @@ export function summarize({ limit, path, players, results, counted, admissions, 
     violations.push('two players received the same grant');
   }
   // Every 429 of the gateway has to be the shared budget, which these requests can exhaust or not.
-  const requests = answers.filter(record => record.step === 'gateway').length;
+  const gateway = answers.filter(record => record.step === 'gateway');
+  const requests = gateway.length;
   if (refused.length && requests <= limit) violations.push(`${refused.length} refusals although ${requests} requests fit the budget of ${limit}`);
+  // Each grant takes one request of the budget and each repeated 503 at most one more.
+  const unavailable = gateway.filter(record => record.status === 503).length;
+  if (refused.length && requests > limit && !failed.length && granted.length + unavailable < Math.min(players, limit)) {
+    violations.push(`${granted.length} grants although the budget of ${limit} had room for more`);
+  }
   const stored = new Map(admissions.map(row => [row.attempt_ref, row]));
   const unstored = granted.filter(result => !stored.has(result.attemptRef)).length;
   if (unstored) violations.push(`${unstored} grants have no stored admission`);
-  const strays = refused.filter(result => stored.has(result.attemptRef)).length;
+  // An admission may commit after the gateway gave up with a 503; the budget can then refuse the repeat.
+  const strays = refused.filter(result => stored.has(result.attemptRef) &&
+    !result.records.some(record => record.step === 'gateway' && record.status === 503)).length;
   if (strays) violations.push(`${strays} refused players have a stored admission`);
   if (new Set(admissions.map(row => row.account_id)).size !== admissions.length) violations.push('an account has two admissions in one burst');
 
@@ -84,18 +92,22 @@ const cells = row => `| ${row.join(' | ')} |`;
 const table = (names, rows) => [cells(names), cells(names.map(() => '---')), ...rows.map(cells)].join('\n');
 
 export function markdown({ build, host, bursts, violations }) {
-  const target200 = bursts.filter(burst => burst.players === target.players);
+  const aimed = bursts.filter(burst => burst.players === target.players);
+  const verdict = limit => {
+    const rows = aimed.filter(burst => burst.budgetPerMinute === limit);
+    return `${limit}/min ${!rows.length ? 'not measured' : rows.every(burst => burst.targetMet) ? 'met' : 'not met'}`;
+  };
   return [
     '## Login burst',
     '',
     `Build: ${build}. Host: ${host.cpus} CPUs, ${host.memoryMb} MB, shared by the services, PostgreSQL and the load generator. ` +
-      'Platform part only, without Game. Times in ms from the common start.',
+      'Platform part only, without Game. Times in ms from the common start, of the granted players only.',
     '',
     table(['Budget/min', 'Path', 'Players', 'Granted', 'Refused', 'Failed', 'p50', 'p95', 'p99', 'Max', 'In 3 s', 'Target', 'Generator'],
       bursts.map(burst => [
         burst.budgetPerMinute, burst.path, burst.players, burst.granted, burst.refused, burst.failed,
         ms(burst.wholeMs.p50), ms(burst.wholeMs.p95), ms(burst.wholeMs.p99), ms(burst.wholeMs.max),
-        `${Math.round(burst.shareWithinTarget * 1000) / 10}%`, burst.targetMet ? 'met' : 'not met', burst.load?.saturated ? 'saturated' : 'ok',
+        `${Math.round(burst.shareWithinTarget * 1000) / 10}%`, aimed.includes(burst) ? burst.targetMet ? 'met' : 'not met' : '-', burst.load?.saturated ? 'saturated' : 'ok',
       ])),
     '',
     table(['Budget/min', 'Path', 'Players', 'p95 sign-in', 'p95 characters', 'p95 ticket', 'p95 gateway', 'Portal CPU s', 'Portal peak MB', 'Peak PG connections', 'Peak lock waiters'],
@@ -106,8 +118,8 @@ export function markdown({ build, host, bursts, violations }) {
         burst.database?.peak.connections ?? '-', burst.database?.peak.lockWaiters ?? '-',
       ])),
     '',
-    `Target (${target.players} at once, ${target.share * 100}% within ${target.withinMs / 1000} s, no refusals): ` +
-      `${target200.length && target200.every(burst => burst.targetMet) ? 'met' : 'not met'}. Recorded, not asserted yet.`,
+    `Target (${target.players} at once, ${target.share * 100}% within ${target.withinMs / 1000} s, no refusals) by budget: ` +
+      `${[...new Set(bursts.map(burst => burst.budgetPerMinute))].map(verdict).join(', ')}. Recorded, not asserted yet.`,
     '',
     ...violations.map(text => `- FAILED: ${text}`),
     '',

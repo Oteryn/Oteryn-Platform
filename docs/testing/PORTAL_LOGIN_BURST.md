@@ -44,12 +44,12 @@ The bursts of 50, 200 and 500 use different accounts; 1000 uses all of them agai
 - A TLS front stands in for the edge and relays bytes to the plain listeners, one connection each. A real edge may reuse connections to the services. The browser, the API calls and the gateway call each open their own connection, as a real client does.
 - The Game producers keep the Character feed watermark and the runtime report fresh every 4 seconds. The result lists failed heartbeats.
 - Before each burst the test deletes the row of the admission budget in the disposable database. That stands for a minute without logins.
-- The load generator is four processes and the front two. The result has their CPU and event loop delay, and marks a burst `saturated` when one of them was close to its limit. Part of the time then belongs to the generator.
+- The load generator is four processes and the front two. The result has their CPU and event loop delay, and marks a burst `saturated` when one process was close to its limit at any moment. Part of the time then belongs to the generator.
 - A `503` that a contract names is repeated unchanged after 250, 500, 1000 and 2000 ms, then the player gives up. The first answer still counts as a refusal and the pause counts in the whole path. A refusal by the budget is final.
 
 ## When it fails
 
-The run fails when a player stops for any reason except the admission budget. That covers an unanswered request, an answer without its contract form, and any 5xx that no contract names. The named ones are an empty `503` of the character list and the ticket route, and the three `503` codes of the gateway (contract §11.2). It also fails when a grant is not valid for its player, when two players share a grant, when the database does not hold exactly one admission for each grant, when the budget refuses although the requests fit it, or when a service stops.
+The run fails when a player stops for any reason except the admission budget. That covers an unanswered request, an answer without its contract form, and any 5xx that no contract names. The named ones are an empty `503` of the character list and the ticket route, and the three `503` codes of the gateway (contract §11.2). It also fails when a grant is not valid for its player, when two players share a grant, when the database does not hold exactly one admission for each grant, when the budget refuses although the requests fit it or grants fewer than it has room for, or when a service stops.
 
 Slow answers do not fail it.
 
@@ -58,7 +58,7 @@ Slow answers do not fail it.
 The job summary has a table, and the job log has the complete `login-burst.json` in one line. The workflow uploads the file itself only when the leg fails. For each burst it has:
 
 - the players granted, refused and failed, with status, code and count of every refusal, and the retries;
-- p50, p95, p99 and maximum of the whole path, the sign-in and each request, and grants per second;
+- p50, p95, p99 and maximum of the whole path of the granted players, the sign-in and each request, and grants per second;
 - CPU, resident memory and threads of `serve`, `worker`, `gateway`, PostgreSQL, the front and the generator. The memory of PostgreSQL counts shared pages once per process;
 - PostgreSQL connections, sessions that wait for a lock, the longest lock wait and the most common wait events, sampled every 100 ms.
 

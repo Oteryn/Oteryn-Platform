@@ -62,17 +62,20 @@ export async function startGame(report, { worldId, channelId }) {
     },
     async publishCharacters(players) {
       const pending = new Set();
+      let failure;
       for (const [index, player] of players.entries()) {
         const sending = publish('lcfa', 'native-account-characters', {
           operation: 'PublishAccountCharactersV1', source_authority, account_id: player.accountId,
           projection_epoch: '1', projection_revision: '1', source_observed_at: seconds(),
           characters: [{ character_id: player.characterId, world_id: worldId, name: player.name, availability: 'AVAILABLE' }],
-        }).finally(() => pending.delete(sending));
+        }).catch(error => { failure ??= error; }).finally(() => pending.delete(sending));
         pending.add(sending);
         if (pending.size >= 8) await Promise.race(pending);
+        if (failure) break;
         if (index + 1 < players.length) await delay(snapshotGapMs, undefined, { signal: stopped.signal });
       }
       await Promise.all(pending);
+      if (failure) throw failure;
       await beat();
     },
   };

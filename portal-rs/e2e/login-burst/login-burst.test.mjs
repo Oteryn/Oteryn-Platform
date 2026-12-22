@@ -96,15 +96,20 @@ test('every broken promise is a violation', () => {
     'no stored admission': burst(pair, { admissions: stored([pair[0]]) }),
     'two admissions of an account': burst(pair, { admissions: stored(pair).map(row => ({ ...row, account_id: 'a0' })) }),
     'refused with an admission': burst([...pair, refused(2)], { admissions: [...stored(pair), { attempt_ref: 'r2', account_id: 'a2' }] }),
+    'refused below the budget': burst([pair[0], refused(1), refused(2)]),
     'preparation': burst(pair, { preparation: [{ step: 'token', reason: 'transport' }] }),
   })) assert.equal(report.violations.length, 1, `${name}: ${report.violations}`);
   assert.deepEqual(burst(pair).violations, []);
+  // The gateway gave up on an admission that still committed, then the budget refused the repeat.
+  const late = refused(1);
+  late.records.unshift({ step: 'gateway', ms: 5000, status: 503, kind: 'retry', code: 'NATIVE_LOGIN_UNAVAILABLE' });
+  assert.deepEqual(burst([pair[0], late], { admissions: stored(pair) }).violations, []);
 });
 
 test('the summary names the target result', () => {
-  const text = markdown({ build: 'dev', host: { cpus: 4, memoryMb: 16000 }, bursts: [burst([granted(0, 1)])], violations: ['x'] });
+  const text = markdown({ build: 'dev', host: { cpus: 4, memoryMb: 16000 }, bursts: [burst([granted(0, 1)]), burst([granted(0, 1)], { limit: 6, players: 200 })], violations: ['x'] });
   assert.match(text, /\| 2 \| full \| 1 \| 1 \| 0 \| 0 \| 1 \|/);
-  assert.match(text, /not met\. Recorded, not asserted yet/);
+  assert.match(text, /by budget: 2\/min not measured, 6\/min not met\. Recorded, not asserted yet/);
   assert.match(text, /- FAILED: x/);
 });
 
@@ -115,7 +120,7 @@ test('process samples count CPU time and memory', async () => {
   while (performance.now() < until) randomBytes(1024);
   await new Promise(resolve => setTimeout(resolve, 250));
   const { self, gone } = stop().processes;
-  assert.ok(self.cpuSeconds > 0.1 && self.peakResidentMb > 10 && self.processes === 1);
+  assert.ok(self.cpuSeconds > 0.1 && self.peakResidentMb > 10 && self.peakProcessCores > 0 && self.processes === 1);
   assert.equal(gone.processes, 0);
 });
 

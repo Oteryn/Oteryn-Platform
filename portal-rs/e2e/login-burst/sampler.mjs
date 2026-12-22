@@ -47,13 +47,15 @@ export function sampleProcesses(groups) {
     const at = performance.now();
     lowestMemory = Math.min(lowestMemory, memoryAvailableMb());
     for (const [name, pids] of Object.entries({ ...groups, postgres: postgres() })) {
-      const total = totals[name] ??= { seen: new Map(), seconds: 0, peakCores: 0, peakMb: 0, peakThreads: 0, processes: 0 };
+      const total = totals[name] ??= { seen: new Map(), seconds: 0, peakCores: 0, peakProcessCores: 0, peakMb: 0, peakThreads: 0, processes: 0 };
       const rows = pids.map(pid => [pid, read(`/proc/${pid}/stat`)]).filter(([, text]) => text).map(([pid, text]) => [pid, parseStat(text)]);
       let ticks = 0;
       for (const [pid, row] of rows) {
         // A process that started during the burst counts from its first tick.
         const before = total.seen.get(pid) ?? (total.at === undefined ? row.ticks : 0);
-        ticks += row.ticks - before;
+        const used = row.ticks - before;
+        ticks += used;
+        if (total.at !== undefined) total.peakProcessCores = Math.max(total.peakProcessCores, used * tickSeconds * 1000 / (at - total.at));
         total.seen.set(pid, row.ticks);
       }
       total.seconds += ticks * tickSeconds;
@@ -74,7 +76,7 @@ export function sampleProcesses(groups) {
       lowestAvailableMemoryMb: round(lowestMemory, 0),
       processes: Object.fromEntries(Object.entries(totals).map(([name, total]) => [name, {
         processes: total.processes, cpuSeconds: round(total.seconds, 2), averageCores: round(total.seconds / elapsed, 2),
-        peakCores: round(total.peakCores, 2), peakResidentMb: round(total.peakMb), peakThreads: total.peakThreads,
+        peakCores: round(total.peakCores, 2), peakProcessCores: round(total.peakProcessCores, 2), peakResidentMb: round(total.peakMb), peakThreads: total.peakThreads,
       }])),
     };
   };

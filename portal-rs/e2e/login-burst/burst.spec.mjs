@@ -4,7 +4,7 @@ import { test, expect } from '@playwright/test';
 import { SMTPServer } from 'smtp-server';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, readFileSync, writeFileSync, appendFileSync, mkdirSync } from 'node:fs';
+import { copyFileSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -108,16 +108,19 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
   const stopDatabase = sampleDatabase(sampling);
   const stopProcesses = sampleProcesses(groups);
   const at = now() + 1000;
-  const done = await Promise.all(fleet.map(process => process.ask({ type: 'go', at })));
-  const system = stopProcesses();
-  const samples = await stopDatabase();
+  let done, system, samples;
+  try {
+    done = await Promise.all(fleet.map(process => process.ask({ type: 'go', at })));
+  } finally {
+    system = stopProcesses();
+    samples = await stopDatabase();
+  }
   const results = done.flatMap(message => message.results);
   const { rows: [counter] } = await database.query('SELECT requests::int FROM native_admission_budgets');
   const { rows: admissions } = await database.query(
     'SELECT attempt_ref::text, account_id::text FROM native_admissions WHERE attempt_ref = ANY($1::uuid[])',
     [results.map(result => result.attemptRef).filter(Boolean)]);
   const load = done.map(message => message.load);
-  const edgeProcesses = groups.edge.length - 1;
   return {
     ...summarize({
       limit: budget.limit, path: kind, players: players.length, results, admissions,
@@ -127,8 +130,8 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
     load: {
       processes: load.map(process => Object.fromEntries(Object.entries(process).map(([name, value]) => [name, round(value)]))),
       // One busy thread per process is the ceiling. Past this mark part of the time is ours, not the portal's.
-      saturated: load.some(process => process.cores > 0.8 || process.loopDelayP99Ms > 100) ||
-        system.processes.edge.peakCores > 0.8 * edgeProcesses,
+      saturated: load.some(process => process.loopDelayP99Ms > 100) ||
+        [system.processes.players, system.processes.edge].some(group => group.peakProcessCores > 0.8),
     },
   };
 }
@@ -168,7 +171,10 @@ async function runStack({ budget, ports: [portalPort, gatewayPort], mail, callba
   mailSink.on('error', () => {});
   let game;
   try {
-    await new Promise(resolve => mailSink.listen(mail.port, '127.0.0.1', resolve));
+    await new Promise((resolve, reject) => {
+      mailSink.once('error', reject);
+      mailSink.listen(mail.port, '127.0.0.1', resolve);
+    });
     const { pids } = await edge.answer();
     const groups = { ...Object.fromEntries(Object.entries(services).map(([role, pid]) => [role, [pid]])), edge: pids, players: fleet.map(({ pid }) => pid) };
     if (!['serve', 'worker', 'gateway'].every(role => groups[role])) throw new Error('A service process is missing');
@@ -245,7 +251,9 @@ test('players that start together all reach their admission', async ({}, info) =
       const [mailPort, ...ports] = await freePorts(3);
       const mail = { port: mailPort, username: 'local', password: password() };
       const secret = password();
-      const binary = info.outputPath(`portal-${budget.limit}`);
+      // The launcher holds the password of the mail receiver, so it stays out of the uploaded directory.
+      const launcherDirectory = mkdtempSync(path.join(os.tmpdir(), 'login-burst-launcher-'));
+      const binary = path.join(launcherDirectory, 'portal');
       writeLauncher(binary, budget.setting, mail);
       const steps = [
         { name: 'player', entity: 'account', args: { email: 'burst-template@example.invalid', password: secret, locale: 'en' } },
@@ -260,6 +268,8 @@ test('players that start together all reach their admission', async ({}, info) =
       } catch (error) {
         // The other budget still runs, and the numbers so far are kept.
         result.violations.push(`budget ${budget.limit}: ${error.message}`);
+      } finally {
+        rmSync(launcherDirectory, { recursive: true, force: true });
       }
     }
   } finally {
