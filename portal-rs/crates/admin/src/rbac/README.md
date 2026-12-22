@@ -74,7 +74,7 @@ row locks; account sets and wallet sets are ordered by UUID.
 | Session hash `0` of the schema and email-change role | Web and worker presence for email change, shared. |
 | Session migration keys (`db/lib.rs`) | One migrator at a time: the portal key and the SQLx key. |
 | Signed 64-bit source key; `(1467, hashtext(operation))` | Entitlement issuance: operation, then source (`20261209120000_ent_6_entitlement_issuance_functions.sql`, `store/entitlement_ledger.rs`). |
-| Test-only `600`, `64006`, `326787645`, hash `90101`, `hashtext` webhook keys | Fixture barriers/ledger serialization; not production lock participants. Tests that deliberately hold `71010` are blockers, not mutation implementations. |
+| Test-only `600`, `64006`, `326787645`, hash `90101`, hash `7321`, `hashtext` webhook keys | Fixture barriers/ledger serialization; not production lock participants. Tests that deliberately hold `71010` are blockers, not mutation implementations. |
 
 ## Authorization after waits
 
