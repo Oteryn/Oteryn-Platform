@@ -45,6 +45,8 @@ export function sampleProcesses(groups) {
   let lowestMemory = Infinity;
   function sample() {
     const at = performance.now();
+    // CPU time comes in whole ticks: the short gap before the last sample would read as a false peak.
+    const long = total => total.at !== undefined && at - total.at >= processGapMs / 2;
     lowestMemory = Math.min(lowestMemory, memoryAvailableMb());
     for (const [name, pids] of Object.entries({ ...groups, postgres: postgres() })) {
       const total = totals[name] ??= { seen: new Map(), seconds: 0, peakCores: 0, peakProcessCores: 0, peakMb: 0, peakThreads: 0, processes: 0 };
@@ -55,11 +57,11 @@ export function sampleProcesses(groups) {
         const before = total.seen.get(pid) ?? (total.at === undefined ? row.ticks : 0);
         const used = row.ticks - before;
         ticks += used;
-        if (total.at !== undefined) total.peakProcessCores = Math.max(total.peakProcessCores, used * tickSeconds * 1000 / (at - total.at));
+        if (long(total)) total.peakProcessCores = Math.max(total.peakProcessCores, used * tickSeconds * 1000 / (at - total.at));
         total.seen.set(pid, row.ticks);
       }
       total.seconds += ticks * tickSeconds;
-      if (total.at !== undefined) total.peakCores = Math.max(total.peakCores, ticks * tickSeconds * 1000 / (at - total.at));
+      if (long(total)) total.peakCores = Math.max(total.peakCores, ticks * tickSeconds * 1000 / (at - total.at));
       total.at = at;
       total.peakMb = Math.max(total.peakMb, rows.reduce((sum, [, row]) => sum + row.pages * pageMb, 0));
       total.peakThreads = Math.max(total.peakThreads, rows.reduce((sum, [, row]) => sum + row.threads, 0));
