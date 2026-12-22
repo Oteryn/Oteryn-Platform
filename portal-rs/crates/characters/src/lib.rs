@@ -2,6 +2,7 @@
 pub mod commands;
 
 pub mod lcfa;
+pub mod name_policy;
 pub mod restore;
 
 pub mod badges;

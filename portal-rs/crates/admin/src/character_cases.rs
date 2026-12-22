@@ -118,7 +118,7 @@ impl Submission {
     fn validate(&self) -> Result<Profile, Error> {
         use oteryn_characters::{
             commands::{Sex, Vocation, services::display_name},
-            create_web::canonicalize,
+            create_web::normalize,
         };
 
         let create = matches!(self.operation, Operation::Create);
@@ -143,7 +143,7 @@ impl Submission {
         }
         bounded(&self.evidence, 160)?;
         let name = match self.name.as_deref().map(str::trim) {
-            Some(value) if create => Some(canonicalize(value).map_err(|_| Error::Invalid)?),
+            Some(value) if create => Some(normalize(value).map_err(|_| Error::Invalid)?),
             Some(value) => {
                 display_name(value).map_err(|_| Error::Invalid)?;
                 Some(value.to_owned())
@@ -359,6 +359,10 @@ async fn submit<A: AccountStateReader>(
             return Err(Error::Conflict);
         }
     } else {
+        // Only a new case: a repeat of a recorded one keeps its answer.
+        if let Some(name) = &profile.name {
+            oteryn_characters::name_policy::check(name).map_err(|_| Error::Invalid)?;
+        }
         record(
             &mut tx,
             actor.account,

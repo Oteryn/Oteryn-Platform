@@ -18,6 +18,7 @@ sex-change = Change sex
 world-transfer = Transfer world
 unavailable = Unavailable
 bad-input = Check your form input and confirmation.
+name-not-allowed = This name contains a word that is not allowed or is reserved for staff. Choose another name. No coins were charged.
 denied = Access denied. Sign in again for sensitive actions and verify that you own this character.
 conflict = A conflicting request already exists. Wait for its confirmed outcome.
 pending = Your request is pending confirmation by the game. No further charge will be taken for a retry of this request.
