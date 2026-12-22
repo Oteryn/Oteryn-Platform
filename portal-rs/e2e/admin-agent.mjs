@@ -383,7 +383,8 @@ export async function prepareAdminAgent({ out, dirs, openssl, server, caKey, caF
       smtp.close();
       reject(signal.reason);
     }, { once: true });
-    smtp.once('error', reject);
+    // Stays attached: a client that drops during TLS must not end the harness.
+    smtp.on('error', reject);
     smtp.listen(0, '127.0.0.1', resolve);
   });
   signal.throwIfAborted();
