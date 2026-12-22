@@ -14,6 +14,7 @@ const SEX: &str = "store:character-sex-change";
 const HIRELING: &str = "store:hireling:1001";
 const WILDCARDS: &str = "store:prey-wildcards-20";
 const PRICE: i64 = 250;
+const NEW_PRICE: i64 = 400;
 const FUNDS: i64 = 10_000;
 
 fn contract(name: &str) -> Value {
@@ -86,6 +87,13 @@ fn catalogue() -> Vec<u8> {
             "oteryn.store.mount_unlock",
         ),
     ])
+}
+/// The same offers at another price, so a newer revision.
+fn repriced() -> Vec<u8> {
+    let list = String::from_utf8(catalogue()).unwrap();
+    let [old, new] = [PRICE, NEW_PRICE].map(|price| format!(r#""unit_price":"{price}""#));
+    assert!(list.contains(&old));
+    list.replace(&old, &new).into_bytes()
 }
 fn kinds(names: &[&str]) -> Settings {
     Settings {
@@ -162,7 +170,11 @@ impl Shop {
     }
     /// Buy one unit and return its DELIVER operation.
     async fn buy(&self, offer: &str) -> Uuid {
-        let answer = value(&self.service.purchase(&self.request(offer)).await.unwrap());
+        self.buy_at(offer, PRICE).await
+    }
+    async fn buy_at(&self, offer: &str, price: i64) -> Uuid {
+        let request = change(&self.request(offer), "unit_price", text(price));
+        let answer = value(&self.service.purchase(&request).await.unwrap());
         assert_eq!(string(&answer, "result"), "ACCEPTED");
         uuid(string(&array(&answer, "units")[0], "delivery_operation_id")).unwrap()
     }
@@ -1586,6 +1598,161 @@ async fn orders_and_intents_keep_the_kind_they_were_sold_under() {
         shop.unit(operation).await,
         unit("MANUAL_REVIEW", None, paid, 0, 0)
     );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refused_service_returns_the_price_of_its_own_catalogue() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut shop) = Shop::open(services()).await else {
+        return;
+    };
+    let sold_under = shop.revision.clone();
+    let operation = shop.buy(HIRELING).await;
+    shop.sell(&repriced()).await;
+    assert_ne!(shop.revision, sold_under);
+    // The newer price is in force and its order stays open next to the old one.
+    let newer = shop.buy_at(HIRELING, NEW_PRICE).await;
+    let paid = FUNDS - PRICE - NEW_PRICE;
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("DELIVERY_PENDING", None, paid, PRICE, 0)
+    );
+    assert_eq!(
+        shop.unit(newer).await,
+        unit("DELIVERY_PENDING", None, paid, NEW_PRICE, 0)
+    );
+    for (sold, revision) in [(operation, &sold_under), (newer, &shop.revision)] {
+        let intent = value(&shop.intent(sold).await);
+        assert_eq!(string(&intent, "catalog_revision"), revision);
+    }
+
+    let refused = shop
+        .receipt("receipt.hireling.rejected-already-owned.json", operation)
+        .await;
+    shop.delivery.receipt(&refused).await.unwrap();
+    let refunded = unit("REFUNDED", None, FUNDS - NEW_PRICE, 0, PRICE);
+    assert_eq!(shop.unit(operation).await, refunded);
+    let entries = shop.db.count("wallet_entries").await;
+    shop.delivery.receipt(&refused).await.unwrap();
+    assert_eq!(shop.unit(operation).await, refunded);
+    assert_eq!(shop.db.count("wallet_entries").await, entries);
+    assert_eq!(
+        shop.db
+            .count("wallet_operations WHERE kind='store_reversal'")
+            .await,
+        1
+    );
+    // The order of the newer catalogue is untouched.
+    assert_eq!(
+        shop.unit(newer).await,
+        unit("DELIVERY_PENDING", None, FUNDS - NEW_PRICE, NEW_PRICE, 0)
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refund_request_works_after_a_catalogue_change() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut shop) = Shop::open(services()).await else {
+        return;
+    };
+    let sold_under = shop.revision.clone();
+    let operation = shop.buy(HIRELING).await;
+    let entitlement = shop.entitlement(operation).await;
+    let intent = shop.intent(operation).await;
+    shop.sell(&repriced()).await;
+    assert_ne!(shop.revision, sold_under);
+
+    let mut db = shop.db.pool.acquire().await.unwrap();
+    assert_eq!(
+        shop.delivery
+            .open_service_price_in(&mut db, entitlement)
+            .await,
+        Ok(PRICE)
+    );
+    drop(db);
+    let revoke = shop
+        .delivery
+        .request_service_refund(entitlement, ServiceReversal::Refund)
+        .await
+        .unwrap();
+    // The request names the sold delivery, whose intent keeps its own catalogue.
+    let stored = shop.intent(revoke).await;
+    let mut expected = value(&golden("intent.revoke-hireling.json"));
+    for key in ["source_revision", "operation_id", "issued_at_source"] {
+        set(&mut expected, key, value(&stored).get(key).unwrap().clone());
+    }
+    set(&mut expected, "delivery_operation_id", text(operation));
+    set(&mut expected, "entitlement_id", text(entitlement));
+    assert_eq!(stored, canonical::encode(&expected).unwrap());
+    assert_eq!(shop.read("REVOKE_UNCLAIMED", revoke).await.unwrap(), stored);
+    assert_eq!(shop.read("DELIVER", operation).await.unwrap(), intent);
+    assert_eq!(string(&value(&intent), "catalog_revision"), sold_under);
+
+    let revoked = shop
+        .receipt("receipt.revoke-hireling.committed.json", revoke)
+        .await;
+    shop.delivery.receipt(&revoked).await.unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("DELIVERY_PENDING", None, FUNDS - PRICE, PRICE, 0)
+    );
+    let refused = shop
+        .receipt("receipt.hireling.rejected-revoked.json", operation)
+        .await;
+    shop.delivery.receipt(&refused).await.unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("REFUNDED", None, FUNDS, 0, PRICE)
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn imported_catalogue_sells_nothing_before_its_activation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut shop) = Shop::open(services()).await else {
+        return;
+    };
+    let store = CatalogStore::new(shop.db.pool.clone(), CatalogFlags { enabled: true });
+    let actor = uuid(ACCOUNT).unwrap();
+    let imported = store
+        .import(&repriced(), actor, &TestAccounts)
+        .await
+        .unwrap();
+    let active = std::mem::replace(&mut shop.revision, imported);
+    assert_ne!(shop.revision, active);
+    assert_eq!(store.active().await.unwrap().unwrap().revision(), active);
+
+    let early = change(&shop.request(HIRELING), "unit_price", text(NEW_PRICE));
+    let stale = shop.service.purchase(&early).await.unwrap();
+    assert_eq!(string(&value(&stale), "result"), "STALE_QUOTE");
+    store
+        .activate(&shop.revision, actor, &TestAccounts)
+        .await
+        .unwrap();
+    // The first answer is final: the activation does not turn it into a sale.
+    assert_eq!(shop.service.purchase(&early).await.unwrap(), stale);
+    let balance = shop.db.wallet().balance(actor).await.unwrap();
+    assert_eq!(balance.available, FUNDS);
+    // The only wallet operation is the test funding.
+    for (table, rows) in [
+        ("store_orders", 0),
+        ("store_operations", 0),
+        ("wallet_operations", 1),
+    ] {
+        assert_eq!(shop.db.count(table).await, rows, "{table}");
+    }
+
+    let answer = value(&shop.service.purchase(&unique(&early)).await.unwrap());
+    assert_eq!(string(&answer, "result"), "ACCEPTED");
+    let operation = uuid(string(&array(&answer, "units")[0], "delivery_operation_id")).unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("DELIVERY_PENDING", None, FUNDS - NEW_PRICE, NEW_PRICE, 0)
+    );
+    assert_eq!(shop.db.count("store_orders").await, 1);
     shop.db.finish().await;
 }
 
