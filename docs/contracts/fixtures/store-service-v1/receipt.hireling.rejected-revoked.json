@@ -1,0 +1,17 @@
+{
+  "contract_version": 1,
+  "operation": "PublishStoreDeliveryReceiptV1",
+  "source_authority": "oteryn-game/store-consumer",
+  "issuer_authority": "OTERYN_PLATFORM_STORE_AUTHORITY",
+  "operation_kind": "DELIVER",
+  "operation_id": "0192b6a0-4c00-7000-8000-000000000724",
+  "binding_digest": "5515beeb841b5f5866fabfbb8be0b00edd7402676aedbd6eb252e6265b6ab144",
+  "outcome": "REJECTED",
+  "result_code": "STORE_LINE_REVOKED",
+  "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+  "entitlement_id": "0192b6a0-4c00-7000-8000-000000000624",
+  "product_id": "oteryn.store.character_service",
+  "product_version": "1",
+  "recovery_generation": "7",
+  "decided_at": "1792756812"
+}

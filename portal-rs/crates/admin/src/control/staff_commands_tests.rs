@@ -231,6 +231,9 @@ impl Fixture {
         let request = self.store.get(id).await?.ok_or(Error::NotFound)?;
         // A dry run states the Game revision it was computed on.
         let revision = (request.dry_run && error.is_null()).then_some("rev-1");
+        // Game worked inside the execution window, however late the receipt is.
+        let completed =
+            OffsetDateTime::now_utc().min(request.expires_at - Duration::milliseconds(1));
         // Only a placement has to name the Game ledger.
         let ledger = (request.operation == catalog::PLACEMENT && error.is_null())
             .then(|| self.ledger.load(std::sync::atomic::Ordering::SeqCst))
@@ -241,7 +244,7 @@ impl Fixture {
             "status": status, "error": error, "result": result,
             "dry_run_preview": preview, "game_ledger_id": ledger, "audit_event_ids": [],
             "effective_revision": revision, "progress": null,
-            "completed_at": stamp(OffsetDateTime::now_utc())?,
+            "completed_at": stamp(completed)?,
             "agent_id": "agent-a", "agent_build": "phase2", "signature": "",
         }));
         let app = crate::control_http::router_with_phase2(
@@ -982,6 +985,61 @@ async fn postgres_unban_reaches_a_ban_behind_many_newer_ones() -> TestResult {
     ));
     f.preview(requester, "staff.warning", &StaffInput::default())
         .await?;
+    f.db.close().await;
+    Ok(())
+}
+
+/// "Termination unconfirmed" says that the effect is unknown. It settles
+/// nothing: the kick ages into an unknown outcome and a later success counts.
+#[tokio::test]
+async fn postgres_unconfirmed_termination_never_settles_a_kick() -> TestResult {
+    const UNCONFIRMED: &str = "SESSION_TERMINATION_UNCONFIRMED";
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open_with(vec!["player.kick".into()]).await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         SELECT id,p FROM roles, unnest(ARRAY['game.player.read','game.player.moderate']) p
+         WHERE key='game_operator' ON CONFLICT DO NOTHING",
+    )
+    .execute(&f.db.pool)
+    .await?;
+    let requester = f.staff(94).await?;
+    let target = Target {
+        world_id: Some(f.world.to_string()),
+        character_id: Some(f.character.to_string()),
+        ..Target::default()
+    };
+    let params = json!({"expected_session_generation": "7"}).to_string();
+    let id = f
+        .service
+        .preview(requester, "player.kick", target, &params)
+        .await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    f.claim(id).await?;
+    assert_eq!(f.refuse(id, UNCONFIRMED).await?, 400);
+    assert_eq!(f.status(id).await?, Status::Delivered);
+
+    sqlx::query(
+        "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '61 seconds',
+         expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+    )
+    .bind(id)
+    .execute(&f.db.pool)
+    .await?;
+    assert_eq!(f.store.expire_due().await?, 1);
+    assert_eq!(f.refuse(id, UNCONFIRMED).await?, 400);
+    assert_eq!(f.status(id).await?, Status::Expired);
+    assert!(f.store.results(id, 1).await?.is_empty());
+    // The page reports a broken result only from this audit entry.
+    assert!(
+        f.audits("console.command.result_refused", Some(id))
+            .await?
+            .is_empty()
+    );
+
+    let done = json!({"fenced_session_generation": "7"});
+    assert_eq!(f.post(id, done, Value::Null).await?, 200);
+    assert_eq!(f.status(id).await?, Status::Succeeded);
     f.db.close().await;
     Ok(())
 }

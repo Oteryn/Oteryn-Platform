@@ -1417,6 +1417,14 @@ impl Store {
         input: &NewResult,
         epoch: i64,
     ) -> Result<ResultRow, Error> {
+        // A replayed historical receipt comes here without `validate_result`.
+        if input
+            .error_code
+            .as_ref()
+            .is_some_and(|code| !valid_error(code))
+        {
+            return Err(Error::InvalidInput);
+        }
         let result = sqlx::query_as("INSERT INTO admin_control_results
             (request_id,agent_id,game_ledger_id,error_code,status,payload,received_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()) RETURNING *")
             .bind(input.request_id).bind(&input.agent_id).bind(&input.game_ledger_id)
@@ -1640,9 +1648,11 @@ async fn scheduled_delivery_authorized(
 fn bounded(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
+/// Game ended nothing yet and reconciles later: this never settles a request.
+const TERMINATION_UNCONFIRMED: &str = "SESSION_TERMINATION_UNCONFIRMED";
 /// A transport code, or a domain refusal that the pinned result contract names.
 fn valid_error(s: &str) -> bool {
-    result_schema::known_error(s)
+    (s != TERMINATION_UNCONFIRMED && result_schema::known_error(s))
         || s.strip_prefix("ADM_").is_some_and(|tail| {
             !tail.is_empty()
                 && tail.len() <= 100

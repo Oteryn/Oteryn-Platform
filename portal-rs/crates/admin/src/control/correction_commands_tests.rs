@@ -236,6 +236,8 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
         rename(&"a".repeat(30), 8),
         rename("Test Character", 8),
         rename("Aldric", 0),
+        rename("Stara Kurwa", 8),
+        rename("Game Master", 8),
         RenameInput {
             evidence_ref: String::new(),
             ..rename("Aldric", 8)
@@ -261,10 +263,10 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
         Err(CommandError::Store(Error::Conflict))
     ));
     let reasons = r.reasons().await?;
-    assert_eq!(reasons.len(), 11);
+    assert_eq!(reasons.len(), 13);
     assert_eq!(
         reasons.iter().filter(|r| **r == "invalid_input").count(),
-        9,
+        11,
         "{reasons:?}"
     );
 

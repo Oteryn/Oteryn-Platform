@@ -201,6 +201,8 @@ impl Settings {
 pub enum Error {
     #[error("invalid character command input")]
     BadInput,
+    #[error("character name is not allowed")]
+    NameNotAllowed,
     #[error("character commands unavailable")]
     Unavailable,
     #[error("account is not eligible")]

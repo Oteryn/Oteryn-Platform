@@ -522,7 +522,9 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
       }
       return requests;
     },
-    async answer(request, outcome, accountRef, sanctionCharacter) {
+    /** A refusal may name its code: 'refusal:CHAR_CMD_NAME_UNAVAILABLE'. */
+    async answer(request, answered, accountRef, sanctionCharacter) {
+      const [outcome, code = 'ADM_FORBIDDEN'] = answered.split(':');
       assert(['success', 'refusal', 'timeout'].includes(outcome));
       if (outcome === 'timeout') return; // A delivered request expires without an agent result.
       const success = outcome === 'success';
@@ -538,7 +540,7 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
       const envelope = {
         request_id: request.request_id, admin_operation_id: request.admin_operation_id,
         status: entry.status,
-        error: success ? null : { code: 'ADM_FORBIDDEN', message: 'AdmForbidden', retryable: false },
+        error: success ? null : { code, message: 'AdmForbidden', retryable: false },
         result: success && !request.dry_run ? (
           request.operation === 'admin.ledger.query'
             ? answers[request.operation](request, ledger)

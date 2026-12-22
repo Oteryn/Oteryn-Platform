@@ -606,11 +606,27 @@ async fn render_detail(
                     .transpose()?;
                 (preview, None)
             } else {
-                preview_issue = preview_problem(
-                    request.status,
-                    request.expires_at,
-                    time::OffsetDateTime::now_utc(),
-                );
+                let row = state
+                    .store
+                    .results(id, 1)
+                    .await
+                    .map_err(|e| status(&e.into()))?
+                    .into_iter()
+                    .next()
+                    .filter(|row| {
+                        row.status == request.status
+                            && request.agent_id.as_deref() == Some(&row.agent_id)
+                    });
+                preview_issue = row
+                    .and_then(|row| refused_check(lang, row.status, row.error_code.as_deref()))
+                    .or_else(|| {
+                        preview_problem(
+                            request.status,
+                            request.expires_at,
+                            time::OffsetDateTime::now_utc(),
+                        )
+                        .map(|key| text(lang, key))
+                    });
                 (None, None)
             }
         } else {
@@ -885,8 +901,8 @@ async fn render_detail(
         schedule_issue: schedule
             .as_ref()
             .and_then(|s| s.issue.as_deref())
-            .or(preview_issue)
-            .map(|key| text(lang, key)),
+            .map(|key| text(lang, key))
+            .or(preview_issue),
         scheduled_preview,
         drain_preview_id: schedule
             .as_ref()
@@ -939,12 +955,39 @@ fn preview_problem(
         return None;
     }
     match status {
-        Failed | Rejected | Cancelled => Some("commands-result-refused"),
         Expired => Some("commands-status-expired"),
-        Succeeded => Some("commands-schedule-preview-unavailable"),
+        Succeeded | Failed | Rejected | Cancelled => Some("commands-schedule-preview-unavailable"),
         _ if expires_at <= now => Some("commands-status-expired"),
         _ => None,
     }
+}
+
+/// What a signed refusal of a dry run says. A dry run changes nothing.
+fn refused_check(lang: &str, status: control::Status, code: Option<&str>) -> Option<String> {
+    if !matches!(status, control::Status::Failed | control::Status::Rejected) {
+        return None;
+    }
+    let code = code?;
+    let known = match code {
+        "ADM_FORBIDDEN" => Some("commands-check-forbidden"),
+        "ADM_TARGET_NOT_FOUND" => Some("commands-check-target-missing"),
+        "ADM_BUSY" | "ADM_TARGET_UNAVAILABLE" => Some("commands-check-busy"),
+        "ADM_PREVIEW_STALE" | "CHAR_CMD_STALE_PRECONDITION" => Some("commands-check-stale"),
+        "CHAR_CMD_CHARACTER_IN_SESSION" => Some("commands-check-in-session"),
+        "CHAR_CMD_NAME_INVALID" => Some("commands-check-name-invalid"),
+        "CHAR_CMD_NAME_UNAVAILABLE" => Some("commands-check-name-unavailable"),
+        "CHAR_CMD_OWNER_MISMATCH" => Some("commands-check-owner"),
+        _ => None,
+    };
+    let mut said = text(lang, "commands-check-refused");
+    if let Some(key) = known {
+        said.push(' ');
+        said.push_str(&text(lang, key));
+    }
+    Some(format!(
+        "{said} {}: {code}",
+        text(lang, "commands-check-code")
+    ))
 }
 
 fn preview_refused(status: control::Status, past_expiry: bool) -> bool {
@@ -1871,10 +1914,11 @@ mod tests {
         use control::Status::*;
         let now = time::OffsetDateTime::UNIX_EPOCH;
         let future = now + time::Duration::seconds(60);
+        // Without a stored refusal nobody knows why, and no result failed validation.
         for status in [Rejected, Cancelled, Failed] {
             assert_eq!(
                 preview_problem(status, future, now),
-                Some("commands-result-refused")
+                Some("commands-schedule-preview-unavailable")
             );
         }
         for (status, deadline) in [(Expired, future), (Delivered, now)] {
@@ -1888,6 +1932,70 @@ mod tests {
             Some("commands-schedule-preview-unavailable")
         );
         assert_eq!(preview_problem(Delivered, future, now), None);
+    }
+
+    #[test]
+    fn signed_refusal_of_a_check_says_why_and_that_nothing_changed() {
+        use control::Status::*;
+        let said = |lang, code| refused_check(lang, Rejected, Some(code)).unwrap_or_default();
+        assert_eq!(
+            said("en", "CHAR_CMD_NAME_UNAVAILABLE"),
+            "The game refused this check. Nothing was changed. This name is not available. Code: CHAR_CMD_NAME_UNAVAILABLE"
+        );
+        assert_eq!(
+            said("pl", "CHAR_CMD_NAME_UNAVAILABLE"),
+            "Gra odrzuciła to sprawdzenie. Niczego nie zmieniono. Ta nazwa jest niedostępna. Kod: CHAR_CMD_NAME_UNAVAILABLE"
+        );
+        assert_eq!(
+            said("en", "OUTFIT_UNKNOWN"),
+            "The game refused this check. Nothing was changed. Code: OUTFIT_UNKNOWN"
+        );
+        for lang in ["en", "pl"] {
+            let unexplained = said(lang, "X");
+            for code in [
+                "ADM_FORBIDDEN",
+                "ADM_TARGET_NOT_FOUND",
+                "ADM_BUSY",
+                "ADM_TARGET_UNAVAILABLE",
+                "ADM_PREVIEW_STALE",
+                "CHAR_CMD_STALE_PRECONDITION",
+                "CHAR_CMD_CHARACTER_IN_SESSION",
+                "CHAR_CMD_NAME_INVALID",
+                "CHAR_CMD_OWNER_MISMATCH",
+            ] {
+                assert!(control::result_schema::known_error(code), "{code}");
+                assert_ne!(said(lang, code).replace(code, "X"), unexplained, "{code}");
+            }
+        }
+        // An unknown outcome is never presented as a refusal.
+        for status in [
+            Queued, Delivered, Accepted, InProgress, Succeeded, Expired, Cancelled,
+        ] {
+            assert_eq!(refused_check("en", status, Some("ADM_EXPIRED")), None);
+        }
+        assert_eq!(refused_check("en", Rejected, None), None);
+    }
+
+    #[test]
+    fn signed_refusal_of_a_command_is_not_a_schema_failure() {
+        use control::Status::*;
+        for (status, key) in [
+            (Rejected, "commands-status-rejected"),
+            (Failed, "commands-status-failed"),
+        ] {
+            assert_eq!(receipt_status_key(status, true, false, true), key);
+            assert_eq!(receipt_key(status.as_str(), true, true, false), key);
+        }
+        for status in [Delivered, Expired] {
+            assert_eq!(
+                receipt_status_key(status, true, false, false),
+                "commands-outcome-unknown"
+            );
+        }
+        assert_eq!(
+            receipt_status_key(Delivered, false, true, false),
+            "commands-result-refused"
+        );
     }
 
     #[test]

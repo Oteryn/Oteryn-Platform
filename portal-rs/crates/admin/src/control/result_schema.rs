@@ -497,7 +497,7 @@ fn decimal(value: &Value) -> Option<u64> {
 }
 
 /// Whether the pinned envelope names this refusal.
-pub(super) fn known_error(code: &str) -> bool {
+pub(crate) fn known_error(code: &str) -> bool {
     static CODES: LazyLock<Vec<String>> = LazyLock::new(|| {
         serde_json::from_str::<Value>(PINNED)
             .ok()

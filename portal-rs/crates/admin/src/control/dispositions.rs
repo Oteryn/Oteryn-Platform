@@ -589,7 +589,11 @@ pub(super) async fn post(
     if let Some(result) = recovered_result {
         store::Store::write_result(&mut tx, &request, &result, row.owner_epoch)
             .await
-            .map_err(recovery::Error::from)?;
+            .map_err(|error| match error {
+                // Sending the same receipt again cannot settle it.
+                store::Error::InvalidInput => Error::Invalid,
+                error => recovery::Error::from(error).into(),
+            })?;
     }
     tx.commit().await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())

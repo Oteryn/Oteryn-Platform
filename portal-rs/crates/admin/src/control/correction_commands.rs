@@ -36,6 +36,7 @@ pub(crate) struct RenameInput {
 impl RenameInput {
     fn valid(&self) -> bool {
         services::valid_requested_name(&self.requested_name)
+            && oteryn_characters::name_policy::check(&self.requested_name).is_ok()
             && self.expected_revision > 0
             && staff::valid_ref(&self.evidence_ref)
             && self.namelock.is_none_or(|lock| lock.revision > 0)

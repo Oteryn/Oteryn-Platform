@@ -33,7 +33,8 @@ than one world, the form offers server-rendered PvP and location filters.
 
 Naming matches the existing Laravel `CharacterNamePolicy`: ASCII-only input,
 normalized case/spaces, 1–3 words, 2–15 letters per word, 3–29 characters total,
-reserved staff tokens/phrases and protected product prefixes. The source policy's
+reserved staff tokens/phrases, protected product prefixes and offensive words
+(`src/name_policy`, shared with Game). The source policy's
 retired product prefix is represented by bytes. `reserved_names` adds expiring,
 case-insensitive Platform reservations; a deletion producer can set expiry to six
 months. Suggestions avoid active Platform reservations but promise no availability.
