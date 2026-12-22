@@ -25,6 +25,12 @@ psql sessions. During a deployment the old and the new processes run together, s
 count both. The other commands also refuse a bad value, but each keeps
 its own pool of up to 16. The `gateway` role has no database pool.
 
+`serve` can open connections beyond that limit, so count them in `max_connections`:
+up to 4 in the two lazy fence pools (2 each) of the public deaths and online pages
+(`crates/community/src/deaths/web.rs`, `online.rs`), and one long-lived session each
+for the email-change presence and for the native Store catalogue pin when those
+features run.
+
 After migrating, use an existing active account with a verified email,
 confirmed TOTP MFA, and no pending closure. Run first-administrator bootstrap
 from the operator console with the portal's database configuration.
