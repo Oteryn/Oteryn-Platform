@@ -16,11 +16,15 @@ const copy = {
   en: {
     title: 'Rename the character', current: 'Current name', permission: 'Your role does not permit this operation.',
     invalid: 'Check the target and parameters', receipt: 'Game receipt', again: 'Open a new preview for confirmation and approval',
+    refused: 'The game refused this check. Nothing was changed. This name is not available. Code: CHAR_CMD_NAME_UNAVAILABLE',
+    unconfirmed: 'The effect is unconfirmed',
     unavailable: 'The current name and state of this character cannot be confirmed right now.',
   },
   pl: {
     title: 'Zmiana imienia postaci', current: 'Obecne imię', permission: 'Twoja rola nie zezwala na tę operację.',
     invalid: 'Sprawdź cel i parametry', receipt: 'Odpowiedź serwera gry', again: 'Otwórz nowy podgląd do potwierdzenia i zatwierdzenia',
+    refused: 'Gra odrzuciła to sprawdzenie. Niczego nie zmieniono. Ta nazwa jest niedostępna. Kod: CHAR_CMD_NAME_UNAVAILABLE',
+    unconfirmed: 'Skutek jest niepotwierdzony',
     unavailable: 'Nie można teraz potwierdzić obecnego imienia i stanu tej postaci.',
   },
 };
@@ -156,8 +160,10 @@ test('a rename that Game refused can be prepared again from the receipt @i18n', 
     await proveIdentity(page, requester, receipt, subject, game);
     await confirm(page, receipt, subject, game, subject.character);
     const [dryRun] = await game.poll();
-    await game.answer(dryRun, 'refusal');
+    await game.answer(dryRun, 'refusal:CHAR_CMD_NAME_UNAVAILABLE');
     expect((await page.goto(receipt.url)).status()).toBe(200);
+    await expect(page.getByRole('alert').filter({ hasText: copy[lang].refused })).toBeVisible();
+    await expect(page.locator('main')).not.toContainText(copy[lang].unconfirmed);
     const again = page.getByRole('link', { name: copy[lang].again, exact: true });
     await expect(again).toHaveAttribute('href', subject.path);
     await subject.refresh();
