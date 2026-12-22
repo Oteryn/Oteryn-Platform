@@ -22,12 +22,59 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Find the image that Container supply chain built, scanned and attested for
+  # this commit on main, and verify its attestation before the protected job.
+  verify_image:
+    if: github.ref == 'refs/heads/main' && inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      attestations: read
+    outputs:
+      artifact-id: ${{ steps.verify.outputs.artifact-id }}
+    steps:
+      - name: Verify the attested image of the exact commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Expected a full lowercase hexadecimal source SHA.' >&2
+            exit 1
+          fi
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          run_id="$(gh api "$actions/workflows/container-supply-chain.yml/runs?head_sha=$SOURCE_SHA&branch=main&status=success&per_page=100" \
+            --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | .id] | max // empty')"
+          if [[ -z "$run_id" ]]; then
+            echo 'No successful Container supply chain run on main for this commit. Wait for it, or dispatch it on main.' >&2
+            exit 1
+          fi
+          artifact_id="$(gh api "$actions/runs/$run_id/artifacts?name=oracle-portal-image&per_page=100" \
+            --jq '[.artifacts[] | select(.expired | not) | .id] | max // empty')"
+          if [[ -z "$artifact_id" ]]; then
+            echo 'The image archive has expired. Dispatch Container supply chain on main.' >&2
+            exit 1
+          fi
+          gh api "$actions/artifacts/$artifact_id/zip" > "$RUNNER_TEMP/image.zip"
+          unzip -q "$RUNNER_TEMP/image.zip" image.tar -d "$RUNNER_TEMP"
+          gh attestation verify "$RUNNER_TEMP/image.tar" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/container-supply-chain.yml" \
+            --source-ref refs/heads/main --source-digest "$SOURCE_SHA" --deny-self-hosted-runners
+          echo "artifact-id=$artifact_id" >> "$GITHUB_OUTPUT"
+
   operate:
-    if: github.ref == 'refs/heads/main'
+    needs: verify_image
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (inputs.action == 'status' || (inputs.action == 'deploy' && needs.verify_image.result == 'success')) }}
     runs-on:
       group: platform-runners
       labels: [oteryn-platform, oteryn-oracle, ARM64]
     environment: oracle-staging
+    permissions:
+      actions: read
     timeout-minutes: 180
     env:
       EXPECTED_RUNNER_NAME: oteryn-oracle-platform
@@ -37,6 +84,8 @@ jobs:
       - name: Validate target and bounded operation
         env:
           ACTUAL_RUNNER_NAME: ${{ runner.name }}
+          ARTIFACT_ID: ${{ needs.verify_image.outputs.artifact-id }}
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -50,9 +99,30 @@ jobs:
           fi
           case "$OPERATION" in
             status) test -z "$SOURCE_SHA"; command=status ;;
-            deploy) [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; command="deploy-signup-legal-v1 $SOURCE_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" ;;
+            deploy)
+              [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+              [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+              artifact_dir="$(mktemp -d)"
+              trap 'rm -rf -- "$artifact_dir"' EXIT
+              image_zip="$artifact_dir/image.zip"
+              zip_limit=$((1 << 30))
+              curl --disable --fail --silent --show-error --location \
+                --proto '=https' --proto-redir '=https' --max-filesize "$zip_limit" \
+                --header @- --output "$image_zip" \
+                "https://api.github.com/repos/Oteryn/Oteryn-Platform/actions/artifacts/$ARTIFACT_ID/zip" <<EOF
+          Authorization: Bearer $GITHUB_TOKEN
+          EOF
+              zip_size="$(stat -c %s "$image_zip")"
+              if (( zip_size > zip_limit )); then
+                echo 'Portal image artifact zip exceeds 1 GiB.' >&2
+                exit 1
+              fi
+              command="deploy-image $SOURCE_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ARTIFACT_ID"
+              exec < "$image_zip"
+              ;;
             *) exit 1 ;;
           esac
+          unset GITHUB_TOKEN
           # The key is constrained on the host to one component and two actions.
           # No token, runtime credential, arbitrary path or shell reaches the host.
           ssh -F /dev/null -i /home/runner/.ssh/oracle-deploy \

@@ -305,8 +305,9 @@ component, no shell/PTY/forwarding, with independently pinned SSH host identity.
 
 Install `actions-deploy.py` root-owned under `/opt/oteryn-oracle`, not in a runner
 writable mount. `status` only reads readiness. A Platform release requires
-exact current protected main and its latest GitHub Actions aggregate success,
-rechecks after build, builds native ARM64, backs up, preserves root-owned private
+exact current protected main, its latest GitHub Actions aggregate success and the
+ARM64 image that CI built, scanned and attested for that commit. It rechecks
+after the image transfer, backs up, preserves root-owned private
 configuration and migrates through the existing owner connection. Platform keeps
 all three Oracle overrides, including the canonical migrated storage volume.
 Game keeps deployed World/content and routes every restart through the durable
@@ -332,7 +333,7 @@ never persistent runner environment variables.
 
 Run `Oracle Operations` on main with action `status` for acceptance, then action
 `deploy` and an exact qualified main SHA for a release. The forced command checks
-that SHA independently of workflow inputs. Source/build provenance and failures
+that SHA independently of workflow inputs. Source/image provenance and failures
 are retained privately in `/opt/oteryn-oracle/state/actions`. A successful workflow
 is deployment/readiness evidence, not native gameplay acceptance.
 
@@ -662,18 +663,46 @@ oteryn-vps. It operates on the installed layout and migrates its database during
 maintenance window.
 
 The Platform workflow sends
-`deploy-signup-legal-v1 <40-character SHA> <run ID> <run attempt>`. Install
-the reviewed root-owned helper before enabling releases through this workflow.
-The updated helper also accepts the existing `deploy` command with the same
-pre-backup check and bilingual signup probes. The candidate Oracle image
-checks the published editions before applying migrations when an older helper
-handles a legacy request.
+`deploy-image <40-character SHA> <run ID> <run attempt> <artifact ID>` with the
+artifact zip on stdin, see below. Install the reviewed root-owned helper before
+the first release through this workflow: an older helper refuses the command,
+and this helper refuses `deploy` and `deploy-signup-legal-v1`, which built the
+image on the host. Neither refusal changes anything on the host.
 
 When `OTERYN_ACCOUNT_EMAIL_CHANGE=true`, keep an explicit `OTERYN_SMTP_FROM`
 in the retained worker environment while a rollback may restore an image that
 requires it. The runner checks the effective worker configuration before
 stopping services. Coordinate retained environment changes under
 `state/actions/deployment.lock`.
+
+### Portal image artifact (deploy-image)
+
+The host runs the image that CI built, scanned and attested. It never builds the
+Portal. `Container supply chain` uploads the artifact `oracle-portal-image` for
+every push to `main`. It holds exactly `image.tar`, the `docker save` output of
+the single tag `oteryn-portal:<sha8>-arm64`.
+
+1. The hosted `verify_image` job of `Oracle Operations` picks the newest
+   successful supply-chain run of the exact commit on `main`. It checks the
+   attestation of `image.tar` with `gh attestation verify`: signing workflow,
+   source ref, source commit and a GitHub-hosted runner.
+2. After the environment approval, the runner downloads the zip and streams it to
+   the forced command.
+3. The host applies the same size limits, digest, tag, architecture and revision
+   checks as for Game below. It also requires the producing run to be a successful
+   push or manual run of `container-supply-chain.yml` on `main` for that commit,
+   with successful `build-deployed (oracle-portal)`, `scan (oracle-portal)` and
+   `provenance` jobs, and a successful `verify_image` job in the deploying run.
+
+Any missing or unreachable answer refuses the release before maintenance starts.
+The host does not check the signature itself. It relies on GitHub's API and on
+the `verify_image` job.
+
+Wait for the supply-chain run of the commit before dispatching a release. The
+archives of `main` stay for 30 days. If the archive has expired, or a newer build
+with current distribution packages is wanted, dispatch `Container supply chain`
+on `main` first. A release needs GitHub to be available. An operator recovers
+without it through the retained predecessor image and restore point.
 
 ### Game image artifact (deploy-image)
 
@@ -701,12 +730,12 @@ journal, stop, migrate, image swap and supervisor start.
   lines (the `x-portal` anchor and `portal-gateway`), and `gateway.env` with at
   most one `GATEWAY_VERSION=` line. Anything else is refused before any effect.
   The manual checkout under `src/` is never used.
-- Build: the qualified source archive under `/opt/oteryn-build`,
-  `docker build --build-arg OTERYN_BUILD_COMMIT=<full-sha> -f deploy/oracle/portal.Dockerfile portal-rs` (timeout 2 h),
-  tagged `oteryn-portal:<sha8>-arm64` and labelled with the full revision. The
+- Image: the attested CI build of `deploy/oracle/portal.Dockerfile`, tagged
+  `oteryn-portal:<sha8>-arm64` and labelled with the full revision. The
   recipe keeps the live runtime: Ubuntu 26.04, uid 10001, `/app/oteryn-portal`,
   `/app/static`, `/app/migrations`. It must be arm64 and pass
-  `check-image` with networking disabled.
+  `check-image` with networking disabled. The qualified source under
+  `/opt/oteryn-build` only supplies the list of migrations.
 - Preflight: the running release must already pass the container and
   `/readyz` checks below, so a host the probe cannot reach is refused before
   any effect instead of rolling back a good release after migration.
@@ -801,11 +830,11 @@ The timer opens the host window at 04:00 local time, including DST changes.
 A missed tick is skipped. The timer signals the window and leaves release
 selection and approval to the operator. Schedule the existing manual
 `Oracle Operations` dispatch and obtain its environment approval ahead of the
-window. Use known build times or a warm Docker build cache so the candidate
-finishes build and preflight between 03:15 and 04:05 Warsaw time. A candidate
+window. Confirm beforehand that the image of the commit is ready, so the candidate
+finishes transfer and preflight between 03:15 and 04:05 Warsaw time. A candidate
 that arrives early within that interval waits for the timer. The host
 reauthorizes the exact protected-main commit and active job before taking
-traffic offline and again before migration. If the build or approval misses
+traffic offline and again before migration. If the transfer or approval misses
 the window, dispatch a fresh run for a subsequent window.
 
 Before the first production rollout, rehearse the whole sequence on an
