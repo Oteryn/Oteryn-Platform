@@ -105,7 +105,7 @@ The player's history shows the credit as `STORE_REVERSAL`. The one exception is 
 
 If the transaction fails for a reason that can pass, neither the credit nor the receipt commits. Platform answers `503` and Game republishes.
 
-(r2) If the Wallet refuses the credit for a reason that no retry removes (the account is closed, or a unit reopened by a restore no longer has reserved capacity and the balance is full), Platform stores the receipt, revokes the entitlement, moves no coins, puts the unit in manual review as an owed refund and alarms. The unit counts as decided, so it holds up neither Game's outbox nor a restore. Support pays an owed refund with the same idempotency key.
+(r2) If the Wallet refuses the credit for a reason that no retry removes (the account is closed, or a unit reopened by a restore no longer has reserved capacity and the balance is full), Platform stores the receipt, revokes the entitlement, marks the unit `REFUNDED`, moves no coins, records the amount as an owed refund for support and alarms. Every rule for a `REFUNDED` unit applies to it, §7 included, so no later restore can deliver it. The unit counts as decided, so it holds up neither Game's outbox nor a restore. Support pays an owed refund with the same idempotency key.
 
 This replaces, for `SERVICE` only, the discretionary support refund of S-6.
 
