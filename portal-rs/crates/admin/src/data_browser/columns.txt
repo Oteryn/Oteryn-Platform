@@ -1,544 +1,499 @@
-# Columns the data browser may show and edit: `table: column ...`.
+# Columns the data browser may show: `table: column ...` also accepts edits,
+# inserts and deletes; `table [read-only]: column ...` only shows its columns.
 # Any table or column that is not listed here is masked and read-only.
-# A table with no listed column also refuses inserts and deletes.
 # Add a column only after checking that it holds no credential, bearer link or
 # session material. Names matched by catalog::sensitive stay masked even if listed.
-account_backup_emails: account_id email verified_at created_at updated_at
-account_badge_selections: account_id profile_id profile_ownership loyalty_id loyalty_ownership created_at updated_at version
-account_character_feed: id highest_epoch watermark_epoch source_authority complete_through observed_at updated_at
-account_character_publisher_limits: reset_at requests
-account_character_snapshots: account_id source_authority projection_epoch projection_revision source_observed_at invalid created_at updated_at directory_revision
-account_characters: account_id character_id world_id name availability created_at updated_at
-account_consents: account_id document_kind document_version accepted_at ip created_at updated_at id granted actor source legal_page_id legal_locale
-account_email_change_mail: id change_id recipient delivered_at created_at updated_at next_attempt_at delivery_attempts recovery_attempt
-account_email_changes: id account_id kind old_email new_email immediate confirmed_at apply_after expires_at revert_until applied_at cancelled_at reverted_at created_at updated_at next_attempt_at initiated_by_staff owner_approved_at previous_backup_email previous_backup_verified_at recovery_retry_until retry_generation retry_until staff_submission_id staff_submission_actor recovery_retries
-account_email_tokens: account_id purpose expires_at used_at created_at updated_at
-account_mfa_tokens: account_id generation purpose expires_at created_at updated_at delivered_at
-account_mfa_totp: account_id confirmed last_step generation created_at updated_at replacement_expires_at confirmed_at
-account_notification_prefs: account_id category email_enabled portal_enabled created_at updated_at
-account_passkeys: id account_id created_at updated_at
-account_password_resets: account_id expires_at used_at last_reset_at created_at updated_at recovery_email backup_verified_at delivery_retried
-account_privacy_events: account_id revision event_type created_at
-account_recovery_codes: account_id created_at updated_at
-account_recovery_key_candidates: account_id created_at expires_at
-account_recovery_key_events: id account_id kind created_at
-account_recovery_keys: account_id confirmed_at used_at revoked_at created_at updated_at
-account_roles: account_id role_id created_at updated_at
-account_termination_events: id termination_id kind created_at
-account_terminations: id account_id scheduled_for cancelled_at finalized_at created_at updated_at disposed_at disposal_audit_id disposal_attempted_at
-accounts: id email email_verified_at status locale public_account_association public_status_visible created_at updated_at login_mfa_required native_security_generation email_change_blocked_until privacy_revision character_profiles_hidden game_auth_generation native_security_fenced_transaction display_name mail_locale journal_opted_out profile_display_name display_name_revision pd_weekly_note_revision pd_report_note_revision pd_report_email_revision display_name_before_mirroring
-achievement_catalogue_entries: catalogue_revision achievement_id name version featureable
-achievement_catalogue_revisions: catalogue_revision source_revision artifact_sha256 imported_at activated_at activation_id
-achievement_feed_heads: source_authority character_id epoch revision observed body activation_id bound_world bound_character_revision
-achievement_feed_read_history: source_authority character_id ownership_generation epoch revision last_updated_at
-admin_approvals: approval_id request_id approver approved_at decision created_at updated_at
-admin_control_admission: environment admission_generation draining activation_confirmed
-admin_control_agents: agent_id build advertised_operations served_worlds served_nodes owner_epoch last_seen_at created_at updated_at
-admin_control_approvals: id preview_id admin_id step_up_at approved_at created_at updated_at
-admin_control_bare_receipts: environment dispatch_ref receipt_sha256 node_result recorded_at
-admin_control_command_intents: id requester operation target params created_at reason requester_evidence approved_by dispatched
-admin_control_deliveries: environment dispatch_ref delivery_id logical_request_id admin_operation_id request_fingerprint mode route agent_id owner_epoch admission_generation history_ref delivered_event_id outcome recorded_at
-admin_control_dispatch_sessions: environment agent_id version enabled admission_generation
-admin_control_dispositions: disposition_id environment dispatch_ref accepted_at
-admin_control_health: agent_id owner_epoch payload created_at updated_at
-admin_control_ingress_continuations: environment dispatch_ref publisher owner_epoch recorded_at
-admin_control_install_confirmations: environment admission_generation recorded_at
-admin_control_legacy_mappings: environment dispatch_ref original_request_id delivered_event_id signing_event_id receipt_sha256 recorded_at
-admin_control_node_worlds: environment node_id world_id
-admin_control_previews: id requester operation permission intent_digest preview_digest preview reason created_at updated_at
-admin_control_publisher_grant_tombstones: environment dispatch_ref disposition_id body_sha256 authority_ended_at
-admin_control_publisher_grants: environment dispatch_ref disposition_id body_sha256 agent_id publishing_epoch issued_at expires_at authorization_id attested_at revoked_at
-admin_control_recovery_authorizations: id admin_id request_id dispatch_digest capability created_at expires_at consumed_at
-admin_control_replay_evidence: environment history_ref original_request_id receipt_sha256 recorded_at
-admin_control_replay_grants: environment dispatch_ref history_ref principal issued_at expires_at revoked_at
-admin_control_requests: request_id admin_operation_id operation operation_version kind target params dry_run risk_class actor reason approvals issued_at expires_at status agent_id delivered_at created_at updated_at
-admin_control_results: result_id request_id agent_id game_ledger_id error_code status payload received_at
-admin_control_route_owners: environment route agent_id owner_epoch
-admin_control_scheduled_commands: intent_id due_at next_check_at preview_id recheck_id approval approval_expires_at state issue
-admin_control_step_up_attempts: account_id window_start attempts created_at updated_at
-admin_control_stream_chunks: request_id chunk_index agent_id created_at
-admin_incident_cases: id investigator world_id node_id character_id account_ref alarm_id created_at assignment_revision
-admin_integrity_account_flags: id account_id rule_id version window_start evaluation_id flagged_at cleared_at cleared_by cleared_reason
-admin_integrity_case_entries: id case_id actor kind value created_at
-admin_integrity_cases: id subject summary assignee outcome opened_at closed_at alert_id
-admin_integrity_evaluations: id rule_id version window_start mode status hit_count acknowledged_at evaluated_at
-admin_integrity_mutation_receipts: actor submission location
-admin_integrity_rule_versions: rule_id version config created_at shadow_days promoted_at
-admin_integrity_rules: id archived_at
-admin_integrity_watchlist: id subject reason started_at expires_at ended_at ended_reason renewed_from
-admin_sanction_review_expired_lifts: review_id revision requested_by requested_at reason
-admin_sanction_review_grants: staff_id target_id
-admin_sanction_review_targets: id world_id account_id character_id
-admin_sanction_reviews: id target_id report_id kind reason expires_at requested_by created_at apply_approved_by apply_approved_at lift_requested_by lift_requested_at lift_reason lift_approved_by lift_approved_at superseded_at previous_review_id revision
-analytics_cache: agent_id owner_epoch payload created_at updated_at
+# Mark a table read-only when a raw change would skip its checked process or change a
+# record: accounts, staff rights, approvals, value, sanctions, consent, reports, queues,
+# receipts, audit records, game projections, and any table whose rows cascade or
+# trigger into one of these.
+# tests.rs names every read-only and editable table. Name a new table there.
+account_badge_selections [read-only]: account_id profile_id profile_ownership loyalty_id loyalty_ownership created_at updated_at version
+account_character_feed [read-only]: id highest_epoch watermark_epoch source_authority complete_through observed_at updated_at
+account_character_publisher_limits [read-only]: reset_at requests
+account_character_snapshots [read-only]: account_id source_authority projection_epoch projection_revision source_observed_at invalid created_at updated_at directory_revision
+account_characters [read-only]: account_id character_id world_id name availability created_at updated_at
+account_consents [read-only]: account_id document_kind document_version accepted_at ip created_at updated_at id granted actor source legal_page_id legal_locale
+account_notification_prefs [read-only]: account_id category email_enabled portal_enabled created_at updated_at
+account_privacy_events [read-only]: account_id revision event_type created_at
+account_roles [read-only]: account_id role_id created_at updated_at
+account_termination_events [read-only]: id termination_id kind created_at
+account_terminations [read-only]: id account_id scheduled_for cancelled_at finalized_at created_at updated_at disposed_at disposal_audit_id disposal_attempted_at
+accounts [read-only]: id email email_verified_at status locale public_account_association public_status_visible created_at updated_at login_mfa_required native_security_generation email_change_blocked_until privacy_revision character_profiles_hidden game_auth_generation native_security_fenced_transaction display_name mail_locale journal_opted_out profile_display_name display_name_revision pd_weekly_note_revision pd_report_note_revision pd_report_email_revision display_name_before_mirroring
+achievement_catalogue_entries [read-only]: catalogue_revision achievement_id name version featureable
+achievement_catalogue_revisions [read-only]: catalogue_revision source_revision artifact_sha256 imported_at activated_at activation_id
+achievement_feed_heads [read-only]: source_authority character_id epoch revision observed body activation_id bound_world bound_character_revision
+achievement_feed_read_history [read-only]: source_authority character_id ownership_generation epoch revision last_updated_at
+admin_approvals [read-only]: approval_id request_id approver approved_at decision created_at updated_at
+admin_control_admission [read-only]: environment admission_generation draining activation_confirmed
+admin_control_agents [read-only]: agent_id build advertised_operations served_worlds served_nodes owner_epoch last_seen_at created_at updated_at
+admin_control_approvals [read-only]: id preview_id admin_id step_up_at approved_at created_at updated_at
+admin_control_bare_receipts [read-only]: environment dispatch_ref receipt_sha256 node_result recorded_at
+admin_control_command_intents [read-only]: id requester operation target params created_at reason requester_evidence approved_by dispatched
+admin_control_deliveries [read-only]: environment dispatch_ref delivery_id logical_request_id admin_operation_id request_fingerprint mode route agent_id owner_epoch admission_generation history_ref delivered_event_id outcome recorded_at
+admin_control_dispatch_sessions [read-only]: environment agent_id version enabled admission_generation
+admin_control_dispositions [read-only]: disposition_id environment dispatch_ref accepted_at
+admin_control_health [read-only]: agent_id owner_epoch payload created_at updated_at
+admin_control_ingress_continuations [read-only]: environment dispatch_ref publisher owner_epoch recorded_at
+admin_control_install_confirmations [read-only]: environment admission_generation recorded_at
+admin_control_legacy_mappings [read-only]: environment dispatch_ref original_request_id delivered_event_id signing_event_id receipt_sha256 recorded_at
+admin_control_node_worlds [read-only]: environment node_id world_id
+admin_control_previews [read-only]: id requester operation permission intent_digest preview_digest preview reason created_at updated_at
+admin_control_publisher_grant_tombstones [read-only]: environment dispatch_ref disposition_id body_sha256 authority_ended_at
+admin_control_publisher_grants [read-only]: environment dispatch_ref disposition_id body_sha256 agent_id publishing_epoch issued_at expires_at authorization_id attested_at revoked_at
+admin_control_recovery_authorizations [read-only]: id admin_id request_id dispatch_digest capability created_at expires_at consumed_at
+admin_control_replay_evidence [read-only]: environment history_ref original_request_id receipt_sha256 recorded_at
+admin_control_replay_grants [read-only]: environment dispatch_ref history_ref principal issued_at expires_at revoked_at
+admin_control_requests [read-only]: request_id admin_operation_id operation operation_version kind target params dry_run risk_class actor reason approvals issued_at expires_at status agent_id delivered_at created_at updated_at
+admin_control_results [read-only]: result_id request_id agent_id game_ledger_id error_code status payload received_at
+admin_control_route_owners [read-only]: environment route agent_id owner_epoch
+admin_control_scheduled_commands [read-only]: intent_id due_at next_check_at preview_id recheck_id approval approval_expires_at state issue
+admin_control_step_up_attempts [read-only]: account_id window_start attempts created_at updated_at
+admin_control_stream_chunks [read-only]: request_id chunk_index agent_id created_at
+admin_incident_cases [read-only]: id investigator world_id node_id character_id account_ref alarm_id created_at assignment_revision
+admin_integrity_account_flags [read-only]: id account_id rule_id version window_start evaluation_id flagged_at cleared_at cleared_by cleared_reason
+admin_integrity_case_entries [read-only]: id case_id actor kind value created_at
+admin_integrity_cases [read-only]: id subject summary assignee outcome opened_at closed_at alert_id
+admin_integrity_evaluations [read-only]: id rule_id version window_start mode status hit_count acknowledged_at evaluated_at
+admin_integrity_mutation_receipts [read-only]: actor submission location
+admin_integrity_rule_versions [read-only]: rule_id version config created_at shadow_days promoted_at
+admin_integrity_rules [read-only]: id archived_at
+admin_integrity_watchlist [read-only]: id subject reason started_at expires_at ended_at ended_reason renewed_from
+admin_sanction_review_expired_lifts [read-only]: review_id revision requested_by requested_at reason
+admin_sanction_review_grants [read-only]: staff_id target_id
+admin_sanction_review_targets [read-only]: id world_id account_id character_id
+admin_sanction_reviews [read-only]: id target_id report_id kind reason expires_at requested_by created_at apply_approved_by apply_approved_at lift_requested_by lift_requested_at lift_reason lift_approved_by lift_approved_at superseded_at previous_review_id revision
+analytics_cache [read-only]: agent_id owner_epoch payload created_at updated_at
 announcements: id publication_state severity starts_at ends_at title body action_label action_url title_pl body_pl action_label_pl translation_published_at translation_source_updated_at created_by updated_by updated_at lock_version
-atlas_map_reports: id account_id x y floor description status created_at updated_at lock_version public_outcome moderator_notes assigned_to processed_at moderation_phase world_version_id operation_id
+atlas_map_reports [read-only]: id account_id x y floor description status created_at updated_at lock_version public_outcome moderator_notes assigned_to processed_at moderation_phase world_version_id operation_id
 atlas_private_markers: id account_id x y floor label created_at updated_at world_version_id operation_id
-atlas_removed_marker_receipts: account_id operation_id marker_id
-audit_evidence_records: id day
-audit_evidence_seals: day entry_count sealed_at
-audit_log: id actor action target before after request_id created_at admin_operation_id operation risk_class admin_control_target reason approvals ip user_agent correlation_id outcome game_ledger_id actor_source evidence_day staff_reason
-bazaar_auction_annulments: listing_id disposition forfeited forfeit_operation refund_operation no_refund_reason return_operation created_at
-bazaar_auction_funding_failures: listing_id buyer reservation reason deadline created_at
-bazaar_auction_payment_windows: listing_id buyer reservation price original_reserve deadline
-bazaar_audit: id relation_name row_id before_row after_row created_at
-bazaar_authority_assets: listing_id request_id world_id seller_character_id asset_id expected_revision definition_revision quantity publication_consent input_binding refusal_code cancel_requested created_at
-bazaar_authority_bid_requests: request_id listing_id buyer character_id maximum funding_authorization
-bazaar_authority_browser_requests: request_id listing_id actor action created_at payment_reservation payment_price payment_deadline
-bazaar_authority_compensations: listing_id return_operation_id recovery_generation created_at
-bazaar_authority_conflicts: id operation_id incoming_digest kind created_at
-bazaar_authority_decisions: event_id transaction_id ordinal event_count operation_id recovery_generation source_authority created_at
-bazaar_authority_destinations: listing_id buyer character_id
-bazaar_authority_dispatch: operation_id projection_epoch recovery_generation created_at
-bazaar_authority_dispatch_head: singleton source_revision
-bazaar_authority_gold_bids: request_id listing_id buyer character_id maximum hold_operation_id release_operation_id phase release_accepted
-bazaar_authority_gold_sales: id listing_id buyer seller gross_amount fee_amount seller_amount hold_id hold_revision completed_at
-bazaar_authority_receipts: operation_id recovery_generation source_authority intent_digest receipt_digest receipt outcome created_at
-bazaar_authority_resync: projection_epoch recovery_generation completed_at
-bazaar_authority_snapshot_keys: kid revoked
-bazaar_authority_transfer_retirements: operation_id evidence_operation_id recovery_generation retired_at
-bazaar_authority_transfer_retries: operation_id listing_id purpose decision_id source_revision intent intent_digest binding projection_epoch recovery_generation
-bazaar_authority_transfers: operation_id listing_id purpose decision_id source_revision intent intent_digest binding projection_epoch recovery_generation
-bazaar_bids: id listing_id account maximum leader price ends_at created_at updated_at
-bazaar_capture_reversal_allocations: id reversal_id sale_allocation_id seller gross net commission debited debit_operation_id created_at gross_before
-bazaar_character_intents: listing_id owner character_id request_id currency starting_bid duration_days publication_consent created_at
-bazaar_character_publications: listing_id projection created_at
-bazaar_character_sale_facts: listing_id world_id vocation level recorded_at
-bazaar_character_valuation_cache: day world_id vocation band currency prices
-bazaar_chargeback_allocations: id reversal_id sale_allocation_id seller gross net commission debited debit_operation_id created_at
-bazaar_cleanup_attempts: listing_id command root_step current_step
-bazaar_closed_reversal_waits: order_id provider_event_id created_at
-bazaar_coin_dispositions: settlement_id binding completed
-bazaar_coin_holds: id account_id amount settlement_id completed
-bazaar_command_receipt_heads: operation_id receipt_generation audited_generation
-bazaar_deposit_refunds: listing_id operation_id
-bazaar_disposition_fences: operation_id listing_id command no_effect_generation terminal_committed quarantined
-bazaar_fee_revisions: id actor coin_bps gold_bps listing_fee promotion_price reason created_at
-bazaar_funding_reversals: listing_id order_id
-bazaar_game_issuer: singleton source_revision projection_epoch recovery_generation evidence_epoch evidence_transaction minimum_writer_version
-bazaar_game_outbox: operation_id listing_id actor_id command source_revision intent binding_digest state projection_epoch recovery_generation created_at updated_at
-bazaar_game_projections: source_authority kind subject projection_epoch projection_revision content_digest canonical_body source_observed_at created_at updated_at
-bazaar_game_quarantine: id source_authority kind subject incoming_digest created_at
+atlas_removed_marker_receipts [read-only]: account_id operation_id marker_id
+audit_evidence_records [read-only]: id day
+audit_evidence_seals [read-only]: day entry_count sealed_at
+audit_log [read-only]: id actor action target before after request_id created_at admin_operation_id operation risk_class admin_control_target reason approvals ip user_agent correlation_id outcome game_ledger_id actor_source evidence_day staff_reason
+bazaar_auction_annulments [read-only]: listing_id disposition forfeited forfeit_operation refund_operation no_refund_reason return_operation created_at
+bazaar_auction_funding_failures [read-only]: listing_id buyer reservation reason deadline created_at
+bazaar_auction_payment_windows [read-only]: listing_id buyer reservation price original_reserve deadline
+bazaar_audit [read-only]: id relation_name row_id before_row after_row created_at
+bazaar_authority_assets [read-only]: listing_id request_id world_id seller_character_id asset_id expected_revision definition_revision quantity publication_consent input_binding refusal_code cancel_requested created_at
+bazaar_authority_bid_requests [read-only]: request_id listing_id buyer character_id maximum funding_authorization
+bazaar_authority_browser_requests [read-only]: request_id listing_id actor action created_at payment_reservation payment_price payment_deadline
+bazaar_authority_compensations [read-only]: listing_id return_operation_id recovery_generation created_at
+bazaar_authority_conflicts [read-only]: id operation_id incoming_digest kind created_at
+bazaar_authority_decisions [read-only]: event_id transaction_id ordinal event_count operation_id recovery_generation source_authority created_at
+bazaar_authority_destinations [read-only]: listing_id buyer character_id
+bazaar_authority_dispatch [read-only]: operation_id projection_epoch recovery_generation created_at
+bazaar_authority_dispatch_head [read-only]: singleton source_revision
+bazaar_authority_gold_bids [read-only]: request_id listing_id buyer character_id maximum hold_operation_id release_operation_id phase release_accepted
+bazaar_authority_gold_sales [read-only]: id listing_id buyer seller gross_amount fee_amount seller_amount hold_id hold_revision completed_at
+bazaar_authority_receipts [read-only]: operation_id recovery_generation source_authority intent_digest receipt_digest receipt outcome created_at
+bazaar_authority_resync [read-only]: projection_epoch recovery_generation completed_at
+bazaar_authority_snapshot_keys [read-only]: kid revoked
+bazaar_authority_transfer_retirements [read-only]: operation_id evidence_operation_id recovery_generation retired_at
+bazaar_authority_transfer_retries [read-only]: operation_id listing_id purpose decision_id source_revision intent intent_digest binding projection_epoch recovery_generation
+bazaar_authority_transfers [read-only]: operation_id listing_id purpose decision_id source_revision intent intent_digest binding projection_epoch recovery_generation
+bazaar_bids [read-only]: id listing_id account maximum leader price ends_at created_at updated_at
+bazaar_capture_reversal_allocations [read-only]: id reversal_id sale_allocation_id seller gross net commission debited debit_operation_id created_at gross_before
+bazaar_character_intents [read-only]: listing_id owner character_id request_id currency starting_bid duration_days publication_consent created_at
+bazaar_character_publications [read-only]: listing_id projection created_at
+bazaar_character_sale_facts [read-only]: listing_id world_id vocation level recorded_at
+bazaar_character_valuation_cache [read-only]: day world_id vocation band currency prices
+bazaar_chargeback_allocations [read-only]: id reversal_id sale_allocation_id seller gross net commission debited debit_operation_id created_at
+bazaar_cleanup_attempts [read-only]: listing_id command root_step current_step
+bazaar_closed_reversal_waits [read-only]: order_id provider_event_id created_at
+bazaar_coin_dispositions [read-only]: settlement_id binding completed
+bazaar_coin_holds [read-only]: id account_id amount settlement_id completed
+bazaar_command_receipt_heads [read-only]: operation_id receipt_generation audited_generation
+bazaar_deposit_refunds [read-only]: listing_id operation_id
+bazaar_disposition_fences [read-only]: operation_id listing_id command no_effect_generation terminal_committed quarantined
+bazaar_fee_revisions [read-only]: id actor coin_bps gold_bps listing_fee promotion_price reason created_at
+bazaar_funding_reversals [read-only]: listing_id order_id
+bazaar_game_issuer [read-only]: singleton source_revision projection_epoch recovery_generation evidence_epoch evidence_transaction minimum_writer_version
+bazaar_game_outbox [read-only]: operation_id listing_id actor_id command source_revision intent binding_digest state projection_epoch recovery_generation created_at updated_at
+bazaar_game_projections [read-only]: source_authority kind subject projection_epoch projection_revision content_digest canonical_body source_observed_at created_at updated_at
+bazaar_game_quarantine [read-only]: id source_authority kind subject incoming_digest created_at
 bazaar_history_dismissals: account sale
 bazaar_history_preferences: account alerts_since
 bazaar_history_searches: account name criteria saved_at
-bazaar_history_shares: listing public_id seller_at buyer_at
+bazaar_history_shares [read-only]: listing public_id seller_at buyer_at
 bazaar_history_watches: account sale
-bazaar_invalidation_requests: id listing_id hold_revision requested_by approved_by reason state created_at updated_at
-bazaar_item_details: id definition_revision world_id seller_character_id item_instance_id quantity requested_price buy_now_price message approved_name approved_attributes escrow_id escrow_receipt_digest projection_epoch recovery_generation created_at updated_at
-bazaar_item_outbox: id listing_id step local_payload dispatch_state created_at updated_at
-bazaar_item_requests: actor request_id binding listing_id created_at updated_at
-bazaar_item_restrictions: id world_id family revision_ref minimum_value denied actor reason created_at
-bazaar_item_sales: id listing_id buyer seller gross_amount fee_amount created_at updated_at
-bazaar_listings: id owner kind form currency price accept_offers state ends_at leader leader_max reservation created_at updated_at listing_deposit_tc listing_deposit_waived tibia_funding mature_coin_funding
-bazaar_moderation_holds: listing_id revision actor reason created_at updated_at
-bazaar_moderation_outbox: id listing_id kind created_at
-bazaar_notice_subscriptions: listing_id kind transition_id occurred_at run_after after_account done
-bazaar_notification_outbox: id transition_id listing_id recipient_id evidence_id kind state created_at updated_at
-bazaar_offers: id listing_id account amount state created_at updated_at
-bazaar_promotions: id listing_id owner fee_revision amount created_at
-bazaar_reports: id listing_id reporter category detail state reviewed_by created_at updated_at
-bazaar_resync_progress: projection_epoch recovery_generation worlds listing_cursor operation_cursor evidence_epoch evidence_restarts
-bazaar_reversal_waits: order_id provider_event_id created_at
+bazaar_invalidation_requests [read-only]: id listing_id hold_revision requested_by approved_by reason state created_at updated_at
+bazaar_item_details [read-only]: id definition_revision world_id seller_character_id item_instance_id quantity requested_price buy_now_price message approved_name approved_attributes escrow_id escrow_receipt_digest projection_epoch recovery_generation created_at updated_at
+bazaar_item_outbox [read-only]: id listing_id step local_payload dispatch_state created_at updated_at
+bazaar_item_requests [read-only]: actor request_id binding listing_id created_at updated_at
+bazaar_item_restrictions [read-only]: id world_id family revision_ref minimum_value denied actor reason created_at
+bazaar_item_sales [read-only]: id listing_id buyer seller gross_amount fee_amount created_at updated_at
+bazaar_listings [read-only]: id owner kind form currency price accept_offers state ends_at leader leader_max reservation created_at updated_at listing_deposit_tc listing_deposit_waived tibia_funding mature_coin_funding
+bazaar_moderation_holds [read-only]: listing_id revision actor reason created_at updated_at
+bazaar_moderation_outbox [read-only]: id listing_id kind created_at
+bazaar_notice_subscriptions [read-only]: listing_id kind transition_id occurred_at run_after after_account done
+bazaar_notification_outbox [read-only]: id transition_id listing_id recipient_id evidence_id kind state created_at updated_at
+bazaar_offers [read-only]: id listing_id account amount state created_at updated_at
+bazaar_promotions [read-only]: id listing_id owner fee_revision amount created_at
+bazaar_reports [read-only]: id listing_id reporter category detail state reviewed_by created_at updated_at
+bazaar_resync_progress [read-only]: projection_epoch recovery_generation worlds listing_cursor operation_cursor evidence_epoch evidence_restarts
+bazaar_reversal_waits [read-only]: order_id provider_event_id created_at
 bazaar_saved_searches: account name query created_at updated_at
-bazaar_settlements: id listing_id buyer seller currency amount commission seller_net reservation completed_at created_at updated_at
-bazaar_suspension_requests: id actor listing_id reason
-bazaar_watches: account listing_id created_at updated_at
-bazaar_work_cursors: queue cursor_id
-browser_topup_reversals: id intent_id receipt_id payer coins debited created_at
-character_bootstrap_intent_authority: id last_source_revision last_issuer_decision_id
-character_bootstrap_intents: operation_id issuer_decision_id source_revision account_id target_world_id requested_name requested_sex profile_revision ruleset_revision content_revision starter_template_revision issued_at_source expires_at_source intent_json intent_sha256 created_at updated_at requested_vocation
-character_commands: id source_revision issuer_decision_id command account_id target_account_id binding_json intent_json receipt_json state created_at updated_at
+bazaar_settlements [read-only]: id listing_id buyer seller currency amount commission seller_net reservation completed_at created_at updated_at
+bazaar_suspension_requests [read-only]: id actor listing_id reason
+bazaar_watches [read-only]: account listing_id created_at updated_at
+bazaar_work_cursors [read-only]: queue cursor_id
+browser_topup_reversals [read-only]: id intent_id receipt_id payer coins debited created_at
+character_bootstrap_intent_authority [read-only]: id last_source_revision last_issuer_decision_id
+character_bootstrap_intents [read-only]: operation_id issuer_decision_id source_revision account_id target_world_id requested_name requested_sex profile_revision ruleset_revision content_revision starter_template_revision issued_at_source expires_at_source intent_json intent_sha256 created_at updated_at requested_vocation
+character_commands [read-only]: id source_revision issuer_decision_id command account_id target_account_id binding_json intent_json receipt_json state created_at updated_at
 character_create_web_limits: account_id surface window_start requests
-character_placement_orders: operation_id character_id reservation_id capture_id release_id compensate_id amount state character_revision refusal_code fenced
-character_placement_requests: operation_id account_id request_id character_id source_world_id destination_world_id requested_sex expected_character_revision policy_revision expires_at created_at
-character_profile_events: id account_id event_type created_at
-character_profiles: id account_id character_id show_guild is_main_character created_at updated_at comment hidden show_account show_status show_house show_skills show_deaths show_kills show_online_time
-character_rename_cooldown_policies: revision duration_seconds
-character_restore_dispositions: queue_id review_version decision audit_id
-character_restore_locks: id
-character_restore_notices: restore_event_id notice_json new_recovery_generation reopened_count received_at acknowledged_at
-character_restore_queue: id restore_event_id operation_id account_id reason created_at resolved_at review_revision
-character_restore_receipts: id operation_id receipt_json recovery_generation created_at superseded_at
-character_restore_reopens: restore_event_id operation_id superseded_receipt_id new_receipt_id created_at
-character_service_feed: id epoch complete_through observed_at invalid updated_at
-character_service_orders: operation_id account_id character_id request_id action_json product_id product_version amount reservation_id settlement_id financial_state credit_from credit_used_by created_at updated_at rename_cooldown_policy_revision rename_cooldown_seconds rename_confirmed_name
-character_service_states: account_id character_id epoch revision character_revision snapshot_json invalid created_at updated_at
-client_channels: id name active_publication_id created_at updated_at
-client_directory_epoch: id revision modified_in
-client_releases: id channel_id policy_revision release_id release_sequence version_display policy_file metadata versions artifacts expires_at published_by previous_publication_id created_at updated_at
-code_batches: id kind amount max_per_code max_per_account valid_from valid_until created_by note created_at updated_at
-code_game_commands: redemption_id character_ref amount status created_at updated_at
-code_redemptions: id code_id account_id character_ref created_at updated_at
-coin_capture_reversals: id order_id event_id payer phase dispute_id dispute_debit_proven minor_units coins allocated debited created_at
-coin_debt_settlements: id reversal_id account_id credit_operation_id settlement_operation_id coins owed_before created_at
-coin_purchase_hold_releases: id account_id order_id reason held_at released_at released_by release_reason debt_coins hold_id
-coin_purchase_holds: account_id order_id reason created_at hold_id
-coin_purchase_orders: id payer_account_id request_id quote_id package_id character_id coins minor_units currency exponent environment payment_intent_id revision state receipt_id review_required code created_at updated_at sandbox_expired_at sandbox_captured_at stripe_checkout_started_at cancelled_at expiry_checked_at
-coin_purchase_quotes: id payer_account_id character_id package_id coins minor_units currency exponent environment expires_at consumed_at created_at updated_at maturity_policy
-coin_purchase_reversals: id order_id payer_account_id kind provider provider_event_id coins debited outcome created_at bazaar_allocated partial
-coin_reversal_compensations: reversal_id reinstatement_id gross waived
+character_placement_orders [read-only]: operation_id character_id reservation_id capture_id release_id compensate_id amount state character_revision refusal_code fenced
+character_placement_requests [read-only]: operation_id account_id request_id character_id source_world_id destination_world_id requested_sex expected_character_revision policy_revision expires_at created_at
+character_profile_events [read-only]: id account_id event_type created_at
+character_profiles [read-only]: id account_id character_id show_guild is_main_character created_at updated_at comment hidden show_account show_status show_house show_skills show_deaths show_kills show_online_time
+character_rename_cooldown_policies [read-only]: revision duration_seconds
+character_restore_dispositions [read-only]: queue_id review_version decision audit_id
+character_restore_locks [read-only]: id
+character_restore_notices [read-only]: restore_event_id notice_json new_recovery_generation reopened_count received_at acknowledged_at
+character_restore_queue [read-only]: id restore_event_id operation_id account_id reason created_at resolved_at review_revision
+character_restore_receipts [read-only]: id operation_id receipt_json recovery_generation created_at superseded_at
+character_restore_reopens [read-only]: restore_event_id operation_id superseded_receipt_id new_receipt_id created_at
+character_service_feed [read-only]: id epoch complete_through observed_at invalid updated_at
+character_service_orders [read-only]: operation_id account_id character_id request_id action_json product_id product_version amount reservation_id settlement_id financial_state credit_from credit_used_by created_at updated_at rename_cooldown_policy_revision rename_cooldown_seconds rename_confirmed_name
+character_service_states [read-only]: account_id character_id epoch revision character_revision snapshot_json invalid created_at updated_at
+client_channels [read-only]: id name active_publication_id created_at updated_at
+client_directory_epoch [read-only]: id revision modified_in
+client_releases [read-only]: id channel_id policy_revision release_id release_sequence version_display policy_file metadata versions artifacts expires_at published_by previous_publication_id created_at updated_at
+code_batches [read-only]: id kind amount max_per_code max_per_account valid_from valid_until created_by note created_at updated_at
+code_game_commands [read-only]: redemption_id character_ref amount status created_at updated_at
+code_redemptions [read-only]: id code_id account_id character_ref created_at updated_at
+coin_capture_reversals [read-only]: id order_id event_id payer phase dispute_id dispute_debit_proven minor_units coins allocated debited created_at
+coin_debt_settlements [read-only]: id reversal_id account_id credit_operation_id settlement_operation_id coins owed_before created_at
+coin_purchase_hold_releases [read-only]: id account_id order_id reason held_at released_at released_by release_reason debt_coins hold_id
+coin_purchase_holds [read-only]: account_id order_id reason created_at hold_id
+coin_purchase_orders [read-only]: id payer_account_id request_id quote_id package_id character_id coins minor_units currency exponent environment payment_intent_id revision state receipt_id review_required code created_at updated_at sandbox_expired_at sandbox_captured_at stripe_checkout_started_at cancelled_at expiry_checked_at
+coin_purchase_quotes [read-only]: id payer_account_id character_id package_id coins minor_units currency exponent environment expires_at consumed_at created_at updated_at maturity_policy
+coin_purchase_reversals [read-only]: id order_id payer_account_id kind provider provider_event_id coins debited outcome created_at bazaar_allocated partial
+coin_reversal_compensations [read-only]: reversal_id reinstatement_id gross waived
 collection_battles: id account_id character_id deck_id state created_at updated_at
-collection_cards: id definition created_at updated_at
+collection_cards [read-only]: id definition created_at updated_at
 collection_decks: id account_id character_id name cards created_at updated_at
-collection_pvp_battles: id left_account right_account left_deck right_deck state status revision winner tournament_id created_at updated_at
+collection_pvp_battles [read-only]: id left_account right_account left_deck right_deck state status revision winner tournament_id created_at updated_at
 collection_pvp_entries: tournament_id account_id deck created_at updated_at
 collection_pvp_owned_decks: id account_id name cards
-collection_pvp_purchases: id account_id set_id version price cards created_at updated_at
-collection_pvp_set_grants: purchase_id account_id card_id quantity
-collection_pvp_sets: id version price cards published created_at updated_at
+collection_pvp_purchases [read-only]: id account_id set_id version price cards created_at updated_at
+collection_pvp_set_grants [read-only]: purchase_id account_id card_id quantity
+collection_pvp_sets [read-only]: id version price cards published created_at updated_at
 collection_pvp_tournaments: id organizer capacity status created_at updated_at
-commerce_operations: id actor_id target_id command reason_sha256 requires_approval approved_by review result created_at updated_at
-commerce_refunds: operation_id intent_id account_id amount currency provider provider_reference created_at updated_at state attempt_id claimed_at
-community_ingest_budgets: route admitted_at
-community_privacy_revision: id revision
-credential_security_events: id account_id kind created_at updated_at
-dashboard_login_failures: day failures
-device_session_credentials: family_id sequence consumed_at created_at updated_at
-device_session_source_limits: window_start attempts
-device_sessions: id account_id client_id game_generation native_generation sequence absolute_expires_at idle_expires_at revoked_at created_at updated_at persistence_class
+commerce_operations [read-only]: id actor_id target_id command reason_sha256 requires_approval approved_by review result created_at updated_at
+commerce_refunds [read-only]: operation_id intent_id account_id amount currency provider provider_reference created_at updated_at state attempt_id claimed_at
+community_ingest_budgets [read-only]: route admitted_at
+community_privacy_revision [read-only]: id revision
+dashboard_login_failures [read-only]: day failures
 editorial_discovery: page_id news_id event_id announcement_id kind document_id revision updated_at indexing title_en title_pl description_en description_pl placement menu_position menu_label_en menu_label_pl
-editorial_media_upload_receipts: account_id
-editorial_pages: page_id locale title body published_at source_revision revision legal_version legal_effective_date created_at updated_at expires_at
-editorial_revisions: id kind locale actor saved_at restored_from baseline snapshot
-email_outbox: id account_id category recipient delivered_at created_at updated_at template_kind staff_recipients journal_reminder_intent journal_reminder_suppressed_at
+editorial_media_upload_receipts [read-only]: account_id
+editorial_pages [read-only]: page_id locale title body published_at source_revision revision legal_version legal_effective_date created_at updated_at expires_at
+editorial_revisions [read-only]: id kind locale actor saved_at restored_from baseline snapshot
+email_outbox [read-only]: id account_id category recipient delivered_at created_at updated_at template_kind staff_recipients journal_reminder_intent journal_reminder_suppressed_at
 event_translations: event_id locale title slug summary body created_at updated_at
 events: id status starts_at ends_at featured lock_version created_by updated_by published_by created_at updated_at
 forum_boards: id name_pl name_en position visibility version
-forum_mail_batches: thread_id account_id window_starts email_id visibility
+forum_mail_batches [read-only]: thread_id account_id window_starts email_id visibility
 forum_mutation_limits: account_id window_starts attempts
 forum_posts: id thread_id author_id position body quote_id created_at edited_at deleted_at version
 forum_profiles: account_id public_handle
 forum_read_markers: account_id thread_id position
 forum_subscriptions: thread_id account_id subscribed_at
 forum_threads: id board_id author_id title created_at activity_at locked pinned deleted_at last_position version
-game_channels: world_id channel_id native_route_host native_route_port native_route_tls_server_name native_route_version native_route_revision native_login_enabled created_at updated_at directory_name directory_pvp_type directory_region
-game_login_tickets: account_id game_generation native_generation audience expires_at used_at attempt_ref created_at updated_at device_family_id
-game_ticket_budgets: window_start requests
-gift_codes: id batch_id support_prefix created_at updated_at
-hireling_command_intents: operation_id account_id hireling_id source_authority source_revision action_bytes intent_bytes binding_digest created_at updated_at
-hireling_command_sequence: singleton revision
-hireling_commands: id account_id expedition_id kind created_at updated_at
-hireling_expeditions: id account_id hireling_id destination reward_table duration_hours state receipt_id started_at ends_at created_at updated_at
-hireling_weekly_limits: account_id week reserved created_at updated_at
-hirelings: id account_id house_id entitlement_id profession level slot created_at updated_at
-identity_effective_suspensions: sanction_id account_id effective_at needs_publication
-identity_security_revocation_counter: singleton position
-identity_security_revocation_suspensions: sanction_id created_at
-identity_security_revocations: position revocation_id account_id native_security_generation cause effective_at_ms created_at
-invoices: id intent_id account_id amount currency created_at updated_at
-journal_export_requests: account_id request_id limited_from
-league_audit: envelope_id authority family world_id subject_id epoch revision recovery_generation received_at occurred_at_unix_ms
-league_event_questions: authority world_id subject_id last_nonterminal
-league_feed_inbox: sequence request_id path fingerprint peer_certificate_sha256 received_at state expires_at
-league_feed_requests: request_id fingerprint state superseded
-league_feed_state: authority epoch recovery_generation ready conflicted event_complete season_complete
-league_feed_withdrawals: authority family world_id subject_id epoch revision withdrawn recovery_generation prediction_publication
-league_occurrences: authority world_id occurrence_id subject_id
-league_predictions: account_id authority world_id event_id choice expires_at
-league_receipts: envelope_id transaction_id ordinal event_count fingerprint
-league_subjects: authority family world_id subject_id epoch revision recovery_generation final_state finalized_at quarantined
-legacy_import_map: source_table legacy_id target_id area imported_at
-loyalty_state: account_id loyalty_points loyalty_revision computed_at created_at updated_at
-loyalty_stream_events: position account_id spent_premium_days loyalty_points platform_revision created_at
-loyalty_stream_head: singleton position publication_after
-loyalty_stream_state: account_id spent_premium_days loyalty_points platform_revision created_at updated_at
+game_channels [read-only]: world_id channel_id native_route_host native_route_port native_route_tls_server_name native_route_version native_route_revision native_login_enabled created_at updated_at directory_name directory_pvp_type directory_region
+gift_codes [read-only]: id batch_id support_prefix created_at updated_at
+hireling_command_intents [read-only]: operation_id account_id hireling_id source_authority source_revision action_bytes intent_bytes binding_digest created_at updated_at
+hireling_command_sequence [read-only]: singleton revision
+hireling_commands [read-only]: id account_id expedition_id kind created_at updated_at
+hireling_expeditions [read-only]: id account_id hireling_id destination reward_table duration_hours state receipt_id started_at ends_at created_at updated_at
+hireling_weekly_limits [read-only]: account_id week reserved created_at updated_at
+hirelings [read-only]: id account_id house_id entitlement_id profession level slot created_at updated_at
+identity_effective_suspensions [read-only]: sanction_id account_id effective_at needs_publication
+identity_security_revocation_counter [read-only]: singleton position
+identity_security_revocation_suspensions [read-only]: sanction_id created_at
+identity_security_revocations [read-only]: position revocation_id account_id native_security_generation cause effective_at_ms created_at
+invoices [read-only]: id intent_id account_id amount currency created_at updated_at
+journal_export_requests [read-only]: account_id request_id limited_from
+league_audit [read-only]: envelope_id authority family world_id subject_id epoch revision recovery_generation received_at occurred_at_unix_ms
+league_event_questions [read-only]: authority world_id subject_id last_nonterminal
+league_feed_inbox [read-only]: sequence request_id path fingerprint peer_certificate_sha256 received_at state expires_at
+league_feed_requests [read-only]: request_id fingerprint state superseded
+league_feed_state [read-only]: authority epoch recovery_generation ready conflicted event_complete season_complete
+league_feed_withdrawals [read-only]: authority family world_id subject_id epoch revision withdrawn recovery_generation prediction_publication
+league_occurrences [read-only]: authority world_id occurrence_id subject_id
+league_predictions [read-only]: account_id authority world_id event_id choice expires_at
+league_receipts [read-only]: envelope_id transaction_id ordinal event_count fingerprint
+league_subjects [read-only]: authority family world_id subject_id epoch revision recovery_generation final_state finalized_at quarantined
+legacy_import_map [read-only]: source_table legacy_id target_id area imported_at
+loyalty_state [read-only]: account_id loyalty_points loyalty_revision computed_at created_at updated_at
+loyalty_stream_events [read-only]: position account_id spent_premium_days loyalty_points platform_revision created_at
+loyalty_stream_head [read-only]: singleton position publication_after
+loyalty_stream_state [read-only]: account_id spent_premium_days loyalty_points platform_revision created_at updated_at
 media: id alt_text mime_type width height created_at updated_at original_name
 media_references: media_id consumer created_at updated_at
-mutation_commit_deadlines: transaction_id expires_at
-native_admission_budgets: window_start requests
-native_admissions: attempt_ref account_id expires_at_ms created_at updated_at security_generation
-native_assignment_epoch_locks: id
-native_evidence: source_revision response_json created_at
-native_evidence_witness_stores: id store_id created_at
-native_game_signing_trust_key_versions: profile_id trusted trusted_at revoked_at created_at updated_at
-native_game_signing_trust_profiles: id issuer profile profile_version issuer_revision revoked_at created_at updated_at
-native_login_challenge_counters: kind bucket_start hits
-native_login_challenges: id account_id client_id redirect_uri policy_version reason expires_at answer_attempts return_uri completed_at consumed_at created_at
-native_play_generations: account_id generation updated_at
-native_recoveries: attempt_ref account_id expires_at_ms retires_at_ms created_at
-native_recovery_handles: account_id character_id world_id channel_id security_generation play_generation attempt_ref device_family_id issued_at expires_at revoked_at created_at
-native_recovery_locators: character_id account_id world_id channel_id present assignment_epoch scope_ownership_generation locator_revision committed_at source_authority conflicted updated_at
-native_runtime_status_reports: world_id channel_id assignment_epoch scope_ownership_generation source_revision node_identity content_json observed_at invalid created_at updated_at
-native_scope_assignments: world_id channel_id assignment_epoch ownership_generation node_identity assigned_at revoked_at created_at updated_at
+mutation_commit_deadlines [read-only]: transaction_id expires_at
+native_assignment_epoch_locks [read-only]: id
+native_game_signing_trust_key_versions [read-only]: profile_id trusted trusted_at revoked_at created_at updated_at
+native_game_signing_trust_profiles [read-only]: id issuer profile profile_version issuer_revision revoked_at created_at updated_at
+native_play_generations [read-only]: account_id generation updated_at
+native_runtime_status_reports [read-only]: world_id channel_id assignment_epoch scope_ownership_generation source_revision node_identity content_json observed_at invalid created_at updated_at
+native_scope_assignments [read-only]: world_id channel_id assignment_epoch ownership_generation node_identity assigned_at revoked_at created_at updated_at
 news: id slug title body published_at title_pl body_pl translation_published_at translation_source_updated_at created_at updated_at is_changelog tags expires_at media_id
 news_discussion_replies: id news_id author_id body status revision created_at submission_id
-newsletter_campaign_recipients: campaign_id account_id
-newsletter_campaign_tests: campaign_id actor locale
-newsletter_campaigns: id created_by audience_locale subject_pl body_pl subject_en body_en cursor eligible_count queued_count created_at started_at queued_at
-notifications: id account_id category subject body read_at created_at updated_at
-oauth_authorization_codes: account_id client_id redirect_uri expires_at used_at revoked_at created_at updated_at scope native_generation
-oauth_native_clients: client_id enabled first_party public_client native_ticket created_at updated_at
-oauth_security_events: id account_id event created_at
-oauth_token_families: id account_id client_id expires_at revoked_at created_at updated_at game_generation native_generation scope
-oauth_tokens: id family_id access_expires_at used_at created_at updated_at
-operational_mail_campaigns: id author audience subject_pl body_pl subject_en body_en created_at expires_at decision reviewer reviewed_at
-operational_mail_recipients: campaign_id account_id locale verified_at consent_at mail_id job_id skipped_at
-operations_daily_statistics: day registrations logins refreshed_at
-outbox: id kind state attempts max_attempts run_after leased_until last_error created_at updated_at schedule_slot mail_cancelled_at mail_reset_issued_at mail_reset_rejected_attempts mail_attempts_credited mail_delivery_attempt mail_wake_attempt
-outbox_schedule_success: kind completed_at
-page_legal_versions: page_id locale version content created_at
-pages: id slug created_at updated_at
-pass_challenge_progress: account_id season_id challenge_id amount
-pass_challenges: id season_id source metric target xp
-pass_claims: id account_id season_id reward_id delivery_id created_at updated_at
-pass_events: account_id season_id challenge_id event_id amount occurred_at created_at
-pass_progress: account_id season_id xp paid created_at updated_at
-pass_rewards: id season_id track xp grant_revision
-pass_seasons: id starts_at ends_at price created_at updated_at
-passkey_ceremonies: account_id purpose expires_at created_at updated_at
-payment_events: id provider provider_event_id intent_id state created_at updated_at
-payment_intents: id account_id provider provider_reference amount currency state created_at updated_at tax_expires_at
-payment_provider_webhook_events: event_id event_type order_reference outcome received_at
-payment_reconciliation_discrepancies: id first_run_id environment merchant kind reference reason local_evidence provider_evidence evidence_sha256 created_at resolved_at resolved_by resolution_note
-payment_reconciliation_runs: id environment merchant window_start window_end covered_until slice_end dispute_after page_cursor dispute_cursor
-pd_bank_continuations: entry_id balance_after coverage_ms
-pd_conflicts: reason expires_ms
-pd_deleted_scopes: deleted_ms expires_ms closed_revision
-pd_drop_sessions: account_id character_id character_revision projection_revision projection_epoch recovery_generation payload created_at updated_at
-pd_erasure_jobs: id account_id character_id created_at closed_revision
-pd_g9_catalogue_keys: source_authority catalog_revision
-pd_g9_commands: operation_id source_authority source_revision account_id stream_generation binding_digest gap_from_revision gap_through_revision replay_queued reconciled_at replay_through
-pd_g9_records: source_authority account_id stream_generation source_revision record_kind segment_id business_id segment_index character_id record resolved expires_at purged_at
-pd_g9_streams: source_authority account_id stream_generation admitted recovery_generation blocked conflicted highest_seen stored_through applied_through retention_floor
-pd_game_logins: account_id login_event_id character_id world_id projection_epoch recovery_generation projection_revision character_revision source_revision entered_at left_at end_reason created_at updated_at
-pd_hunt_access: account_id stream_generation character_revision complete allowed
-pd_hunt_sessions: account_id stream_generation character_revision character_id started_at ended_at expires_at has_party facts
-pd_item_heads: snapshot_id begin_revision end_revision occurred_ms
-pd_journal_goal_requests: account_id id
-pd_journal_goals: id account_id kind title remind_on completed_at created_at
-pd_journal_push_queue: intent_id subscription_id claimed attempts retry_at consent_revision
-pd_journal_push_subscriptions: id account_id expires_at_ms consented_at
-pd_journal_reminder_preferences: account_id kind channel enabled consent_revision updated_at
-pd_ownership_baselines: character_id account_id world_id character_revision from_projection_revision to_projection_revision projection_epoch recovery_generation accepted_at
+newsletter_campaign_recipients [read-only]: campaign_id account_id
+newsletter_campaign_tests [read-only]: campaign_id actor locale
+newsletter_campaigns [read-only]: id created_by audience_locale subject_pl body_pl subject_en body_en cursor eligible_count queued_count created_at started_at queued_at
+notifications [read-only]: id account_id category subject body read_at created_at updated_at
+operational_mail_campaigns [read-only]: id author audience subject_pl body_pl subject_en body_en created_at expires_at decision reviewer reviewed_at
+operational_mail_recipients [read-only]: campaign_id account_id locale verified_at consent_at mail_id job_id skipped_at
+operations_daily_statistics [read-only]: day registrations logins refreshed_at
+outbox [read-only]: id kind state attempts max_attempts run_after leased_until last_error created_at updated_at schedule_slot mail_cancelled_at mail_reset_issued_at mail_reset_rejected_attempts mail_attempts_credited mail_delivery_attempt mail_wake_attempt
+outbox_schedule_success [read-only]: kind completed_at
+page_legal_versions [read-only]: page_id locale version content created_at
+pages [read-only]: id slug created_at updated_at
+payment_events [read-only]: id provider provider_event_id intent_id state created_at updated_at
+payment_intents [read-only]: id account_id provider provider_reference amount currency state created_at updated_at tax_expires_at
+payment_provider_webhook_events [read-only]: event_id event_type order_reference outcome received_at
+payment_reconciliation_discrepancies [read-only]: id first_run_id environment merchant kind reference reason local_evidence provider_evidence evidence_sha256 created_at resolved_at resolved_by resolution_note
+payment_reconciliation_runs [read-only]: id environment merchant window_start window_end covered_until slice_end dispute_after page_cursor dispute_cursor
+pd_bank_continuations [read-only]: entry_id balance_after coverage_ms
+pd_conflicts [read-only]: reason expires_ms
+pd_deleted_scopes [read-only]: deleted_ms expires_ms closed_revision
+pd_drop_sessions [read-only]: account_id character_id character_revision projection_revision projection_epoch recovery_generation payload created_at updated_at
+pd_erasure_jobs [read-only]: id account_id character_id created_at closed_revision
+pd_g9_catalogue_keys [read-only]: source_authority catalog_revision
+pd_g9_commands [read-only]: operation_id source_authority source_revision account_id stream_generation binding_digest gap_from_revision gap_through_revision replay_queued reconciled_at replay_through
+pd_g9_records [read-only]: source_authority account_id stream_generation source_revision record_kind segment_id business_id segment_index character_id record resolved expires_at purged_at
+pd_g9_streams [read-only]: source_authority account_id stream_generation admitted recovery_generation blocked conflicted highest_seen stored_through applied_through retention_floor
+pd_game_logins [read-only]: account_id login_event_id character_id world_id projection_epoch recovery_generation projection_revision character_revision source_revision entered_at left_at end_reason created_at updated_at
+pd_hunt_access [read-only]: account_id stream_generation character_revision complete allowed
+pd_hunt_sessions [read-only]: account_id stream_generation character_revision character_id started_at ended_at expires_at has_party facts
+pd_item_heads [read-only]: snapshot_id begin_revision end_revision occurred_ms
+pd_journal_goal_requests [read-only]: account_id id
+pd_journal_goals [read-only]: id account_id kind title remind_on completed_at created_at
+pd_journal_push_queue [read-only]: intent_id subscription_id claimed attempts retry_at consent_revision
+pd_journal_push_subscriptions [read-only]: id account_id expires_at_ms consented_at
+pd_journal_reminder_preferences [read-only]: account_id kind channel enabled consent_revision updated_at
+pd_ownership_baselines [read-only]: character_id account_id world_id character_revision from_projection_revision to_projection_revision projection_epoch recovery_generation accepted_at
 pd_party_posts: id account_id character_id character_name world_id purpose min_level max_level profession note starts_at expires_at status created_at updated_at
-pd_party_reports: id post_id account_id reason status created_at updated_at
-pd_places_preferences: account_id participating privacy_revision created_at updated_at edit_revision
-pd_places_publication_days: utc_day withdrawn
-pd_places_replay_fences: source_authority expires_at
-pd_places_sessions: source_authority account_id privacy_revision ended_at snapshot created_at
+pd_party_reports [read-only]: id post_id account_id reason status created_at updated_at
+pd_places_preferences [read-only]: account_id participating privacy_revision created_at updated_at edit_revision
+pd_places_publication_days [read-only]: utc_day withdrawn
+pd_places_replay_fences [read-only]: source_authority expires_at
+pd_places_sessions [read-only]: source_authority account_id privacy_revision ended_at snapshot created_at
 pd_price_overrides: account_id world_id item_revision purpose selection created_at updated_at
 pd_progress_goals: id account_id character_id ownership_cut kind target created_at updated_at
-pd_progress_records: account_id family source_revision record_id character_id occurred_at
-pd_progress_streams: account_id family authority epoch recovery complete_through baseline_complete observed_at
-pd_records: source_revision authority recovery_generation record_id character_id kind occurred_ms coverage_ms expires_ms ownership_revision bank_event_id bank_operation_id
-pd_reminders: id account_id character_id kind channel due_at_ms cut state created_at updated_at
-pd_report_deliveries: account_id week_start created_at handoff_started_at handoff_confirmed_at
+pd_progress_records [read-only]: account_id family source_revision record_id character_id occurred_at
+pd_progress_streams [read-only]: account_id family authority epoch recovery complete_through baseline_complete observed_at
+pd_records [read-only]: source_revision authority recovery_generation record_id character_id kind occurred_ms coverage_ms expires_ms ownership_revision bank_event_id bank_operation_id
+pd_reminders [read-only]: id account_id character_id kind channel due_at_ms cut state created_at updated_at
+pd_report_deliveries [read-only]: account_id week_start created_at handoff_started_at handoff_confirmed_at
 pd_report_notes: account_id target_kind target_id body created_at updated_at
-pd_report_preferences: account_id email_enabled created_at updated_at revision
-pd_scoped_reminders: id account_id character_id kind channel due_at_ms cut state created_at updated_at
-pd_streams: authority account_id family progress retention_floor last_record_id erased_ms highest_seen stored_through applied_through published_through observed_ms baseline_complete erased created_at watermark_recovery recovery_high_water history_coverage_ms
-pd_t76_events: event_id business_id occurred_at
-pd_t76_records: source_revision source_authority generation record_id occurred_at
-pd_t76_streams: source_authority account_id world_id character_id family generation fenced cursor retention_floor coverage_start staging_start staging_at snapshot_at last_bank_entry last_bank_balance created_at updated_at
-pd_t78_records: source_authority account_id projection_epoch recovery_generation family source_revision record_id character_id world_id occurred_at_ms payload erased_at_ms
-pd_t78_streams: source_authority account_id projection_epoch recovery_generation family accepted_through complete_through observed_at_ms baseline_complete
+pd_report_preferences [read-only]: account_id email_enabled created_at updated_at revision
+pd_scoped_reminders [read-only]: id account_id character_id kind channel due_at_ms cut state created_at updated_at
+pd_streams [read-only]: authority account_id family progress retention_floor last_record_id erased_ms highest_seen stored_through applied_through published_through observed_ms baseline_complete erased created_at watermark_recovery recovery_high_water history_coverage_ms
+pd_t76_events [read-only]: event_id business_id occurred_at
+pd_t76_records [read-only]: source_revision source_authority generation record_id occurred_at
+pd_t76_streams [read-only]: source_authority account_id world_id character_id family generation fenced cursor retention_floor coverage_start staging_start staging_at snapshot_at last_bank_entry last_bank_balance created_at updated_at
+pd_t78_records [read-only]: source_authority account_id projection_epoch recovery_generation family source_revision record_id character_id world_id occurred_at_ms payload erased_at_ms
+pd_t78_streams [read-only]: source_authority account_id projection_epoch recovery_generation family accepted_through complete_through observed_at_ms baseline_complete
 pd_weekly_notes: id account_id week_start body
-plat3_closure_audit_outbox: operation_id event_type schema_revision expires_at
-plat3_closure_commands: operation_id termination_id source_revision command created_at
-plat3_closure_feed: id highest_epoch invalid
-plat3_closure_lifecycle: account_id generation
-plat3_closure_projection_evidence: account_id epoch revision
-plat3_closure_receipt_conflicts: operation_id
-plat3_closure_receipts: operation_id recovery_generation received_at
-plat3_closure_restore_audit_outbox: operation_id event_type schema_revision expires_at
-plat3_closure_restore_receipts: operation_id recovery_generation received_at conflicting
-plat3_closure_snapshots: account_id epoch revision invalid
-plat3_closure_terminal_projections: termination_id epoch record
-plat3_closure_work: termination_id account_id generation close_operation_id invalid resolution next_resolution_attempt receipt_conflict_operation_id reconciled_operation_id
-player_mfa_reset_requests: id account_id requested_by evidence reason approved_by expires_at created_at updated_at
-player_notes: id account_id author body created_at updated_at
+plat3_closure_audit_outbox [read-only]: operation_id event_type schema_revision expires_at
+plat3_closure_commands [read-only]: operation_id termination_id source_revision command created_at
+plat3_closure_feed [read-only]: id highest_epoch invalid
+plat3_closure_lifecycle [read-only]: account_id generation
+plat3_closure_projection_evidence [read-only]: account_id epoch revision
+plat3_closure_receipt_conflicts [read-only]: operation_id
+plat3_closure_receipts [read-only]: operation_id recovery_generation received_at
+plat3_closure_restore_audit_outbox [read-only]: operation_id event_type schema_revision expires_at
+plat3_closure_restore_receipts [read-only]: operation_id recovery_generation received_at conflicting
+plat3_closure_snapshots [read-only]: account_id epoch revision invalid
+plat3_closure_terminal_projections [read-only]: termination_id epoch record
+plat3_closure_work [read-only]: termination_id account_id generation close_operation_id invalid resolution next_resolution_attempt receipt_conflict_operation_id reconciled_operation_id
+player_notes [read-only]: id account_id author body created_at updated_at
 player_report_submission_limits: account_id window_started_at attempts created_at updated_at
-player_reports: id reporter_account_id report_type category target_reference evidence_summary status public_outcome moderator_notes assigned_to lock_version processed_at rejected_at created_at updated_at forum_post_id sanction_id verified_target_account_id enforcement_decision_id registered_sanction_id
-portal_error_rate: slot second count
-portal_error_spike: singleton above_threshold last_enqueued_at
-portal_errors: id route error_kind top_frame status occurrence_count first_seen last_seen last_request_id alert_enqueued_at
-portal_referral_coverage: id generation covered_since
-portal_schema_baseline: id created_at
-portal_worker_heartbeat: singleton seen_at
-premium_audit: request_id actor_id account_id event_name created_at
-premium_authority: account_id authority_revision last_issued_at created_at updated_at
-premium_ledger: request_id account_id actor_id event_type duration_days entitlement_id lifecycle_revision delta_seconds effective_from effective_until created_at
-privileged_role_grants: id target role requester permissions version approved_by expires_at revocation declined_by assignment_created_at operator_approved_at
-profile_b_authority: account_id authority_revision last_issued_at created_at updated_at
-profile_b_change_head: singleton position
-profile_b_changes: position account_id product_id product_version lifecycle_revision created_at
-public_character_families_v2: family character_id source_authority epoch revision observed body
-public_character_families_v2_watermarks: family source_authority epoch complete_through
-public_deaths_v2: subject authority epoch revision deaths observed
-public_deaths_v2_occurrences: subject occurrence
-public_deaths_v2_rate_limits: route window_start requests
-public_deaths_v2_watermark: id authority epoch complete_through
-public_houses_v2: subject source_authority epoch revision observed payload
-public_houses_v2_watermark: id source_authority epoch complete_through
-public_projection_conflicts: family subject epoch revision
-public_projection_state: id highest_epoch
-public_snapshots: family subject is_watermark epoch version watermark payload previous_snapshot profile_name_observed_at
-puzzle_browser_publication_receipts: actor puzzle_id
-puzzles_answers: id account_id puzzle_id choice correct created_at updated_at
-puzzles_daily: id day kind world_version definition created_at updated_at publication_id
-puzzles_publications: id
-puzzles_streaks: account_id last_completed current_streak best_streak created_at updated_at
-referral_activity: account_id last_activity created_at updated_at
-referral_campaign_invitations: id inviter_id invitee_id kind first_paid_at premium_points created_at updated_at
-referral_campaign_rewards: id account_id kind amount character_id expires_at applied_at created_at updated_at next_attempt_at
-referral_campaign_settings: singleton enabled created_at updated_at
-referral_email_attempts: id invitation_id inviter_id delivered_at created_at updated_at next_attempt_at delivery_attempts
-referral_email_invitations: id inviter_id recipient kind created_at updated_at recipient_account_id
-referral_email_refusals: id inviter_id kind created_at
-referral_invitations: id inviter_id invitee_id kind expires_at reward_amount reward_actor claimed_at created_at updated_at
-referral_links: account_id code created_at updated_at
-referral_loyalty_credits: account_id points created_at updated_at
-registration_abuse_policy: singleton enabled created_at updated_at reason_pl reason_en work_bits work_ttl_seconds challenge_limit attempt_limit rate_window_seconds revision
-registration_corpus_import_status: singleton imported_at
-registration_password_ranges: prefix suffixes expires_at created_at updated_at complete complete_xact
-registration_work: expires_at created_at updated_at
+player_reports [read-only]: id reporter_account_id report_type category target_reference evidence_summary status public_outcome moderator_notes assigned_to lock_version processed_at rejected_at created_at updated_at forum_post_id sanction_id verified_target_account_id enforcement_decision_id registered_sanction_id
+portal_error_rate [read-only]: slot second count
+portal_error_spike [read-only]: singleton above_threshold last_enqueued_at
+portal_errors [read-only]: id route error_kind top_frame status occurrence_count first_seen last_seen last_request_id alert_enqueued_at
+portal_referral_coverage [read-only]: id generation covered_since
+portal_schema_baseline [read-only]: id created_at
+portal_worker_heartbeat [read-only]: singleton seen_at
+premium_audit [read-only]: request_id actor_id account_id event_name created_at
+premium_authority [read-only]: account_id authority_revision last_issued_at created_at updated_at
+premium_ledger [read-only]: request_id account_id actor_id event_type duration_days entitlement_id lifecycle_revision delta_seconds effective_from effective_until created_at
+privileged_role_grants [read-only]: id target role requester permissions version approved_by expires_at revocation declined_by assignment_created_at operator_approved_at
+profile_b_authority [read-only]: account_id authority_revision last_issued_at created_at updated_at
+profile_b_change_head [read-only]: singleton position
+profile_b_changes [read-only]: position account_id product_id product_version lifecycle_revision created_at
+public_character_families_v2 [read-only]: family character_id source_authority epoch revision observed body
+public_character_families_v2_watermarks [read-only]: family source_authority epoch complete_through
+public_deaths_v2 [read-only]: subject authority epoch revision deaths observed
+public_deaths_v2_occurrences [read-only]: subject occurrence
+public_deaths_v2_rate_limits [read-only]: route window_start requests
+public_deaths_v2_watermark [read-only]: id authority epoch complete_through
+public_houses_v2 [read-only]: subject source_authority epoch revision observed payload
+public_houses_v2_watermark [read-only]: id source_authority epoch complete_through
+public_projection_conflicts [read-only]: family subject epoch revision
+public_projection_state [read-only]: id highest_epoch
+public_snapshots [read-only]: family subject is_watermark epoch version watermark payload previous_snapshot profile_name_observed_at
+puzzle_browser_publication_receipts [read-only]: actor puzzle_id
+puzzles_daily [read-only]: id day kind world_version created_at updated_at publication_id
+puzzles_publications [read-only]: id
+puzzles_streaks [read-only]: account_id last_completed current_streak best_streak created_at updated_at
+referral_activity [read-only]: account_id last_activity created_at updated_at
+referral_campaign_invitations [read-only]: id inviter_id invitee_id kind first_paid_at premium_points created_at updated_at
+referral_campaign_rewards [read-only]: id account_id kind amount character_id expires_at applied_at created_at updated_at next_attempt_at
+referral_campaign_settings [read-only]: singleton enabled created_at updated_at
+referral_email_attempts [read-only]: id inviter_id delivered_at created_at updated_at next_attempt_at delivery_attempts
+referral_email_invitations [read-only]: inviter_id recipient kind created_at updated_at recipient_account_id
+referral_email_refusals [read-only]: id inviter_id kind created_at
+referral_invitations [read-only]: id inviter_id invitee_id kind expires_at reward_amount reward_actor claimed_at created_at updated_at
+referral_links [read-only]: account_id created_at updated_at
+referral_loyalty_credits [read-only]: account_id points created_at updated_at
+registration_abuse_policy [read-only]: singleton enabled created_at updated_at reason_pl reason_en work_bits work_ttl_seconds challenge_limit attempt_limit rate_window_seconds revision
+registration_corpus_import_status [read-only]: singleton imported_at
 reserved_names: name expires_at created_at updated_at
-role_permissions: role_id permission created_at updated_at
-roles: id built_in created_at updated_at
-sanctions: id account_id category status public_reason moderator_notes effective_at expires_at created_by approved_by acknowledged_at lock_version created_at updated_at security_revocation_scheduled enforcement_profile enforcement_character_id withdrawn
-security_events: id account_id kind device ip created_at updated_at
-staff_account_flags: account_id needs_review
-staff_character_cases: id ticket_id account_id requester reviewer world_id operation intent evidence_ref revision decision decision_note created_at decided_at
-staff_create_receipts: operation actor result_id
-staff_invitations: id inviter email role_id locale created_at expires_at accepted_at revoked_at recipient_account_id
-staff_invite_requests: invited_by
-staff_invites: id email role_ids invited_by locale created_at expires_at accepted_at accepted_by revoked_at requires_approval approved_by recipient_at_issuance legacy_recipient_verified
-staff_kick_requests: request_id actor_id target_id generation
-stats_character_daily: character_ref day level experience skills achievement_points minutes_online name world guild observed_at
-stats_character_events: character_ref day kind details
-stats_g4_daily: character_id day observed world source_authority epoch revision level experience skills
-stats_g4_opt_ins: character_id account_id opted_in_at last_authority last_epoch last_revision last_character_revision last_observed last_level last_ownership_epoch last_privacy_revision last_privacy_at
-stats_g4_watch_events: id character_id source_authority epoch revision observed ownership_epoch privacy_revision privacy_at
-stats_projection_cursors: family subject epoch version watermark
-stats_v2_subjects: source_authority family subject epoch revision observed_at payload expires_at erased open_unresolved closed
-stats_v2_watermarks: source_authority family epoch complete_through observed_at
-stats_watch_access: expires_at
+role_permissions [read-only]: role_id permission created_at updated_at
+roles [read-only]: id built_in created_at updated_at
+sanctions [read-only]: id account_id category status public_reason moderator_notes effective_at expires_at created_by approved_by acknowledged_at lock_version created_at updated_at security_revocation_scheduled enforcement_profile enforcement_character_id withdrawn
+security_events [read-only]: id account_id kind device ip created_at updated_at
+staff_account_flags [read-only]: account_id needs_review
+staff_character_cases [read-only]: id ticket_id account_id requester reviewer world_id operation intent evidence_ref revision decision decision_note created_at decided_at
+staff_create_receipts [read-only]: operation actor result_id
+staff_invitations [read-only]: id inviter email role_id locale created_at expires_at accepted_at revoked_at recipient_account_id
+staff_invite_requests [read-only]: invited_by
+staff_invites [read-only]: id email role_ids invited_by locale created_at expires_at accepted_at accepted_by revoked_at requires_approval approved_by recipient_at_issuance legacy_recipient_verified
+staff_kick_requests [read-only]: request_id actor_id target_id generation
+stats_character_daily [read-only]: character_ref day level experience skills achievement_points minutes_online name world guild observed_at
+stats_character_events [read-only]: character_ref day kind details
+stats_g4_daily [read-only]: character_id day observed world source_authority epoch revision level experience skills
+stats_g4_opt_ins [read-only]: character_id account_id opted_in_at last_authority last_epoch last_revision last_character_revision last_observed last_level last_ownership_epoch last_privacy_revision last_privacy_at
+stats_g4_watch_events [read-only]: id character_id source_authority epoch revision observed ownership_epoch privacy_revision privacy_at
+stats_projection_cursors [read-only]: family subject epoch version watermark
+stats_v2_subjects [read-only]: source_authority family subject epoch revision observed_at payload expires_at erased open_unresolved closed
+stats_v2_watermarks [read-only]: source_authority family epoch complete_through observed_at
 stats_watch_budgets: account_id window_start requests created_at updated_at
-stats_watch_death_cursors: character_id checked_at checkpoint
-stats_watch_deliveries: account_id event_id created_at
+stats_watch_death_cursors [read-only]: character_id checked_at checkpoint
+stats_watch_deliveries [read-only]: account_id event_id created_at
 stats_watches: account_id target_kind target_id event_kind created_at updated_at
-stats_world_daily: world day samples players_sum players_min players_max
-stats_world_kills_v2: source_authority world_id day_start epoch revision source_observed_at payload retired
-stats_world_samples: world sampled_at players_online
+stats_world_daily [read-only]: world day samples players_sum players_min players_max
+stats_world_kills_v2 [read-only]: source_authority world_id day_start epoch revision source_observed_at payload retired
+stats_world_samples [read-only]: world sampled_at players_online
 status_incident_updates: incident_id sequence posted_at kind message_pl message_en
 status_incidents: id world_id severity title_pl title_en opened_at resolved_at
 status_maintenance: id world_id starts_at ends_at message_pl message_en
-status_publications: actor_id result_id published_at
-store_active_catalog: id catalog_revision activated_by created_at updated_at
-store_catalog_activation_requests: id catalog_revision previous_revision previous_sequence requested_by approved_by created_at
-store_catalog_activations: activation_id activation_sequence previous_revision catalog_revision actor_id created_at
-store_catalog_browser_activation_requests: request_id previous_revision catalog_revision generation requested_by
-store_delivery_fence: id new_recovery_generation created_at updated_at
-store_fulfilment_units: entitlement_id line_id unit_index account_id product_id product_version unit_kind grant_revision quantity state created_at updated_at refund_owed
-store_offer_proposals: base_revision unit_price proposal_revision proposed_at
-store_offers: catalog_revision currency unit_price max_quantity purchasable
-store_operations: source_revision operation_id issuer_authority operation_kind entitlement_id binding_digest state created_at updated_at wire_version
-store_order_lines: line_id order_id catalog_revision quantity unit_price created_at updated_at
-store_orders: order_id purchase_request_id account_id character_id world_id wallet_operation_id currency total_price created_at updated_at
-store_price_list_imports: catalog_revision imported_by created_at
-store_price_proposals: base_revision unit_price proposed_at
-store_purchase_requests: purchase_request_id account_id request_digest result decided_at created_at updated_at
-store_receipts: receipt_id issuer_authority operation_id operation_kind receipt_digest binding_digest outcome result_code recovery_generation decided_at superseded_by_restore_event_id created_at updated_at
-store_reconcile_state: restore_event_id operation_id new_recovery_generation resolved_receipt_id created_at updated_at
-store_web_topups: operation_id account_id coins minor_units currency payment_intent_id created_at updated_at intended_payment_intent_id
-store_wire_limits: scope subject window_start attempts created_at updated_at
-stripe_capture_evidence: order_id environment merchant capture_id payment_intent captured_at method market authentication minor_units currency
-stripe_checkout_requests: order_id environment merchant minor_units currency created_at retry_at status historical_capture_binding
-stripe_checkouts: order_id payment_intent captured_at charge_id
-stripe_dispute_credit_compensations: id order_id dispute_id event_id coins
-stripe_dispute_reinstatements: environment merchant event_id order_id reversal_id loss_record
-stripe_dispute_revisions: environment merchant event_id dispute_id order_id payer capture_id provider_time status reason minor_units currency
-stripe_events: event_id won_dispute outcome pending_loss_order pending_loss_dispute pending_loss_amount
-stripe_pre_credit_refunds: order_id request_id outcome
-stripe_reconciliation_pages: environment merchant window_start resource page observed_at
-stripe_reconciliation_pending_refunds: environment merchant refund_id capture_id charge_id last_checked
-stripe_reconciliation_readbacks: environment merchant window_end resource evidence
-stripe_reconciliation_windows: environment merchant window_end
-stripe_refund_capture_retries: job_id merchant retry_at
-stripe_verified_events: environment merchant event_id kind effect outcome received_at retry_at
-support_appeal_workflows: sanction_id owner_id acknowledged_at acknowledged status message outcome version created_at updated_at typed_enforcement
-support_character_enforcement_decisions: sanction_id decision_revision operation_id profile character_id intent reason_code decided_at_ms expires_at_ms reconcile_at_ms expiry_blocked_by
-support_enforcement_commands: position operation_id sanction_stream_id decision_revision intent profile account_id character_id command_digest created_at
-support_enforcement_counter: singleton position
-support_enforcement_decisions: id account_id character_id profile revision command_revision local_only revoked effective_at_ms expires_at_ms policy_revision reason_code public_reason created_at moderator_notes
-support_enforcement_expiry_candidates: sanction_stream_id position profile expires_at_ms
-support_enforcement_lineage: decision_id sanction_stream_id intent decision_revision operation_id audit_ref request
-support_enforcement_overdue_cursor: singleton position
-support_enforcement_reopens: operation_id new_generation
-support_enforcement_replacement_results: operation_id receipt_revision state terminal result_digest received_at recovery_generation result_epoch
-support_enforcement_restore_events: restore_event_id restored_generation new_generation
-support_enforcement_restore_reopens: restore_event_id operation_id resolved_receipt_revision
-support_enforcement_result_candidates: operation_id published_at result_epoch
-support_enforcement_results: operation_id receipt_revision state terminal result_digest received_at superseded_by_restore_event_id recovery_generation
-support_mfa_reset_evidence: id ticket_id account_id verified_by created_at expires_at consumed_at
-support_sanction_counters: account_id revision
-support_sanction_export_counter: singleton position
-support_sanction_export_expiry_candidates: sanction_stream_id position expires_at
-support_sanction_export_reasons: sanction_id reason_code reason_text created_at updated_at
-support_sanction_export_revisions: position sanction_stream_id decision_revision account_id character_id kind reason_code reason_text starts_at_ms ends_at_ms revoked created_at
-support_sanction_identities: sanction_id account_id kind character_id
-support_sanction_revisions: account_id revision sanction_id intent active decision_at expires_at
-support_staff_enforcement_requests: request_id
-ticket_messages: id ticket_id author_account_id author_kind internal body created_at updated_at
-ticket_screenshots: id ticket_id uploader_id mime_type message_id
-tickets: id account_id category subject status lock_version unread_reply last_message_at closed_at created_at updated_at assigned_to
-today_snapshots: authority world_id epoch revision observed content conflicted received_at
-today_watermarks: authority epoch complete_through observed
-wallet_accounts: account_id created_at updated_at
-wallet_adjustments: id account_id actor_id amount reason created_at updated_at
-wallet_bazaar_reserve_sources: operation_id reservation account_id funding_order
-wallet_bazaar_sale_allocations: id sale_id capture_operation_id position purchase_id seller_lot_id gross_before gross net commission
-wallet_coin_legacy_unavailable: operation_id
-wallet_coin_wire_intents: operation_id intent_id route account_id security_generation expires_at consumed_at maturity_transferable maturity_eligible_at settlement_buyer_id native_factor confirmed_at market_generation recovery_retry_at
-wallet_coin_wire_operations: operation_id version route
-wallet_coin_wire_v1_operations: operation_id version route
-wallet_credential_holds: account_id changed_at hold_until security_generation
-wallet_entries: id operation_id account_id available_delta reserved_delta created_at updated_at entry_sequence coin_class
-wallet_incoming_capacity: id account_id amount
-wallet_lifted_credential_events: account_id
-wallet_lot_allocations: operation_id position purchase_id coins was_pending source_operation_id source_position
-wallet_market_checkpoints: generation restored_generation inventory_floor accounts
-wallet_market_commits: operation_id
-wallet_market_dispositions: operation_id kind release_operation_id reversal_operation_id
-wallet_market_fences: generation account_id
-wallet_market_gold_evidence: operation_id generation kind
-wallet_market_historical_receipts: operation_id inventory_sequence
-wallet_market_inventory: operation_id inventory_sequence generation discovered_generation seller buyer reservation_id parent_take_id coins
-wallet_market_operation_keys: operation_id
-wallet_market_scopes: authority world generation
-wallet_market_take_admissions: parent_take_id generation offer_id seller coins price reservation_id buyer inventory_sequence
-wallet_maturity_receipts: operation_id account_id as_of available pending reserved
-wallet_native_intent_limits: account_id window_at attempts
-wallet_op_authorizations: operation_id effect sender_id recipient_id amount context security_generation factor expires_at verified_at consumed_at
-wallet_operations: id kind account_id counterparty_id amount reference_id reason created_at updated_at
-wallet_outgoing_guards: account_id frozen_by frozen_at freeze_reason_code freeze_note unfrozen_by unfrozen_at
-wallet_purchase_lots: purchase_id account_id credit_operation_id provider capture_id method_code sandbox purchased_at matures_at hold_days policy_revision credited remaining restored_withheld
-wallet_receipt_cutover: singleton last_legacy_sequence evidence_ref
-wallet_reservations: id account_id amount status created_at updated_at consumed
-wallet_transfer_reversals: id transfer_id actor_id debt_id debited created_at
-wallet_transfers: id sender_id recipient_id amount created_at updated_at
-web_known_devices: account_id created_at updated_at
-web_rate_limits: limiter_name window_start count limit_threshold denied
-web_session_cookie_history: successor_id expires_at rotated_at recoverable recovered_at
-web_sessions: account_id created_at updated_at last_seen_at idle_expires_at absolute_expires_at ip user_agent_summary sudo_until authorization_generation
-wiki_guides: id status version revision_version published_at created_at updated_at
-wiki_reviews: id guide_id revision_version actor action created_at updated_at
-wiki_revisions: id guide_id version locale title slug summary markdown editor change_note source_version search_document created_at updated_at entity_binding
-world_active_version: singleton version_id previous_version_id updated_at
+status_publications [read-only]: actor_id result_id published_at
+store_active_catalog [read-only]: id catalog_revision activated_by created_at updated_at
+store_catalog_activation_requests [read-only]: id catalog_revision previous_revision previous_sequence requested_by approved_by created_at
+store_catalog_activations [read-only]: activation_id activation_sequence previous_revision catalog_revision actor_id created_at
+store_catalog_browser_activation_requests [read-only]: request_id previous_revision catalog_revision generation requested_by
+store_delivery_fence [read-only]: id new_recovery_generation created_at updated_at
+store_fulfilment_units [read-only]: entitlement_id line_id unit_index account_id product_id product_version unit_kind grant_revision quantity state created_at updated_at refund_owed
+store_offer_proposals [read-only]: base_revision unit_price proposal_revision proposed_at
+store_offers [read-only]: catalog_revision currency unit_price max_quantity purchasable
+store_operations [read-only]: source_revision operation_id issuer_authority operation_kind entitlement_id binding_digest state created_at updated_at wire_version
+store_order_lines [read-only]: line_id order_id catalog_revision quantity unit_price created_at updated_at
+store_orders [read-only]: order_id purchase_request_id account_id character_id world_id wallet_operation_id currency total_price created_at updated_at
+store_price_list_imports [read-only]: catalog_revision imported_by created_at
+store_price_proposals [read-only]: base_revision unit_price proposed_at
+store_purchase_requests [read-only]: purchase_request_id account_id request_digest result decided_at created_at updated_at
+store_receipts [read-only]: receipt_id issuer_authority operation_id operation_kind receipt_digest binding_digest outcome result_code recovery_generation decided_at superseded_by_restore_event_id created_at updated_at
+store_reconcile_state [read-only]: restore_event_id operation_id new_recovery_generation resolved_receipt_id created_at updated_at
+store_web_topups [read-only]: operation_id account_id coins minor_units currency payment_intent_id created_at updated_at intended_payment_intent_id
+store_wire_limits [read-only]: scope subject window_start attempts created_at updated_at
+stripe_capture_evidence [read-only]: order_id environment merchant capture_id payment_intent captured_at method market authentication minor_units currency
+stripe_checkout_requests [read-only]: order_id environment merchant minor_units currency created_at retry_at status historical_capture_binding
+stripe_checkouts [read-only]: order_id payment_intent captured_at charge_id
+stripe_dispute_credit_compensations [read-only]: id order_id dispute_id event_id coins
+stripe_dispute_reinstatements [read-only]: environment merchant event_id order_id reversal_id loss_record
+stripe_dispute_revisions [read-only]: environment merchant event_id dispute_id order_id payer capture_id provider_time status reason minor_units currency
+stripe_events [read-only]: event_id won_dispute outcome pending_loss_order pending_loss_dispute pending_loss_amount
+stripe_pre_credit_refunds [read-only]: order_id request_id outcome
+stripe_reconciliation_pages [read-only]: environment merchant window_start resource page observed_at
+stripe_reconciliation_pending_refunds [read-only]: environment merchant refund_id capture_id charge_id last_checked
+stripe_reconciliation_readbacks [read-only]: environment merchant window_end resource evidence
+stripe_reconciliation_windows [read-only]: environment merchant window_end
+stripe_refund_capture_retries [read-only]: job_id merchant retry_at
+stripe_verified_events [read-only]: environment merchant event_id kind effect outcome received_at retry_at
+support_appeal_workflows [read-only]: sanction_id owner_id acknowledged_at acknowledged status message outcome version created_at updated_at typed_enforcement
+support_character_enforcement_decisions [read-only]: sanction_id decision_revision operation_id profile character_id intent reason_code decided_at_ms expires_at_ms reconcile_at_ms expiry_blocked_by
+support_enforcement_commands [read-only]: position operation_id sanction_stream_id decision_revision intent profile account_id character_id command_digest created_at
+support_enforcement_counter [read-only]: singleton position
+support_enforcement_decisions [read-only]: id account_id character_id profile revision command_revision local_only revoked effective_at_ms expires_at_ms policy_revision reason_code public_reason created_at moderator_notes
+support_enforcement_expiry_candidates [read-only]: sanction_stream_id position profile expires_at_ms
+support_enforcement_lineage [read-only]: decision_id sanction_stream_id intent decision_revision operation_id audit_ref request
+support_enforcement_overdue_cursor [read-only]: singleton position
+support_enforcement_reopens [read-only]: operation_id new_generation
+support_enforcement_replacement_results [read-only]: operation_id receipt_revision state terminal result_digest received_at recovery_generation result_epoch
+support_enforcement_restore_events [read-only]: restore_event_id restored_generation new_generation
+support_enforcement_restore_reopens [read-only]: restore_event_id operation_id resolved_receipt_revision
+support_enforcement_result_candidates [read-only]: operation_id published_at result_epoch
+support_enforcement_results [read-only]: operation_id receipt_revision state terminal result_digest received_at superseded_by_restore_event_id recovery_generation
+support_sanction_counters [read-only]: account_id revision
+support_sanction_export_counter [read-only]: singleton position
+support_sanction_export_expiry_candidates [read-only]: sanction_stream_id position expires_at
+support_sanction_export_reasons [read-only]: sanction_id reason_code reason_text created_at updated_at
+support_sanction_export_revisions [read-only]: position sanction_stream_id decision_revision account_id character_id kind reason_code reason_text starts_at_ms ends_at_ms revoked created_at
+support_sanction_identities [read-only]: sanction_id account_id kind character_id
+support_sanction_revisions [read-only]: account_id revision sanction_id intent active decision_at expires_at
+support_staff_enforcement_requests [read-only]: request_id
+ticket_messages [read-only]: id ticket_id author_account_id author_kind internal body created_at updated_at
+ticket_screenshots [read-only]: id ticket_id uploader_id mime_type message_id
+tickets [read-only]: id account_id category subject status lock_version unread_reply last_message_at closed_at created_at updated_at assigned_to
+today_snapshots [read-only]: authority world_id epoch revision observed content conflicted received_at
+today_watermarks [read-only]: authority epoch complete_through observed
+wallet_accounts [read-only]: account_id created_at updated_at
+wallet_adjustments [read-only]: id account_id actor_id amount reason created_at updated_at
+wallet_bazaar_reserve_sources [read-only]: operation_id reservation account_id funding_order
+wallet_bazaar_sale_allocations [read-only]: id sale_id capture_operation_id position purchase_id seller_lot_id gross_before gross net commission
+wallet_coin_legacy_unavailable [read-only]: operation_id
+wallet_coin_wire_intents [read-only]: operation_id intent_id route account_id security_generation expires_at consumed_at maturity_transferable maturity_eligible_at settlement_buyer_id native_factor confirmed_at market_generation recovery_retry_at
+wallet_coin_wire_operations [read-only]: operation_id version route
+wallet_coin_wire_v1_operations [read-only]: operation_id version route
+wallet_credential_holds [read-only]: account_id changed_at hold_until security_generation
+wallet_entries [read-only]: id operation_id account_id available_delta reserved_delta created_at updated_at entry_sequence coin_class
+wallet_incoming_capacity [read-only]: id account_id amount
+wallet_lifted_credential_events [read-only]: account_id
+wallet_lot_allocations [read-only]: operation_id position purchase_id coins was_pending source_operation_id source_position
+wallet_market_checkpoints [read-only]: generation restored_generation inventory_floor accounts
+wallet_market_commits [read-only]: operation_id
+wallet_market_dispositions [read-only]: operation_id kind release_operation_id reversal_operation_id
+wallet_market_fences [read-only]: generation account_id
+wallet_market_gold_evidence [read-only]: operation_id generation kind
+wallet_market_historical_receipts [read-only]: operation_id inventory_sequence
+wallet_market_inventory [read-only]: operation_id inventory_sequence generation discovered_generation seller buyer reservation_id parent_take_id coins
+wallet_market_operation_keys [read-only]: operation_id
+wallet_market_scopes [read-only]: authority world generation
+wallet_market_take_admissions [read-only]: parent_take_id generation offer_id seller coins price reservation_id buyer inventory_sequence
+wallet_maturity_receipts [read-only]: operation_id account_id as_of available pending reserved
+wallet_native_intent_limits [read-only]: account_id window_at attempts
+wallet_op_authorizations [read-only]: operation_id effect sender_id recipient_id amount context security_generation factor expires_at verified_at consumed_at
+wallet_operations [read-only]: id kind account_id counterparty_id amount reference_id reason created_at updated_at
+wallet_outgoing_guards [read-only]: account_id frozen_by frozen_at freeze_reason_code freeze_note unfrozen_by unfrozen_at
+wallet_purchase_lots [read-only]: purchase_id account_id credit_operation_id provider capture_id method_code sandbox purchased_at matures_at hold_days policy_revision credited remaining restored_withheld
+wallet_receipt_cutover [read-only]: singleton last_legacy_sequence evidence_ref
+wallet_reservations [read-only]: id account_id amount status created_at updated_at consumed
+wallet_transfer_reversals [read-only]: id transfer_id actor_id debt_id debited created_at
+wallet_transfers [read-only]: id sender_id recipient_id amount created_at updated_at
+wiki_guides [read-only]: id status version revision_version published_at created_at updated_at
+wiki_reviews [read-only]: id guide_id revision_version actor action created_at updated_at
+wiki_revisions [read-only]: id guide_id version locale title slug summary markdown editor change_note source_version search_document created_at updated_at entity_binding
+world_active_version [read-only]: singleton version_id previous_version_id updated_at
 world_admin_names: kind pl en created_at updated_at revision
-world_catalog_authority_recoveries: recovery_id actor snapshot_id authority_epoch ruleset_id content_profile_id authority_evidence rollback_plan recovered_at
-world_catalog_candidates: snapshot_id artifact_sha256 source_revision authority_epoch ruleset_id content_profile_id status received_at
-world_catalog_publication: singleton snapshot_id authority_epoch configured_snapshot_id rollback_selected
-world_catalog_records: snapshot_id record_class capability_id
-world_catalog_retired_epochs: authority_epoch retired_at
-world_catalog_retired_snapshots: snapshot_id retired_at
-world_catalog_review_coverage: snapshot_id artifact_sha256 coverage
-world_catalog_versions: snapshot_id version_id capabilities
-world_entities: version_id kind data publishable
+world_catalog_authority_recoveries [read-only]: recovery_id actor snapshot_id authority_epoch ruleset_id content_profile_id authority_evidence rollback_plan recovered_at
+world_catalog_candidates [read-only]: snapshot_id artifact_sha256 source_revision authority_epoch ruleset_id content_profile_id status received_at
+world_catalog_publication [read-only]: singleton snapshot_id authority_epoch configured_snapshot_id rollback_selected
+world_catalog_records [read-only]: snapshot_id record_class capability_id
+world_catalog_retired_epochs [read-only]: authority_epoch retired_at
+world_catalog_retired_snapshots [read-only]: snapshot_id retired_at
+world_catalog_review_coverage [read-only]: snapshot_id artifact_sha256 coverage
+world_catalog_versions [read-only]: snapshot_id version_id capabilities
+world_entities [read-only]: version_id kind data publishable
 world_incidents: id world_id opened_at resolved_at summary_en summary_pl
-world_operation_planning_grants: account_id world_id action can_review
-world_operation_plans: id world_id action requester starts ends ticket target event locale message reviewer approved reviewed_at
-world_status: id name pvp_type location created_at updated_at world_transfer_eligible
-world_versions: id source_commit status document_count errors created_at updated_at
-world_visibility: kind allowed created_at updated_at revision
+world_operation_planning_grants [read-only]: account_id world_id action can_review
+world_operation_plans [read-only]: id world_id action requester starts ends ticket target event locale message reviewer approved reviewed_at
+world_status [read-only]: id name pvp_type location created_at updated_at world_transfer_eligible
+world_versions [read-only]: id source_commit status document_count errors created_at updated_at
+world_visibility [read-only]: kind allowed created_at updated_at revision

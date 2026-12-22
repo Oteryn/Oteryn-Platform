@@ -251,9 +251,6 @@ async fn credentials(
         row.get::<i64, _>("native_security_generation"),
     ))
 }
-async fn stamp(tx: &mut sqlx::PgConnection, account: Uuid) -> Result<Vec<u8>, Error> {
-    Ok(credentials(tx, account).await?.0)
-}
 async fn event(
     tx: &mut Transaction<'_, Postgres>,
     account: Option<Uuid>,
@@ -721,7 +718,9 @@ pub(crate) async fn native_enrollment(
     // Device enrollment (and so every game ticket) needs a game:ticket grant.
     let (account, client): (Uuid, String) = sqlx::query_as("SELECT f.account_id,f.client_id FROM oauth_tokens t JOIN oauth_token_families f ON f.id=t.family_id WHERE t.access_hash=$1 AND f.scope=$2")
         .bind(hash(token)).bind(TICKET_SCOPE).fetch_optional(&mut *db).await?.ok_or(Error::InvalidGrant)?;
-    let current = stamp(db, account).await?;
+    // The account row stays locked until the caller's transaction ends, so these
+    // generations still hold for the check after the grant is locked.
+    let (current, _, game_generation, native_generation) = credentials(db, account).await?;
     let client_id = Uuid::parse_str(&client).map_err(|_| Error::InvalidClient)?;
     crate::devices::native::lock_client(db, config, client_id)
         .await
@@ -747,12 +746,6 @@ pub(crate) async fn native_enrollment(
     if client_id.to_string() != client {
         return Err(Error::InvalidClient);
     }
-    let (game_generation, native_generation): (i64, i64) = sqlx::query_as(
-        "SELECT game_auth_generation,native_security_generation FROM accounts WHERE id=$1",
-    )
-    .bind(account)
-    .fetch_one(db)
-    .await?;
     if row.try_get::<Option<i64>, _>("game_generation")? != Some(game_generation)
         || row.try_get::<Option<i64>, _>("native_generation")? != Some(native_generation)
     {

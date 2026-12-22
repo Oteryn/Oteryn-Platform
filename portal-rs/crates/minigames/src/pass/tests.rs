@@ -37,10 +37,14 @@ impl Authority for Trusted {
 #[derive(Debug)]
 struct Wire;
 impl Rewards for Wire {
+    fn delivers(&self, _: RewardKind) -> bool {
+        true
+    }
     async fn enqueue(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
+        _: Uuid,
         operation: Uuid,
         reward: &Reward,
     ) -> Result<Uuid> {
@@ -110,15 +114,19 @@ fn season(now: OffsetDateTime) -> Season {
                 id: Uuid::now_v7(),
                 paid: false,
                 xp: 10,
+                kind: RewardKind::Cosmetic,
                 grant_key: "synthetic.frame".into(),
                 grant_revision: "1".into(),
+                premium_days: None,
             },
             Reward {
                 id: Uuid::now_v7(),
                 paid: true,
                 xp: 15,
+                kind: RewardKind::Cosmetic,
                 grant_key: "synthetic.title".into(),
                 grant_revision: "1".into(),
+                premium_days: None,
             },
         ],
     }
@@ -191,8 +199,38 @@ impl Db {
             season,
         };
         db.service().publish(db.account, &db.season).await?;
-        sqlx::query("UPDATE pass_seasons SET starts_at=starts_at-interval '2 hours',ends_at=ends_at-interval '2 hours'").execute(&db.pool).await?;
+        let mut tx = db.edit_published().await?;
+        sqlx::query("UPDATE pass_seasons SET starts_at=starts_at-interval '2 hours',ends_at=ends_at-interval '2 hours'").execute(&mut *tx).await?;
+        db.commit_published(tx).await?;
         Ok(db)
+    }
+    /// A published season never changes, so only a fixture moves it in time or
+    /// swaps its parts. The guards are off in this transaction alone.
+    async fn edit_published(
+        &self,
+    ) -> std::result::Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql(
+            "ALTER TABLE pass_seasons DISABLE TRIGGER pass_seasons_immutable;
+             ALTER TABLE pass_challenges DISABLE TRIGGER pass_challenges_immutable;
+             ALTER TABLE pass_rewards DISABLE TRIGGER pass_rewards_immutable;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        Ok(tx)
+    }
+    async fn commit_published(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+    ) -> std::result::Result<(), sqlx::Error> {
+        sqlx::raw_sql(
+            "ALTER TABLE pass_seasons ENABLE TRIGGER pass_seasons_immutable;
+             ALTER TABLE pass_challenges ENABLE TRIGGER pass_challenges_immutable;
+             ALTER TABLE pass_rewards ENABLE TRIGGER pass_rewards_immutable;",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
     }
     fn service(&self) -> Passes<Trusted, Coins, Wire> {
         Passes::new(
@@ -526,7 +564,9 @@ async fn postgres_disabled_flags_and_ended_season_deny() -> TestResult {
         .await,
         Err(Error::Disabled)
     ));
-    sqlx::query("UPDATE pass_seasons SET starts_at=starts_at-interval '60 days',ends_at=ends_at-interval '60 days'").execute(&db.pool).await?;
+    let mut tx = db.edit_published().await?;
+    sqlx::query("UPDATE pass_seasons SET starts_at=starts_at-interval '60 days',ends_at=ends_at-interval '60 days'").execute(&mut *tx).await?;
+    db.commit_published(tx).await?;
     assert!(matches!(
         db.service().record(&db.event(0)).await,
         Err(Error::Denied)
@@ -962,9 +1002,7 @@ async fn postgres_expired_season_reconciles_receipts() -> TestResult {
             delivery
         }
     );
-    sqlx::query("UPDATE pass_seasons SET starts_at=starts_at-interval '42 days',ends_at=clock_timestamp()-interval '1 second'")
-        .execute(&db.pool)
-        .await?;
+    db.end_season().await?;
     assert!(s.buy(db.account, db.season.id, buy).await?.paid);
     assert_eq!(
         s.claim(db.account, db.season.id, reward, claim).await?,
@@ -1025,11 +1063,11 @@ async fn postgres_platform_purchase_reconciles_and_refuses_changed_account() -> 
         Flags {
             enabled: true,
             paid: true,
-            rewards: false,
+            rewards: true,
         },
         platform::AccountAuthority,
         platform::payment(db.pool.clone(), true),
-        Unavailable,
+        Wire,
     );
     assert!(matches!(
         service.record(&db.event(0)).await,
@@ -1146,11 +1184,11 @@ async fn postgres_purchase_key_waits_for_in_flight_receipt_before_refusing_unkno
         Flags {
             enabled: true,
             paid: true,
-            rewards: false,
+            rewards: true,
         },
         platform::AccountAuthority,
         platform::payment(db.pool.clone(), true),
-        Unavailable,
+        Wire,
     );
 
     // Keep two established connections available for the contenders.
@@ -1280,11 +1318,13 @@ async fn puzzle_progress_uses_owned_season_facts_once() -> TestResult {
     let challenge = db.season.challenges[1].id;
     let other = Uuid::now_v7();
     let version = Uuid::now_v7();
+    let mut tx = db.edit_published().await?;
     sqlx::query("UPDATE pass_challenges SET metric=$2,target=2 WHERE id=$1")
         .bind(challenge)
         .bind(PUZZLES_SOLVED)
-        .execute(&db.pool)
+        .execute(&mut *tx)
         .await?;
+    db.commit_published(tx).await?;
     sqlx::query(
         "INSERT INTO accounts (id,email,password_hash,status,email_verified_at,locale)
          VALUES ($1,'another-player@example.invalid','unused','active',now(),'en')",
@@ -1395,5 +1435,583 @@ async fn puzzle_progress_uses_owned_season_facts_once() -> TestResult {
         service.sync_puzzles(db.account, season, challenge).await,
         Err(Error::Denied)
     ));
+    db.close().await
+}
+
+fn premium_reward(id: Uuid, paid: bool, xp: i64, days: i32) -> Reward {
+    Reward {
+        id,
+        paid,
+        xp,
+        kind: RewardKind::PremiumTime,
+        grant_key: PREMIUM_KEY.into(),
+        grant_revision: PREMIUM_REVISION.into(),
+        premium_days: Some(days),
+    }
+}
+
+#[test]
+fn premium_rewards_need_whole_days_within_both_limits() {
+    let valid = |rewards: Vec<Reward>| {
+        let mut s = season(OffsetDateTime::now_utc());
+        s.rewards = rewards;
+        s.validate().is_ok()
+    };
+    let reward = |days| premium_reward(Uuid::now_v7(), false, 5, days);
+    for (days, accepted) in [(-1, false), (0, false), (1, true), (30, true), (31, false)] {
+        assert_eq!(valid(vec![reward(days)]), accepted, "{days}");
+    }
+    assert!(valid(vec![reward(30), reward(26)]));
+    assert!(!valid(vec![reward(30), reward(27)]));
+    let mut bad = reward(7);
+    bad.premium_days = None;
+    assert!(!valid(vec![bad]));
+    let mut bad = reward(7);
+    bad.grant_key = "other".into();
+    assert!(!valid(vec![bad]));
+    let mut bad = reward(7);
+    bad.kind = RewardKind::Cosmetic;
+    assert!(!valid(vec![bad.clone()]));
+    bad.grant_key = "synthetic.frame".into();
+    assert!(!valid(vec![bad.clone()]));
+    bad.premium_days = None;
+    assert!(valid(vec![bad]));
+}
+
+#[test]
+fn reward_definitions_fix_the_premium_grant_fields() -> TestResult {
+    let id = Uuid::now_v7();
+    let premium: Reward = serde_json::from_value(serde_json::json!({
+        "id": id, "paid": true, "xp": 5, "kind": "PREMIUM_TIME", "premium_days": 7,
+    }))?;
+    assert!(premium.valid_grant());
+    assert_eq!(premium.grant_key, "premium_time");
+    let older: Reward = serde_json::from_value(serde_json::json!({
+        "id": id, "paid": true, "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+    }))?;
+    assert_eq!(older.kind, RewardKind::Cosmetic);
+    assert!(older.valid_grant());
+    let bare: Reward = serde_json::from_value(serde_json::json!({
+        "id": id, "paid": true, "xp": 5,
+    }))?;
+    assert!(!bare.valid_grant());
+    for (field, value) in [
+        ("kind", serde_json::json!("COINS")),
+        ("premium_days", serde_json::json!(1.5)),
+        ("coins", serde_json::json!(5)),
+    ] {
+        let mut definition = serde_json::json!({
+            "id": id, "paid": true, "xp": 5, "kind": "PREMIUM_TIME", "premium_days": 7,
+        });
+        definition[field] = value;
+        assert!(serde_json::from_value::<Reward>(definition).is_err());
+    }
+    Ok(())
+}
+
+impl Db {
+    /// Rewards that give 7 free and 10 paid Premium days.
+    async fn use_premium_rewards(&self) -> TestResult {
+        let mut tx = self.edit_published().await?;
+        for (reward, days) in self.season.rewards.iter().zip([7, 10]) {
+            sqlx::query("UPDATE pass_rewards SET kind='PREMIUM_TIME',grant_key='premium_time',grant_revision='1',premium_days=$2 WHERE id=$1")
+                .bind(reward.id)
+                .bind(days)
+                .execute(&mut *tx)
+                .await?;
+        }
+        self.commit_published(tx).await?;
+        Ok(())
+    }
+    fn premium(&self, rewards: bool) -> Passes<Trusted, Coins, platform::PremiumRewards> {
+        Passes::new(
+            self.pool.clone(),
+            Flags {
+                enabled: true,
+                paid: true,
+                rewards,
+            },
+            Trusted,
+            Coins,
+            platform::PremiumRewards::new(self.pool.clone(), rewards),
+        )
+    }
+    async fn premium_grants(
+        &self,
+    ) -> std::result::Result<Vec<(Uuid, Option<i32>)>, Box<dyn std::error::Error>> {
+        Ok(sqlx::query_as("SELECT request_id,duration_days FROM premium_ledger WHERE account_id=$1 ORDER BY lifecycle_revision")
+            .bind(self.account)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    async fn balance(&self) -> std::result::Result<i64, Box<dyn std::error::Error>> {
+        Ok(
+            sqlx::query_scalar("SELECT balance FROM synthetic_wallet WHERE account_id=$1")
+                .bind(self.account)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+    async fn end_season(&self) -> TestResult {
+        let mut tx = self.edit_published().await?;
+        sqlx::query("UPDATE pass_seasons SET starts_at=starts_at-interval '42 days',ends_at=clock_timestamp()-interval '1 second'")
+            .execute(&mut *tx)
+            .await?;
+        self.commit_published(tx).await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn postgres_premium_reward_reaches_the_game_snapshot_once() -> TestResult {
+    let db = Db::required().await?;
+    db.use_premium_rewards().await?;
+    let service = db.premium(true);
+    let [free, paid] = [db.season.rewards[0].id, db.season.rewards[1].id];
+    service.record(&db.event(0)).await?;
+    service.record(&db.event(1)).await?;
+    // Two tabs hold different operations for the same reward.
+    let (a, b) = tokio::join!(
+        service.claim(db.account, db.season.id, free, Uuid::now_v7()),
+        service.claim(db.account, db.season.id, free, Uuid::now_v7())
+    );
+    let claimed = match (a, b) {
+        (Ok(claim), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(claim)) => claim,
+        result => {
+            return Err(format!("expected one claim and one conflict, got {result:?}").into());
+        }
+    };
+    // A double click repeats one operation.
+    assert_eq!(
+        service
+            .claim(db.account, db.season.id, free, claimed.operation)
+            .await?,
+        claimed
+    );
+    assert_eq!(db.premium_grants().await?, [(claimed.delivery, Some(7))]);
+
+    // The paid track needs a purchase.
+    assert!(matches!(
+        service
+            .claim(db.account, db.season.id, paid, Uuid::now_v7())
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(db.premium_grants().await?.len(), 1);
+    service
+        .buy(db.account, db.season.id, Uuid::now_v7())
+        .await?;
+    let operation = Uuid::now_v7();
+    let (a, b) = tokio::join!(
+        service.claim(db.account, db.season.id, paid, operation),
+        service.claim(db.account, db.season.id, paid, operation)
+    );
+    let second = a?;
+    assert_eq!(b?, second);
+    assert_eq!(
+        db.premium_grants().await?,
+        [(claimed.delivery, Some(7)), (second.delivery, Some(10))]
+    );
+
+    // Game reads both grants through the same snapshot as referral Premium.
+    let (from, until): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
+        "SELECT effective_from,effective_until FROM premium_ledger WHERE account_id=$1 ORDER BY lifecycle_revision DESC LIMIT 1",
+    )
+    .bind(db.account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(until - from, Duration::days(7 + 10));
+    let ledger = oteryn_store::premium::repository::Ledger::new(
+        db.pool.clone(),
+        std::sync::Arc::new(platform::AccountAuthority),
+        true,
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(
+        &ledger
+            .snapshot(db.account, &"4f".repeat(16), &"a".repeat(40))
+            .await?,
+    )?;
+    assert_eq!(snapshot["account_id"], db.account.to_string());
+    assert_eq!(snapshot["entitlement_state"], "ACTIVE");
+    assert_eq!(snapshot["lifecycle_revision"], 2);
+    let audited: i64 = sqlx::query_scalar("SELECT count(*) FROM premium_audit WHERE account_id=$1 AND event_name='products.premium_granted'")
+        .bind(db.account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(audited, 2);
+
+    // The page shows the exact days and both claims.
+    let view = service.overview(db.account).await?;
+    assert!(
+        view.rewards
+            .iter()
+            .all(|reward| reward.claim.is_some() && !reward.eligible)
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_pass_grant_checks_the_stored_reward_and_repeats_safely() -> TestResult {
+    let db = Db::required().await?;
+    let ledger = |enabled| {
+        oteryn_store::premium::repository::Ledger::new(
+            db.pool.clone(),
+            std::sync::Arc::new(platform::AccountAuthority),
+            enabled,
+        )
+    };
+    let [free, paid] = [db.season.rewards[0].id, db.season.rewards[1].id];
+    db.service().record(&db.event(0)).await?;
+    db.service().record(&db.event(1)).await?;
+    // Cosmetic, unbought paid and unknown rewards give nothing.
+    let denied = async |reward| {
+        let mut tx = db.pool.begin().await?;
+        let result = ledger(true)
+            .grant_pass_in(&mut tx, db.account, db.season.id, reward)
+            .await;
+        tx.rollback().await?;
+        Ok::<_, sqlx::Error>(matches!(result, Err(oteryn_store::premium::Error::Denied)))
+    };
+    assert!(denied(free).await?);
+    db.use_premium_rewards().await?;
+    assert!(denied(paid).await?);
+    assert!(denied(Uuid::now_v7()).await?);
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        ledger(false)
+            .grant_pass_in(&mut tx, db.account, db.season.id, free)
+            .await,
+        Err(oteryn_store::premium::Error::Disabled)
+    ));
+    let first = ledger(true)
+        .grant_pass_in(&mut tx, db.account, db.season.id, free)
+        .await?;
+    let again = ledger(true)
+        .grant_pass_in(&mut tx, db.account, db.season.id, free)
+        .await?;
+    assert_eq!(first, again);
+    tx.commit().await?;
+    assert_eq!(db.premium_grants().await?, [(first.0, Some(7))]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_undeliverable_rewards_stop_publication_and_purchase() -> TestResult {
+    let db = Db::required().await?;
+    let published = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pass_seasons")
+            .fetch_one(&db.pool)
+            .await
+    };
+    let next = |rewards| {
+        let mut next = season(OffsetDateTime::now_utc() + Duration::days(100));
+        if let Some(days) = rewards {
+            next.rewards = vec![premium_reward(Uuid::now_v7(), true, 15, days)];
+        }
+        next
+    };
+    // The season holds cosmetics, which the production adapter cannot deliver.
+    let on = db.premium(true);
+    assert!(!on.overview(db.account).await?.can_buy);
+    assert!(matches!(
+        on.buy(db.account, db.season.id, Uuid::now_v7()).await,
+        Err(Error::RewardsUnavailable)
+    ));
+    assert!(matches!(
+        on.publish(db.account, &next(None)).await,
+        Err(Error::RewardsUnavailable)
+    ));
+    db.use_premium_rewards().await?;
+    let off = db.premium(false);
+    let view = off.overview(db.account).await?;
+    assert!(!view.can_buy && !view.deliverable);
+    assert!(matches!(
+        off.buy(db.account, db.season.id, Uuid::now_v7()).await,
+        Err(Error::RewardsUnavailable)
+    ));
+    assert!(matches!(
+        off.publish(db.account, &next(Some(7))).await,
+        Err(Error::RewardsUnavailable)
+    ));
+    assert_eq!(db.balance().await?, 200);
+    assert!(!off.progress(db.account, db.season.id).await?.paid);
+    assert_eq!(published().await?, 1);
+    let view = on.overview(db.account).await?;
+    assert!(view.can_buy && view.deliverable);
+    on.buy(db.account, db.season.id, Uuid::now_v7()).await?;
+    on.publish(db.account, &next(Some(7))).await?;
+    assert_eq!(db.balance().await?, 100);
+    assert_eq!(published().await?, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_season_without_rewards_is_not_sold() -> TestResult {
+    let db = Db::required().await?;
+    db.use_premium_rewards().await?;
+    let service = db.premium(true);
+    assert!(service.overview(db.account).await?.can_buy);
+    let mut tx = db.edit_published().await?;
+    sqlx::query("DELETE FROM pass_rewards WHERE season_id=$1")
+        .bind(db.season.id)
+        .execute(&mut *tx)
+        .await?;
+    db.commit_published(tx).await?;
+    let view = service.overview(db.account).await?;
+    assert!(view.rewards.is_empty() && !view.can_buy && !view.deliverable);
+    assert!(matches!(
+        service.buy(db.account, db.season.id, Uuid::now_v7()).await,
+        Err(Error::RewardsUnavailable)
+    ));
+    assert_eq!(db.balance().await?, 200);
+    assert!(!service.progress(db.account, db.season.id).await?.paid);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_earned_premium_waits_for_the_flag_and_outlives_the_season() -> TestResult {
+    let db = Db::required().await?;
+    db.use_premium_rewards().await?;
+    let [free, paid] = [db.season.rewards[0].id, db.season.rewards[1].id];
+    let on = db.premium(true);
+    let purchase = Uuid::now_v7();
+    on.buy(db.account, db.season.id, purchase).await?;
+    on.record(&db.event(0)).await?;
+    on.record(&db.event(1)).await?;
+    assert!(on.past_rewards(db.account).await?.is_empty());
+
+    let off = db.premium(false);
+    assert!(matches!(
+        off.claim(db.account, db.season.id, free, Uuid::now_v7())
+            .await,
+        Err(Error::Disabled)
+    ));
+    // Replaying a finished purchase still reports it.
+    assert!(off.buy(db.account, db.season.id, purchase).await?.paid);
+    db.end_season().await?;
+    let kept = off.past_rewards(db.account).await?;
+    assert_eq!(
+        kept.iter()
+            .map(|item| (item.season, item.reward.definition.id, item.reward.eligible))
+            .collect::<Vec<_>>(),
+        [(db.season.id, free, false), (db.season.id, paid, false)]
+    );
+    assert!(db.premium_grants().await?.is_empty());
+
+    // Closing sales does not hold back a track that is already paid for.
+    let unsold = Passes::new(
+        db.pool.clone(),
+        Flags {
+            enabled: true,
+            paid: false,
+            rewards: true,
+        },
+        Trusted,
+        Coins,
+        platform::PremiumRewards::new(db.pool.clone(), true),
+    );
+    for reward in [free, paid] {
+        unsold
+            .claim(db.account, db.season.id, reward, Uuid::now_v7())
+            .await?;
+    }
+    assert_eq!(
+        db.premium_grants()
+            .await?
+            .iter()
+            .map(|(_, days)| *days)
+            .collect::<Vec<_>>(),
+        [Some(7), Some(10)]
+    );
+    let kept = on.past_rewards(db.account).await?;
+    assert_eq!(kept.len(), 2);
+    assert!(
+        kept.iter()
+            .all(|item| item.reward.claim.is_some() && !item.reward.eligible)
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_premium_limit_keeps_the_reward_unclaimed() -> TestResult {
+    use oteryn_store::premium::{Change, Mutation, Operator, repository::Ledger};
+    let db = Db::required().await?;
+    db.use_premium_rewards().await?;
+    let service = db.premium(true);
+    service.record(&db.event(0)).await?;
+    let ledger = Ledger::new(
+        db.pool.clone(),
+        std::sync::Arc::new(platform::AccountAuthority),
+        true,
+    );
+    let staff = Operator {
+        actor: Uuid::now_v7(),
+        confirmed_mfa: true,
+        permission: "products.premium.manage".into(),
+    };
+    let change = |change| Mutation {
+        account: db.account,
+        request: Uuid::now_v7(),
+        change,
+        reason: "Synthetic pass limit fixture".into(),
+    };
+    // Ten years of Premium leaves no room for the reward.
+    for _ in 0..10 {
+        ledger.mutate(&staff, &change(Change::Grant(366))).await?;
+    }
+    let reward = db.season.rewards[0].id;
+    assert!(matches!(
+        service
+            .claim(db.account, db.season.id, reward, Uuid::now_v7())
+            .await,
+        Err(Error::PremiumLimit)
+    ));
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM pass_claims")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(claims, 0);
+    ledger.mutate(&staff, &change(Change::Revoke)).await?;
+    service
+        .claim(db.account, db.season.id, reward, Uuid::now_v7())
+        .await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_database_enforces_premium_reward_limits() -> TestResult {
+    let db = Db::required().await?;
+    const SEASON: &str = "INSERT INTO pass_seasons (id,starts_at,ends_at,price) VALUES ($1,now()+interval '100 days',now()+interval '142 days',50)";
+    const INSERT: &str = "INSERT INTO pass_rewards (id,season_id,track,xp,kind,grant_key,grant_revision,premium_days) VALUES (uuidv7(),$1,'free',5,$2,$3,'1',$4)";
+    let refused = |result: std::result::Result<_, sqlx::Error>| match result {
+        // The guards of a published season use the same code without a constraint.
+        Err(sqlx::Error::Database(error)) => {
+            error.code().as_deref() == Some("23514") && error.constraint().is_some()
+        }
+        _ => false,
+    };
+    // Each case publishes its own season, because rewards arrive only with it.
+    for (kind, key, days) in [
+        ("PREMIUM_TIME", "premium_time", None),
+        ("PREMIUM_TIME", "premium_time", Some(0)),
+        ("PREMIUM_TIME", "premium_time", Some(31)),
+        ("PREMIUM_TIME", "test.frame", Some(7)),
+        ("COSMETIC", "test.frame", Some(7)),
+        ("COINS", "test.frame", None),
+    ] {
+        let season = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        sqlx::query(SEASON).bind(season).execute(&mut *tx).await?;
+        let result = sqlx::query(INSERT)
+            .bind(season)
+            .bind(kind)
+            .bind(key)
+            .bind(days)
+            .execute(&mut *tx)
+            .await;
+        assert!(refused(result), "{kind} {key} {days:?}");
+        tx.rollback().await?;
+    }
+    for (last, allowed) in [(27, false), (26, true)] {
+        let season = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        sqlx::query(SEASON).bind(season).execute(&mut *tx).await?;
+        sqlx::query(INSERT)
+            .bind(season)
+            .bind("PREMIUM_TIME")
+            .bind("premium_time")
+            .bind(30)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(INSERT)
+            .bind(season)
+            .bind("PREMIUM_TIME")
+            .bind("premium_time")
+            .bind(last)
+            .execute(&mut *tx)
+            .await;
+        if allowed {
+            result?;
+            tx.commit().await?;
+        } else {
+            assert!(refused(result), "30 + {last} days");
+            tx.rollback().await?;
+        }
+    }
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT kind FROM pass_rewards WHERE season_id=$1 AND premium_days IS NULL",
+    )
+    .bind(db.season.id)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(kinds, ["COSMETIC", "COSMETIC"]);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_published_season_never_changes() -> TestResult {
+    let db = Db::required().await?;
+    let facts = async || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_build_array(
+               (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM pass_seasons s),
+               (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM pass_challenges c),
+               (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM pass_rewards r))",
+        )
+        .fetch_one(&db.pool)
+        .await
+    };
+    let before = facts().await?;
+    let message = |result: std::result::Result<_, sqlx::Error>| match result {
+        Err(sqlx::Error::Database(error)) => {
+            format!("{}: {}", error.code().unwrap_or_default(), error.message())
+        }
+        Err(error) => format!("{error}"),
+        Ok(()) => "accepted".to_owned(),
+    };
+    let immutable = "23514: published pass seasons are immutable";
+    for change in [
+        "UPDATE pass_seasons SET price=1",
+        "UPDATE pass_challenges SET target=1",
+        "UPDATE pass_rewards SET track='free'",
+        "DELETE FROM pass_rewards",
+        "DELETE FROM pass_challenges",
+        "DELETE FROM pass_seasons",
+    ] {
+        let result = sqlx::query(change).execute(&db.pool).await.map(|_| ());
+        assert_eq!(message(result), immutable, "{change}");
+    }
+    let late = "23514: challenges and rewards are added only when a season is published";
+    for addition in [
+        "INSERT INTO pass_challenges (id,season_id,source,metric,target,xp) VALUES (uuidv7(),$1,'portal','synthetic',1,1)",
+        "INSERT INTO pass_rewards (id,season_id,track,xp,grant_key,grant_revision) VALUES (uuidv7(),$1,'paid',1,'synthetic.late','1')",
+    ] {
+        // The second one is a season that does not exist.
+        for season in [db.season.id, Uuid::now_v7()] {
+            let result = sqlx::query(addition)
+                .bind(season)
+                .execute(&db.pool)
+                .await
+                .map(|_| ());
+            assert_eq!(message(result), late, "{addition}");
+        }
+    }
+    assert_eq!(facts().await?, before);
+    // Publication itself still adds its challenges and rewards.
+    let next = season(OffsetDateTime::now_utc() + Duration::days(100));
+    db.service().publish(db.account, &next).await?;
+    let stored: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM pass_challenges WHERE season_id=$1),
+                (SELECT count(*) FROM pass_rewards WHERE season_id=$1)",
+    )
+    .bind(next.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (
+            i64::try_from(next.challenges.len())?,
+            i64::try_from(next.rewards.len())?
+        )
+    );
     db.close().await
 }

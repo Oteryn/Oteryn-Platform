@@ -93,6 +93,12 @@ pub(crate) enum CommandError {
     Expired,
     #[error("a newer sanction decision supersedes this command")]
     Superseded,
+    #[error("the character changed after the form was shown")]
+    StaleRevision,
+    #[error("another correction of this character is not finished")]
+    CorrectionOpen,
+    #[error("the last correction of this character is not published yet")]
+    Unpublished,
     #[error("staff action limit reached")]
     RateLimited,
     #[error("announcement has no successful receipt")]

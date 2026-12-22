@@ -894,3 +894,53 @@ async fn postgres_mfa_enrollment_rechecks_session_after_factor_wait()
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_mfa_enrollment_refuses_a_password_changed_before_the_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let id = account(&db.pool, "enrollment-race@example.test").await?;
+    let changed = password::hash("changed password")?;
+    let mut blocker = db.observer.begin().await?;
+    // The change is not committed, so the request still proves the old password.
+    let pid: i32 = sqlx::query_scalar(
+        "UPDATE accounts SET password_hash=$2 WHERE id=$1 RETURNING pg_backend_pid()",
+    )
+    .bind(id)
+    .bind(changed)
+    .fetch_one(&mut *blocker)
+    .await?;
+    let task = tokio::spawn({
+        let mfa = mfa.clone();
+        async move { mfa.enroll(id, "test password").await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *blocker)
+                .await?;
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *blocker)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    blocker.commit().await?;
+    assert!(task.await??.is_none());
+    let enrollments: i64 = sqlx::query_scalar("SELECT count(*) FROM account_mfa_totp")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(enrollments, 0);
+    assert!(mfa.enroll(id, "changed password").await?.is_some());
+    db.close().await
+}

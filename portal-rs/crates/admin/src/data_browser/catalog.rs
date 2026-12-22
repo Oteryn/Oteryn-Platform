@@ -1,6 +1,6 @@
 use super::Error;
 use sqlx::{AssertSqlSafe, PgExecutor, PgPool};
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 pub(super) const MASK: &str = "•••";
 pub(super) const SENSITIVE: &[&str] = &[
@@ -28,27 +28,46 @@ pub(super) fn sensitive(name: &str, binary: bool) -> bool {
     binary || SENSITIVE.iter().any(|word| lower.contains(word))
 }
 
-/// Decides whether a table column has been reviewed for display and editing.
-pub(super) type Reviewed = fn(table: &str, column: &str) -> bool;
+/// What the browser does with a column. A listed table gives all its columns one access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    Masked,
+    ReadOnly,
+    Editable,
+}
+
+/// Looks up the reviewed access of a table column.
+pub(super) type Reviewed = fn(table: &str, column: &str) -> Access;
 
 const COLUMNS: &str = include_str!("columns.txt");
 
-pub(super) fn listed_columns() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub(super) fn listed_columns() -> impl Iterator<Item = (&'static str, &'static str, Access)> {
     COLUMNS
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| line.split_once(": "))
         .flat_map(|(table, columns)| {
+            let (table, access) = match table.strip_suffix(" [read-only]") {
+                Some(table) => (table, Access::ReadOnly),
+                None => (table, Access::Editable),
+            };
             columns
                 .split_ascii_whitespace()
-                .map(move |column| (table, column))
+                .map(move |column| (table, column, access))
         })
 }
 
 /// A column added by a later migration stays masked until it is listed.
-pub(super) fn reviewed(table: &str, column: &str) -> bool {
-    static LISTED: LazyLock<BTreeSet<(&str, &str)>> = LazyLock::new(|| listed_columns().collect());
-    LISTED.contains(&(table, column))
+pub(super) fn reviewed(table: &str, column: &str) -> Access {
+    static LISTED: LazyLock<BTreeMap<(&str, &str), Access>> = LazyLock::new(|| {
+        listed_columns()
+            .map(|(table, column, access)| ((table, column), access))
+            .collect()
+    });
+    LISTED
+        .get(&(table, column))
+        .copied()
+        .unwrap_or(Access::Masked)
 }
 
 #[derive(sqlx::FromRow)]
@@ -107,16 +126,20 @@ impl Table {
             .ok_or(Error::NotFound)
     }
 
-    /// A table without a reviewed column takes no edit, insert or delete.
+    fn access(&self, column: &str) -> Access {
+        (self.reviewed)(&self.name, column)
+    }
+
+    /// An unlisted or read-only table takes no edit, insert or delete.
     pub fn editable(&self) -> bool {
         self.columns
             .iter()
-            .any(|column| (self.reviewed)(&self.name, &column.name))
+            .any(|column| self.access(&column.name) == Access::Editable)
     }
 
     pub fn masked(&self, column: &Column) -> bool {
         // The name and storage rules still apply to listed columns.
-        !(self.reviewed)(&self.name, &column.name)
+        self.access(&column.name) == Access::Masked
             || sensitive(&column.name, column.binary)
             || matches!(
                 (self.name.as_str(), column.name.as_str()),
@@ -130,7 +153,8 @@ impl Table {
     }
 
     pub fn writable(&self, column: &Column, insert: bool) -> bool {
-        !self.masked(column)
+        self.access(&column.name) == Access::Editable
+            && !self.masked(column)
             && !column.generated
             && !column.identity_always
             && (insert || column.pk_position.is_none())

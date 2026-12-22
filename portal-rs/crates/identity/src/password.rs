@@ -1,5 +1,172 @@
-//! Argon2id policy and Laravel PHC compatibility.
+//! Argon2id policy, Laravel PHC compatibility and the process-wide bound on hashing work.
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Semaphore;
+
+/// Optional override of how many Argon2 computations run at once in this process.
+pub const CONCURRENCY_KEY: &str = "OTERYN_PASSWORD_HASH_CONCURRENCY";
+/// Leaves half of Tokio's default blocking pool (512 threads) to file and catalog work.
+const MAX_CONCURRENCY: usize = 256;
+
+/// The hashing worker failed; never a wrong password.
+#[derive(Debug, thiserror::Error)]
+#[error("password hashing unavailable")]
+pub struct Unavailable;
+impl From<Unavailable> for sqlx::Error {
+    fn from(error: Unavailable) -> Self {
+        Self::Protocol(error.to_string())
+    }
+}
+
+/// The configured bound is not usable; startup refuses it.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{} must be a whole number from 1 to {}",
+    CONCURRENCY_KEY,
+    MAX_CONCURRENCY
+)]
+pub struct InvalidConcurrency;
+
+/// One value per core keeps every core busy without oversubscribing memory
+/// bandwidth. Two is the floor, so one slow hash never stalls every login.
+fn default_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, MAX_CONCURRENCY)
+}
+fn concurrency(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<usize, InvalidConcurrency> {
+    let Some(raw) = lookup(CONCURRENCY_KEY) else {
+        return Ok(default_concurrency());
+    };
+    raw.to_str()
+        .and_then(|raw| raw.parse().ok())
+        .filter(|limit| (1..=MAX_CONCURRENCY).contains(limit))
+        .ok_or(InvalidConcurrency)
+}
+
+/// Bounds Argon2 work. Waiters queue in arrival order and are never refused; a
+/// waiter whose request is dropped leaves the queue. Do not hold a database
+/// connection, transaction or lock across a call: the wait can outlast it.
+#[derive(Debug)]
+pub(crate) struct HashGate {
+    slots: Arc<Semaphore>,
+    limit: usize,
+    waiting: AtomicUsize,
+    started: AtomicU64,
+    waited_micros: AtomicU64,
+}
+/// Counts a queued caller until it gets a permit or its request is dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+impl<'a> Waiting<'a> {
+    fn enter(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+impl HashGate {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(limit)),
+            limit,
+            waiting: AtomicUsize::new(0),
+            started: AtomicU64::new(0),
+            waited_micros: AtomicU64::new(0),
+        }
+    }
+    /// Runs `work` on the blocking pool once a permit is free.
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, Unavailable> {
+        let queued = Instant::now();
+        let permit = {
+            let _waiting = Waiting::enter(&self.waiting);
+            Arc::clone(&self.slots)
+                .acquire_owned()
+                .await
+                .map_err(|_| Unavailable)?
+        };
+        let waited = u64::try_from(queued.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.waited_micros.fetch_add(waited, Ordering::Relaxed);
+        self.started.fetch_add(1, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            // The worker owns the permit: dropping the request cannot stop the
+            // computation, so it must not free the slot either.
+            let _permit = permit;
+            work()
+        })
+        .await
+        .map_err(|_| Unavailable)
+    }
+    pub(crate) fn stats(&self) -> HashStats {
+        HashStats {
+            limit: self.limit,
+            in_use: self.limit.saturating_sub(self.slots.available_permits()),
+            waiting: self.waiting.load(Ordering::Relaxed),
+            started: self.started.load(Ordering::Relaxed),
+            waited: Duration::from_micros(self.waited_micros.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Process-wide hashing load for the metrics endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HashStats {
+    pub limit: usize,
+    pub in_use: usize,
+    pub waiting: usize,
+    /// Computations that got a permit since the process started.
+    pub started: u64,
+    /// Total time those computations spent queued.
+    pub waited: Duration,
+}
+
+static GATE: OnceLock<HashGate> = OnceLock::new();
+
+/// The one gate for all Argon2 work in this process. Processes that never call
+/// [`configure`] read the same setting on first use.
+pub(crate) fn gate() -> &'static HashGate {
+    GATE.get_or_init(|| {
+        HashGate::new(
+            concurrency(|key| std::env::var_os(key)).unwrap_or_else(|_| default_concurrency()),
+        )
+    })
+}
+/// Validates the setting at startup and returns the bound in force.
+pub fn configure() -> Result<usize, InvalidConcurrency> {
+    let limit = concurrency(|key| std::env::var_os(key))?;
+    Ok(GATE.get_or_init(|| HashGate::new(limit)).limit)
+}
+pub fn hash_stats() -> HashStats {
+    gate().stats()
+}
+/// Runs a closure that computes one or more Argon2 values under the process bound.
+pub async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Unavailable> {
+    gate().run(work).await
+}
+pub async fn hash_blocking(password: String) -> Result<String, Unavailable> {
+    run_blocking(move || hash(&password))
+        .await?
+        .map_err(|_| Unavailable)
+}
+pub async fn verify_blocking(password: String, stored: String) -> Result<bool, Unavailable> {
+    run_blocking(move || verify(&password, &stored)).await
+}
 /// OWASP minimum Argon2id profile: 19 MiB, two iterations, one lane.
 #[derive(Debug, Clone, Copy)]
 pub struct PasswordConfig {
@@ -45,9 +212,11 @@ impl PasswordConfig {
 pub fn valid(password: &str) -> bool {
     password.chars().count() >= 10 && password.len() <= 256
 }
+/// Synchronous; asynchronous callers use [`hash_blocking`].
 pub fn hash(password: &str) -> Result<String, String> {
     PasswordConfig::default().hash(password)
 }
+/// Synchronous; asynchronous callers use [`verify_blocking`].
 pub fn verify(password: &str, hash: &str) -> bool {
     let Ok(hash) = PasswordHash::new(hash) else {
         return false;
@@ -74,3 +243,7 @@ mod tests {
         assert!(!needs_rehash(hash));
     }
 }
+
+#[cfg(test)]
+#[path = "password_gate_tests.rs"]
+pub(crate) mod gate_tests;

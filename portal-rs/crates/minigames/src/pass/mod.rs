@@ -1,4 +1,5 @@
-//! Season passes use verified journal/portal facts and cosmetic entitlements only.
+//! Season passes use verified journal/portal facts. Rewards are Premium days, or
+//! cosmetics once the Game contract can deliver them.
 //! Definitions are immutable; browser requests cannot submit progress or prices.
 mod operator;
 mod platform;
@@ -7,6 +8,7 @@ pub mod web;
 pub use repository::Passes;
 
 const PUZZLES_SOLVED: &str = "daily_puzzles.solved";
+use oteryn_store::premium::{PASS_REWARD_MAX_DAYS, PASS_SEASON_MAX_DAYS};
 use sqlx::{Postgres, Transaction};
 use std::future::Future;
 use time::OffsetDateTime;
@@ -28,6 +30,12 @@ pub enum Error {
     Denied,
     #[error("season pass operation conflicts")]
     Conflict,
+    #[error("a season pass reward cannot be delivered now")]
+    RewardsUnavailable,
+    #[error("the reward would exceed the account's Premium time limit")]
+    PremiumLimit,
+    #[error("publishing Premium rewards needs the Premium permission")]
+    PremiumPermission,
     #[error("season pass dependency is unavailable")]
     Unavailable,
     #[error(transparent)]
@@ -57,14 +65,67 @@ pub struct Challenge {
     pub target: i64,
     pub xp: i64,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RewardKind {
+    #[default]
+    Cosmetic,
+    PremiumTime,
+}
+impl RewardKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cosmetic => "COSMETIC",
+            Self::PremiumTime => "PREMIUM_TIME",
+        }
+    }
+    /// Cosmetics wait for the Game contract, so only Premium days arrive.
+    pub fn has_delivery(self) -> bool {
+        self == Self::PremiumTime
+    }
+}
+const PREMIUM_KEY: &str = "premium_time";
+const PREMIUM_REVISION: &str = "1";
+fn premium_key() -> String {
+    PREMIUM_KEY.into()
+}
+fn premium_revision() -> String {
+    PREMIUM_REVISION.into()
+}
+/// A Premium reward may leave out the grant fields, because they are fixed. A
+/// cosmetic that leaves them out is refused by [`Season::validate`].
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reward {
     pub id: Uuid,
     pub paid: bool,
     pub xp: i64,
+    #[serde(default)]
+    pub kind: RewardKind,
+    #[serde(default = "premium_key")]
     pub grant_key: String,
+    #[serde(default = "premium_revision")]
     pub grant_revision: String,
+    #[serde(default)]
+    pub premium_days: Option<i32>,
+}
+impl Reward {
+    fn valid_grant(&self) -> bool {
+        match self.kind {
+            RewardKind::Cosmetic => {
+                self.premium_days.is_none()
+                    && self.grant_key != PREMIUM_KEY
+                    && key(&self.grant_key)
+                    && wire_revision(&self.grant_revision)
+            }
+            RewardKind::PremiumTime => {
+                self.premium_days
+                    .is_some_and(|days| (1..=PASS_REWARD_MAX_DAYS).contains(&days))
+                    && self.grant_key == PREMIUM_KEY
+                    && self.grant_revision == PREMIUM_REVISION
+            }
+        }
+    }
 }
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,22 +169,27 @@ impl Season {
             }
             total = total.checked_add(c.xp).ok_or(Error::Invalid)?;
         }
+        let mut days = 0;
         for r in &self.rewards {
-            if !valid_id(r.id)
-                || !ids.insert(r.id)
-                || r.xp <= 0
-                || r.xp > total
-                || !key(&r.grant_key)
-                || !wire_revision(&r.grant_revision)
+            if !valid_id(r.id) || !ids.insert(r.id) || r.xp <= 0 || r.xp > total || !r.valid_grant()
             {
                 return Err(Error::Invalid);
             }
+            // At most 200 rewards of 30 days each, so this cannot overflow.
+            days += r.premium_days.unwrap_or(0);
+        }
+        if days > PASS_SEASON_MAX_DAYS {
+            return Err(Error::Invalid);
         }
         Ok(())
     }
 }
 fn valid_id(id: Uuid) -> bool {
     id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122
+}
+/// Store receipts use UUIDv7. A Premium grant uses its fixed UUIDv8 request.
+fn delivery_id(id: Uuid) -> bool {
+    matches!(id.get_version_num(), 7 | 8) && id.get_variant() == uuid::Variant::RFC4122
 }
 fn key(s: &str) -> bool {
     !s.is_empty()
@@ -174,6 +240,9 @@ pub trait Authority: Send + Sync {
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Whether this person may publish. A season with Premium rewards also needs
+    /// `products.premium.manage`, and this call does not see the season, so an
+    /// implementation must require it unless its seasons never give Premium.
     fn publish(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -185,16 +254,19 @@ pub trait Authority: Send + Sync {
         event: &Event,
     ) -> impl Future<Output = Result<()>> + Send;
 }
-/// The store adapter must atomically issue a nontransferable, cosmetic-only
-/// entitlement and its DELIVER outbox through the store wire. The operation is
-/// immutable/idempotent and its ID is not a Game delivery receipt. No local item
-/// writes or direct Game writes are permitted. Until the store exposes this
-/// issuance API and cosmetic authority read, the production adapter denies.
+/// The adapter issues a nontransferable entitlement in the caller's transaction.
+/// Premium days go to the Premium ledger that the Game snapshot reads. A cosmetic
+/// also needs its DELIVER outbox on the store wire; until the Store has that API,
+/// the production adapter refuses cosmetics. The operation is idempotent and its
+/// ID is not a Game delivery receipt. No local item or direct Game writes.
 pub trait Rewards: Send + Sync {
+    /// Whether `enqueue` can deliver this kind at all.
+    fn delivers(&self, kind: RewardKind) -> bool;
     fn enqueue(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
+        season: Uuid,
         operation: Uuid,
         reward: &Reward,
     ) -> impl Future<Output = Result<Uuid>> + Send;
@@ -277,9 +349,13 @@ impl Authority for Unavailable {
     }
 }
 impl Rewards for Unavailable {
+    fn delivers(&self, _: RewardKind) -> bool {
+        false
+    }
     async fn enqueue(
         &self,
         _: &mut Transaction<'_, Postgres>,
+        _: Uuid,
         _: Uuid,
         _: Uuid,
         _: &Reward,
@@ -319,9 +395,22 @@ pub struct RewardView {
     pub claim: Option<Claim>,
     pub eligible: bool,
 }
+impl RewardView {
+    fn premium_days(&self) -> Option<i32> {
+        self.definition.premium_days
+    }
+}
+/// An earned Premium reward of a season that has ended.
+#[derive(Debug, Clone)]
+pub struct PastReward {
+    pub season: Uuid,
+    pub reward: RewardView,
+}
 #[derive(Debug, Clone)]
 pub struct Overview {
     pub can_buy: bool,
+    /// Every reward of this season can be delivered now.
+    pub deliverable: bool,
     pub season: Uuid,
     pub ends_at: OffsetDateTime,
     pub price: i64,

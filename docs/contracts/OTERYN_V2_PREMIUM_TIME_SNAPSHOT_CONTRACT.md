@@ -19,7 +19,7 @@ This contract authorizes no payment, voucher, production activation, deployment,
 | `product_version` | `1` |
 | Delivery profile | B: a game-consumed account entitlement |
 | Target scope | one canonical Platform `AccountId` (`identities.account_id`, lower-case UUIDv7) |
-| Issuance sources in v1 | `OPERATOR_GRANT` (production-capable), plus test fixtures in non-production test code only |
+| Issuance sources in v1 | `OPERATOR_GRANT` (production-capable), plus test fixtures in non-production test code only. Later sources: [2026-11-18](OTERYN_V2_PREMIUM_TIME_STORE_PURCHASE_AMENDMENT_2026-11-18.md) and [2026-12-22](OTERYN_V2_PREMIUM_TIME_SEASON_PASS_AMENDMENT_2026-12-22.md) amendments |
 | Paid / voucher issuance | **not available** in v1. Commercial activation of #322 stays blocked on #1236 |
 | Post-delivery reversal class | `deny-future-use`: revocation ends future benefit and never mutates game state |
 | Premium gameplay benefits | owned by Oteryn-v2. Platform does not define them |

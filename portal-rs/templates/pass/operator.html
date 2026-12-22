@@ -18,6 +18,7 @@
       <dt>{{ self.t("portal") }}</dt><dd>{{ self.t("puzzle-challenge") }}</dd>
       <dt>{{ self.t("journal") }}</dt><dd>{{ self.t("data-unavailable") }}</dd>
       <dt>{{ self.t("game-delivery") }}</dt><dd>{{ self.t("data-unavailable") }}</dd>
+      <dt>{{ self.t("premium-rewards") }}</dt><dd>{% if rewards %}{{ self.t("premium-testing") }}{% else %}{{ self.t("data-unavailable") }}{% endif %}</dd>
       <dt>{{ self.t("paid") }}</dt><dd>{% if paid %}{{ self.t("wallet-testing") }}{% else %}{{ self.t("data-unavailable") }}{% endif %}</dd>
     </dl>
   </section>
@@ -40,12 +41,36 @@
   </section>
   <section class="op-card op-stack">
     <h2>{{ self.t("publish-season") }}</h2>
+    {% if let Some(notice) = editor.notice %}<p role="alert">{{ self.t(notice) }}</p>{% endif %}
     <form class="op-stack" method="post" action="/{{ lang }}/admin/pass/operator">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <label for="definition">{{ self.t("definition") }}</label>
-      <textarea class="op-input" id="definition" name="definition" rows="10" spellcheck="false" required></textarea>
+      <textarea class="op-input" id="definition" name="definition" rows="10" spellcheck="false" required>{{ editor.draft }}</textarea>
       <p>{{ self.t("definition-help") }}</p>
-      <div><button class="op-button" type="submit">{{ self.t("publish-season") }}</button></div>
+      {% if grants_premium %}
+      <fieldset class="op-stack">
+        <legend>{{ self.t("add-reward") }}</legend>
+        <label for="reward-kind">{{ self.t("reward-kind") }}</label>
+        <select class="op-input" id="reward-kind" name="reward_kind">
+          <option value="PREMIUM_TIME">{{ self.t("premium-days") }}</option>
+          <option value="COSMETIC" disabled{% if editor.kind == "COSMETIC" %} selected{% endif %}>{{ self.t("cosmetic-waiting") }}</option>
+        </select>
+        <label for="reward-track">{{ self.t("reward-track") }}</label>
+        <select class="op-input" id="reward-track" name="reward_track">
+          <option value="free">{{ self.t("free") }}</option>
+          <option value="paid"{% if editor.track == "paid" %} selected{% endif %}>{{ self.t("paid") }}</option>
+        </select>
+        <label for="reward-points">{{ self.t("xp") }}</label>
+        <input class="op-input" id="reward-points" name="reward_points" type="number" min="1" step="1" value="{{ editor.points }}">
+        <label for="reward-days">{{ self.t("premium-days") }}</label>
+        <input class="op-input" id="reward-days" name="reward_days" type="number" min="1" max="{{ max_reward_days }}" step="1" value="{{ editor.days }}">
+        <p>{{ self.t("reward-limits") }} {{ max_reward_days }} / {{ max_season_days }}</p>
+        <div><button class="op-button" type="submit" name="action" value="add-reward">{{ self.t("add-reward") }}</button></div>
+      </fieldset>
+      {% else %}
+      <p>{{ self.t("premium-permission") }}</p>
+      {% endif %}
+      <div><button class="op-button" type="submit" name="action" value="publish">{{ self.t("publish-season") }}</button></div>
     </form>
   </section>
 </main>

@@ -2245,6 +2245,25 @@ pub async fn refund_store_service_in(
     .await
 }
 
+/// The coins that a Store service refund credited. The operation records the full
+/// price; coins from a reversed purchase without a recorded recovery have no
+/// entry. Debt that the credit settled has its own operation.
+pub async fn store_service_credited_in(
+    db: &mut PgConnection,
+    entitlement: Uuid,
+    account: Uuid,
+) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(sum(e.available_delta),0)::bigint
+         FROM wallet_operations o JOIN wallet_entries e ON e.operation_id=o.id
+         WHERE o.id=$1 AND o.kind='store_reversal' AND e.account_id=$2",
+    )
+    .bind(entitlement)
+    .bind(account)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Hold room for the full refund of an undecided Store service. The reservation
 /// also keeps the account from closing. `false` means the balance has no room.
 pub async fn reserve_store_service_in(

@@ -31,6 +31,9 @@ their path. `node --test ci-suites.test.mjs`, which the build job runs, fails
 when no CI job starts a `*.spec.mjs` file. Add a new spec file to a profile, or
 to `notInCi` with the reason.
 
+The `login burst` suite measures many game logins that start at the same moment;
+see [Portal login burst](../../docs/testing/PORTAL_LOGIN_BURST.md).
+
 The launchers install the default legal pages after migrations in `local` and
 `testing`. With `OTERYN_ENV=preprod`, the cross-repository harness instead
 seeds approved signup fixtures in its fresh local database and checks both
@@ -144,8 +147,9 @@ and runs in all four projects. It uses the seed CLI for a verified player
 and the sandbox checkout to fund the real Wallet. Run
 `node run.mjs /absolute/scratch/env.json test specs/season-pass.spec.mjs`
 with `PORTAL_E2E_BINARY` set if the launcher used a prebuilt binary.
-The browser launcher enables the two default-off pass flags. An empty
-season catalog still gives a private 503, and cosmetic claims stay closed.
+The browser launcher enables the three default-off pass flags. The spec claims
+one Premium-day reward and checks that a season with a cosmetic reward is not
+sold. An empty season catalog still gives a private 503.
 
 The suite includes public navigation/accessibility checks, identity lifecycle, account surface reads/CSRF, ticket creation/reply/foreign-owner refusal, character requests, recovery-key management, player reports, party refusal and staff bootstrap/MFA/navigation. The report distinguishes the completed composition flows from broader product workflows outside this task. Tests retain strict success assertions for required portal flows. A game-dependent refusal must be explicitly documented and asserted before it can count as qualified.
 

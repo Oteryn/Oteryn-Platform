@@ -144,7 +144,7 @@ pub fn issuer_routes(
     if !admission.enabled {
         return router;
     }
-    let configured = (1..=600).contains(&admission.requests_per_minute)
+    let configured = admission.budget_in_range()
         && issuance.permitted()
         && issuance.runtime.enabled
         && !issuance.runtime.peers.is_empty()

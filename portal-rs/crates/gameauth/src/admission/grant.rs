@@ -834,22 +834,41 @@ pub(super) async fn candidates(
     }
     Ok(found)
 }
-/// Revalidate the selected report after trust refresh and immediately before signing.
+/// Revalidate the selected report after trust refresh and again after signing.
+/// Returns the database clock of this check, in seconds.
+///
+/// Call it only after `select`, `select3` or `candidates` with `current` chose
+/// `route` in the same transaction. They hold the epoch, assignment and channel
+/// row locks until commit, so nothing here can wait and one statement can check
+/// everything again: route record, native login switch, report and its age.
 pub(super) async fn revalidate(
     db: &mut PgConnection,
     settings: &runtime::Settings,
     world: Uuid,
     route: &Route,
     report: &Value,
-    at: i64,
-) -> Result<(), Error> {
-    let observation = runtime::read_in(db, settings, world, route.channel, at)
+) -> Result<i64, Error> {
+    if !settings.enabled || !settings.valid() {
+        return Err(Error::RouteUnavailable);
+    }
+    let row = sqlx::query("SELECT c.channel_id, c.native_route_host, c.native_route_port, c.native_route_tls_server_name, c.native_route_version, c.native_route_revision, r.content_json, r.observed_at, r.invalid, r.node_identity, a.assignment_epoch::text AS owner_epoch, a.ownership_generation::text AS owner_generation, a.node_identity AS owner_identity, (SELECT assignment_epoch::numeric::text FROM native_scope_assignments ORDER BY assignment_epoch::numeric DESC LIMIT 1) AS highest_epoch, floor(extract(epoch FROM clock_timestamp()))::bigint AS clock FROM game_channels c JOIN native_runtime_status_reports r ON r.world_id=c.world_id AND r.channel_id=c.channel_id LEFT JOIN native_scope_assignments a ON a.world_id=c.world_id AND a.channel_id=c.channel_id WHERE c.world_id=$1 AND c.channel_id=$2 AND c.native_login_enabled")
+        .bind(world)
+        .bind(route.channel)
+        .fetch_optional(db)
         .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::RouteUnavailable)?;
+    let observation = runtime::observe(settings, world, route.channel, 0, &row)
         .map_err(|_| Error::Unavailable)?;
     if observation.state != EvidenceState::Fresh || observation.content.as_ref() != Some(report) {
         return Err(Error::RouteUnavailable);
     }
-    current(db, world, route.channel, &route.endpoint, &route.revision).await
+    match record(world, &row)? {
+        Some(stored) if stored.revision == route.revision && stored.endpoint == route.endpoint => {
+            row.try_get("clock").map_err(|_| Error::Unavailable)
+        }
+        _ => Err(Error::RouteUnavailable),
+    }
 }
 /// §19.2.3 M1 at signing: no other valid route record of the World may have
 /// taken the selected endpoint. The World fence holds route publications until

@@ -229,6 +229,7 @@ system-flag-oteryn-premium-enabled = Włącza funkcje czasu premium.
 system-flag-oteryn-refunds-enabled = Umożliwia zwroty płatności.
 system-flag-oteryn-reports-enabled = Umożliwia zgłaszanie graczy i obsługę zgłoszeń przez zespół.
 system-flag-oteryn-season-pass-enabled = Udostępnia widok przepustki sezonowej.
+system-flag-oteryn-season-pass-rewards-enabled = Umożliwia odbiór dni Premium z przepustki sezonowej.
 system-flag-oteryn-season-pass-wallet-enabled = Umożliwia zakup przepustki sezonowej z portfela.
 system-flag-oteryn-security-wizard-enabled = Udostępnia kreator zabezpieczeń konta.
 system-flag-oteryn-shop-enabled = Udostępnia sklep.

@@ -229,6 +229,7 @@ system-flag-oteryn-premium-enabled = Enables premium time features.
 system-flag-oteryn-refunds-enabled = Enables payment refunds.
 system-flag-oteryn-reports-enabled = Enables player reports and their staff review.
 system-flag-oteryn-season-pass-enabled = Enables the season pass view.
+system-flag-oteryn-season-pass-rewards-enabled = Enables Premium-day rewards of the season pass.
 system-flag-oteryn-season-pass-wallet-enabled = Enables season pass purchases from the wallet.
 system-flag-oteryn-security-wizard-enabled = Shows the account security wizard.
 system-flag-oteryn-shop-enabled = Enables the shop.

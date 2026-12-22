@@ -171,7 +171,7 @@ test('account routes direct visitors to sign in', async ({ page }, info) => {
   await assertStatus(page.request, 'POST', `${root}/referrals/not-a-code`, 404, fields);
 });
 
-test('minigame sign-in, unavailable league and disabled season pass', async ({ page, request }, info) => {
+test('minigame sign-in, unavailable league and season pass without a season', async ({ page, request }, info) => {
   const { lang } = info.project.metadata;
   const root = `/${lang}`;
   await page.goto(`${root}/`);
@@ -179,10 +179,9 @@ test('minigame sign-in, unavailable league and disabled season pass', async ({ p
   if (await menu.isVisible()) await menu.click();
   const world = page.locator('#portal-world-button');
   await world.click();
-  for (const path of ['/puzzles', '/collection', '/league']) {
+  for (const path of ['/puzzles', '/collection', '/pass', '/league']) {
     await expect.soft(page.locator(`header a[href="${root}${path}"]`)).toBeVisible();
   }
-  await expect.soft(page.locator(`header a[href="${root}/pass"]`)).toHaveCount(0);
   await page.locator(`header a[href="${root}/puzzles"]`).click();
   await expect(page).toHaveURL(`${origin}${root}/login`);
   await expect(page.getByRole('heading', { name: labels[lang].login })).toBeVisible();
@@ -215,10 +214,10 @@ test('minigame sign-in, unavailable league and disabled season pass', async ({ p
   expect.soft((await pvp.text()).includes(labels[lang].pvpError), 'Localized PvP refusal').toBe(true);
   await pvp.dispose();
 
-  await assertStatus(page.request, 'POST', `${root}/pass/${uuid}/buy`, 404, {
+  await assertStatus(page.request, 'POST', `${root}/pass/${uuid}/buy`, 401, {
     ...fields, form: { ...fields.form, operation: uuid },
   });
-  await assertStatus(page.request, 'POST', `${root}/pass/${uuid}/claim`, 404, {
+  await assertStatus(page.request, 'POST', `${root}/pass/${uuid}/claim`, 401, {
     ...fields, form: { ...fields.form, operation: uuid, reward: uuid },
   });
   const league = await page.goto(`${root}/league`);
@@ -319,8 +318,10 @@ test('fresh player signup and verified community entry points', async ({ page },
       expect((await tab.goto(root + path)).status()).toBe(200);
       await expect(tab.locator('main')).toContainText(message);
     }
+    // The pass is mounted, but staging has no season until staff publish one.
+    expect((await tab.goto(`${root}/pass`)).status()).toBe(503);
     for (const path of [
-      '/account/referrals', '/pass',
+      '/account/referrals',
       ...['achievements', 'equipment', 'outfit', 'profile'].map(
         segment => `/account/characters/${name}/${segment}`,
       ),

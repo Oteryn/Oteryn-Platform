@@ -38,6 +38,40 @@
     ]
   },
   {
+    "template": "crates/admin/src/commerce/operation_status.html",
+    "line": 50,
+    "action": "/admin/commerce/service-refund",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/commerce/operation_status.html",
+    "line": 50,
+    "action": "/admin/commerce/service-refund-payout",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "crates/admin/src/commerce/page.html",
     "line": 8,
     "action": "/admin/commerce/wallet",
@@ -6419,17 +6453,29 @@
   },
   {
     "template": "templates/pass/operator.html",
-    "line": 43,
+    "line": 45,
     "action": "/{lang}/admin/pass/operator",
     "method": "POST",
     "route_pattern": "/{lang}/admin/pass/operator",
     "crate": "minigames",
     "fields": [
       "_csrf",
-      "definition"
+      "action",
+      "definition",
+      "reward_days",
+      "reward_kind",
+      "reward_points",
+      "reward_track"
     ],
     "buttons": [
-      null
+      {
+        "name": "action",
+        "value": "add-reward"
+      },
+      {
+        "name": "action",
+        "value": "publish"
+      }
     ]
   },
   {
@@ -6449,7 +6495,7 @@
   },
   {
     "template": "templates/pass/page.html",
-    "line": 43,
+    "line": 46,
     "action": "/{lang}/pass/{season}/progress",
     "method": "POST",
     "route_pattern": "/{lang}/pass/{season}/progress",
@@ -6464,7 +6510,23 @@
   },
   {
     "template": "templates/pass/page.html",
-    "line": 73,
+    "line": 76,
+    "action": "/{lang}/pass/{season}/claim",
+    "method": "POST",
+    "route_pattern": "/{lang}/pass/{season}/claim",
+    "crate": "minigames",
+    "fields": [
+      "_csrf",
+      "operation",
+      "reward"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/pass/page.html",
+    "line": 111,
     "action": "/{lang}/pass/{season}/claim",
     "method": "POST",
     "route_pattern": "/{lang}/pass/{season}/claim",

@@ -99,6 +99,12 @@ export const profiles = [
     command: ['node_modules/@playwright/test/cli.js', 'test', '--config', 'game-reads.playwright.config.mjs'],
   },
   {
+    name: 'login burst', config: 'login-burst/playwright.config.mjs',
+    command: ['node_modules/@playwright/test/cli.js', 'test', '--config', 'login-burst/playwright.config.mjs'],
+    // The workflow builds one portal for all suites. The report has to say that it is no release build.
+    env: { PORTAL_E2E_BURST_BUILD: 'dev profile, not a release build' },
+  },
+  {
     name: 'money', config: 'money/playwright.config.mjs',
     env: {
       PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY: 'store.money.e2e.oteryn.test',
@@ -199,5 +205,7 @@ export const legs = {
   expiry: ['expiry', 'worker-jobs'],
   abuse: ['abuse', 'game-reads', 'ownership'],
   authz: ['authz bazaar', 'authz unavailable', 'double-submit'],
+  // Alone on its runner, so no other suite shifts the measured times.
+  'login-burst': ['login burst'],
   ...Object.fromEntries(authzAll.map(({ name }) => [name.replaceAll(' ', '-'), [name]])),
 };

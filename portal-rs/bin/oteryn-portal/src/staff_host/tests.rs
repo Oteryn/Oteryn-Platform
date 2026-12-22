@@ -2850,6 +2850,10 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
                 ])
                 .env(PROFILE, profile)
                 .env("OTERYN_SEASON_PASS_ENABLED", pass)
+                .env("OTERYN_SEASON_PASS_REWARDS_ENABLED", "true")
+                .env("OTERYN_PREMIUM_ENABLED", "true")
+                .env("OTERYN_ENV", "testing")
+                .env("APP_ENV", "testing")
                 .env("OTERYN_ADMIN_PANEL", panel)
                 .env("OTERYN_ADMIN_HOST", STAFF)
                 .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
@@ -2987,10 +2991,15 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
             }],
             "rewards": [{
                 "id": uuid::Uuid::now_v7(), "paid": false,
-                "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+                "xp": 5, "kind": "PREMIUM_TIME", "premium_days": 7,
             }],
-        })
-        .to_string();
+        });
+        let mut cosmetic = definition.clone();
+        cosmetic["rewards"][0] = serde_json::json!({
+            "id": uuid::Uuid::now_v7(), "paid": false,
+            "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+        });
+        let (definition, cosmetic) = (definition.to_string(), cosmetic.to_string());
         let staff_origin = format!("https://{STAFF}");
         let public_origin = format!("https://{PUBLIC}");
         let post = |origin: &str, token: &str, definition: &str| -> TestResult<_> {
@@ -3016,6 +3025,8 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
                 StatusCode::FORBIDDEN,
             ),
             (&staff_origin, csrf, "{}", StatusCode::UNPROCESSABLE_ENTITY),
+            // A cosmetic reward has no delivery yet.
+            (&staff_origin, csrf, &cosmetic, StatusCode::CONFLICT),
         ] {
             let response = app.clone().oneshot(post(origin, token, input)?).await?;
             assert_eq!(response.status(), expected, "{path}");
@@ -3057,13 +3068,22 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
     }
     if enabled {
         // Move the first season into its active window to exercise the player reader.
+        // A published season is immutable, so its guard is off in this transaction.
+        let mut tx = pool.begin().await?;
+        sqlx::query("ALTER TABLE pass_seasons DISABLE TRIGGER pass_seasons_immutable")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "UPDATE pass_seasons SET starts_at=starts_at-interval '46 days',
                  ends_at=ends_at-interval '46 days' WHERE id=$1",
         )
         .bind(published[0])
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query("ALTER TABLE pass_seasons ENABLE TRIGGER pass_seasons_immutable")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         for lang in ["en", "pl"] {
             let response = app
                 .clone()
@@ -3077,7 +3097,12 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
             let page =
                 String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
             assert!(page.contains(&format!("/{lang}/pass/{}/progress", published[0])));
-            assert!(page.contains("test.frame"));
+            let reward = if lang == "pl" {
+                "Dni Premium: 7"
+            } else {
+                "Premium days: 7"
+            };
+            assert!(page.contains(reward));
             assert!(!page.contains("/pass/operator"));
         }
         sqlx::query(

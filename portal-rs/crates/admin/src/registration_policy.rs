@@ -306,6 +306,8 @@ pub(super) async fn confirm<I: StaffSession, A: AccountStateReader>(
         ));
     }
     let proof = context.session_proof.ok_or(Error::Denied)?;
+    let password =
+        credentials::prove_password(&s.pool, &proof.session_hash, form.current_password).await?;
     let mut tx = s.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
@@ -320,8 +322,8 @@ pub(super) async fn confirm<I: StaffSession, A: AccountStateReader>(
         &s.pool,
         &mut tx,
         actor,
-        form.current_password,
-        hash,
+        &password,
+        &hash,
         form.totp.as_deref(),
         false,
     )

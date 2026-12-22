@@ -21,6 +21,18 @@ const REDIRECT: &str = "http://127.0.0.1:41000/callback";
 const WORLD: &str = "01934f10-7c02-7001-805b-3b1122334401";
 const CHARACTER: &str = "01934f10-7c04-7001-805b-3b1122334401";
 
+#[test]
+fn admission_budget_defaults_to_the_contract_value() {
+    assert_eq!(admission_requests_per_minute(None), 600);
+    assert_eq!(
+        admission::AdmissionConfig::default().requests_per_minute,
+        600
+    );
+    assert_eq!(admission_requests_per_minute(Some("120".into())), 120);
+    assert_eq!(admission_requests_per_minute(Some("2000".into())), 2000);
+    assert_eq!(admission_requests_per_minute(Some("many".into())), 0);
+}
+
 struct Database {
     pool: PgPool,
     admin: PgPool,
@@ -1527,20 +1539,28 @@ async fn check_release_issuer(db: &Database) -> TestResult {
         .await?,
         StatusCode::NOT_FOUND
     );
-    let invalid_budget = admission::AdmissionConfig {
-        requests_per_minute: 0,
-        ..config.clone()
-    };
-    assert_eq!(
-        status(crate::readiness::issuer_routes(
-            pool.clone(),
-            &grants.issuance,
-            &projection,
-            &invalid_budget
-        ))
-        .await?,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    // Login contract §10: the budget range is 1 to 2000.
+    for (requests_per_minute, expected) in [
+        (0, StatusCode::SERVICE_UNAVAILABLE),
+        (2000, StatusCode::OK),
+        (2001, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let budget = admission::AdmissionConfig {
+            requests_per_minute,
+            ..config.clone()
+        };
+        assert_eq!(
+            status(crate::readiness::issuer_routes(
+                pool.clone(),
+                &grants.issuance,
+                &projection,
+                &budget
+            ))
+            .await?,
+            expected,
+            "{requests_per_minute}"
+        );
+    }
     let mut inactive = grants.issuance.clone();
     inactive.signer = Some(inactive_custody(
         db,

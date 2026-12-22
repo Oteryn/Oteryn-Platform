@@ -1282,7 +1282,7 @@ class StagingDeploy(unittest.TestCase):
         portal = (self.root / 'portal.env').read_bytes()
         self.assertIn(f'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN={staging.ORIGIN}', portal.decode().splitlines())
         digest = hashlib.sha256(portal).hexdigest()
-        self.assertEqual(digest, 'a826d9830245d776b0f1aa855508ef2c566b2abb6dacb1eab45cfa98ade4eeed')
+        self.assertEqual(digest, '2ca51b81d2c3302e26fcc2792a50a88e76a4bb774459261de18b9f3a9cdafa65')
         self.assertFalse((self.root / staging.CHARACTER_COMPOSE).exists())
 
     def test_character_file_applies_values_and_redacts_them(self):
@@ -1330,6 +1330,7 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         for key in ('UNKNOWN', 'OTERYN_STORE_ENABLED', 'OTERYN_PAYMENTS_ENABLED', 'OTERYN_BAZAAR_ENABLED',
                     'OTERYN_ADMIN_COMMERCE', 'OTERYN_SHOP_ENABLED', 'OTERYN_SEASON_PASS_ENABLED',
+                    'OTERYN_SEASON_PASS_WALLET_ENABLED', 'OTERYN_SEASON_PASS_REWARDS_ENABLED',
                     'OTERYN_REFUNDS_ENABLED', 'PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED', 'OTERYN_ENV',
                     'PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED',
                     'PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED',
@@ -1354,7 +1355,11 @@ class StagingDeploy(unittest.TestCase):
         for flag in staging.SANDBOX_SALES_FLAGS:
             self.assertEqual(portal[flag], 'true', flag)
         self.assertFalse(set(staging.SANDBOX_SALES_FLAGS) & set(staging.OFF))
-        for flag in ('OTERYN_SEASON_PASS_ENABLED', 'OTERYN_BAZAAR_ENABLED', 'OTERYN_REFUNDS_ENABLED',
+        # A pass may only be sold where its Premium rewards can be claimed.
+        for flag in ('OTERYN_SEASON_PASS_ENABLED', 'OTERYN_SEASON_PASS_WALLET_ENABLED',
+                     'OTERYN_SEASON_PASS_REWARDS_ENABLED', 'OTERYN_PREMIUM_ENABLED'):
+            self.assertEqual(portal[flag], 'true', flag)
+        for flag in ('OTERYN_BAZAAR_ENABLED', 'OTERYN_REFUNDS_ENABLED',
                      'OTERYN_ADMIN_COMMERCE', 'OTERYN_COIN_MATURITY_ENABLED', 'OTERYN_COIN_OP_AUTH_ENABLED',
                      'OTERYN_COINS_V2_WIRE', 'OTERYN_CHARACTER_SERVICES_SEX_CHANGE_ENABLED',
                      'PORTAL_CHARACTER_SERVICES_SEX_CHANGE_CAPABILITY',
@@ -1550,6 +1555,8 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaisesRegex(staging.Refusal, 'missing PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY'):
             self.configure_store({**complete, 'PORTAL_GAME_RESTORE_NOTICE_ENABLED': 'true'})
         store, premium = staging.STORE_IDENTITY, staging.PREMIUM_IDENTITY
+        commands, services = staging.COMMAND_IDENTITIES, 'PORTAL_CHARACTER_SERVICES_IDENTITY'
+        scopes = 'GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES'
         for changes, named in (
             ({'OTERYN_LCFA_ENABLED': 'false'}, 'OTERYN_LCFA_ENABLED'),
             ({staging.STORE_AUTHORITY: 'hidden value'}, staging.STORE_AUTHORITY),
@@ -1559,14 +1566,34 @@ class StagingDeploy(unittest.TestCase):
             ({store: '.'.join(['hidden'] * 40)}, store),
             ({premium: 'STORE.fixture.invalid'}, premium),
             ({store: 'lcfa.fixture.invalid'}, 'PORTAL_LCFA_INTERNAL_IDENTITY'),
-            ({'PORTAL_CHARACTER_COMMAND_IDENTITIES': '{"premium.fixture.invalid":[]}'},
-             'PORTAL_CHARACTER_COMMAND_IDENTITIES'),
-            ({'PORTAL_CHARACTER_COMMAND_IDENTITIES': 'hidden'}, 'PORTAL_CHARACTER_COMMAND_IDENTITIES'),
+            ({commands: '{"premium.fixture.invalid":[]}'}, commands),
+            ({commands: 'hidden'}, commands),
+            ({'PORTAL_LCFA_INTERNAL_IDENTITY': 'urn:hidden:peer'}, 'PORTAL_LCFA_INTERNAL_IDENTITY'),
+            ({services: 'hidden_value.invalid'}, services),
+            ({services: 'restore.fixture.invalid',
+              'PORTAL_GAME_RESTORE_NOTICE_IDENTITY': 'Restore.fixture.invalid'}, services),
+            ({scopes: '{"urn:hidden:peer":[]}'}, scopes),
+            ({scopes: '{"scope.fixture.invalid":[],"SCOPE.fixture.invalid":[]}'}, scopes),
+            ({scopes: '{"hidden.invalid":[],"hidden.invalid":[]}'}, scopes),
+            ({services: 'command.fixture.invalid', commands: '{"command.fixture.invalid":[]}'}, services),
+            ({commands: '{"hidden.invalid":[],"hidden.invalid":[]}'}, commands),
+            ({commands: '{"Hidden.invalid":[]}'}, commands),
+            ({commands: '{"hidden.invalid":["read"]}'}, commands),
+            ({commands: '{"hidden.invalid":{}}'}, commands),
+            ({commands: '{"' + '.'.join(['h' * 63] * 2) + '.h":[]}'}, commands),
         ):
             with self.subTest(changes=changes), self.assertRaisesRegex(staging.Refusal, named) as error:
                 self.configure_store({**complete, **changes})
             self.assertNotIn('hidden', str(error.exception))
         self.assertFalse((self.root / 'portal.env').exists())
+        # The longest command name, and grants of the other maps, still pass.
+        longest = '.'.join(['a' * 63, 'b' * 60, 'cde'])
+        self.assertEqual(len(longest), 128)
+        self.configure_store({
+            **complete, services: 'services.fixture.invalid', commands: f'{{"{longest}":[]}}',
+            scopes: '{"Scope.fixture.invalid":["fixture-world/fixture-channel"]}',
+        })
+        self.assertTrue((self.root / 'portal.env').exists())
 
     def test_sandbox_sales_refuse_a_switched_off_wallet(self):
         staging = self.staging

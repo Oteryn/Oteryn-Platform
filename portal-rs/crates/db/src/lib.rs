@@ -83,16 +83,26 @@ enum Plan {
     Undo(i64),
 }
 
+/// Connection limit of a pool when the deployment names none.
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 16;
+
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
+    lazy_pool_sized(database_url, DEFAULT_MAX_CONNECTIONS)
+}
+
+/// [`lazy_pool`] with the caller's connection limit.
+pub fn lazy_pool_sized(database_url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
     let options: PgConnectOptions = database_url.parse()?;
     let hold_hours = std::env::var("OTERYN_WALLET_SENSITIVE_HOLD_HOURS")
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(24);
-    Ok(PgPoolOptions::new().max_connections(16).connect_lazy_with(
-        options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
-    ))
+    Ok(PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect_lazy_with(
+            options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
+        ))
 }
 
 /// Run database work within one acquisition and execution deadline, then

@@ -346,7 +346,7 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
         snapshot: passState,
         writes: [
           { route: `pass/${season}/buy`, form: { operation: buy }, malformed: { operation: 'invalid' }, owner: 403, other: 403 },
-          { route: `pass/${season}/claim`, form: { operation: claim, reward: uuid7() }, malformed: { reward: 'invalid' }, owner: 404, other: 404 },
+          { route: `pass/${season}/claim`, form: { operation: claim, reward: uuid7() }, malformed: { reward: 'invalid' }, owner: 403, other: 403 },
         ],
       },
       {

@@ -10,6 +10,8 @@ WITH history AS (
             WHEN s.state='needs-reconfirmation' THEN s.state
             WHEN q.status='cancelled' THEN 'cancelled'
             WHEN q.status='expired' AND terminal.status='expired' THEN 'expired'
+            WHEN q.status='expired' AND q.delivered_at IS NULL
+                AND i.operation='character.transfer.placement' THEN 'expired'
             WHEN q.status='expired' OR (q.status IN ('queued','delivered','accepted','in_progress')
                 AND q.expires_at<=clock_timestamp() AND terminal.status IS NULL)
                 THEN 'timed-out'
