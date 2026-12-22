@@ -660,8 +660,8 @@ async fn history_state(f: &Fixture, viewer: CheckContext, id: Uuid) -> Result<St
     let rows: Vec<(Uuid, Uuid, String, Value, String)> =
         sqlx::query_as(include_str!("../console/command_history.sql"))
             .bind(viewer.account)
-            .bind(vec![catalog::RENAME])
-            .bind(catalog::RENAME)
+            .bind(catalog::CORRECTIONS.to_vec())
+            .bind("")
             .bind(None::<Uuid>)
             .bind("")
             .bind("")
