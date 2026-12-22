@@ -2213,7 +2213,18 @@ async fn account_changes_and_a_shared_sign_in_agree_in_both_orders() -> TestResu
                 let sign_in = tokio::spawn(sign_in);
                 wait_for_queue(&db.pool, writer_pid, 1).await?;
                 writer.commit().await?;
-                sign_in.await??;
+                let result = sign_in.await?;
+                if survives {
+                    result?;
+                } else {
+                    // The changed generation refuses the proof under the lock.
+                    let error = result.err().ok_or("a stale proof signed in")?;
+                    assert_eq!(
+                        error.as_database_error().and_then(|e| e.code()).as_deref(),
+                        Some("42501"),
+                        "{label}"
+                    );
+                }
             } else {
                 let mut holder = db.pool.begin().await?;
                 let pid: i32 = sqlx::query_scalar(
@@ -2242,8 +2253,7 @@ async fn account_changes_and_a_shared_sign_in_agree_in_both_orders() -> TestResu
                 sign_in.await??;
                 mutation.await??;
             }
-            // The sign-in keeps the generation it proved, so an earlier change
-            // leaves a session that no request accepts as signed in.
+            // In either order, no request accepts a session from before the change.
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::COOKIE,
