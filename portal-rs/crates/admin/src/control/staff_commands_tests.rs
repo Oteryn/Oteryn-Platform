@@ -270,6 +270,11 @@ impl Fixture {
         Ok(())
     }
 
+    async fn bans(&self) -> Result<Vec<staff::Liftable>, CommandError> {
+        let bans = self.service.liftable_bans(self.world, self.character, None);
+        Ok(bans.await?.shown)
+    }
+
     async fn revision(&self) -> Result<i64, sqlx::Error> {
         Ok(
             sqlx::query_scalar(
@@ -411,7 +416,7 @@ async fn postgres_staff_commands_reach_a_signed_game_receipt() -> TestResult {
     assert_eq!(f.status(permanent).await?, Status::Succeeded);
 
     // Unban names the earlier ban and removes it from the candidates.
-    let bans = f.service.liftable_bans(f.world, f.character).await?;
+    let bans = f.bans().await?;
     assert_eq!(bans.len(), 2);
     let sanction: Uuid = bans[0].sanction_id.parse()?;
     let lift = StaffInput {
@@ -422,7 +427,7 @@ async fn postgres_staff_commands_reach_a_signed_game_receipt() -> TestResult {
     f.approve(requester, approver, unban).await?;
     f.answer(unban).await?;
     assert_eq!(f.status(unban).await?, Status::Succeeded);
-    let bans = f.service.liftable_bans(f.world, f.character).await?;
+    let bans = f.bans().await?;
     assert_eq!(bans.len(), 1);
     assert_ne!(bans[0].sanction_id, sanction.to_string());
     assert!(matches!(
@@ -443,7 +448,8 @@ async fn postgres_staff_commands_refuse_and_audit() -> TestResult {
     // Bad input: expiry, sanction and evidence rules differ by operation.
     for (operation, input) in [
         ("staff.ban", StaffInput::default()),
-        ("staff.ban", ban(Expiry::Minutes(0))),
+        ("staff.ban", ban(Expiry::Minutes(29))),
+        ("staff.namelock", ban(Expiry::Minutes(0))),
         ("staff.ban", ban(Expiry::Minutes(staff::MAX_MINUTES + 1))),
         ("staff.warning", ban(Expiry::Permanent)),
         ("staff.unban", StaffInput::default()),
@@ -479,7 +485,7 @@ async fn postgres_staff_commands_refuse_and_audit() -> TestResult {
         );
     }
     let refused = f.audits("console.command.staff_refused", None).await?;
-    assert_eq!(refused.len(), 9);
+    assert_eq!(refused.len(), 10);
     assert!(
         refused
             .iter()
@@ -776,7 +782,7 @@ async fn postgres_unban_offers_only_bans_that_can_still_hold() -> TestResult {
             .bind(status)
             .execute(&f.db.pool)
             .await?;
-        let bans = f.service.liftable_bans(f.world, f.character).await?;
+        let bans = f.bans().await?;
         assert_eq!(bans.len(), offered, "{status}");
     }
     sqlx::query(
@@ -786,12 +792,165 @@ async fn postgres_unban_offers_only_bans_that_can_still_hold() -> TestResult {
     .bind(id)
     .execute(&f.db.pool)
     .await?;
-    assert!(
-        f.service
-            .liftable_bans(f.world, f.character)
-            .await?
-            .is_empty()
-    );
+    assert!(f.bans().await?.is_empty());
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_limit_reads_only_recent_audit_rows() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    sqlx::query(
+        "INSERT INTO audit_log(action,target,before,after,request_id,created_at)
+         SELECT $1,'x','null','null',uuidv7(),clock_timestamp()-n*interval '1 hour'
+         FROM generate_series(1,2000) n",
+    )
+    .bind(staff::ADMITTED)
+    .execute(&f.db.pool)
+    .await?;
+    sqlx::query("ANALYZE audit_log").execute(&f.db.pool).await?;
+    let explain = format!("EXPLAIN {}", staff::RECENT);
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
+        .bind(staff::ADMITTED)
+        .bind(Uuid::now_v7())
+        .fetch_all(&f.db.pool)
+        .await?;
+    let plan = plan.join("\n");
+    assert!(plan.contains("audit_log_created_id_idx"), "{plan}");
+    assert!(plan.contains("Index Cond: (created_at >"), "{plan}");
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_temporary_sanctions_start_on_confirmation() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let requester = f.staff(73).await?;
+    for (operation, minutes) in [("staff.ban", 30), ("staff.namelock", 1)] {
+        let id = f
+            .preview(requester, operation, &ban(Expiry::Minutes(minutes)))
+            .await?;
+        // The requester takes ten minutes to confirm.
+        sqlx::query(
+            "UPDATE admin_control_command_intents SET created_at=created_at-interval '10 minutes'
+             WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&f.db.pool)
+        .await?;
+        let waiting = f.service.intent(id).await?;
+        assert_eq!(waiting.params["expires_in_minutes"], minutes);
+        assert_eq!(waiting.params.get("expires_at"), None);
+        let review = || -> Result<Review, Error> {
+            Ok(Review {
+                binding: Some(waiting.decision_token("confirm", None)?),
+                digest: Some(waiting.confirmation_digest()?),
+                target: Some(waiting.confirmation_target()),
+            })
+        };
+        let before = OffsetDateTime::now_utc().replace_nanosecond(0)?;
+        // A repeated confirmation is the same decision and keeps the first end.
+        let mut ends = Vec::new();
+        for _ in 0..2 {
+            f.service
+                .advance(requester, id, staff_reason(), review()?)
+                .await?;
+            let params = f.service.intent(id).await?.params;
+            assert_eq!(params.get("expires_in_minutes"), None);
+            ends.push(params["expires_at"].as_str().ok_or("no end")?.to_owned());
+        }
+        assert_eq!(ends[0], ends[1]);
+        let end = OffsetDateTime::parse(&ends[0], &Rfc3339)?;
+        let full = Duration::minutes(minutes.into());
+        assert!(
+            end >= before + full,
+            "{operation} lost part of its duration"
+        );
+        assert!(end <= OffsetDateTime::now_utc() + full);
+        let sent = f.service.initial_preview_id(id, None).await?.unwrap_or(id);
+        let request = f.store.get(sent).await?.ok_or(Error::NotFound)?;
+        assert_eq!(request.params["expires_at"], ends[0].as_str());
+        assert_eq!(request.params.get("expires_in_minutes"), None);
+        let admitted = f.audits("console.command.staff_admitted", Some(id)).await?;
+        assert_eq!(admitted[0].1["expires_in_minutes"], minutes);
+        let numbered = f.audits("console.command.staff_numbered", Some(id)).await?;
+        assert_eq!(numbered[0].1["expires_at"], ends[0].as_str());
+    }
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_unban_reaches_a_ban_behind_many_newer_ones() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let (requester, approver) = (f.staff(74).await?, f.staff(75).await?);
+    let id = f
+        .preview(requester, "staff.ban", &ban(Expiry::Permanent))
+        .await?;
+    f.approve(requester, approver, id).await?;
+    let sanction: Uuid = f.bans().await?[0].sanction_id.parse()?;
+    // Fifty newer bans of the same character.
+    for _ in 0..50 {
+        let copy = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO admin_control_requests
+             SELECT (jsonb_populate_record(r,jsonb_build_object('request_id',$2::uuid,
+                 'admin_operation_id',$2::uuid,'nonce','\\x'||replace($2::text,'-','')))).*
+             FROM admin_control_requests r WHERE request_id=$1",
+        )
+        .bind(id)
+        .bind(copy)
+        .execute(&f.db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_command_intents
+             SELECT (jsonb_populate_record(i,jsonb_build_object('id',$2::uuid,'dispatched',$2::uuid,
+                 'created_at',clock_timestamp(),
+                 'params',jsonb_set(i.params,'{sanction_id}',to_jsonb($2::text))))).*
+             FROM admin_control_command_intents i WHERE id=$1",
+        )
+        .bind(id)
+        .bind(copy)
+        .execute(&f.db.pool)
+        .await?;
+    }
+    let newest = f.service.liftable_bans(f.world, f.character, None).await?;
+    assert_eq!(newest.shown.len(), 50);
+    assert!(newest.shown.iter().all(|ban| ban.id != id));
+    let older = f
+        .service
+        .liftable_bans(f.world, f.character, newest.older)
+        .await?;
+    assert_eq!(older.shown.len(), 1);
+    assert_eq!(older.shown[0].id, id);
+    assert_eq!(older.older, None);
+
+    let lift = |sanction| StaffInput {
+        sanction: Some(sanction),
+        ..StaffInput::default()
+    };
+    f.preview(requester, "staff.unban", &lift(sanction)).await?;
+    assert!(matches!(
+        f.preview(requester, "staff.unban", &lift(Uuid::now_v7()))
+            .await,
+        Err(CommandError::Store(Error::InvalidInput))
+    ));
+    // Lifting names an existing sanction, so it needs the right to read them.
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE permission='game.sanction.read'
+         AND role_id=(SELECT id FROM roles WHERE key='game_operator')",
+    )
+    .execute(&f.db.pool)
+    .await?;
+    assert!(matches!(
+        f.preview(requester, "staff.unban", &lift(sanction)).await,
+        Err(CommandError::Authorization(rbac::Error::Denied))
+    ));
+    f.preview(requester, "staff.warning", &StaffInput::default())
+        .await?;
     f.db.close().await;
     Ok(())
 }

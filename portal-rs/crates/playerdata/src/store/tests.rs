@@ -512,6 +512,15 @@ impl http::Clock for TestClock {
         Box::pin(async { Ok(clock()) })
     }
 }
+/// For records dated from the database clock, which `NOW` falls behind.
+#[derive(Debug)]
+struct FixedClock(TrustedTime);
+impl http::Clock for FixedClock {
+    fn trusted_time(&self) -> http::ClockFuture<'_> {
+        let time = self.0;
+        Box::pin(async move { Ok(time) })
+    }
+}
 #[tokio::test]
 async fn http_disabled_peer_bad_input_and_no_store()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1791,7 +1800,7 @@ async fn postgres_pd2_03_production_cleanup_prunes_bank_replay_metadata()
         group: http::ITEMS_GROUP.into(),
     }])?);
     let app = http::router(
-        http::HttpState::new(db.store(&a), Arc::new(TestClock)).with_sources(sources(false)),
+        http::HttpState::new(db.store(&a), Arc::new(FixedClock(time))).with_sources(sources(false)),
         identities,
     );
     let mut request = Request::post(http::RECORDS_PATH)
@@ -2149,8 +2158,12 @@ async fn postgres_retention_keeps_live_login_digest_after_payload_expiry()
         identity: identity.clone(),
         group: http::PROGRESS_GROUP.into(),
     }])?);
+    let current = TrustedTime {
+        unix_ms: now as u64,
+        uncertainty_ms: 0,
+    };
     let app = http::router(
-        http::HttpState::new(store, Arc::new(TestClock)).with_sources(sources(true)),
+        http::HttpState::new(store, Arc::new(FixedClock(current))).with_sources(sources(true)),
         identities,
     );
     let mut request = Request::post("/internal/v1/playerdata/progress/record")

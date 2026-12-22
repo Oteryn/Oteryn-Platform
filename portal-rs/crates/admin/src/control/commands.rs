@@ -1362,18 +1362,14 @@ impl Intent {
         ))?))
     }
 
-    /// What a decision is bound to. A sanction revision exists only once the
-    /// requester confirmed, so the confirmation itself never depends on it.
+    /// What a decision is bound to. A sanction revision and end exist only once the
+    /// requester confirmed, so the confirmation itself never depends on them.
     fn reviewed_params(&self, review: bool) -> std::borrow::Cow<'_, Value> {
         let staff = catalog::StaffOperation::lookup(&self.operation).is_some();
         if review || !staff {
             return std::borrow::Cow::Borrowed(&self.params);
         }
-        let mut params = self.params.clone();
-        if let Some(params) = params.as_object_mut() {
-            params.remove("sanction_revision");
-        }
-        std::borrow::Cow::Owned(params)
+        std::borrow::Cow::Owned(staff::requested_params(&self.params))
     }
 
     fn validate_confirmation(&self, review: &Review) -> Result<(), Error> {
@@ -1563,6 +1559,10 @@ pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Pe
             scopes.push(Permission::GamePlayerRead);
         }
         _ => (),
+    }
+    // Lifting shows and names an existing sanction.
+    if op.name == catalog::StaffOperation::Unban.name() {
+        scopes.push(Permission::GameSanctionRead);
     }
     Ok(scopes)
 }

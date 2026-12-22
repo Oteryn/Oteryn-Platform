@@ -302,6 +302,40 @@ async fn postgres_character_actions_repeated_views_append_distinct_audit_events(
              AND action='console.character_actions.viewed' AND target='world-a/character-a'")
             .bind(account).fetch_one(&pool).await?;
         assert_eq!(views, 2);
+        // The lift form lists existing bans, so it also needs the right to read them.
+        sqlx::query(
+            "INSERT INTO role_permissions(role_id,permission)
+             SELECT id,'game.sanction.ban' FROM roles WHERE key='game_support'")
+            .execute(&pool).await?;
+        let staff_app = routes(&Commands::new(
+            pool.clone(),
+            control::Store::new(pool.clone(), control::Config { enabled: true })
+                .with_phase2_allowlist(control::Phase2Allowlist::new(vec!["staff.unban".into()])?),
+            None,
+            true,
+        ))
+        .layer(Extension(CheckContext {
+            account,
+            require_staff_mfa: false,
+            mfa_verified: false,
+            session_proof: None,
+        }))
+        .layer(axum::middleware::from_fn_with_state(SessionLayer::new(pool.clone()), middleware));
+        let uri = format!("/en/admin/console/characters/{}/{}", Uuid::now_v7(), Uuid::now_v7());
+        for expected in ["character-actions-agent-unavailable", "character-actions-permission"] {
+            let response = staff_app.clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty())?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let body = String::from_utf8(body.to_vec())?;
+            let heading = format!("<h3>{}</h3>", text("en", "staff-unban"));
+            let lift = body.split(&heading).nth(1).ok_or("no lift section")?;
+            let lift = lift.split("</section>").next().ok_or("open section")?;
+            let message = locale::message("en", expected, None, false).ok_or("no text")?;
+            assert!(lift.contains(&message), "{expected}: {lift}");
+            sqlx::query("DELETE FROM role_permissions WHERE permission='game.sanction.read'")
+                .execute(&pool).await?;
+        }
         Ok(())
     }.await;
     pool.close().await;

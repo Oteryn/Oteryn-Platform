@@ -760,6 +760,10 @@ async fn issue(
             return Err(Error::Conflict);
         }
     }
+    // The owner of the character never replays its sanction, fresh approval or not.
+    if commands::staff::targets(op, &work.target.0, input.reader.account) {
+        return Err(Error::Forbidden);
+    }
     dispatch::lock_identities(&mut tx).await?;
     let now = db_now(&mut tx).await?;
     let issued_at = now.replace_nanosecond(0).map_err(|_| Error::Invalid)?;
@@ -774,9 +778,7 @@ async fn issue(
                 && request_expiry - approval.approved_at < Duration::minutes(30)
         })
     {
-        if work.actor == input.reader.account
-            || commands::staff::targets(op, &work.target.0, input.reader.account)
-        {
+        if work.actor == input.reader.account {
             return Err(Error::Forbidden);
         }
         let confirmation = staff.take().ok_or(Error::Forbidden)?;
