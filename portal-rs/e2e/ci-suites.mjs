@@ -12,10 +12,13 @@ const sandboxCoins = coinPackage('019a0000-0000-7000-8000-000000003001', 1234, 1
 const webhookSecret = randomBytes(32).toString('hex');
 const oauthCallback = ['https://localhost:18443/__oauth/callback'];
 
-// `authz/run.mjs all` takes over an hour per project, so each project runs in two legs of its own.
+// `authz/run.mjs all` takes over an hour per project, so each project runs in four legs of its own.
+// `matrix` alone took about 40 minutes on a hosted runner; a leg stops after 60.
 const authzSpecs = {
   actors: ['actor-cases'],
-  routes: ['browser-boundaries', 'credentials', 'matrix', 'package-panels', 'protected', 'sessions', 'store-codes', 'termination', 'wiki'],
+  access: ['browser-boundaries', 'credentials', 'package-panels', 'store-codes', 'termination', 'wiki'],
+  matrix: ['matrix'],
+  sessions: ['protected', 'sessions'],
 };
 const authzAll = ['en-390', 'pl-390', 'en-1440', 'pl-1440'].flatMap(project =>
   Object.entries(authzSpecs).map(([group, specs]) => {
