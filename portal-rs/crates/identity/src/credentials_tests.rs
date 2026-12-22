@@ -536,3 +536,69 @@ async fn postgres_password_change_rechecks_session_after_email_change_wait()
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn password_proof_covers_only_the_verified_hash() -> Result<(), Box<dyn std::error::Error>> {
+    let stored = password::hash("old password")?;
+    let proof = prove(Some(stored.clone()), "old password".into()).await?;
+    assert!(proof.proves(&stored));
+    assert!(!proof.proves(&password::hash("old password")?));
+    assert!(!format!("{proof:?}").contains("argon2"));
+    for (hash, secret) in [
+        (Some(stored.clone()), "wrong password".to_owned()),
+        (Some(stored.clone()), String::new()),
+        (Some(stored.clone()), "x".repeat(1025)),
+        (None, "old password".to_owned()),
+    ] {
+        assert!(!prove(hash, secret).await?.proves(&stored));
+    }
+    assert!(!PasswordProof::default().proves(""));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_sudo_refuses_a_proof_older_than_the_locked_password()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let stored = password::hash("old password")?;
+    let id: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('sudo-proof@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(&stored)
+    .fetch_one(pool)
+    .await?;
+    let session = [7u8; 32];
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,repeat('a',64),'test',now()+interval '1 hour',now()+interval '1 day',(SELECT native_security_generation FROM accounts WHERE id=$2))")
+        .bind(session.as_slice()).bind(id).execute(pool).await?;
+    let proof = prove_password(pool, &session, "old password".into()).await?;
+    let absent = prove_password(pool, &[8; 32], "old password".into()).await?;
+    assert!(!absent.proves(&stored));
+
+    let mut tx = pool.begin().await?;
+    let (account, locked) = authenticated(&mut tx, &session)
+        .await?
+        .ok_or("live session refused")?;
+    assert_eq!(
+        verify_sudo(pool, &mut tx, account, &proof, &locked, None, false).await?,
+        Some(SudoProof::Password)
+    );
+    // The same password under a hash written after the proof is refused too.
+    let changed = password::hash("old password")?;
+    assert_eq!(
+        verify_sudo(pool, &mut tx, account, &proof, &changed, None, false).await?,
+        None
+    );
+    tx.rollback().await?;
+
+    sqlx::query("UPDATE web_sessions SET idle_expires_at=clock_timestamp() WHERE id_hash=$1")
+        .bind(session.as_slice())
+        .execute(pool)
+        .await?;
+    let expired = prove_password(pool, &session, "old password".into()).await?;
+    assert!(!expired.proves(&stored));
+    db.close().await
+}
