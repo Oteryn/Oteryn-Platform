@@ -1512,6 +1512,19 @@ impl Intent {
             && self.has_fresh_step(now)
     }
 
+    /// Previewed by this account and still waiting for its confirmation.
+    pub(crate) fn confirmable(&self, account: Uuid, now: OffsetDateTime) -> bool {
+        self.requester == account
+            && self.reason.is_none()
+            && !self.closed()
+            && self.created_at + Duration::minutes(15) > now
+    }
+
+    /// Withdrawn or rejected before it was sent: no further decision.
+    fn closed(&self) -> bool {
+        self.cancelled || self.rejected_by.is_some()
+    }
+
     /// Confirmed by this account and waiting for the same account to send it.
     pub(crate) fn ready_to_execute(&self, account: Uuid, now: OffsetDateTime) -> bool {
         self.reason.is_some() && self.withdrawable(account, now)
@@ -1521,7 +1534,7 @@ impl Intent {
         single_operator(&self.operation)
             && self.requester == account
             && self.dispatched.is_none()
-            && !self.cancelled
+            && !self.closed()
             && self.created_at + Duration::minutes(15) > now
     }
 
@@ -1543,6 +1556,8 @@ impl Intent {
                 Err(Error::NotFound)
             }
             Action::Approve | Action::Reject if single => Err(Error::NotFound),
+            // Only the earlier two-person flow could reject a rename; that stays final.
+            Action::Execute | Action::Cancel if self.rejected_by.is_some() => Err(Error::Conflict),
             Action::Cancel if self.dispatched.is_some() => Err(Error::Conflict),
             Action::Cancel => Ok(self.cancelled),
             Action::Confirm(_) if self.requester != account => Err(Error::NotFound),

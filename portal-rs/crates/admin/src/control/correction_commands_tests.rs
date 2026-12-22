@@ -685,6 +685,13 @@ async fn postgres_staff_rename_can_be_cancelled_by_its_requester() -> TestResult
         history_state(f, requester, late).await?,
         "pending-execution"
     );
+    // The receipt asks for a confirmation only until the rename is cancelled.
+    let confirmable = async |id| -> Result<bool, Error> {
+        let intent = f.service.intent(id).await?;
+        assert!(!intent.confirmable(other.account, OffsetDateTime::now_utc()));
+        Ok(intent.confirmable(requester.account, OffsetDateTime::now_utc()))
+    };
+    assert!(confirmable(early).await? && !confirmable(late).await?);
     for id in [early, late] {
         assert!(matches!(
             advance_test(&f.service, other, id, Action::Cancel).await,
@@ -698,6 +705,7 @@ async fn postgres_staff_rename_can_be_cancelled_by_its_requester() -> TestResult
             );
         }
         assert!(f.service.intent(id).await?.cancelled);
+        assert!(!confirmable(id).await?);
         assert_eq!(
             f.audits("console.command.cancelled", Some(id)).await?.len(),
             1
@@ -720,6 +728,46 @@ async fn postgres_staff_rename_can_be_cancelled_by_its_requester() -> TestResult
     assert_ne!(cancelled.is_ok(), executed.is_ok());
     assert_eq!(f.store.get(raced).await?.is_some(), executed.is_ok());
     assert_eq!(f.service.intent(raced).await?.cancelled, cancelled.is_ok());
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// A rejection from the earlier two-person flow survives the change of rules.
+#[tokio::test]
+async fn postgres_rejected_staff_rename_stays_rejected() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, reviewer) = (f.staff(95).await?, f.staff(96).await?);
+    let id = previewed_rename(&r, requester).await?;
+    let now = OffsetDateTime::now_utc();
+    let intent = f.service.intent(id).await?;
+    assert!(intent.ready_to_execute(requester.account, now));
+    assert!(intent.withdrawable(requester.account, now));
+    let mut tx = f.db.pool.begin().await?;
+    command_audit(
+        &mut tx,
+        id,
+        reviewer.account,
+        "console.command.rejected",
+        json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    let intent = f.service.intent(id).await?;
+    assert_eq!(intent.rejected_by, Some(reviewer.account));
+    assert!(!intent.ready_to_execute(requester.account, now));
+    assert!(!intent.withdrawable(requester.account, now));
+    for action in [Action::Execute, Action::Cancel] {
+        assert!(matches!(
+            advance_test(&f.service, requester, id, action).await,
+            Err(CommandError::Store(Error::Conflict))
+        ));
+    }
+    assert!(f.store.get(id).await?.is_none());
+    let intent = f.service.intent(id).await?;
+    assert!(intent.dispatched.is_none() && !intent.cancelled);
+    assert_eq!(history_state(f, requester, id).await?, "refused");
     r.f.db.close().await;
     Ok(())
 }

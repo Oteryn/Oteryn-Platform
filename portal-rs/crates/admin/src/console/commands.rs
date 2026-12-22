@@ -570,9 +570,7 @@ async fn render_detail(
         .is_none_or(|s| s.state == "pending" && s.cancellable());
     let can_confirm = enabled
         && pending
-        && fresh
-        && requester
-        && intent.reason.is_none()
+        && intent.confirmable(context.account, time::OffsetDateTime::now_utc())
         && announcement.is_none();
     let mut preview_issue = None;
     let (scheduled_preview, approval_digest) = if let Some((preview, digest)) = state

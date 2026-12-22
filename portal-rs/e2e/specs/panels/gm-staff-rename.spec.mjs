@@ -143,6 +143,14 @@ test('the requester can cancel a rename before carrying it out @i18n', async ({
     expect(await audits(receipt.id, 'console.command.cancelled')).toMatchObject([{ actor: requester.id }]);
     expect(await stored(receipt.id)).toEqual([]);
     expect(await game.poll()).toEqual([]);
+
+    // Before the confirmation too: no step-up and nothing left to submit.
+    const early = await preview(page, subject, game, { requested_name: 'Aldric Vale', evidence_ref: 'case:43' });
+    await expect(page.locator('main input[name=action][value=confirm], main form[action*="/sudo?"], main a[href^="/console/commands/step-up?"]'))
+      .not.toHaveCount(0);
+    await clickDecision(page, page.getByRole('button', { name: copy[lang].cancel, exact: true }), early.path);
+    await expect(page.locator('main')).toContainText(copy[lang].cancelled);
+    await expect(page.locator('main form, main a[href^="/console/commands/step-up?"]')).toHaveCount(0);
   } finally {
     game.close();
   }
