@@ -759,7 +759,7 @@ async fn issue(
     }
     let approvals: Vec<store::Approval> =
         serde_json::from_value(work.approvals.clone()).map_err(|_| Error::Conflict)?;
-    if (commands::requires_approval(op)
+    if (commands::requires_second_person(op)
         && !request.dry_run
         && op.name != "sanction.ban.account"
         && approvals.is_empty())
@@ -791,7 +791,7 @@ async fn issue(
     let mut new_approval = None;
     let approval_required = !request.dry_run
         && op.name != "sanction.ban.account"
-        && (commands::requires_approval(op) || request.risk_class == signer::RiskClass::R4);
+        && (commands::requires_second_person(op) || request.risk_class == signer::RiskClass::R4);
     if approval_required
         && !approvals.iter().any(|approval| {
             approval.approved_at <= issued_at
@@ -810,6 +810,13 @@ async fn issue(
             approval_id: approval_id.to_string(),
         }];
         new_approval = Some(approval_id);
+    }
+    if commands::single_operator(op.name) && !request.dry_run {
+        // One person is enough: the reader proves its identity as before but
+        // approves nothing, and an approval of an older request is not repeated.
+        let confirmation = staff.take().ok_or(Error::Forbidden)?;
+        confirm_staff(&mut tx, input.reader, confirmation).await?;
+        request.approvals.clear();
     }
 
     if !saved.live(now) {

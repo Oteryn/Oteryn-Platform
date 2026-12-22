@@ -270,6 +270,15 @@ impl Commands {
         op: &catalog::GameOperation,
         approver: Option<Uuid>,
     ) -> Result<(), CommandError> {
+        let mut record = json!({
+            "operation": op.name, "risk": catalog::risk(op, &intent.params),
+            "params": intent.params,
+        });
+        if single_operator(op.name) {
+            record["executed_by"] = json!(intent.requester);
+        } else {
+            record["approver"] = json!(approver);
+        }
         let view = self
             .require_correction(tx, op, &intent.target.0, &intent.params)
             .await?;
@@ -281,10 +290,7 @@ impl Commands {
             DISPATCHED,
             &intent.id.to_string(),
             before(op, &view, &intent.params),
-            json!({
-                "operation": op.name, "risk": catalog::risk(op, &intent.params),
-                "approver": approver, "params": intent.params,
-            }),
+            record,
         )
         .await?;
         Ok(())
