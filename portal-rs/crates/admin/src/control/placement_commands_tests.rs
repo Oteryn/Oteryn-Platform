@@ -60,6 +60,15 @@ async fn submit_at(
     r.publish("Test Character", revision)
         .await
         .map_err(|_| Error::Unavailable)?;
+    send_form(r, actor, input).await
+}
+
+/// Submit against whatever is published now.
+async fn send_form(
+    r: &Published,
+    actor: CheckContext,
+    input: Option<&PlacementInput>,
+) -> Result<Uuid, CommandError> {
     r.f.service
         .preview_placement(
             actor,
@@ -373,7 +382,7 @@ async fn postgres_placement_refuses_and_audits() -> TestResult {
     };
     assert!(matches!(
         submit(&r, requester, Some(&stale)).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::StaleRevision)
     ));
     let reasons = r.reasons().await?;
     assert_eq!(reasons.len(), bad.len() + 1);
@@ -459,7 +468,7 @@ async fn postgres_unproven_placement_holds_the_character() -> TestResult {
     .fetch_one(&f.db.pool)
     .await?;
     assert_eq!(requests, 1);
-    // Other corrections do not depend on the placement.
+    // Only an open placement stops other corrections. This one was refused.
     correct(&r, requester, catalog::OUTFIT, Some(outfit())).await?;
     r.f.db.close().await;
     Ok(())
@@ -541,6 +550,7 @@ async fn postgres_only_a_sent_placement_holds_after_expiry() -> TestResult {
     let request = f.store.get(unclaimed).await?.ok_or(Error::NotFound)?;
     assert_eq!(request.delivered_at, None);
     assert!(unsent(&request));
+    assert_eq!(history_state(f, requester, unclaimed).await?, "expired");
     assert!(claimable(f, 1).await?.is_empty(), "never sent later");
     assert_eq!(f.service.placement_hold(f.character).await?, None);
 
@@ -553,6 +563,7 @@ async fn postgres_only_a_sent_placement_holds_after_expiry() -> TestResult {
     let request = f.store.get(sent).await?.ok_or(Error::NotFound)?;
     assert!(request.delivered_at.is_some());
     assert_eq!(notice(&request), HELD);
+    assert_eq!(history_state(f, requester, sent).await?, "timed-out");
     assert_eq!(f.service.placement_hold(f.character).await?, HELD);
     assert!(matches!(
         submit(&r, requester, Some(&to_world())).await,
@@ -621,18 +632,29 @@ async fn postgres_placement_waits_for_the_settled_revision() -> TestResult {
     f.claim(first).await?;
     assert_eq!(f.post(first, moved(f, &moving), Value::Null).await?, 200);
     assert_eq!(f.service.placement_hold(f.character).await?, None);
-    for published in [8, 9] {
-        r.publish("Test Character", published).await?;
-        assert!(matches!(
-            advance_test(&f.service, approver, second, Action::Approve).await,
-            Err(CommandError::Store(Error::Conflict))
-        ));
-    }
-    assert!(f.store.get(second).await?.is_none());
+    r.publish("Test Character", 8).await?;
+    assert!(matches!(
+        advance_test(&f.service, approver, second, Action::Approve).await,
+        Err(CommandError::Unpublished)
+    ));
     assert!(matches!(
         submit(&r, requester, Some(&to_channel())).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::Unpublished)
     ));
+    r.publish("Test Character", 9).await?;
+    assert!(matches!(
+        advance_test(&f.service, approver, second, Action::Approve).await,
+        Err(CommandError::StaleRevision)
+    ));
+    assert_eq!(
+        r.reasons().await?,
+        [
+            "correction_unpublished",
+            "correction_unpublished",
+            "stale_revision"
+        ]
+    );
+    assert!(f.store.get(second).await?.is_none());
     let current = PlacementInput {
         expected_revision: 9,
         ..to_channel()
@@ -658,15 +680,9 @@ async fn postgres_placement_and_corrections_take_turns() -> TestResult {
     r.publish("Test Character", 8).await?;
     advance_test(&f.service, requester, named, Action::Execute).await?;
     let approve = || advance_test(&f.service, approver, placed, Action::Approve);
-    assert!(matches!(
-        approve().await,
-        Err(CommandError::Store(Error::Conflict))
-    ));
+    assert!(matches!(approve().await, Err(CommandError::CorrectionOpen)));
     f.claim(named).await?;
-    assert!(matches!(
-        approve().await,
-        Err(CommandError::Store(Error::Conflict))
-    ));
+    assert!(matches!(approve().await, Err(CommandError::CorrectionOpen)));
     assert!(f.store.get(placed).await?.is_none());
     // Game refused the rename, so the revision is still the one named.
     assert_eq!(f.refuse(named, "CHAR_CMD_NAME_UNAVAILABLE").await?, 200);
@@ -675,17 +691,64 @@ async fn postgres_placement_and_corrections_take_turns() -> TestResult {
 
     assert!(matches!(
         r.preview(requester, &rename("Aldric", 8)).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::CorrectionOpen)
     ));
     assert!(matches!(
         advance_test(&f.service, requester, dressed, staff_reason()).await,
-        Err(CommandError::Store(Error::Conflict))
+        Err(CommandError::CorrectionOpen)
     ));
+    assert_eq!(r.reasons().await?, ["correction_open"; 4]);
     assert!(f.store.get(dressed).await?.is_none());
     f.claim(placed).await?;
     assert_eq!(f.refuse(placed, "ADM_BUSY").await?, 200);
     r.publish("Test Character", 8).await?;
     advance_test(&f.service, requester, dressed, staff_reason()).await?;
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// A rename that was sent and timed out may have changed the character. A
+/// placement waits until the publication covers the time it could run in.
+#[tokio::test]
+async fn postgres_placement_waits_for_a_timed_out_rename() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(107).await?, f.staff(108).await?);
+    let placed = submit(&r, requester, Some(&to_world())).await?;
+    previewed(f, requester, placed).await?;
+    let named = r.preview(requester, &rename("Aldric", 8)).await?;
+    advance_test(&f.service, requester, named, staff_reason()).await?;
+    r.game_preview(named).await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, requester, named, Action::Execute).await?;
+    f.claim(named).await?;
+    run_out(f, named).await?;
+
+    // The last publication ends within the second in which the rename expired.
+    let lagging = sqlx::query(
+        "UPDATE character_service_feed SET complete_through=(
+             SELECT floor(extract(epoch FROM expires_at))::bigint
+             FROM admin_control_requests WHERE request_id=$1) WHERE id=1",
+    )
+    .bind(named)
+    .execute(&f.db.pool)
+    .await?;
+    assert_eq!(lagging.rows_affected(), 1);
+    assert!(matches!(
+        send_form(&r, requester, Some(&to_channel())).await,
+        Err(CommandError::Unpublished)
+    ));
+    assert!(matches!(
+        advance_test(&f.service, approver, placed, Action::Approve).await,
+        Err(CommandError::Unpublished)
+    ));
+    assert_eq!(r.reasons().await?, ["correction_unpublished"; 2]);
+    assert!(f.store.get(placed).await?.is_none());
+
+    // A later publication still names the revision: the rename changed nothing.
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, placed, Action::Approve).await?;
     r.f.db.close().await;
     Ok(())
 }

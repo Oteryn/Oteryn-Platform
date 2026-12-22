@@ -127,35 +127,51 @@ pub(crate) fn unsent(request: &Request) -> bool {
 /// A placement and another correction of the same character never run side by
 /// side: either may move the revision the other one names, and a placement
 /// that Game refuses for it holds the character. A placement also waits until
-/// the published character has caught up with every settled correction.
+/// the published character has caught up with every settled correction. A sent
+/// correction that timed out may have changed the character as well: it counts
+/// until the publication covers its whole execution window.
 pub(super) async fn require_settled(
     tx: &mut Tx<'_>,
     target: &Target,
     placing: bool,
     published_revision: u64,
+    clock_uncertainty_seconds: u16,
 ) -> Result<(), CommandError> {
-    let unsettled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM admin_control_requests r
+    let (open, unpublished): (bool, bool) = sqlx::query_as(
+        "SELECT COALESCE(bool_or(r.status IN ('queued','delivered','accepted','in_progress')
+                    AND (r.operation='character.transfer.placement') <> $2), false),
+                COALESCE(bool_or($2 AND CASE r.status
+                    WHEN 'succeeded' THEN EXISTS(
+                        SELECT 1 FROM admin_control_results s
+                        WHERE s.request_id=r.request_id AND s.status='succeeded'
+                          AND CASE WHEN s.payload->'result'->>'character_revision' ~ '^[0-9]{1,20}$'
+                              THEN (s.payload->'result'->>'character_revision')::numeric > $3::text::numeric
+                              ELSE false END)
+                    WHEN 'expired' THEN r.operation<>'character.transfer.placement'
+                        AND r.delivered_at IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM admin_control_results s
+                            WHERE s.request_id=r.request_id
+                              AND s.status IN ('succeeded','failed','rejected','expired','cancelled'))
+                        AND NOT EXISTS(SELECT 1 FROM character_service_feed w WHERE w.id=1
+                              AND w.complete_through - $4::bigint > extract(epoch FROM r.expires_at))
+                    ELSE false END), false)
+         FROM admin_control_requests r
          WHERE NOT r.dry_run AND r.operation IN (
                'character.rename.staff', 'character.outfit.correct', 'character.item.compensate',
                'character.item.confiscate', 'character.transfer.placement')
-           AND r.target->>'character_id'=$1
-           AND ((r.status IN ('queued','delivered','accepted','in_progress')
-                 AND (r.operation='character.transfer.placement') <> $2)
-             OR ($2 AND r.status='succeeded' AND EXISTS(
-                 SELECT 1 FROM admin_control_results s
-                 WHERE s.request_id=r.request_id AND s.status='succeeded'
-                   AND CASE WHEN s.payload->'result'->>'character_revision' ~ '^[0-9]{1,20}$'
-                       THEN (s.payload->'result'->>'character_revision')::numeric > $3::text::numeric
-                       ELSE false END))))",
+           AND r.target->>'character_id'=$1",
     )
     .bind(target.character_id.as_deref())
     .bind(placing)
     .bind(published_revision.to_string())
+    .bind(i64::from(clock_uncertainty_seconds))
     .fetch_one(&mut **tx)
     .await?;
-    if unsettled {
-        return Err(Error::Conflict.into());
+    if open {
+        return Err(CommandError::CorrectionOpen);
+    }
+    if unpublished {
+        return Err(CommandError::Unpublished);
     }
     Ok(())
 }

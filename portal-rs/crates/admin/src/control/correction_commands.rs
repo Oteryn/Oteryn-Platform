@@ -155,12 +155,18 @@ impl Commands {
             && params["expected_character_revision"].as_str()
                 != Some(&view.character_revision.to_string())
         {
-            return Err(Error::Conflict.into());
+            return Err(CommandError::StaleRevision);
         }
         if placing {
             placement::require_unused(tx, target, params).await?;
         }
-        placement::require_settled(tx, target, placing, view.character_revision).await?;
+        // Without a known uncertainty the published view above is refused already.
+        let uncertainty = self
+            .services
+            .clock_uncertainty_seconds
+            .ok_or(STATE_UNAVAILABLE)?;
+        placement::require_settled(tx, target, placing, view.character_revision, uncertainty)
+            .await?;
         Ok(view)
     }
 
