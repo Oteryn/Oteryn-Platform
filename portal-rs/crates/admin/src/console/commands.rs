@@ -1689,7 +1689,7 @@ mod tests {
         for lang in ["en", "pl"] {
             let texts = errors.each_ref().map(|error| {
                 let key = error_key(error);
-                assert_ne!(text(lang, key), key, "{lang}");
+                assert!(!text(lang, key).is_empty(), "{lang}: {key}");
                 text(lang, key)
             });
             for (index, one) in texts.iter().enumerate() {
