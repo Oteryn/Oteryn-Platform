@@ -280,10 +280,21 @@ async fn store(pool: PgPool) -> store::Store {
         max_staging_bytes: 268435456,
     }
 }
+/// Moves a fixture page to the last released day, which the panel still retains.
+fn recent(p: &mut wire::Page) {
+    let released = now() / 86400 * 86400;
+    p.bucket_start = (released - 2 * 86400).to_string();
+    p.bucket_end = (released - 86400).to_string();
+    p.source_observed_at = released.to_string();
+}
+fn ingested_at(source_observed_at: &str) -> u64 {
+    NOW.max(wire::uint(source_observed_at).unwrap())
+}
 async fn publish(store: &store::Store, p: &wire::Page) -> Result<&'static str, store::Error> {
     let raw = serde_json::to_vec(p).unwrap();
+    let at = ingested_at(&p.source_observed_at);
     store
-        .ingest(wire::parse("page", &raw, NOW).unwrap(), &raw, NOW)
+        .ingest(wire::parse("page", &raw, at).unwrap(), &raw, at)
         .await
 }
 fn commit(p: &wire::Page) -> wire::Commit {
@@ -306,8 +317,9 @@ fn commit(p: &wire::Page) -> wire::Commit {
 }
 async fn apply(store: &store::Store, c: &wire::Commit) -> Result<&'static str, store::Error> {
     let raw = serde_json::to_vec(c).unwrap();
+    let at = ingested_at(&c.source_observed_at);
     store
-        .ingest(wire::parse("commit", &raw, NOW).unwrap(), &raw, NOW)
+        .ingest(wire::parse("commit", &raw, at).unwrap(), &raw, at)
         .await
 }
 #[tokio::test]
@@ -777,6 +789,7 @@ async fn postgres_retention_privacy_watermark_and_baseline_gates() {
     let s = store(pool.clone()).await;
     let admin = staff(&pool, "platform_admin").await;
     let mut p = page();
+    recent(&mut p);
     publish(&s, &p).await.unwrap();
     apply(&s, &commit(&p)).await.unwrap();
     let path = format!(
@@ -1497,6 +1510,7 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     let admin = staff(&pool, "platform_admin").await;
     let mut members = economy_members();
     for p in &mut members {
+        recent(p);
         p.source_authority = "test-game".into();
         p.privacy_policy_revision = "policy-1".into();
         if p.rows[0].state == "visible" {
@@ -2331,6 +2345,7 @@ async fn postgres_economy_withholds_correction_until_watermark_covers_observatio
     let s = store(pool.clone()).await;
     let admin = staff(&pool, "platform_admin").await;
     let mut page = economy_page("circulation");
+    recent(&mut page);
     page.source_authority = s.authority.clone();
     page.privacy_policy_revision = s.privacy.clone();
     publish(&s, &page).await.unwrap();

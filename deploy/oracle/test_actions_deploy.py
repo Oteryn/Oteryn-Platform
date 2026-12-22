@@ -134,11 +134,14 @@ class AuthorityBoundary(unittest.TestCase):
     def test_component_cannot_select_another_component_or_general_shell(self):
         for component, command in [('other', 'status'), ('game', 'bash'),
                                    ('game', 'status; id'), ('game', 'deploy ' + 'a' * 40 + ' extra'),
-                                   # Game is never built on the host; only an image artifact is accepted.
+                                   # Nothing is built on the host; only an image artifact is accepted.
                                    ('game', 'deploy ' + 'a' * 40 + ' 100 1'),
                                    ('game', 'deploy-image ' + 'a' * 40 + ' 100 1'),
                                    ('game', 'deploy-image ' + 'a' * 40 + ' 100 1 0'),
-                                   ('platform', 'deploy-image ' + 'a' * 40 + ' 100 1 7'),
+                                   ('platform', 'deploy ' + 'a' * 40 + ' 100 1'),
+                                   ('platform', 'deploy-signup-legal-v1 ' + 'a' * 40 + ' 100 1'),
+                                   ('platform', 'deploy-image ' + 'a' * 40 + ' 100 1'),
+                                   ('platform', 'deploy-image ' + 'a' * 40 + ' 100 1 0'),
                                    ('platform', 'deploy ../../main'), ('game', 'deploy ' + 'A' * 40)]:
             with self.subTest(component=component, command=command), self.assertRaises(ValueError):
                 deploy.parse(component, command)
@@ -146,16 +149,13 @@ class AuthorityBoundary(unittest.TestCase):
     def test_platform_deploy_accepts_the_current_workflow_command(self):
         sha = 'a' * 40
         workflow = Path(__file__).resolve().parents[2] / '.github/workflows/oracle-operations.yml'
-        self.assertIn('command="deploy-signup-legal-v1 $SOURCE_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"', workflow.read_text())
-        for verb in ('deploy-signup-legal-v1', 'deploy'):
-            command = f'{verb} {sha} 100 1'
-            self.assertEqual(deploy.parse('platform', command), ('deploy', sha, 100, 1, None))
-            with self.assertRaises(ValueError):
-                deploy.parse('game', command)
+        self.assertIn('command="deploy-image $SOURCE_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT $ARTIFACT_ID"', workflow.read_text())
+        for component in ('platform', 'game'):
+            self.assertEqual(deploy.parse(component, f'deploy-image {sha} 100 1 7'), ('deploy', sha, 100, 1, 7))
         self.assertEqual(deploy.parse('platform', 'status'), ('status', None, None, None, None))
-        for command in (f'deploy-signup-legal-v2 {sha} 100 1',
-                        f'deploy-signup-legal-v1 {sha} 0 1',
-                        f'deploy-signup-legal-v1 {sha} 100 1 extra'):
+        for command in (f'deploy-image-v2 {sha} 100 1 7',
+                        f'deploy-image {sha} 0 1 7',
+                        f'deploy-image {sha} 100 1 7 extra'):
             with self.assertRaises(ValueError):
                 deploy.parse('platform', command)
 
@@ -251,6 +251,7 @@ LIVE_GATEWAY = 'GATEWAY_LISTEN_ADDR=0.0.0.0:8081\nGATEWAY_VERSION=portal-rs-0123
 
 class LivePortalDeployment(unittest.TestCase):
     sha = 'fedcba98' + 'a' * 32
+    STREAM = object()
 
     def host(self, temporary, gateway=LIVE_GATEWAY):
         root = Path(temporary)
@@ -393,7 +394,8 @@ class LivePortalDeployment(unittest.TestCase):
              patch.object(deploy, 'inspect_image', side_effect=lambda tag: image if tag == deploy.portal_image(self.sha)
                           else {'Id': 'old-id'}), \
              patch.object(deploy, 'portal_ready', side_effect=probe or (lambda: calls.append((['probe'], {})))), \
-             patch.object(deploy, 'contract', return_value='portal-rs-1'), \
+             patch.multiple(deploy, contract=Mock(return_value='portal-rs-1'),
+                            load_portal_image=lambda *args: calls.append((['load', *args], {}))), \
              patch.object(deploy.maintenance, 'PostgresRestorePoint', return_value=database), \
              patch.object(deploy.maintenance, 'edge_preflight', side_effect=edge_preflight), \
              patch.object(deploy.maintenance, 'edge_maintenance', side_effect=edge), \
@@ -408,10 +410,10 @@ class LivePortalDeployment(unittest.TestCase):
                  release_ready if asset_status is not None or http else readiness)):
             try:
                 if through_main:
-                    command = f'deploy {requested_sha} 100 1' if requested_sha else None
+                    command = f'deploy-image {requested_sha} 100 1 7' if requested_sha else None
                     self.run_main(main_qualify=main_qualify, command=command)
                 else:
-                    deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
+                    deploy.platform_deploy(Path('/archive'), self.sha, 100, 1, 7, self.STREAM)
             except BaseException as error:
                 error.calls = calls
                 raise
@@ -419,7 +421,7 @@ class LivePortalDeployment(unittest.TestCase):
 
     def run_main(self, *, main_qualify=False, command=None):
         with patch.object(deploy.os, 'geteuid', return_value=0), \
-             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': command or f'deploy {self.sha} 100 1'}), \
+             patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': command or f'deploy-image {self.sha} 100 1 7'}), \
              patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
              (nullcontext() if main_qualify else patch.object(deploy, 'qualify')), \
              patch.object(deploy, 'source', return_value=Path('/archive')):
@@ -471,11 +473,8 @@ class LivePortalDeployment(unittest.TestCase):
             portal, state = self.host(temporary)
             calls, compose = self.deploy(portal, state)
             argv = [args for args, _ in calls]
-            build, build_kwargs = calls[0]
-            self.assertEqual(build, ['docker', 'build', '--label', 'org.opencontainers.image.revision=' + self.sha,
-                                     '--build-arg', 'OTERYN_BUILD_COMMIT=' + self.sha,
-                                     '-f', 'deploy/oracle/portal.Dockerfile', '-t', 'oteryn-portal:fedcba98-arm64', 'portal-rs'])
-            self.assertEqual(build_kwargs, {'cwd': Path('/archive'), 'timeout': 7200})
+            self.assertEqual(argv[0], ['load', self.sha, 100, 1, 7, self.STREAM])
+            self.assertFalse(any('build' in args for args in argv))
             self.assertEqual(argv[1], ['docker', 'run', '--rm', '--network', 'none',
                                       'oteryn-portal:fedcba98-arm64', 'check-image'])
             migrate = argv.index(self.migrate(compose))
@@ -1112,9 +1111,10 @@ class LivePortalDeployment(unittest.TestCase):
                  patch.object(deploy, 'run', side_effect=lambda args, **kw: calls.append(args)), \
                  patch.object(deploy, 'inspect_image', return_value=image), \
                  patch.object(deploy, 'contract', return_value='portal-rs-1'), \
+                 patch.object(deploy, 'load_portal_image', side_effect=lambda *args: calls.append(args)), \
                  patch.object(deploy.maintenance, 'PostgresRestorePoint') as backup, patch.object(deploy, 'reauthorize'):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
-                    deploy.platform_deploy(Path('/archive'), self.sha, 100, 1)
+                    deploy.platform_deploy(Path('/archive'), self.sha, 100, 1, 7, self.STREAM)
             backup.assert_not_called()
             self.assertEqual(len(calls), 1)
 
@@ -1603,6 +1603,153 @@ class GameImageArtifact(unittest.TestCase):
                                  int(not superseded and capacity >= 8))
 
 
+class PortalImageArtifact(unittest.TestCase):
+    SHA = 'fedcba98' + 'b' * 32
+    TAG = 'oteryn-portal:fedcba98-arm64'
+    PRODUCER = 90
+    ARTIFACT = deploy.REPOS['platform'] + '/actions/artifacts/7'
+    RUN = deploy.REPOS['platform'] + '/actions/runs/90'
+    RUN_JOBS = RUN + '/jobs?per_page=100'
+    DEPLOY_JOBS = deploy.REPOS['platform'] + '/actions/runs/100/attempts/2/jobs'
+
+    def payload(self, *, tags=None, member='image.tar'):
+        with tempfile.TemporaryDirectory() as temporary:
+            layout = Path(temporary) / 'layout.tar'
+            with tarfile.open(layout, 'w') as archive:
+                data = json.dumps([{'RepoTags': tags or [self.TAG], 'Layers': []}]).encode()
+                info = tarfile.TarInfo('manifest.json')
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, 'w') as archive:
+                archive.write(layout, member)
+            return buffer.getvalue()
+
+    def evidence(self, payload):
+        repository = {'full_name': 'Oteryn/Oteryn-Platform'}
+        return {
+            self.ARTIFACT: {'id': 7, 'name': 'oracle-portal-image', 'expired': False,
+                            'digest': 'sha256:' + hashlib.sha256(payload).hexdigest(),
+                            'workflow_run': {'id': self.PRODUCER, 'head_sha': self.SHA}},
+            self.RUN: {'id': self.PRODUCER, 'head_sha': self.SHA, 'head_branch': 'main', 'event': 'push',
+                       'path': '.github/workflows/container-supply-chain.yml', 'status': 'completed',
+                       'conclusion': 'success', 'repository': repository, 'head_repository': repository},
+            self.RUN_JOBS: {'jobs': [{'name': name, 'conclusion': 'success'} for name in (
+                'mutable-base', 'build-deployed (oracle-portal)', 'scan (oracle-portal)', 'provenance')]},
+            self.DEPLOY_JOBS: {'jobs': [{'name': 'verify_image', 'conclusion': 'success'},
+                                        {'name': 'operate', 'conclusion': None}]},
+        }
+
+    def load(self, payload, evidence):
+        self.calls = []
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            for suffix in ('zip', 'tar'):
+                (state / f'{self.SHA}-portal-image.{suffix}').write_text('aborted transfer')
+            try:
+                with patch.object(deploy, 'STATE', state), patch.object(deploy, 'api', side_effect=lambda path: evidence[path]), \
+                     patch.object(deploy, 'run', side_effect=lambda args, **kw: self.calls.append(args)):
+                    deploy.load_portal_image(self.SHA, 100, 2, 7, io.BytesIO(payload))
+            finally:
+                # No transferred bytes stay on the host, whatever the outcome.
+                self.assertEqual(list(state.iterdir()), [])
+
+    def refused(self, payload, evidence, pattern):
+        with self.assertRaisesRegex(ValueError, pattern):
+            self.load(payload, evidence)
+        self.assertEqual(self.calls, [])
+
+    def test_attested_main_image_is_loaded_without_any_build(self):
+        payload = self.payload()
+        for event in ('push', 'workflow_dispatch'):
+            evidence = self.evidence(payload)
+            evidence[self.RUN]['event'] = event
+            self.load(payload, evidence)
+            self.assertEqual([args[:3] for args in self.calls], [['docker', 'load', '--input']])
+
+    def test_every_origin_fact_is_required_before_docker(self):
+        payload = self.payload()
+        for path, change, pattern in (
+            (self.ARTIFACT, {'id': 8}, 'CI upload'),
+            (self.ARTIFACT, {'name': 'oracle-staging-image'}, 'CI upload'),
+            (self.ARTIFACT, {'expired': True}, 'CI upload'),
+            (self.ARTIFACT, {'digest': 'sha256:' + '0' * 64}, 'CI upload'),
+            (self.ARTIFACT, {'digest': None}, 'CI upload'),
+            (self.ARTIFACT, {'workflow_run': None}, 'CI upload'),
+            (self.ARTIFACT, {'workflow_run': {'id': self.PRODUCER, 'head_sha': 'c' * 40}}, 'CI upload'),
+            (self.RUN, {'id': 91}, 'supply-chain run'),
+            (self.RUN, {'head_sha': 'c' * 40}, 'supply-chain run'),
+            (self.RUN, {'head_branch': 'other'}, 'supply-chain run'),
+            (self.RUN, {'event': 'pull_request'}, 'supply-chain run'),
+            (self.RUN, {'event': 'schedule'}, 'supply-chain run'),
+            (self.RUN, {'path': '.github/workflows/other.yml'}, 'supply-chain run'),
+            (self.RUN, {'status': 'in_progress', 'conclusion': None}, 'supply-chain run'),
+            (self.RUN, {'conclusion': 'failure'}, 'supply-chain run'),
+            (self.RUN, {'head_repository': {'full_name': 'other/repo'}}, 'supply-chain run'),
+            (self.RUN, {'repository': {'full_name': 'other/repo'}}, 'supply-chain run'),
+        ):
+            with self.subTest(change=change):
+                evidence = self.evidence(payload)
+                evidence[path].update(change)
+                self.refused(payload, evidence, pattern)
+
+    def test_build_scan_attestation_and_its_verification_must_have_succeeded(self):
+        payload = self.payload()
+        for path, name, pattern in (
+            (self.RUN_JOBS, 'build-deployed (oracle-portal)', 'scanned and attested'),
+            (self.RUN_JOBS, 'scan (oracle-portal)', 'scanned and attested'),
+            (self.RUN_JOBS, 'provenance', 'scanned and attested'),
+            (self.DEPLOY_JOBS, 'verify_image', 'has not been verified'),
+        ):
+            for conclusion in ('failure', 'skipped', None, 'absent'):
+                with self.subTest(name=name, conclusion=conclusion):
+                    evidence = self.evidence(payload)
+                    jobs = evidence[path]['jobs']
+                    job = next(job for job in jobs if job['name'] == name)
+                    if conclusion == 'absent':
+                        jobs.remove(job)
+                    else:
+                        job['conclusion'] = conclusion
+                    self.refused(payload, evidence, pattern)
+
+    def test_foreign_tags_members_and_oversized_streams_never_reach_docker(self):
+        for change, pattern in (({'tags': ['postgres:18.6-bookworm']}, 'qualified tag'),
+                                ({'tags': [self.TAG, 'oteryn-game:x-arm64']}, 'qualified tag'),
+                                ({'member': 'oracle-portal.tar'}, 'only image.tar')):
+            with self.subTest(change=change):
+                payload = self.payload(**change)
+                self.refused(payload, self.evidence(payload), pattern)
+        payload = self.payload()
+        with patch.object(deploy, 'IMAGE_ZIP_LIMIT', len(payload) - 1):
+            self.refused(payload, self.evidence(payload), 'size limit')
+
+    def test_forced_command_streams_stdin_into_the_portal_release(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(deploy, 'STATE', Path(temporary)), patch.object(deploy.os, 'geteuid', return_value=0), \
+                 patch.dict(os.environ, {'SSH_ORIGINAL_COMMAND': 'deploy-image ' + self.SHA + ' 100 2 7'}), \
+                 patch.object(deploy.sys, 'argv', ['actions-deploy.py', 'platform']), \
+                 patch.object(deploy, 'reauthorize'), patch.object(deploy, 'qualify'), \
+                 patch.object(deploy, 'source', return_value=Path('/archive')), \
+                 patch.object(deploy, 'platform_deploy') as release:
+                deploy.main()
+            release.assert_called_once_with(Path('/archive'), self.SHA, 100, 2, 7, deploy.sys.stdin.buffer)
+
+    def test_host_and_workflows_name_the_same_jobs_artifact_and_tag(self):
+        root = Path(__file__).resolve().parents[2]
+        producer = (root / deploy.SUPPLY_CHAIN_WORKFLOW).read_text()
+        self.assertIn('name: build-deployed (${{ matrix.image }})', producer)
+        self.assertIn('name: scan (${{ matrix.image }})', producer)
+        self.assertIn('\n  provenance:\n', producer)
+        self.assertIn('name: ${{ matrix.image }}-image', producer)
+        self.assertIn('--output "$RUNNER_TEMP/image.tar" "$tag"', producer)
+        self.assertIn('tag="oteryn-portal:${GITHUB_SHA::8}-arm64"', producer)
+        self.assertEqual(deploy.portal_image(self.SHA), self.TAG)
+        consumer = (root / '.github/workflows/oracle-operations.yml').read_text()
+        self.assertIn('\n  verify_image:\n', consumer)
+        self.assertIn('/workflows/' + Path(deploy.SUPPLY_CHAIN_WORKFLOW).name + '/runs?', consumer)
+        self.assertIn('artifacts?name=' + deploy.PORTAL_IMAGE_ARTIFACT + '&', consumer)
+
+
 class GamePreparedRelease(unittest.TestCase):
     SHA = 'b' * 40
     TAG = 'oteryn-game:' + SHA + '-arm64'
@@ -1815,7 +1962,7 @@ class GameBranchUnchanged(unittest.TestCase):
     # serves the Game forced command, so a Platform change must not move these.
     # main also dispatches the Platform-only display-name resume path.
     REVIEWED = {
-        'parse': 'bd8fee9ea9ad05d5b40aba43492e6f60c501af325a1495575e5944598fb9837d',
+        'parse': 'eafbdbc1fd8535608a441db972b0ca55fc2e44797ea11e699ef0e1fde178c217',
         'run': 'b4446e5599544fc74c497bdd5c224355cf8285cbf143452bc5bebbf5a69bc37b',
         'github_json': '7d50bd55bce56de2b651481b69436d84bc3ef9c95a1676a6e037f2f0a1545650',
         'require_api_capacity': 'ea7b11be3430b2b0be1f9b699cc348da57eb44466e0a86b0d98777609d6f89a2',
@@ -1838,7 +1985,7 @@ class GameBranchUnchanged(unittest.TestCase):
         'receive_artifact': '041463e1f1e59d9411472ccbf4f404335c87adb33d1ee372c8de6e3bb6a4d112',
         'unpack_image': 'f6bb96fea3a0d6cfdebf78ba98614a0d7f2dec9908f216ba79c468e0185116b7',
         'load_image': '1d5a8dfa54f6706ebcbc4ff1e3cc97cdc7adcdb584754b97b89aa7b8e3d565e3',
-        'main': '4782af653ee6c2cad6fa888958f47fc231b84e180c092c0501143f1e51c1bb9f',
+        'main': 'e73fc4741820954663448c3e9f3f167cea7beac01de601730113231c36661e2b',
     }
 
     def test_shared_and_game_functions_are_unchanged(self):

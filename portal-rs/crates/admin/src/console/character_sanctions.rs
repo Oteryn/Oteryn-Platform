@@ -2,12 +2,14 @@
 use super::*;
 use crate::control::{
     catalog::{MAX_EVIDENCE_REFS, STAFF_OPERATIONS, StaffOperation},
-    commands::staff::{Expiry, Liftable, MAX_MINUTES, StaffInput},
+    commands::staff::{Bans, Expiry, MAX_MINUTES, StaffInput, min_minutes},
 };
 
 pub(super) struct StaffForms {
     pub choices: Vec<StaffChoice>,
-    pub bans: Vec<Liftable>,
+    pub bans: Bans,
+    /// The list does not start at the newest ban.
+    pub paged: bool,
 }
 
 pub(super) struct StaffChoice {
@@ -15,6 +17,7 @@ pub(super) struct StaffChoice {
     pub label: String,
     pub disabled: Option<&'static str>,
     pub kinds: &'static [&'static str],
+    pub min_minutes: u32,
 }
 
 impl StaffForms {
@@ -38,6 +41,7 @@ pub(super) async fn forms(
     lang: &str,
     owner: Option<&control::Agent>,
     (world, character): (&str, &str),
+    mut before: Option<Uuid>,
 ) -> Result<Option<StaffForms>, StatusCode> {
     if !STAFF_OPERATIONS
         .iter()
@@ -51,7 +55,7 @@ pub(super) async fn forms(
         .ok()
         .zip(character.parse::<Uuid>().ok());
     let mut choices = Vec::new();
-    let mut bans = Vec::new();
+    let mut bans = Bans::default();
     for op in STAFF_OPERATIONS {
         let staff = StaffOperation::lookup(op.name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let mut disabled = if !commands::can_access(&auth, actor, op).await {
@@ -62,11 +66,12 @@ pub(super) async fn forms(
             super::disabled(state, owner, op)
         };
         if let (StaffOperation::Unban, None, Some((world, character))) = (staff, disabled, ids) {
-            bans = state
-                .liftable_bans(world, character)
-                .await
-                .map_err(|e| commands::status(&e))?;
-            if bans.is_empty() {
+            let page = |before| state.liftable_bans(world, character, before);
+            bans = page(before).await.map_err(|e| commands::status(&e))?;
+            if bans.shown.is_empty() && before.take().is_some() {
+                bans = page(None).await.map_err(|e| commands::status(&e))?;
+            }
+            if bans.shown.is_empty() {
                 disabled = Some("character-sanctions-no-bans");
             }
         }
@@ -75,9 +80,14 @@ pub(super) async fn forms(
             label: text(lang, &op.name.replace('.', "-")),
             disabled,
             kinds: kinds(staff),
+            min_minutes: min_minutes(staff),
         });
     }
-    Ok(Some(StaffForms { choices, bans }))
+    Ok(Some(StaffForms {
+        choices,
+        bans,
+        paged: before.is_some(),
+    }))
 }
 
 #[derive(Deserialize)]

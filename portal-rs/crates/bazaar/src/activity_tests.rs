@@ -75,7 +75,10 @@ async fn activity_reads_only_session_owned_rows_and_rejects_invalid_requests() -
         })
         .connect(&database_url)
         .await?;
-    let result = check_activity(&pool).await;
+    let result = match check_activity(&pool).await {
+        Ok(()) => check_bid_standing(&pool).await,
+        failed => failed,
+    };
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
@@ -289,6 +292,11 @@ async fn check_funding_activity(
             "Auction funding reversal recorded",
             "2020-01-06T00:00:00Z",
         ),
+        (
+            "reversal-active",
+            "Auction funding reversal recorded",
+            "2020-01-06T00:00:00Z",
+        ),
     ] {
         let (listing, reservation) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
@@ -314,6 +322,25 @@ async fn check_funding_activity(
         .bind(losing_bidder)
         .execute(pool)
         .await?;
+        sqlx::query(
+            "INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
+             VALUES (uuidv7(),$1,$2,100,'winning-bid',$2,100,'2019-12-31')",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .execute(pool)
+        .await?;
+        // Losing the funding of an active auction clears the leader; every other step keeps it.
+        if !matches!(scenario, "failure" | "reversal-active") {
+            sqlx::query(
+                "UPDATE bazaar_listings SET leader=$2,leader_max=100,reservation=$3 WHERE id=$1",
+            )
+            .bind(listing)
+            .bind(buyer)
+            .bind(reservation)
+            .execute(pool)
+            .await?;
+        }
         if matches!(scenario, "open" | "elapsed" | "annulment") {
             let key: Uuid = sqlx::query_scalar(
                 "INSERT INTO bazaar_auction_payment_windows
@@ -414,6 +441,15 @@ async fn check_funding_activity(
                     .await?;
                 }
             }
+            "reversal-active" => {
+                sqlx::query(
+                    "INSERT INTO bazaar_funding_reversals(listing_id,order_id) VALUES ($1,$2)",
+                )
+                .bind(listing)
+                .bind(order)
+                .execute(pool)
+                .await?;
+            }
             _ => {}
         }
 
@@ -454,6 +490,280 @@ async fn check_funding_activity(
             let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
             assert_eq!(html.contains("Bid recorded"), expected == StatusCode::OK);
             assert!(!html.contains(label), "{scenario}: private funding state");
+        }
+        let (payer, others) = match scenario {
+            "open" | "elapsed" => ("bid_settling", "bid_settling"),
+            "failure" | "annulment" | "reversal-active" => ("bid_closed", "bid_settling"),
+            _ => ("bid_settling", "bid_lost"),
+        };
+        for (cookie, standing) in [(buyer_cookie, payer), (losing_cookie.as_str(), others)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{ROUTE}?listing={listing}"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+            assert_eq!(html.matches("data-standing").count(), 1, "{scenario}");
+            assert!(
+                html.contains(&format!("data-standing=\"{standing}\"")),
+                "{scenario}: expected {standing}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Longer than any digit run in an identifier or a timestamp.
+const LEADER_MAXIMUM: i64 = 913_913_913_913_913;
+
+/// Own bids, both listing kinds: (kind, currency, state, phase, leader, English, Polish).
+type Standing = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<bool>,
+    &'static str,
+    &'static str,
+);
+const STANDINGS: [Standing; 16] = [
+    (
+        "character",
+        "coins",
+        "active",
+        "open",
+        Some(true),
+        "You are the highest bidder",
+        "Prowadzisz w licytacji",
+    ),
+    (
+        "item",
+        "gold",
+        "active",
+        "open",
+        Some(false),
+        "Another player leads the auction",
+        "W licytacji prowadzi inny gracz",
+    ),
+    (
+        "item",
+        "coins",
+        "awaiting_delivery",
+        "open",
+        Some(true),
+        "You won the auction",
+        "Wygrana licytacja",
+    ),
+    (
+        "character",
+        "gold",
+        "completed",
+        "open",
+        Some(true),
+        "You won the auction",
+        "Wygrana licytacja",
+    ),
+    (
+        "character",
+        "coins",
+        "completed",
+        "open",
+        Some(false),
+        "Another player won the auction",
+        "Licytację wygrał inny gracz",
+    ),
+    (
+        "item",
+        "coins",
+        "cancelled",
+        "open",
+        Some(true),
+        "The auction ended without a sale",
+        "Licytacja zakończona bez sprzedaży",
+    ),
+    (
+        "character",
+        "gold",
+        "expired",
+        "open",
+        None,
+        "The auction ended without a sale",
+        "Licytacja zakończona bez sprzedaży",
+    ),
+    (
+        "character",
+        "coins",
+        "annulled",
+        "open",
+        None,
+        "The auction ended without a sale",
+        "Licytacja zakończona bez sprzedaży",
+    ),
+    ("item", "gold", "active", "open", None, "", ""),
+    (
+        "character",
+        "coins",
+        "active",
+        "ended",
+        Some(true),
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "item",
+        "gold",
+        "active",
+        "ended",
+        Some(false),
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "item",
+        "coins",
+        "active",
+        "cancelling",
+        Some(true),
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "character",
+        "gold",
+        "active",
+        "cancelling",
+        None,
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "character",
+        "coins",
+        "active",
+        "held",
+        Some(true),
+        "Suspended",
+        "Wstrzymana",
+    ),
+    (
+        "item",
+        "gold",
+        "active",
+        "held-ended",
+        Some(false),
+        "Suspended",
+        "Wstrzymana",
+    ),
+    (
+        "item",
+        "coins",
+        "active",
+        "restricted",
+        Some(true),
+        "Suspended",
+        "Wstrzymana",
+    ),
+];
+
+async fn check_bid_standing(pool: &PgPool) -> TestResult {
+    let (seller, seller_cookie) = signed_in(pool).await?;
+    let (bidder, bidder_cookie) = signed_in(pool).await?;
+    let (rival, _) = signed_in(pool).await?;
+    let app = router(pool.clone(), true);
+    for (kind, currency, state, phase, leads, en, pl) in STANDINGS {
+        let listing = Uuid::now_v7();
+        let leader = leads.map(|own| if own { bidder } else { rival });
+        sqlx::query(
+            "INSERT INTO bazaar_listings
+               (id,owner,kind,form,currency,price,accept_offers,ends_at,state,leader,leader_max,reservation)
+             VALUES ($1,$2,$3::text::bazaar_kind,'auction',$4::text::bazaar_currency,100,false,
+                     now()+CASE WHEN $7 THEN interval '-1 minute' ELSE interval '1 day' END,
+                     $5::text::bazaar_state,$6,CASE WHEN $6 IS NOT NULL THEN $8 END,CASE WHEN $6 IS NOT NULL THEN $1 END)",
+        )
+        .bind(listing)
+        .bind(seller)
+        .bind(kind)
+        .bind(currency)
+        .bind(state)
+        .bind(leader)
+        .bind(matches!(phase, "ended" | "held-ended"))
+        .bind(LEADER_MAXIMUM)
+        .execute(pool)
+        .await?;
+        if phase == "cancelling" {
+            sqlx::query(
+                "INSERT INTO bazaar_authority_assets
+                   (listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,
+                    session_hash,quantity,publication_consent,input_binding,cancel_requested)
+                 VALUES ($1,uuidv7(),uuidv7(),uuidv7(),uuidv7(),1,$2,1,true,'standing-test',true)",
+            )
+            .bind(listing)
+            .bind([0_u8; 32].as_slice())
+            .execute(pool)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
+             VALUES ($1,$2,$3,371,'standing-test',$3,100,now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(listing)
+        .bind(bidder)
+        .execute(pool)
+        .await?;
+        // The fences refuse new bids, so they follow the bid.
+        if phase.starts_with("held") {
+            sqlx::query(
+                "INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason)
+                 VALUES ($1,1,$2,'standing test hold')",
+            )
+            .bind(listing)
+            .bind(rival)
+            .execute(pool)
+            .await?;
+        }
+        if phase == "restricted" {
+            // Any restriction fences an item listing without a verified receipt.
+            sqlx::query(
+                "INSERT INTO bazaar_item_restrictions
+                   (id,world_id,family,production_key,revision_ref,minimum_value,denied,actor,reason)
+                 VALUES (uuidv7(),uuidv7(),'item','fixture','fixture',1,true,$1,'standing test restriction')",
+            )
+            .bind(rival)
+            .execute(pool)
+            .await?;
+        }
+        for (lang, expected) in [("en", en), ("pl", pl)] {
+            for (cookie, own_bid) in [(&bidder_cookie, true), (&seller_cookie, false)] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/{lang}/account/bazaar/activity?listing={listing}"))
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+                let shown = own_bid && !expected.is_empty();
+                assert_eq!(
+                    html.contains("data-standing"),
+                    shown,
+                    "{lang}: {kind} {state} {phase} {leads:?}"
+                );
+                assert_eq!(
+                    shown && html.contains(expected),
+                    shown,
+                    "{lang}: {kind} {state} {phase} {leads:?}"
+                );
+                // The rival's private maximum stays private.
+                assert!(!html.contains(&LEADER_MAXIMUM.to_string()));
+                assert!(!html.contains(&rival.to_string()));
+            }
         }
     }
     Ok(())

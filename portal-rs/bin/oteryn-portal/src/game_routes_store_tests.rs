@@ -1489,8 +1489,26 @@ async fn g9_goldens_case(regression: &str) {
             .as_bytes()
             .to_vec()
     };
-    let segment = golden("\"record_kind\":\"HUNT_SEGMENT\"");
-    let drop = golden("\"record_kind\":\"RARE_DROP\"");
+    // Records older than 90 days are refused, so move the golden records to the
+    // last hour and keep their start, drop and end intervals.
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let recent = |record: Vec<u8>| {
+        let moved = [1793836800_i64, 1793836830, 1793836860].iter().fold(
+            String::from_utf8(record.clone()).unwrap(),
+            |text, at| {
+                let moved = now - 3600 + at - 1793836860;
+                text.replace(&format!("\"{at}\""), &format!("\"{moved}\""))
+            },
+        );
+        assert_ne!(moved.as_bytes(), record, "golden record times changed");
+        moved.into_bytes()
+    };
+    let segment = recent(golden("\"record_kind\":\"HUNT_SEGMENT\""));
+    let drop = recent(golden("\"record_kind\":\"RARE_DROP\""));
     let intent = golden("\"command\":\"ReplayGameJournalRecords\"");
     let account = "019a5000-0000-7000-8000-000000000002";
     let generation = "019a5000-0000-7000-8000-000000000001";
