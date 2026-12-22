@@ -199,6 +199,30 @@ async fn postgres_character_case_scope_review_and_audit() -> Result<(), Box<dyn 
         submit(&pool, &auth, &mutation, author, form.clone()).await,
         Err(Error::Conflict)
     ));
+    // A listed word is refused for a new case; a recorded one still answers.
+    let mut named = submission(Operation::Create);
+    named.ticket = ticket;
+    named.reviewer = reviewer;
+    named.name = Some("Stara Kurwa".into());
+    assert!(matches!(
+        submit(&pool, &auth, &mutation, author, named.clone()).await,
+        Err(Error::Invalid)
+    ));
+    named.name = Some("Aria Stone".into());
+    submit(&pool, &auth, &mutation, author, named.clone()).await?;
+    let changed = sqlx::query(
+        "UPDATE staff_character_cases
+         SET intent=jsonb_set(intent::jsonb,'{name}','\"Stara Kurwa\"') WHERE id=$1",
+    )
+    .bind(named.id)
+    .execute(&pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    named.name = Some("Stara Kurwa".into());
+    assert_eq!(
+        submit(&pool, &auth, &mutation, author, named.clone()).await?,
+        named.id
+    );
     assert_eq!(load(&pool, reviewer, id).await?.state(), "pending");
     assert!(matches!(
         load(&pool, outsider, id).await,

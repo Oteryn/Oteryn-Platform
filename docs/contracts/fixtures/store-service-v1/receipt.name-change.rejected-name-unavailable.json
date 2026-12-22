@@ -1,0 +1,17 @@
+{
+  "contract_version": 1,
+  "operation": "PublishStoreDeliveryReceiptV1",
+  "source_authority": "oteryn-game/store-consumer",
+  "issuer_authority": "OTERYN_PLATFORM_STORE_AUTHORITY",
+  "operation_kind": "DELIVER",
+  "operation_id": "0192b6a0-4c00-7000-8000-000000000722",
+  "binding_digest": "dc4d8fb969668828203677f94e6bb10347fab1b863cc69d238879802544c75b2",
+  "outcome": "REJECTED",
+  "result_code": "STORE_SERVICE_NAME_UNAVAILABLE",
+  "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+  "entitlement_id": "0192b6a0-4c00-7000-8000-000000000622",
+  "product_id": "oteryn.store.character_service",
+  "product_version": "1",
+  "recovery_generation": "7",
+  "decided_at": "1792756812"
+}

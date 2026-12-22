@@ -79,7 +79,7 @@ test.describe('unconfigured checkout and marketplace authority registrations', (
                 await response.dispose();
               }
             }
-            assertRefusalState(before, await db.snapshot(hash));
+            assertRefusalState(before, await db.snapshot(hash), [], [], 1);
           });
         }
         for (const [method, pattern] of bazaarCases) {
@@ -97,7 +97,7 @@ test.describe('unconfigured checkout and marketplace authority registrations', (
             try {
               expect(response.status(), 'crates/bazaar/src/items/web.rs:83').toBe(503);
               if (method === 'GET') await mirrorHead(request, pattern, target, response);
-              if (before) assertRefusalState(before, await db.snapshot(hash));
+              if (before) assertRefusalState(before, await db.snapshot(hash), [], [], 1);
             } finally {
               await response.dispose();
             }

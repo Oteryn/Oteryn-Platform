@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { expect } from '@playwright/test';
 
 // crates/web/src/surface.rs defines the common policy. Module policies may
@@ -77,6 +78,14 @@ export function matchesPrivateCache(fields) {
   }
   const policy = directives.map(value => value.trim().toLowerCase()).sort().join(', ');
   return privateCachePolicies.includes(policy);
+}
+
+// minigames/league/web.rs admits its one inline grid stylesheet by hash.
+export function leaguePolicy(html) {
+  const styles = [...html.matchAll(/<style>(.*?)<\/style>/gs)].map(([, css]) => css);
+  expect(styles, 'League has one inline stylesheet').toHaveLength(1);
+  const digest = createHash('sha256').update(styles[0]).digest('base64');
+  return { csp: browser.replace("style-src 'self'", "style-src 'self' 'sha256-" + digest + "'") };
 }
 
 export async function checkHeaders(response, label, {

@@ -27,10 +27,11 @@ export function prepareGameApi(scratch, binary, env) {
     OTERYN_NATIVE_TLS_CERT_FILE: path.join(scratch, 'cert.pem'),
     OTERYN_NATIVE_TLS_KEY_FILE: path.join(scratch, 'key.pem'),
     OTERYN_NATIVE_DEVICE_PROJECTION_AUTHORITY: characterSourceAuthority,
-    PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET: randomBytes(32).toString('base64url'),
+    PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET: process.env.PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET
+      || randomBytes(32).toString('base64url'),
     PORTAL_NATIVE_ADMISSION_BIND: '127.0.0.1:18091',
     PORTAL_GATEWAY_TOKEN_SHA256_FILE: digestFile,
-    PORTAL_COIN_PACKAGES: JSON.stringify([{
+    PORTAL_COIN_PACKAGES: process.env.PORTAL_COIN_PACKAGES || JSON.stringify([{
       id: packageId, title: 'E2E coin package', coins: 500,
       price: { minor_units: 499, currency: 'PLN', exponent: 2 }, valid_for_seconds: 300,
     }]),

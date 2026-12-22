@@ -1,12 +1,30 @@
 //! Platform naming policy, matching the existing account form. Game decides uniqueness.
+use crate::name_policy::{self, Refusal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {
     Invalid,
     Reserved,
+    Blocked,
 }
 
+/// The grammar and the word check, for a new name.
 pub fn canonicalize(raw: &str) -> Result<String, NameError> {
+    let name = normalize(raw)?;
+    allowed(&name)?;
+    Ok(name)
+}
+
+/// The word check alone. A replay of an accepted request skips it.
+pub fn allowed(name: &str) -> Result<(), NameError> {
+    name_policy::check(name).map_err(|refusal| match refusal {
+        Refusal::Reserved => NameError::Reserved,
+        Refusal::Blocked => NameError::Blocked,
+    })
+}
+
+/// The grammar alone: one spelling for equal names.
+pub fn normalize(raw: &str) -> Result<String, NameError> {
     if raw.is_empty()
         || raw.len() > 255
         || !raw.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
@@ -20,32 +38,6 @@ pub fn canonicalize(raw: &str) -> Result<String, NameError> {
     let lower = words.join(" ").to_ascii_lowercase();
     if !(3..=29).contains(&lower.len()) {
         return Err(NameError::Invalid);
-    }
-    let reserved = [
-        "admin",
-        "administrator",
-        "god",
-        "gamemaster",
-        "gm",
-        "cm",
-        "support",
-        "tutor",
-        "moderator",
-        "staff",
-        "system",
-        "server",
-        "oteryn",
-    ];
-    // The retired product prefix is represented as bytes to respect source policy.
-    let retired = [99, 97, 110, 97, 114, 121];
-    if lower
-        .split(' ')
-        .any(|word| reserved.contains(&word) || word.as_bytes() == retired)
-        || matches!(lower.as_str(), "game master" | "community manager")
-        || lower.starts_with("oteryn")
-        || lower.as_bytes().starts_with(&retired)
-    {
-        return Err(NameError::Reserved);
     }
     Ok(words
         .iter()

@@ -69,6 +69,8 @@ test.describe(`Turnstile ${mode}`, () => {
       expect(await query('SELECT id FROM accounts WHERE email=$1', [account.email])).toEqual([]);
       await expectNoMail(page, account.email);
     } else {
+      // The form keeps an empty alert for its proof-of-work errors until it navigates.
+      await expect(page).toHaveURL(route(lang, 'register/check-inbox'), { timeout: 90_000 });
       await expect(page.locator('main [role=alert]')).toHaveCount(0);
       await verifyRegistration(page, lang, account);
     }

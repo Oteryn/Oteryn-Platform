@@ -1,0 +1,438 @@
+{
+  "schema": "oteryn.character-name-policy-vectors.v1",
+  "naming_policy_revision": 2,
+  "vectors": [
+    {
+      "name": "Aldric",
+      "result": "allowed"
+    },
+    {
+      "name": "Aldric Vale",
+      "result": "allowed"
+    },
+    {
+      "name": "Sir Aldric Of Thais",
+      "result": "allowed"
+    },
+    {
+      "name": "Adminson",
+      "result": "allowed"
+    },
+    {
+      "name": "Good Knight",
+      "result": "allowed"
+    },
+    {
+      "name": "Godric",
+      "result": "allowed"
+    },
+    {
+      "name": "Peacock",
+      "result": "allowed"
+    },
+    {
+      "name": "Hancock",
+      "result": "allowed"
+    },
+    {
+      "name": "Dickens",
+      "result": "allowed"
+    },
+    {
+      "name": "Cassandra",
+      "result": "allowed"
+    },
+    {
+      "name": "Grape Picker",
+      "result": "allowed"
+    },
+    {
+      "name": "Therapist",
+      "result": "allowed"
+    },
+    {
+      "name": "Finnigan",
+      "result": "allowed"
+    },
+    {
+      "name": "Flannigan",
+      "result": "allowed"
+    },
+    {
+      "name": "Nigel",
+      "result": "allowed"
+    },
+    {
+      "name": "Nigeria",
+      "result": "allowed"
+    },
+    {
+      "name": "Principal",
+      "result": "allowed"
+    },
+    {
+      "name": "Scunthorpe",
+      "result": "allowed"
+    },
+    {
+      "name": "Yoshito",
+      "result": "allowed"
+    },
+    {
+      "name": "Ashitaka",
+      "result": "allowed"
+    },
+    {
+      "name": "Documentor",
+      "result": "allowed"
+    },
+    {
+      "name": "Swanker",
+      "result": "allowed"
+    },
+    {
+      "name": "Nazir",
+      "result": "allowed"
+    },
+    {
+      "name": "Sukarno",
+      "result": "allowed"
+    },
+    {
+      "name": "Analise",
+      "result": "allowed"
+    },
+    {
+      "name": "Shitake",
+      "result": "allowed"
+    },
+    {
+      "name": "Assassin",
+      "result": "allowed"
+    },
+    {
+      "name": "Popcorn",
+      "result": "allowed"
+    },
+    {
+      "name": "Kupala",
+      "result": "allowed"
+    },
+    {
+      "name": "Duparc",
+      "result": "allowed"
+    },
+    {
+      "name": "Systematic",
+      "result": "allowed"
+    },
+    {
+      "name": "Supporter",
+      "result": "allowed"
+    },
+    {
+      "name": "Rapper",
+      "result": "allowed"
+    },
+    {
+      "name": "Poornima",
+      "result": "allowed"
+    },
+    {
+      "name": "Fagg",
+      "result": "allowed"
+    },
+    {
+      "name": "Hobbit Champion",
+      "result": "allowed"
+    },
+    {
+      "name": "Rabbit Chaser",
+      "result": "allowed"
+    },
+    {
+      "name": "Aspen Isle",
+      "result": "allowed"
+    },
+    {
+      "name": "Vapor Nova",
+      "result": "allowed"
+    },
+    {
+      "name": "Who Rex",
+      "result": "allowed"
+    },
+    {
+      "name": "Pass Under",
+      "result": "allowed"
+    },
+    {
+      "name": "Whittler",
+      "result": "allowed"
+    },
+    {
+      "name": "Whitler",
+      "result": "allowed"
+    },
+    {
+      "name": "Penistone",
+      "result": "allowed"
+    },
+    {
+      "name": "Kutasi",
+      "result": "allowed"
+    },
+    {
+      "name": "Chujo",
+      "result": "allowed"
+    },
+    {
+      "name": "Kurwa",
+      "result": "blocked"
+    },
+    {
+      "name": "KURWA",
+      "result": "blocked"
+    },
+    {
+      "name": "Stara Kurwa",
+      "result": "blocked"
+    },
+    {
+      "name": "Kuurwa",
+      "result": "blocked"
+    },
+    {
+      "name": "Ku Rwa",
+      "result": "blocked"
+    },
+    {
+      "name": "K U R W A",
+      "result": "blocked"
+    },
+    {
+      "name": "Skurwysynek",
+      "result": "blocked"
+    },
+    {
+      "name": "Chuj",
+      "result": "blocked"
+    },
+    {
+      "name": "Chujek",
+      "result": "blocked"
+    },
+    {
+      "name": "Chhhuuuj",
+      "result": "blocked"
+    },
+    {
+      "name": "Pierdolec",
+      "result": "blocked"
+    },
+    {
+      "name": "Wyjebany",
+      "result": "blocked"
+    },
+    {
+      "name": "Jebaka",
+      "result": "blocked"
+    },
+    {
+      "name": "Jebac Wszystkich",
+      "result": "blocked"
+    },
+    {
+      "name": "Pizda",
+      "result": "blocked"
+    },
+    {
+      "name": "Dziwka",
+      "result": "blocked"
+    },
+    {
+      "name": "Fuck",
+      "result": "blocked"
+    },
+    {
+      "name": "Fuuuck",
+      "result": "blocked"
+    },
+    {
+      "name": "Fu Ck",
+      "result": "blocked"
+    },
+    {
+      "name": "Fucker King",
+      "result": "blocked"
+    },
+    {
+      "name": "Nigger",
+      "result": "blocked"
+    },
+    {
+      "name": "Nigggger",
+      "result": "blocked"
+    },
+    {
+      "name": "Asshole",
+      "result": "blocked"
+    },
+    {
+      "name": "Ass",
+      "result": "blocked"
+    },
+    {
+      "name": "Big Dick",
+      "result": "blocked"
+    },
+    {
+      "name": "Di Ck",
+      "result": "blocked"
+    },
+    {
+      "name": "Cuuum",
+      "result": "blocked"
+    },
+    {
+      "name": "Niggeer",
+      "result": "blocked"
+    },
+    {
+      "name": "Faaggot",
+      "result": "blocked"
+    },
+    {
+      "name": "Asshoole",
+      "result": "blocked"
+    },
+    {
+      "name": "Pussyy",
+      "result": "blocked"
+    },
+    {
+      "name": "Shittty",
+      "result": "blocked"
+    },
+    {
+      "name": "Raaape",
+      "result": "blocked"
+    },
+    {
+      "name": "Stara Ku Rwa",
+      "result": "blocked"
+    },
+    {
+      "name": "Hitttler",
+      "result": "blocked"
+    },
+    {
+      "name": "Chuuuj",
+      "result": "blocked"
+    },
+    {
+      "name": "Kutasik",
+      "result": "blocked"
+    },
+    {
+      "name": "Snigger",
+      "result": "blocked"
+    },
+    {
+      "name": "Hitler",
+      "result": "blocked"
+    },
+    {
+      "name": "Adolf Hitler",
+      "result": "blocked"
+    },
+    {
+      "name": "Heil Hitler",
+      "result": "blocked"
+    },
+    {
+      "name": "Cipa",
+      "result": "blocked"
+    },
+    {
+      "name": "Suka",
+      "result": "blocked"
+    },
+    {
+      "name": "Pedal",
+      "result": "blocked"
+    },
+    {
+      "name": "Shit",
+      "result": "blocked"
+    },
+    {
+      "name": "Bullshitter",
+      "result": "blocked"
+    },
+    {
+      "name": "Admin Kurwa",
+      "result": "blocked"
+    },
+    {
+      "name": "Admin",
+      "result": "reserved"
+    },
+    {
+      "name": "ADMIN",
+      "result": "reserved"
+    },
+    {
+      "name": "Aldric Gm",
+      "result": "reserved"
+    },
+    {
+      "name": "G M",
+      "result": "reserved"
+    },
+    {
+      "name": "God",
+      "result": "reserved"
+    },
+    {
+      "name": "Game Master",
+      "result": "reserved"
+    },
+    {
+      "name": "Aldric Game Master",
+      "result": "reserved"
+    },
+    {
+      "name": "Gamemaster",
+      "result": "reserved"
+    },
+    {
+      "name": "Community Manager",
+      "result": "reserved"
+    },
+    {
+      "name": "Ad Min",
+      "result": "reserved"
+    },
+    {
+      "name": "Oteryn",
+      "result": "reserved"
+    },
+    {
+      "name": "Oterynian",
+      "result": "reserved"
+    },
+    {
+      "name": "Ot Eryn",
+      "result": "reserved"
+    },
+    {
+      "name": "Support",
+      "result": "reserved"
+    },
+    {
+      "name": "Server",
+      "result": "reserved"
+    }
+  ]
+}

@@ -24,6 +24,7 @@ unavailable = Tworzenie postaci jest chwilowo niedostępne.
 name-invalid = Sprawdź reguły imion i wybierz prawidłowy świat, płeć oraz profesję przed ponownym wysłaniem.
 submission-conflict = Ten formularz został już wysłany z innymi danymi. Sprawdź zmiany i wyślij go ponownie.
 reserved = To imię jest zastrzeżone. Wybierz inne.
+name-blocked = To imię zawiera niedozwolone słowo. Wybierz inne.
 denied = Twoje konto nie może teraz tworzyć postaci.
 missing = Nie znaleziono prośby.
 rate = Zbyt wiele próśb. Poczekaj minutę i spróbuj ponownie.

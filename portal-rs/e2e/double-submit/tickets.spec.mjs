@@ -11,11 +11,11 @@ import {
 const copy = {
   en: {
     open: 'Open', waiting: 'Waiting for you', title: 'Support tickets',
-    conflict: 'The form is out of date. Open the current page and try again.',
+    conflict: 'This form is out of date.', latest: 'Open the latest form',
   },
   pl: {
     open: 'Otwarte', waiting: 'Oczekuje na Ciebie', title: 'Zgłoszenia pomocy',
-    conflict: 'Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.',
+    conflict: 'Ten formularz jest nieaktualny.', latest: 'Otwórz aktualny formularz',
   },
 };
 
@@ -183,6 +183,8 @@ test('parallel staff reply and a stale second tab preserve one reply, audit, not
     const conflict = await submitForm(second, stale, stalePost.url);
     expect(conflict.status()).toBe(409);
     await expect(second.locator('main')).toContainText(copy[lang].conflict);
+    await expect(second.getByRole('link', { name: copy[lang].latest, exact: true }))
+      .toHaveAttribute('href', staffDetail);
 
     expect((await page.goto(detail)).status()).toBe(200);
     await reloadGet(page);
