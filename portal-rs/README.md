@@ -228,6 +228,45 @@ trusted. In this mode a request uses `CF-Connecting-IP` only if its TCP peer
 matches and exactly one header contains a single IP address. All other
 requests use the socket peer's IP. The portal ignores `X-Forwarded-For` in
 tunnel mode.
+
+### Password hashing capacity
+
+All Argon2 work in a portal process (sign-in, registration, password and
+recovery changes, staff confirmations) shares one bound. At most
+`OTERYN_PASSWORD_HASH_CONCURRENCY` computations run at once. Unset, the bound is
+the number of CPUs available to the process, and at least 2. Accepted values are
+whole numbers from 1 to 256; `serve` refuses to start on any other value. A value
+above the CPU count adds memory use and no throughput. A value below it keeps
+CPUs free for other work on the same machine. The bound does not change the
+Argon2 parameters.
+
+Further requests wait in arrival order. The portal does not refuse them and sets
+no limit on the wait: the rate limits already bound how many requests get this
+far, a waiting request holds no database connection, transaction or lock, and it
+leaves the queue when its client disconnects. A computation that has started
+keeps its place until it ends, even if the client has gone.
+
+Peak hashing memory is the bound times 19 MiB. Plan sign-in capacity from a
+measured time, not from an assumed one:
+
+- computations per second per CPU = 1 / seconds for one verification
+- computations per second = bound (up to the CPU count) × the figure above
+- sign-ins per second = computations per second / computations per sign-in
+- wait of the last request in a burst = burst size / sign-ins per second
+
+A password sign-in costs one computation. With MFA configured, an account without
+an authenticator costs two. Upgrading an old hash adds one. To measure one verification, keep the queue busy
+(`portal_password_hash_waiting` above 0) on the target machine for a period and
+divide the bound by the rate of `portal_password_hashes_total` in that period. This
+page states no figure; the sign-in burst test on CI supplies one for its runner.
+
+`/metrics` exports `portal_password_hash_limit`, `portal_password_hash_in_use`,
+`portal_password_hash_waiting`, `portal_password_hashes_total` and
+`portal_password_hash_wait_seconds_total`. The average wait is the rate of the
+last one divided by the rate of `portal_password_hashes_total`. The small
+separate bounds on recovery-key work still apply inside this one, so recovery
+requests cannot fill the queue used by sign-in.
+
 ## Staff invitations
 
 Role managers can open Staff invitations from the Roles page or the Access
