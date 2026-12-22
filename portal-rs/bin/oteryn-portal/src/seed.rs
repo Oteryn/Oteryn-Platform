@@ -45,8 +45,8 @@
 //! Run each operation as the custody owner while the issuer is stopped so it
 //! can acquire the custody lock. Restart the issuer between steps to continue
 //! serving. Stage publishes Next. Activate refuses until the publication overlap
-//! elapses. Retire takes the old key id once the last grant expiry plus ten
-//! seconds has passed. Revoke immediately removes the target key from public
+//! elapses. Retire takes the old key id once the last reserved grant expiry plus
+//! ten seconds has passed, up to 70 seconds after the last grant ended. Revoke immediately removes the target key from public
 //! trust. Retry an interrupted command with the same action and id. A retained
 //! witness ahead of the registry requires owner reconciliation.
 //!

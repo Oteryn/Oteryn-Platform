@@ -13,8 +13,10 @@ const operation = 'character.transfer.placement';
 const test = commandTest([operation], true, projection);
 const copy = {
   en: { title: 'Move the character', permission: 'Your role does not permit this operation.', invalid: 'Check the target and parameters',
+    queued: 'The transfer is approved and waits to be sent to the game.',
     held: 'The transfer was sent once and waits until the game proves its outcome.', receipt: 'Game receipt' },
   pl: { title: 'Przeniesienie postaci', permission: 'Twoja rola nie zezwala na tę operację.', invalid: 'Sprawdź cel i parametry',
+    queued: 'Przeniesienie jest zatwierdzone i czeka na wysłanie do gry.',
     held: 'Przeniesienie wysłano jeden raz i czeka, aż gra potwierdzi wynik.', receipt: 'Odpowiedź serwera gry' },
 };
 const form = kind => `main form[action$="?operation=${operation}"]:has(input[name=kind][value=${kind}])`;
@@ -68,18 +70,18 @@ test('a move needs a second person and settles on the Game receipt @i18n @layout
       expect(await page.evaluate(() => document.documentElement.scrollWidth))
         .toBeLessThanOrEqual(info.project.use.viewport.width);
       const from = uuid7();
-      for (const [kind, fields] of [['channel', filled({ from_channel_id: from })], ['world', filled()]]) {
+      for (const [kind, fields, revision] of [['channel', filled({ from_channel_id: from }), 8], ['world', filled(), 9]]) {
         const receipt = await preview(page, subject, game, kind, fields);
         await expect(page.locator('main')).toContainText('R4');
         await proveIdentity(page, requester, receipt, subject, game);
         await confirm(page, receipt, subject, game, subject.character);
         await approve(reviewer, approver, receipt, subject, game);
-        await expect(reviewer.locator('main')).toContainText(copy[lang].held);
+        await expect(reviewer.locator('main')).toContainText(copy[lang].queued);
         const request = await execution(game, receipt, subject, {
           operation, risk_class: 'R4', admin_operation_id: receipt.transfer, approvals: [{ admin_id: approver.id }],
           params: {
             account_id: subject.account, character_id: subject.character, transfer_operation_id: receipt.transfer,
-            expected_character_revision: '8', expected_lifecycle_revision: '8', transfer_policy_revision: '2',
+            expected_character_revision: String(revision), expected_lifecycle_revision: String(revision), transfer_policy_revision: '2',
             capacity_reservation_ref: fields.capacity_reservation_ref,
             authorization: { profile: 'staff_repair', repair_decision_ref: fields.repair_decision_ref },
             placement: kind === 'world'
@@ -88,6 +90,8 @@ test('a move needs a second person and settles on the Game receipt @i18n @layout
             preview_digest: 'e2e-restart-preview',
           },
         });
+        expect((await page.goto(receipt.url)).status()).toBe(200);
+        await expect(page.locator('main')).toContainText(copy[lang].held);
         await game.answer(request, 'success');
         expect((await page.goto(receipt.url)).status()).toBe(200);
         await expect(page.getByRole('heading', { name: copy[lang].receipt, exact: true }).locator('+ pre'))
@@ -95,8 +99,10 @@ test('a move needs a second person and settles on the Game receipt @i18n @layout
         await expect(page.locator('main')).not.toContainText(copy[lang].held);
         expect(await stored(receipt.id)).toEqual([{ status: 'succeeded' }]);
         expect(await audits(receipt.id, 'console.command.correction_dispatched')).toMatchObject([{
-          actor: requester.id, before: { world_id: worldId, character_revision: '8' }, after: { risk: 'R4', approver: approver.id },
+          actor: requester.id, before: { world_id: worldId, character_revision: String(revision) }, after: { risk: 'R4', approver: approver.id },
         }]);
+        // Game publishes the moved character: the next move names its new revision.
+        await subject.publish(characterName, revision + 1);
       }
     });
   } finally {

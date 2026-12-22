@@ -18,7 +18,7 @@
   {% if let Some(issue) = schedule_issue %}<p role="alert">{{ issue }}</p>
   <a href="{{ reconfirm }}">{% if single_operator %}{{ self.label("commands-execute-reconfirm") }}{% else %}{{ self.label("commands-schedule-reconfirm") }}{% endif %}</a>{% endif %}
   {% if timed_out %}<p>{{ self.label("commands-history-timeout-help") }}</p>{% endif %}
-  {% if held %}<p role="status">{{ self.label("character-placement-held") }}</p>{% endif %}
+  {% if let Some(key) = placement %}<p role="status">{{ self.label(key) }}</p>{% endif %}
   {% if let Some((receipt, label)) = related %}
   <p><a href="/console/commands/{{ receipt }}?lang={{ lang }}">{{ self.label(label) }}</a></p>
   {% endif %}

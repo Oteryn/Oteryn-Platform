@@ -3,7 +3,8 @@
 //! The executable operation id is chosen before the preview, because Game
 //! control provisions the capacity permit for exactly that operation. The move
 //! is sent once. Until Game proves its outcome the character takes no other
-//! placement: a refusal, a failure and a timeout prove nothing.
+//! placement: a refusal, a failure and a timeout prove nothing. A request that
+//! expired before any agent claimed it was never sent and holds nothing.
 use super::*;
 
 const WORLD: &str = "TransferCharacterWorld";
@@ -81,23 +82,85 @@ pub(super) fn moves_target(target: &Target, params: &Value) -> bool {
         && number("transfer_policy_revision")
 }
 
-/// Whether an executed placement of this character still waits for its proof.
-async fn held<'e>(
+const HELD: &str = "character-placement-held";
+const QUEUED: &str = "character-placement-queued";
+const UNSENT: &str = "character-placement-unsent";
+
+/// Why an executed placement keeps this character from another one. An expired
+/// request that no agent ever claimed moved nothing and never will: a claim
+/// takes queued requests only and stamps `delivered_at` as it hands them out.
+async fn hold<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     character: &str,
-) -> Result<bool, sqlx::Error> {
-    // The literals select admin_control_placement_hold_idx.
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM admin_control_requests
+) -> Result<Option<&'static str>, sqlx::Error> {
+    // The literals select admin_control_character_correction_idx.
+    let waiting: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_and(status='queued') FROM admin_control_requests
          WHERE operation='character.transfer.placement' AND NOT dry_run
-           AND status<>'succeeded' AND target->>'character_id'=$1)",
+           AND status<>'succeeded' AND NOT (status='expired' AND delivered_at IS NULL)
+           AND target->>'character_id'=$1",
     )
     .bind(character)
     .fetch_one(executor)
-    .await
+    .await?;
+    Ok(waiting.map(|queued| if queued { QUEUED } else { HELD }))
 }
 
-/// Two approvals for one character must see each other's request.
+/// What the receipt of an executed placement says about the move.
+pub(crate) fn notice(request: &Request) -> Option<&'static str> {
+    if request.operation != catalog::PLACEMENT {
+        return None;
+    }
+    match request.status {
+        Status::Succeeded => None,
+        Status::Queued => Some(QUEUED),
+        Status::Expired if request.delivered_at.is_none() => Some(UNSENT),
+        _ => Some(HELD),
+    }
+}
+
+/// The transfer was never handed to an agent and can no longer be.
+pub(crate) fn unsent(request: &Request) -> bool {
+    notice(request) == Some(UNSENT)
+}
+
+/// A placement and another correction of the same character never run side by
+/// side: either may move the revision the other one names, and a placement
+/// that Game refuses for it holds the character. A placement also waits until
+/// the published character has caught up with every settled correction.
+pub(super) async fn require_settled(
+    tx: &mut Tx<'_>,
+    target: &Target,
+    placing: bool,
+    published_revision: u64,
+) -> Result<(), CommandError> {
+    let unsettled: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_control_requests r
+         WHERE NOT r.dry_run AND r.operation IN (
+               'character.rename.staff', 'character.outfit.correct', 'character.item.compensate',
+               'character.item.confiscate', 'character.transfer.placement')
+           AND r.target->>'character_id'=$1
+           AND ((r.status IN ('queued','delivered','accepted','in_progress')
+                 AND (r.operation='character.transfer.placement') <> $2)
+             OR ($2 AND r.status='succeeded' AND EXISTS(
+                 SELECT 1 FROM admin_control_results s
+                 WHERE s.request_id=r.request_id AND s.status='succeeded'
+                   AND CASE WHEN s.payload->'result'->>'character_revision' ~ '^[0-9]{1,20}$'
+                       THEN (s.payload->'result'->>'character_revision')::numeric > $3::text::numeric
+                       ELSE false END))))",
+    )
+    .bind(target.character_id.as_deref())
+    .bind(placing)
+    .bind(published_revision.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    if unsettled {
+        return Err(Error::Conflict.into());
+    }
+    Ok(())
+}
+
+/// Two decisions about one character must see each other's request.
 pub(super) async fn serialize(tx: &mut Tx<'_>, target: &Target) -> Result<(), CommandError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 20261222))")
         .bind(target.character_id.as_deref())
@@ -112,8 +175,8 @@ pub(super) async fn require_unused(
     params: &Value,
 ) -> Result<(), CommandError> {
     let character = target.character_id.as_deref().ok_or(Error::InvalidInput)?;
-    if held(&mut **tx, character).await? {
-        return Err(CommandError::Unavailable("character-placement-held"));
+    if let Some(reason) = hold(&mut **tx, character).await? {
+        return Err(CommandError::Unavailable(reason));
     }
     let operation: Uuid = params["transfer_operation_id"]
         .as_str()
@@ -132,8 +195,12 @@ pub(super) async fn require_unused(
 }
 
 impl Commands {
-    pub(crate) async fn placement_held(&self, character: Uuid) -> Result<bool, CommandError> {
-        Ok(held(&self.pool, &character.to_string()).await?)
+    /// The text key of the reason, if another placement has to wait.
+    pub(crate) async fn placement_hold(
+        &self,
+        character: Uuid,
+    ) -> Result<Option<&'static str>, CommandError> {
+        Ok(hold(&self.pool, &character.to_string()).await?)
     }
 
     /// `None` is a form that could not be read: refused and audited.

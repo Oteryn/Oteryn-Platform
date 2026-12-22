@@ -1,5 +1,8 @@
 use super::*;
-use crate::control::commands::placement::{Move, PlacementInput, moves_target};
+use crate::control::commands::placement::{Move, PlacementInput, moves_target, notice, unsent};
+
+const QUEUED: Option<&str> = Some("character-placement-queued");
+const HELD: Option<&str> = Some("character-placement-held");
 
 macro_rules! pinned {
     ($name:literal) => {
@@ -44,7 +47,17 @@ async fn submit(
     actor: CheckContext,
     input: Option<&PlacementInput>,
 ) -> Result<Uuid, CommandError> {
-    r.publish("Test Character", 8)
+    submit_at(r, actor, input, 8).await
+}
+
+/// Submit while Game publishes this character revision.
+async fn submit_at(
+    r: &Published,
+    actor: CheckContext,
+    input: Option<&PlacementInput>,
+    revision: u64,
+) -> Result<Uuid, CommandError> {
+    r.publish("Test Character", revision)
         .await
         .map_err(|_| Error::Unavailable)?;
     r.f.service
@@ -56,10 +69,10 @@ async fn submit(
         .await
 }
 
-fn dry_run(f: &Fixture) -> Value {
+fn dry_run(f: &Fixture, revision: u64) -> Value {
     json!({"digest": "preview-digest", "effects": [{
         "aggregate": "character_placement", "id": f.character,
-        "before_revision": "8", "after_revision": "9",
+        "before_revision": revision.to_string(), "after_revision": (revision + 1).to_string(),
     }]})
 }
 
@@ -72,13 +85,14 @@ async fn previewed(f: &Fixture, requester: CheckContext, id: Uuid) -> TestResult
         .await?
         .ok_or(Error::NotFound)?;
     f.claim(preview).await?;
-    assert_eq!(f.post(preview, Value::Null, dry_run(f)).await?, 200);
+    assert_eq!(f.post(preview, Value::Null, dry_run(f, 8)).await?, 200);
     Ok(())
 }
 
 fn moved(f: &Fixture, input: &PlacementInput) -> Value {
     json!({
-        "account_id": f.owner, "character_id": f.character, "character_revision": "9",
+        "account_id": f.owner, "character_id": f.character,
+        "character_revision": (input.expected_revision + 1).to_string(),
         "projection_epoch": "1", "projection_revision": "9", "recovery_generation": "7",
         "placement": match input.movement {
             Move::World { target } => json!({
@@ -206,8 +220,12 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
     let r = Published::open().await?;
     let f = &r.f;
     let (requester, approver) = (f.staff(92).await?, f.staff(93).await?);
-    for input in [to_world(), to_channel()] {
-        let id = submit(&r, requester, Some(&input)).await?;
+    let second = PlacementInput {
+        expected_revision: 9,
+        ..to_channel()
+    };
+    for (revision, input) in [(8, to_world()), (9, second)] {
+        let id = submit_at(&r, requester, Some(&input), revision).await?;
         assert!(f.store.get(id).await?.is_none(), "preview only");
         advance_test(&f.service, requester, id, staff_reason()).await?;
         let preview = f
@@ -221,7 +239,7 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
         assert_eq!(request.admin_operation_id, preview);
         assert_eq!(request.risk_class, RiskClass::R4);
         f.claim(preview).await?;
-        let body = dry_run(f);
+        let body = dry_run(f, revision);
         for wrong in [
             json!({"digest": "preview-digest", "effects": []}),
             json!({"digest": "preview-digest",
@@ -241,7 +259,7 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
         }
         assert_ne!(f.post(preview, moved(f, &input), body.clone()).await?, 200);
         assert_eq!(f.post(preview, Value::Null, body).await?, 200);
-        assert!(!f.service.placement_held(f.character).await?);
+        assert_eq!(f.service.placement_hold(f.character).await?, None);
         assert!(matches!(
             advance_test(&f.service, requester, id, Action::Approve).await,
             Err(CommandError::Store(Error::SelfApproval))
@@ -254,7 +272,7 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
             ));
         }
         assert!(f.store.get(id).await?.is_none(), "waits for approval");
-        r.publish("Test Character", 8).await?;
+        r.publish("Test Character", revision).await?;
         advance_test(&f.service, approver, id, Action::Approve).await?;
 
         // Executed under the operation id that the capacity permit names.
@@ -271,12 +289,14 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
             .await?;
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].0["world_id"], json!(f.world));
-        assert_eq!(audits[0].0["character_revision"], "8");
+        assert_eq!(audits[0].0["character_revision"], revision.to_string());
         assert_eq!(audits[0].1["approver"], json!(approver.account));
-        assert!(f.service.placement_held(f.character).await?);
+        assert_eq!(f.service.placement_hold(f.character).await?, QUEUED);
+        assert_eq!(notice(&request), QUEUED);
 
         let result = moved(f, &input);
         f.claim(id).await?;
+        assert_eq!(f.service.placement_hold(f.character).await?, HELD);
         f.ledger.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_ne!(f.post(id, result.clone(), Value::Null).await?, 200);
         f.ledger.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -284,11 +304,15 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
         assert_ne!(f.post(id, other, Value::Null).await?, 200);
         assert_eq!(f.post(id, result, Value::Null).await?, 200);
         assert_eq!(f.status(id).await?, Status::Succeeded);
-        assert!(!f.service.placement_held(f.character).await?);
+        assert_eq!(f.service.placement_hold(f.character).await?, None);
 
         // The settled operation id moves nothing again.
+        let again = PlacementInput {
+            expected_revision: revision + 1,
+            ..input
+        };
         assert!(matches!(
-            submit(&r, requester, Some(&input)).await,
+            submit_at(&r, requester, Some(&again), revision + 1).await,
             Err(CommandError::Store(Error::Conflict))
         ));
     }
@@ -411,7 +435,7 @@ async fn postgres_unproven_placement_holds_the_character() -> TestResult {
     for id in [sent, same, other].into_iter().filter(|id| *id != winner) {
         assert!(matches!(
             advance_test(&f.service, approver, id, Action::Approve).await,
-            Err(CommandError::Unavailable("character-placement-held"))
+            Err(CommandError::Unavailable("character-placement-queued"))
         ));
     }
 
@@ -424,7 +448,7 @@ async fn postgres_unproven_placement_holds_the_character() -> TestResult {
             Err(CommandError::Unavailable("character-placement-held"))
         ));
     }
-    assert!(f.service.placement_held(f.character).await?);
+    assert_eq!(f.service.placement_hold(f.character).await?, HELD);
     // Approving again returns the same receipt and sends nothing.
     r.publish("Test Character", 8).await?;
     advance_test(&f.service, approver, winner, Action::Approve).await?;
@@ -460,6 +484,208 @@ async fn postgres_placement_refuses_the_character_owner() -> TestResult {
         Err(CommandError::Denied)
     ));
     assert!(r.f.store.get(id).await?.is_none());
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// The execution window of one request passes.
+async fn run_out(f: &Fixture, id: Uuid) -> TestResult {
+    sqlx::query(
+        "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '61 seconds',
+         expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+    )
+    .bind(id)
+    .execute(&f.db.pool)
+    .await?;
+    assert_eq!(f.store.expire_due().await?, 1);
+    assert_eq!(f.status(id).await?, Status::Expired);
+    Ok(())
+}
+
+/// Everything the agent can claim under this epoch.
+async fn claimable(f: &Fixture, epoch: i64) -> Result<Vec<Uuid>, Error> {
+    f.store.heartbeat("agent-a", epoch).await?;
+    let batch = f
+        .store
+        .claim_channel(
+            "agent-a",
+            epoch,
+            32,
+            ChannelDelivery {
+                worlds: &[f.world.to_string()],
+                nodes: &[],
+                validity: validity(),
+            },
+        )
+        .await?;
+    Ok(batch.iter().map(|request| request.request_id).collect())
+}
+
+/// A request that expired before any agent claimed it moved nothing. Once it
+/// was handed out, the same expiry proves nothing.
+#[tokio::test]
+async fn postgres_only_a_sent_placement_holds_after_expiry() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(99).await?, f.staff(100).await?);
+    let unclaimed = submit(&r, requester, Some(&to_world())).await?;
+    previewed(f, requester, unclaimed).await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, unclaimed, Action::Approve).await?;
+    assert!(matches!(
+        submit(&r, requester, Some(&to_world())).await,
+        Err(CommandError::Unavailable("character-placement-queued"))
+    ));
+    run_out(f, unclaimed).await?;
+    let request = f.store.get(unclaimed).await?.ok_or(Error::NotFound)?;
+    assert_eq!(request.delivered_at, None);
+    assert!(unsent(&request));
+    assert!(claimable(f, 1).await?.is_empty(), "never sent later");
+    assert_eq!(f.service.placement_hold(f.character).await?, None);
+
+    let sent = submit(&r, requester, Some(&to_world())).await?;
+    previewed(f, requester, sent).await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, sent, Action::Approve).await?;
+    f.claim(sent).await?;
+    run_out(f, sent).await?;
+    let request = f.store.get(sent).await?.ok_or(Error::NotFound)?;
+    assert!(request.delivered_at.is_some());
+    assert_eq!(notice(&request), HELD);
+    assert_eq!(f.service.placement_hold(f.character).await?, HELD);
+    assert!(matches!(
+        submit(&r, requester, Some(&to_world())).await,
+        Err(CommandError::Unavailable("character-placement-held"))
+    ));
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// An agent that comes back under a new epoch cannot claim what was approved
+/// for the old one. The character is free again when that request expires.
+#[tokio::test]
+async fn postgres_placement_survives_a_new_agent_epoch() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(101).await?, f.staff(102).await?);
+    let id = submit(&r, requester, Some(&to_channel())).await?;
+    previewed(f, requester, id).await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, id, Action::Approve).await?;
+    f.store
+        .register_agent(&AgentHello {
+            agent_id: "agent-a".into(),
+            build: "phase2".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: catalog::CORRECTIONS
+                .iter()
+                .map(|operation| AdvertisedOperation {
+                    operation: (*operation).to_owned(),
+                    operation_version: 1,
+                    kind: Kind::Command,
+                })
+                .collect(),
+            served_worlds: vec![f.world.to_string()],
+            served_nodes: vec![],
+            owner_epoch: 2,
+        })
+        .await?;
+    assert!(claimable(f, 2).await?.is_empty());
+    assert_eq!(f.service.placement_hold(f.character).await?, QUEUED);
+    run_out(f, id).await?;
+    assert_eq!(f.service.placement_hold(f.character).await?, None);
+    submit(&r, requester, Some(&to_channel())).await?;
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// Two moves were prepared at one revision. After the first one succeeded the
+/// second is stale, although Game has not published the new revision yet.
+#[tokio::test]
+async fn postgres_placement_waits_for_the_settled_revision() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(103).await?, f.staff(104).await?);
+    let moving = to_world();
+    let first = submit(&r, requester, Some(&moving)).await?;
+    let second = submit(&r, requester, Some(&to_channel())).await?;
+    for id in [first, second] {
+        r.publish("Test Character", 8).await?;
+        previewed(f, requester, id).await?;
+    }
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, first, Action::Approve).await?;
+    f.claim(first).await?;
+    assert_eq!(f.post(first, moved(f, &moving), Value::Null).await?, 200);
+    assert_eq!(f.service.placement_hold(f.character).await?, None);
+    for published in [8, 9] {
+        r.publish("Test Character", published).await?;
+        assert!(matches!(
+            advance_test(&f.service, approver, second, Action::Approve).await,
+            Err(CommandError::Store(Error::Conflict))
+        ));
+    }
+    assert!(f.store.get(second).await?.is_none());
+    assert!(matches!(
+        submit(&r, requester, Some(&to_channel())).await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    let current = PlacementInput {
+        expected_revision: 9,
+        ..to_channel()
+    };
+    submit_at(&r, requester, Some(&current), 9).await?;
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// A placement and another correction of the character never run together.
+#[tokio::test]
+async fn postgres_placement_and_corrections_take_turns() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(105).await?, f.staff(106).await?);
+    let placed = submit(&r, requester, Some(&to_world())).await?;
+    previewed(f, requester, placed).await?;
+    let dressed = correct(&r, requester, catalog::OUTFIT, Some(outfit())).await?;
+    let named = r.preview(requester, &rename("Aldric", 8)).await?;
+    advance_test(&f.service, requester, named, staff_reason()).await?;
+    r.game_preview(named).await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, requester, named, Action::Execute).await?;
+    let approve = || advance_test(&f.service, approver, placed, Action::Approve);
+    assert!(matches!(
+        approve().await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    f.claim(named).await?;
+    assert!(matches!(
+        approve().await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    assert!(f.store.get(placed).await?.is_none());
+    // Game refused the rename, so the revision is still the one named.
+    assert_eq!(f.refuse(named, "CHAR_CMD_NAME_UNAVAILABLE").await?, 200);
+    r.publish("Test Character", 8).await?;
+    approve().await?;
+
+    assert!(matches!(
+        r.preview(requester, &rename("Aldric", 8)).await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    assert!(matches!(
+        advance_test(&f.service, requester, dressed, staff_reason()).await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    assert!(f.store.get(dressed).await?.is_none());
+    f.claim(placed).await?;
+    assert_eq!(f.refuse(placed, "ADM_BUSY").await?, 200);
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, requester, dressed, staff_reason()).await?;
     r.f.db.close().await;
     Ok(())
 }

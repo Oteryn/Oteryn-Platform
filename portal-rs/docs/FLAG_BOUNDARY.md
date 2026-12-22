@@ -267,11 +267,21 @@ It needs a Game dry run and a second staff approver. Known limits:
   offered: Platform keeps no record of a player's consent to a move.
 - The repair decision is an identifier that the operator types, with a
   mandatory ticket. The approver checks it. Platform cannot look it up.
+- The deletion status form takes the case reference as typed text. Platform
+  does not verify that the case exists.
 - The move is sent once, under the transfer ID shown on the form. Until a
-  signed success arrives, a refused, failed or timed-out move blocks further
-  moves of that character, and the page says so. No agreed route delivers
-  Game's settlement or no-effect evidence yet, so nothing in Platform releases
-  such a character.
+  signed success arrives, a queued, refused, failed or timed-out move blocks
+  further staff placements of that character, and the page says so. It does not
+  block the player's own transfer. No agreed route delivers Game's settlement
+  or no-effect evidence yet, so nothing in Platform releases such a character.
+- A placement that expired before any agent claimed it was never sent and does
+  not block another one.
+- A placement is refused while another staff correction of the character is
+  open, and until the published character revision has reached the revision in
+  every succeeded correction receipt. If Game is restored to a lower revision,
+  placements stay refused until the published revision passes those receipts.
+  Other corrections are refused while a placement is open. A correction that
+  Game accepted and never finished stays open.
 - Platform checks the form of the recovery generation in a result. It cannot
   compare it with the current one in Game.
 

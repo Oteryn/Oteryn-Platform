@@ -1264,12 +1264,14 @@ line, different from `public-origin`).
 Cookies are host-only, so staff sign in there separately from the player
 portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
-STARTTLS catcher. No Game server or payment provider is connected.
+STARTTLS catcher. Paid services use the portal's built-in dummy payment
+provider; no payment provider account or money is involved. No Game server is
+connected unless the host file below names one.
 
 ### Optional character services and game login
 
-The standard staging stack can opt into character services and desktop game
-login through the root-owned `character-services.env` host file. The staging
+The standard staging stack can opt into character services, desktop game login
+and Store purchase through the root-owned `character-services.env` host file. The staging
 helper regenerates the service configuration on each deploy and publishes any
 configured Game listener ports to host loopback. Configure desktop access at
 the staging edge. [Host file, allowlist and networking](CHARACTER_SERVICES.md)

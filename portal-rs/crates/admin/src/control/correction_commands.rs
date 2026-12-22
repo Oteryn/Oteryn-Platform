@@ -160,6 +160,7 @@ impl Commands {
         if placing {
             placement::require_unused(tx, target, params).await?;
         }
+        placement::require_settled(tx, target, placing, view.character_revision).await?;
         Ok(view)
     }
 
@@ -292,9 +293,7 @@ impl Commands {
         op: &catalog::GameOperation,
         approver: Option<Uuid>,
     ) -> Result<(), CommandError> {
-        if op.name == catalog::PLACEMENT {
-            placement::serialize(tx, &intent.target.0).await?;
-        }
+        placement::serialize(tx, &intent.target.0).await?;
         let mut record = json!({
             "operation": op.name, "risk": catalog::risk(op, &intent.params),
             "params": intent.params,

@@ -38,12 +38,12 @@ pub(super) async fn form(
         )));
     };
     // An unproven move matters more than a missing agent.
-    if state
-        .placement_held(character)
+    if let Some(reason) = state
+        .placement_hold(character)
         .await
         .map_err(|error| commands::status(&error))?
     {
-        return Ok(Some(PlacementForm::Disabled("character-placement-held")));
+        return Ok(Some(PlacementForm::Disabled(reason)));
     }
     if let Some(reason) = super::disabled(state, owner, op) {
         return Ok(Some(PlacementForm::Disabled(reason)));

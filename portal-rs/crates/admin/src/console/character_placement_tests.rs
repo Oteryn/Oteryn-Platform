@@ -86,7 +86,9 @@ fn placement_texts_exist_in_both_languages() {
             "target-world",
             "from-channel",
             "target-channel",
+            "queued",
             "held",
+            "unsent",
         ] {
             let key = format!("character-placement-{key}");
             assert_ne!(text(lang, &key), key, "{lang}");
