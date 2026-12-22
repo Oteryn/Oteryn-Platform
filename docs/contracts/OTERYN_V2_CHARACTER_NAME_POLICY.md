@@ -43,8 +43,10 @@ The name already satisfies the revision 1 grammar.
 6. Otherwise it is `allowed`.
 
 `blocked.words` holds short words that also occur inside ordinary names, for
-example in `Peacock` or `Principal`. Platform reserves one more retired product
-prefix in code; it is not part of the shared list.
+example in `Peacock` or `Principal`. `blocked.anywhere` holds the ones whose
+inflected and joined forms are refused too; a rare ordinary word that contains
+one, such as `Snigger`, stays refused on purpose. Platform reserves one more
+retired product prefix in code; it is not part of the shared list.
 
 ## Where it applies
 
