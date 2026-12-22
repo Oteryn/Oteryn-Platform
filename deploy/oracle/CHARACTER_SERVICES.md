@@ -143,9 +143,10 @@ devices, also supply its native HTTPS listener address and trust roots.
 | `PORTAL_GATEWAY_TOKEN_SHA256_FILE` | Portal verifier for the same gateway token | Container path to an owner-only 64-hex SHA-256 digest file | Staging token custody |
 | `PORTAL_NATIVE_ADMISSION_KEY_CUSTODY_FILE` | Encrypted admission signing snapshot | Container path directly under `/run/character-services-state/custody/` | Staging signing custody |
 | `PORTAL_NATIVE_ADMISSION_KEY_WRAPPING_KEY_FILE` | Admission snapshot wrapping key | Container path to an owner-only file of 32 raw bytes | Staging signing custody |
-| `OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED` | Native remembered-device routes switch | Boolean | Owner |
+| `OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED` | Native remembered-device routes switch. Raise `OTERYN_NATIVE_TLS_MAX_CONNECTIONS` to 512 first | Boolean | Owner |
 | `OTERYN_NATIVE_DEVICE_PROJECTION_AUTHORITY` | Roster authority used by remembered devices | Authority identifier | Game coordinator |
 | `OTERYN_NATIVE_TLS_BIND` | Native device HTTPS bind | IPv4 wildcard with a distinct unprivileged TCP port | Staging operator |
+| `OTERYN_NATIVE_TLS_MAX_CONNECTIONS` | Open connections the native device listener accepts at once; optional, default 64 | Whole number from 1 to 4096 | Staging operator |
 | `OTERYN_NATIVE_TLS_CERT_FILE` | Native HTTPS server chain | Container PEM file path | Internal CA |
 | `OTERYN_NATIVE_TLS_KEY_FILE` | Native HTTPS server private key | Container PEM file path | Staging TLS custody |
 | `GAME_AUTH_NATIVE_EVIDENCE_ENABLED` | Native evidence ingress switch | Boolean | Owner |

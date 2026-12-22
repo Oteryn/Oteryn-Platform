@@ -136,10 +136,12 @@ impl Telemetry {
             output,
             "# TYPE portal_payment_webhook_failures_total counter\nportal_payment_webhook_failures_total {}\n\
              # TYPE portal_content_import_attempt_failed_last_hour gauge\nportal_content_import_attempt_failed_last_hour {}\n\
-             # TYPE portal_native_admission_refusals_total counter\nportal_native_admission_refusals_total {}",
+             # TYPE portal_native_admission_refusals_total counter\nportal_native_admission_refusals_total {}\n\
+             # TYPE portal_native_tls_connections_refused_total counter\nportal_native_tls_connections_refused_total {}",
             self.webhook_failures.load(Ordering::Relaxed),
             u8::from(recent_import_failure),
             oteryn_gameauth::admission::AdmissionConfig::budget_refusals(),
+            oteryn_gameauth::devices::tls::connections_refused(),
         );
         let hashing = oteryn_identity::password::hash_stats();
         let _ = writeln!(

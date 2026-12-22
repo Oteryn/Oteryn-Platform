@@ -38,6 +38,9 @@ impl Drop for Harness {
 }
 impl Harness {
     pub async fn new(app: Router) -> Self {
+        Self::with_limit(app, DEFAULT_MAX_CONNECTIONS).await
+    }
+    async fn with_limit(app: Router, max_connections: usize) -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let config = server_config(
@@ -57,7 +60,7 @@ impl Harness {
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve(listener, config, app));
+        let task = tokio::spawn(serve(listener, config, max_connections, app));
         Self {
             address,
             connector,
@@ -202,6 +205,83 @@ async fn devices_m2_tls_listener_marks_verified() {
         .await
         .unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("verified"));
+}
+
+#[test]
+fn device_tls_connection_limit_is_optional_and_bounded() {
+    let read = |limit: Option<&str>, listener: bool| {
+        Settings::configured(|key| match key {
+            MAX_CONNECTIONS => limit.map(str::to_owned),
+            BIND if listener => Some("127.0.0.1:0".into()),
+            CERT_FILE | KEY_FILE if listener => Some("unused.pem".into()),
+            _ => None,
+        })
+    };
+    for (raw, expected) in [
+        (None, 64),
+        (Some(""), 64),
+        (Some("1"), 1),
+        (Some("512"), 512),
+        (Some("4096"), 4096),
+    ] {
+        let settings = read(raw, true).unwrap().unwrap();
+        assert_eq!(settings.max_connections, expected, "{raw:?}");
+    }
+    for raw in [
+        "0",
+        "4097",
+        "-1",
+        "+64",
+        "064",
+        " 64",
+        "64 ",
+        "1.5",
+        "many",
+        "99999999999999999999999",
+    ] {
+        for listener in [true, false] {
+            let error = read(Some(raw), listener).err().unwrap().to_string();
+            assert!(error.contains(MAX_CONNECTIONS), "{raw:?}: {error}");
+        }
+    }
+    assert!(read(Some("512"), false).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn device_tls_connection_over_the_limit_is_closed_and_counted() {
+    let server = Harness::with_limit(Router::new(), 1).await;
+    // The first connection takes the only slot before the second is accepted.
+    let held = tokio::net::TcpStream::connect(server.address)
+        .await
+        .unwrap();
+    let before = connections_refused();
+    let mut refused = tokio::net::TcpStream::connect(server.address)
+        .await
+        .unwrap();
+    let mut byte = [0; 1];
+    // Well under the 5 s handshake deadline that would free the slot.
+    let read = tokio::time::timeout(Duration::from_secs(3), refused.read(&mut byte))
+        .await
+        .unwrap();
+    assert!(matches!(read, Ok(0) | Err(_)));
+    assert!(connections_refused() > before);
+
+    drop(held);
+    // The slot is free once the server sees the closed connection.
+    let served = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tcp = tokio::net::TcpStream::connect(server.address)
+                .await
+                .unwrap();
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            if server.connector.connect(name, tcp).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(served.is_ok(), "the freed slot was not reused");
 }
 
 #[tokio::test]
