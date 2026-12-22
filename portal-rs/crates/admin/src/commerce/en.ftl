@@ -138,6 +138,14 @@ status-released = Released
 status-remaining = Coins still reserved
 status-gold-state = Game gold settlement
 
+service-refund = Ask Game to refund this service
+service-refund-note = This moves no coins. Game decides the result: if it has not applied the service, the player gets the full price back; if it has, the service stays delivered.
+service-refund-payout = Pay out the owed refund
+service-refund-payout-note = The recorded amount goes to the player's coin balance once. The account must be open and have room for the coins.
+service-refund-unit = Store unit identifier
+service-refund-asked = A refund was already requested. The result comes from Game.
+service-refund-proposed = A request for this unit is already waiting for approval.
+
 freeze-outgoing = Freeze outgoing coins
 unfreeze-outgoing = Unfreeze outgoing coins
 lift-recovery-hold = Lift the recovery hold

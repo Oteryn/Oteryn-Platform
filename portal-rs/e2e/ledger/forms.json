@@ -38,6 +38,40 @@
     ]
   },
   {
+    "template": "crates/admin/src/commerce/operation_status.html",
+    "line": 50,
+    "action": "/admin/commerce/service-refund",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/commerce/operation_status.html",
+    "line": 50,
+    "action": "/admin/commerce/service-refund-payout",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "crates/admin/src/commerce/page.html",
     "line": 8,
     "action": "/admin/commerce/wallet",

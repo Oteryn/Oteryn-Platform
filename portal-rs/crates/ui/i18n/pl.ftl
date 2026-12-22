@@ -530,6 +530,11 @@ panel-identity-last-browser-login = Ostatnie logowanie w przeglądarce (UTC)
 staff-action-role-assignment = Przypisanie roli
 staff-action-step-up = Potwierdź hasło, aby nadawać role
 staff-action-step-up-required = Przed nadaniem roli potwierdź hasło na stronie ról.
+staff-service-refund-not-open = Nie można zgłosić tego zwrotu. Gra już rozstrzygnęła tę pozycję albo pozycja nie jest usługą.
+staff-service-refund-nothing-owed = Za tę pozycję nic się nie należy. Nie przeniesiono żadnych coinów.
+staff-service-refund-account-closed = Konto gracza jest zamknięte i nie może przyjąć coinów. Zwrot pozostaje należny.
+staff-service-refund-balance-full = Na saldzie gracza nie ma miejsca na te coiny. Zwrot pozostaje należny.
+staff-service-refund-wallet-refused = Wypłata nie zgadza się z pierwotnym zakupem. Zwrot pozostaje należny i wymaga ręcznego sprawdzenia.
 
 panel-characters = Postacie
 panel-characters-outfit = Zobacz strój

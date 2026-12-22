@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 650 | 637 |
+| admin | 656 | 643 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -31,6 +31,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 ## admin
 
 - `crates/admin/src/commerce/operation_status.html:14` · `GET /admin/commerce/operation-status` · `id`, `source`
+- `crates/admin/src/commerce/operation_status.html:50` · `POST /admin/commerce/service-refund` · `reason`, `request_id`, `target`
+- `crates/admin/src/commerce/operation_status.html:50` · `POST /admin/commerce/service-refund-payout` · `reason`, `request_id`, `target`
 - `crates/admin/src/commerce/page.html:8` · `GET /admin/commerce/wallet` · `account`
 - `crates/admin/src/commerce/page.html:17` · `GET /admin/commerce` · `lang`, `premium_account`
 - `crates/admin/src/commerce/page.html:38` · `POST /admin/commerce/adjust` · `amount`, `days`, `reason`, `reason_code`, `request_id`, `target`
