@@ -120,6 +120,10 @@ pub struct AdmissionConfig {
 static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
 
 impl AdmissionConfig {
+    /// Login contract §10. All players share this budget: they reach the issuer
+    /// through one Gateway credential.
+    pub const DEFAULT_REQUESTS_PER_MINUTE: u32 = 600;
+
     /// Shared issuer budget refusals served by this process.
     pub fn budget_refusals() -> u64 {
         BUDGET_REFUSALS.load(Ordering::Relaxed)
@@ -137,7 +141,7 @@ impl Default for AdmissionConfig {
         Self {
             enabled: false,
             tokens: None,
-            requests_per_minute: 120,
+            requests_per_minute: Self::DEFAULT_REQUESTS_PER_MINUTE,
             signer: None,
             protocol3: None,
             recovery: None,

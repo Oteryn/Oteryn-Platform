@@ -360,11 +360,13 @@ Initial values, to be tuned from measurement (U10). Exhaustion changes no state.
 | Gateway `POST /v1/login` (protocol 2) | (`attempt_ref`, ticket hash) | 6 requests in total |
 | `GET /api/v1/game-auth/native-characters` | bearer | 10 / minute |
 | `POST /api/v1/game-auth/tickets` | bearer | 5 / minute (existing) |
-| issuer `/internal/v1/game-auth/native-admissions` | Gateway identity | 120 / minute |
+| issuer `/internal/v1/game-auth/native-admissions` | Gateway identity | 600 / minute |
 | issuer | `AccountId` | 10 committed attempts / minute |
 | `native-runtime-status` ingestion | client identity | 600 / minute |
 | `native-scope-assignments` ingestion | ownership-authority identity | 120 / minute |
 | `native-account-characters` ingestion | client identity | 600 / minute |
+
+All players share the Gateway identity limit of the issuer. `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` sets it (default 600, range 1–600). It was 120 until the owner decision of 2026-12-22: 200 players who log in together have to be admitted without a refusal. The limits per source, bearer and `AccountId` did not change.
 
 Body limits: public request 2048 bytes; issuer request 2048 bytes; issuer response 6144 bytes; `native-characters` response 16384 bytes; projection publication 16384 bytes (Game candidate §8 worst case).
 
@@ -498,7 +500,7 @@ The operator path of this mode is `game-auth:native-route:publish` and, for the 
 
 Selection follows §7.4 over these records, using the runtime-status read model under the shared epoch lock. The issuer takes that lock before redeeming the ticket and before any non-locking read, so its snapshot sees every committed epoch raise (lock order: attempt row, epoch, ticket, Identity; ingestion: epoch, assignment, report). A report that is not `fresh` (stale, invalid, superseded or not ownership-bound), not ready, or whose `route_revision` differs from the record routes nowhere (`NATIVE_LOGIN_ROUTE_UNAVAILABLE`). The response `endpoint` is the record whose `route_revision` is bound in the grant. If that record changed after issuance, the retry answers `NATIVE_LOGIN_ROUTE_UNAVAILABLE` until `exp`, then `NATIVE_LOGIN_GRANT_EXPIRED`.
 
-Issuer limits in this amendment: every InnoDB lock wait inside the issuer transaction is bounded by `GAME_AUTH_NATIVE_ADMISSION_LOCK_WAIT_TIMEOUT_SECONDS` (default 3 s, 1..10), and a timeout rolls back as `NATIVE_LOGIN_UNAVAILABLE`. The per-Gateway-credential limit is 120/minute (§10). The `native-scope-assignments` ingestion default is now 120/minute, matching §10. The Go Gateway forwarding of the native branch is a separate later change.
+Issuer limits in this amendment: every InnoDB lock wait inside the issuer transaction is bounded by `GAME_AUTH_NATIVE_ADMISSION_LOCK_WAIT_TIMEOUT_SECONDS` (default 3 s, 1..10), and a timeout rolls back as `NATIVE_LOGIN_UNAVAILABLE`. The per-Gateway-credential limit is 600/minute (§10). The `native-scope-assignments` ingestion default is now 120/minute, matching §10. The Go Gateway forwarding of the native branch is a separate later change.
 
 **Status (PLATFORM-LCFA-1, Oteryn/Oteryn-Platform#1465):** with the §5 read model enabled, the issuer applies the full §5.4 check and mode 33a is not consulted; with it disabled, mode 33a applies as above. The release gate of mode 33a is unchanged.
 
@@ -975,7 +977,7 @@ Initial values, tuned as U10:
 | Gateway `POST /v1/recover` | (`attempt_ref`, handle hash) | 6 requests in total |
 | Gateway `POST /v1/recover/revoke` | source IP | 30 / minute |
 | issuer `native-recoveries` | `AccountId` | 20 committed attempts / hour, at most one unretired (§19.4 step 3) |
-| issuer `native-recoveries` and `native-admissions` together | Gateway identity | 120 / minute (§10, shared) |
+| issuer `native-recoveries` and `native-admissions` together | Gateway identity | 600 / minute (§10, shared) |
 
 Body limits: recovery request 2048 bytes, including `device_proof`; recovery response 6144 bytes; protocol 3 login response 8192 bytes.
 
