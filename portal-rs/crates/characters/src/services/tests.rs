@@ -6777,3 +6777,79 @@ async fn postgres_v2_restore_retry_requires_the_services_exchange() {
     assert_eq!(balance(&service, account).await, (30, 0));
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_staff_view_needs_a_live_active_and_free_character() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let view = async |account: Uuid, character: Uuid| {
+        let mut tx = db.pool.begin().await.unwrap();
+        let view = service.staff_view(&mut tx, account, character).await;
+        tx.rollback().await.unwrap();
+        view
+    };
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, account, character, 100).await;
+    let seen = view(account, character).await.unwrap();
+    assert_eq!((seen.name.as_str(), seen.character_revision), ("Aldric", 8));
+    assert_eq!(
+        seen.world_id.to_string(),
+        "01934f10-7c02-7001-805b-3b1122334401"
+    );
+    assert!(view(Uuid::now_v7(), character).await.is_err());
+
+    // An owner's rename in progress.
+    service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
+    assert!(matches!(
+        view(account, character).await,
+        Err(Error::Conflict)
+    ));
+
+    // A Bazaar listing.
+    let (seller, listed) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, seller, listed, 0).await;
+    assert!(view(seller, listed).await.is_ok());
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=1, projection_epoch=1, recovery_generation=1 WHERE singleton")
+        .execute(&mut *tx).await.unwrap();
+    let world = Uuid::now_v7();
+    let listing = bazaar_character_listing(&mut tx, seller, listed, world).await;
+    let (operation, decision) = (Uuid::now_v7(), Uuid::now_v7());
+    let issued = current(&db.pool).await;
+    let expires = issued + 300;
+    let intent = format!(
+        r#"{{"contract_version":2,"command":"LockBazaarCharacter","variant":"PLATFORM_BAZAAR","issuer_authority":"OTERYN_PLATFORM_BAZAAR_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"1","operation_id":"{operation}","listing_id":"{listing}","seller_account_id":"{seller}","world_id":"{world}","character_id":"{listed}","expected_character_revision":"8","eligibility_revision":"1","snapshot_schema_version":1,"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_BAZAAR_AUTHORITY"}}"#
+    );
+    bazaar_intent(&mut tx, seller, listing, &intent).await;
+    tx.commit().await.unwrap();
+    assert!(matches!(view(seller, listed).await, Err(Error::Conflict)));
+
+    // A scheduled deletion, then a state older than 30 seconds.
+    let (leaving, deleted) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, leaving, deleted, 0).await;
+    let at = current(&db.pool).await;
+    let deletion = Some((Uuid::now_v7(), at, at + 100));
+    service
+        .ingest(
+            snapshot(leaving, deleted, 2, 9, "DELETION_PENDING", deletion, at).as_bytes(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(view(leaving, deleted).await, Err(Error::Denied)));
+    let (idle, stale) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, idle, stale, 0).await;
+    assert!(view(idle, stale).await.is_ok());
+    sqlx::query("UPDATE character_service_feed SET complete_through=complete_through-120,observed_at=observed_at-120")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(view(idle, stale).await, Err(Error::Unavailable)));
+    db.close().await;
+}

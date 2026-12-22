@@ -40,8 +40,7 @@ async fn inbox(
     let auth = commands.authorizer();
     let mut operations = Vec::new();
     for op in commands::all_definitions() {
-        if commands.operation(op.name).is_ok()
-            && super::commands::can_access(&auth, actor, op).await
+        if commands.command(op.name).is_ok() && super::commands::can_access(&auth, actor, op).await
         {
             operations.push(op.name);
         }
@@ -64,7 +63,7 @@ async fn inbox(
             continue;
         }
         let op = commands
-            .operation(&intent.operation)
+            .command(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
         if commands
             .disabled_reason(op, &agents, Some(&intent.target.0))
