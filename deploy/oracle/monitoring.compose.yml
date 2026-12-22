@@ -65,7 +65,7 @@ services:
           create_host_path: false
 
   grafana:
-    image: grafana/grafana:12.3.1@sha256:2175aaa91c96733d86d31cf270d5310b278654b03f5718c59de12a865380a31f
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     network_mode: host
     restart: unless-stopped
     environment:
@@ -75,6 +75,9 @@ services:
       GF_SECURITY_ADMIN_PASSWORD__FILE: /run/monitoring/grafana-admin-password
       GF_AUTH_ANONYMOUS_ENABLED: 'false'
       GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      # Without this Grafana downloads the newest plugins at every start, past the
+      # image digest. The Prometheus data source is bundled in the image.
+      GF_PLUGINS_PREINSTALL_DISABLED: 'true'
     volumes:
       - ./monitoring/grafana-provisioning:/etc/grafana/provisioning:ro
       - ./monitoring/dashboard.json:/var/lib/oteryn/dashboards/portal.json:ro
