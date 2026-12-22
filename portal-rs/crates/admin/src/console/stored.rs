@@ -500,7 +500,7 @@ impl StoredChannel {
                 world_id: target.world_id.clone(),
                 node_id: target.node_id.clone(),
                 character_id: target.character_id.clone(),
-                account_ref: None,
+                account_ref: target.account_ref.clone(),
             },
             params: Json(params.clone()),
             dry_run: false,
@@ -734,9 +734,13 @@ impl StoredChannel {
             .store
             .phase2_query(&request.operation, request.operation_version)
             .is_some();
-        // Successful phase-2 snapshots can still be displayed after the dispatch
-        // deadline. The receipt must have completed before that deadline.
-        let display_until = if phase2 && request.status == control::Status::Succeeded {
+        // Answered phase-2 queries can still be displayed after the dispatch
+        // deadline. A successful receipt must have completed before it.
+        let display_until = if phase2
+            && matches!(
+                request.status,
+                control::Status::Succeeded | control::Status::Rejected | control::Status::Failed
+            ) {
             request.expires_at + PHASE2_RESULT_RETENTION
         } else {
             request.expires_at

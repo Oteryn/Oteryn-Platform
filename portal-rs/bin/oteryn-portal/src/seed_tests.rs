@@ -1372,7 +1372,7 @@ async fn admission_key_lifecycle_resumes_rotation_and_terminal_revocation() -> T
     .fetch_one(&db.pool)
     .await?;
     let wait_for_db_time = async |boundary| {
-        tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while database_now(&db.pool).await? < boundary {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1385,8 +1385,9 @@ async fn admission_key_lifecycle_resumes_rotation_and_terminal_revocation() -> T
     signer.prepare().await?;
     let now = database_now(&db.pool).await?;
     let expiry = now + 12;
+    let payload = |exp: u64| format!(r#"{{"exp":{exp},"purpose":"fresh_entry"}}"#);
     let token = signer
-        .sign_async(br#"{"purpose":"fresh_entry"}"#, expiry, now)
+        .sign_async(payload(expiry).as_bytes(), expiry, now)
         .await?;
     let (old_input, _) = token.rsplit_once('.').unwrap();
     let header = |input: &str| -> Result<Value, Box<dyn std::error::Error>> {
@@ -1415,7 +1416,20 @@ async fn admission_key_lifecycle_resumes_rotation_and_terminal_revocation() -> T
     assert_eq!(header(fresh_input)?["kid"], "next");
     drop(signer);
 
+    // The issuer reserves expiries ahead in custody: retirement waits for the
+    // reserved bound, never less than the grant needs and at most 60 s more.
+    let boundary = open_ring()?.retire_after("current")?;
+    assert!(
+        (expiry + 10..=expiry + 70).contains(&boundary),
+        "{boundary}"
+    );
     wait_for_db_time(expiry + 10).await?;
+    if database_now(&db.pool).await? + 5 < boundary {
+        assert!(is_conflict(
+            db.seed("signing-key", retirement.clone()).await
+        ));
+    }
+    wait_for_db_time(boundary).await?;
     // Simulate interruption after public revocation and before seed destruction.
     registry.revoke("current").await?;
     let retired = db.twice("signing-key", retirement).await?;
@@ -1457,7 +1471,7 @@ async fn admission_key_lifecycle_resumes_rotation_and_terminal_revocation() -> T
     let now = database_now(&db.pool).await?;
     let live_expiry = now + 30;
     let live = signer
-        .sign_async(br#"{"purpose":"fresh_entry"}"#, live_expiry, now)
+        .sign_async(payload(live_expiry).as_bytes(), live_expiry, now)
         .await?;
     let (live_input, _) = live.rsplit_once('.').unwrap();
     drop(signer);

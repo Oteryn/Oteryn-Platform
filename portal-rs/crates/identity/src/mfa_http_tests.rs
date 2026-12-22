@@ -2216,9 +2216,7 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         .ok_or("enrollment")?;
     let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
     let totp = totp_rs::Builder::new().with_secret(secret).build()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
+    let now = oteryn_db::test_support::unix_seconds_early_in_totp_step().await;
     let code = totp.generate(now - 30).to_string();
     let codes = mfa
         .confirm(owner, "test password", &code)
@@ -3586,9 +3584,7 @@ async fn postgres_enrolled_owner_replaces_recovery_codes_in_both_locales()
     let totp = totp_rs::Builder::new()
         .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
         .build()?;
-    let start = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
+    let start = oteryn_db::test_support::unix_seconds_early_in_totp_step().await;
     let mut codes = mfa
         .confirm(id, "test password", &totp.generate(start - 30).to_string())
         .await?

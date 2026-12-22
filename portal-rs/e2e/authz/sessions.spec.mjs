@@ -14,6 +14,7 @@ import { assertRefusalState, database } from './database.mjs';
 import { downloadRoutes, exerciseDownloads } from './downloads.mjs';
 import { exerciseFeatureGates, featureGateRoutes, withPublishedPuzzle } from './feature-gates.mjs';
 import { exerciseGateway } from './gateway.mjs';
+import { withOwnershipFeed } from './hunts.mjs';
 import { exerciseJournal, journalRoutes } from './journal.mjs';
 import { exerciseNativeCheckout, nativeCheckoutRoutes } from './native-checkout.mjs';
 import { exerciseOAuth, oauthRoutes } from './oauth.mjs';
@@ -165,8 +166,9 @@ test.describe('session, support and content authorization', () => {
             const landing = anonymous ? `/${locale}/login` : `/${locale}/`;
             let token = await csrfPage(request, landing);
             let sessionHash = await hashSession(request);
-            const snapshot = () => db.snapshot(sessionHash);
-            const verify = async (before, actions) => assertRefusalState(before, await snapshot(), actions);
+            const snapshot = rateCharge => db.snapshot(sessionHash, rateCharge);
+            const verify = async (before, actions, status = 0) =>
+              assertRefusalState(before, await snapshot(before.rateCharge), actions, [], status >= 500 ? 1 : 0);
             if (!prefix) {
               await exerciseSupport(request, locale, token, definition, routes, snapshot, verify);
               await exerciseCalendar(request, token, definition, routes, snapshot, verify);
@@ -182,9 +184,11 @@ test.describe('session, support and content authorization', () => {
               await exerciseUnavailableAuthorities(request, locale, anonymous, token, routes);
               await exercisePublishedContent(request, locale, routes);
               await exerciseCharacterFamilies(request, accountId, routes);
-              await exerciseResourceReads(request, accountId, locale, token, routes, snapshot, verify);
+              await withOwnershipFeed(async () => {
+                await exerciseResourceReads(request, accountId, locale, token, routes, snapshot, verify);
+                await exerciseJournal(request, locale, token, accountId, routes, snapshot, verify);
+              });
               await exerciseCollection(request, locale, token, accountId, routes, snapshot, verify);
-              await exerciseJournal(request, locale, token, accountId, definition.restricted, routes, snapshot, verify);
               await exerciseDownloads(request, routes);
               await exercisePublication(request, locale, token, definition, routes, snapshot, verify);
               await exerciseCommerce(request, locale, token, definition, routes, snapshot, verify);
@@ -193,7 +197,7 @@ test.describe('session, support and content authorization', () => {
               await exerciseParty(request, locale, token, accountId, definition, routes, snapshot, verify);
               await exerciseNativeCheckout(request, locale, token, accountId, definition.restricted, routes, snapshot, verify);
               await exerciseOAuth(request, accountId, token, routes, db, sessionHash);
-              await exerciseFeatureGates(request, locale, token, accountId, routes, snapshot, verify);
+              await exerciseFeatureGates(request, locale, token, accountId, definition.restricted, routes, snapshot, verify);
             }
             await exerciseBadges(request, prefix, accountId, token, snapshot, verify);
             await exerciseRecovery({ request, token, account, accountId }, prefix, locale, snapshot, verify,

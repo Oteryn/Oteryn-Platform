@@ -81,7 +81,7 @@ test.describe('wiki authorization', () => {
             });
             try {
               expect(response.status()).toBe(301);
-              expect(response.headers().location).toBe(`/pl/wiki/articles/${publicSlug}?page=2`);
+              expect(response.headers().location).toBe(`/${locale}/wiki/articles/${publicSlug}?page=2`);
               if (method === 'HEAD') expect((await response.body()).length).toBe(0);
             } finally {
               await response.dispose();

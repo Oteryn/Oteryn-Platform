@@ -1,0 +1,20 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "rejected",
+  "error": {
+    "code": "ADM_BAD_SIGNATURE",
+    "message": "AdmBadSignature",
+    "retryable": false
+  },
+  "result": null,
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "Opi4lD9bIVv1ghe5fHMCIft3r0rX_A6SeBz_zWTqEBsY1-nKEN-fWrQc9eSe6WhsiyJxH4D8z6zZ9OcHKbFUDw"
+}

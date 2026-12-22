@@ -13,6 +13,8 @@ pub(super) mod scheduled;
 pub(crate) use scheduled::Schedule;
 #[path = "correction_commands.rs"]
 pub(crate) mod correction;
+#[path = "placement_commands.rs"]
+pub(crate) mod placement;
 #[path = "staff_commands.rs"]
 pub(crate) mod staff;
 use staff::is_staff;
@@ -1193,9 +1195,14 @@ impl Commands {
         let operation_id = if dry_run {
             id
         } else {
+            let key = if op.name == catalog::PLACEMENT {
+                "transfer_operation_id"
+            } else {
+                "operation_id"
+            };
             intent
                 .params
-                .get("operation_id")
+                .get(key)
                 .and_then(Value::as_str)
                 .map(str::parse::<Uuid>)
                 .transpose()

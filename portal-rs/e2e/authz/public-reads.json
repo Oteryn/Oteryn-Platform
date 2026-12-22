@@ -193,6 +193,8 @@
     "path": "/en/login",
     "target": "/en/login",
     "status": 200,
+    "signedInStatus": 302,
+    "signedInLocation": "/en/",
     "source": "crates/identity/src/mfa_http.rs:268"
   },
   {
@@ -208,6 +210,8 @@
     "path": "/en/mfa/login",
     "target": "/en/mfa/login",
     "status": 200,
+    "signedInStatus": 302,
+    "signedInLocation": "/en/",
     "source": "crates/identity/src/mfa_http.rs:68"
   },
   {
@@ -335,7 +339,7 @@
     "method": "GET",
     "path": "/events/{slug}",
     "target": "/events/fixture",
-    "status": 303,
+    "status": 404,
     "source": "crates/content/src/events/web.rs:31"
   },
   {
@@ -427,6 +431,8 @@
     "path": "/login",
     "target": "/login",
     "status": 200,
+    "signedInStatus": 302,
+    "signedInLocation": "/{locale}/",
     "source": "crates/identity/src/mfa_http.rs:268"
   },
   {
@@ -442,6 +448,8 @@
     "path": "/mfa/login",
     "target": "/mfa/login",
     "status": 200,
+    "signedInStatus": 302,
+    "signedInLocation": "/{locale}/",
     "source": "crates/identity/src/mfa_http.rs:68"
   },
   {
@@ -561,6 +569,8 @@
     "path": "/pl/login",
     "target": "/pl/login",
     "status": 200,
+    "signedInStatus": 302,
+    "signedInLocation": "/pl/",
     "source": "crates/identity/src/mfa_http.rs:268"
   },
   {
@@ -576,6 +586,8 @@
     "path": "/pl/mfa/login",
     "target": "/pl/mfa/login",
     "status": 200,
+    "signedInStatus": 302,
+    "signedInLocation": "/pl/",
     "source": "crates/identity/src/mfa_http.rs:68"
   },
   {
@@ -1118,21 +1130,21 @@
     "method": "GET",
     "path": "/houses/{key}",
     "target": "/houses/oteryn:content.house.fixture?world=019a541b-a000-7000-8000-000000000001",
-    "status": 503,
+    "status": 404,
     "source": "crates/community/src/houses.rs:398"
   },
   {
     "method": "GET",
     "path": "/pl/houses/{key}",
     "target": "/pl/houses/oteryn:content.house.fixture?world=019a541b-a000-7000-8000-000000000001",
-    "status": 503,
+    "status": 404,
     "source": "crates/community/src/houses.rs:398"
   },
   {
     "method": "GET",
     "path": "/en/houses/{key}",
     "target": "/en/houses/oteryn:content.house.fixture?world=019a541b-a000-7000-8000-000000000001",
-    "status": 503,
+    "status": 404,
     "source": "crates/community/src/houses.rs:398"
   }
 ]
