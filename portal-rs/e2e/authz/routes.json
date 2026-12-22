@@ -507,7 +507,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/runtime.rs:483",
+          "source": "crates/gameauth/src/runtime.rs:511",
           "guard": {
             "kind": "mtls"
           }
@@ -1429,7 +1429,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/runtime.rs:548",
+          "source": "crates/gameauth/src/runtime.rs:576",
           "guard": {
             "kind": "mtls"
           },
