@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { projectionPaths, redirectDestination, staffDenied, unavailableView } from './contracts.mjs';
+import {
+  distantPeriod, documentLocale, documentType, mountedByGame, projectionPaths, redirectDestination, refusedInPlace, staffDenied, unavailableView,
+} from './contracts.mjs';
 
 const url = path => new URL(path, 'https://localhost');
 
@@ -30,20 +32,13 @@ test('staff audit is reachable only for a signed-in staff actor', () => {
   assert.equal(staffDenied('admin/console/audit', 'platform_admin'), false);
 });
 
-test('anonymous Game catalog visits redirect to sign-in with the admin landing page', () => {
-  for (const page of ['agents', 'analytics-catalog']) {
-    const target = url(`/console/${page}?lang=en`);
-    assert.equal(redirectDestination(target, 'anonymous', 'en'), '/login?next=%2Fadmin');
-    assert.equal(redirectDestination(target, 'game_master_senior', 'en'), undefined);
-  }
-});
-
-test('staff sign-in preserves supported console and role confirmation destinations', () => {
-  for (const page of ['dashboard', 'worlds', 'nodes', 'database']) {
+test('staff sign-in preserves console and role confirmation destinations', () => {
+  for (const page of ['dashboard', 'worlds', 'nodes', 'database', 'agents', 'analytics-catalog']) {
     assert.equal(
       redirectDestination(url(`/console/${page}?lang=en`), 'anonymous', 'en'),
       `/login?next=%2Fconsole%2F${page}%3Flang%3Den`,
     );
+    assert.equal(redirectDestination(url(`/console/${page}?lang=en`), 'game_master_senior', 'en'), undefined);
   }
   assert.equal(redirectDestination(url('/pl/admin/roles/confirm'), 'anonymous', 'pl'), '/login?next=%2Fpl%2Fadmin%2Froles%2Fconfirm');
   assert.equal(redirectDestination(url('/admin/analytics'), 'anonymous', 'en'), undefined);
@@ -65,4 +60,59 @@ test('an unavailable route does not excuse errors on another route or request va
   assert.equal(unavailableView(url('/en/atlas/typo'), 'anonymous', 'en'), undefined);
   assert.equal(unavailableView(url('/en/atlas?invalid=1'), 'anonymous', 'en'), undefined);
   assert.equal(unavailableView(url('/en/account/journal/reports?other=1'), 'player', 'en'), undefined);
+});
+
+test('account pages send a visitor to sign-in and a signed-in player away from it', () => {
+  assert.equal(redirectDestination(url('/pl/mfa'), 'anonymous', 'en'), '/pl/login');
+  assert.equal(redirectDestination(url('/en/account/journal/reports/weekly-note'), 'anonymous', 'en'),
+    '/en/login?report=%2Fen%2Faccount%2Fjournal%2Freports%2Fweekly%2Dnote');
+  assert.equal(redirectDestination(url('/en/login'), 'player', 'pl'), '/en/');
+  assert.equal(redirectDestination(url('/en/login'), 'anonymous', 'pl'), undefined);
+});
+
+test('refusals and missing pages are declared for one route and actor only', () => {
+  assert.equal(refusedInPlace('support/appeals', 'anonymous'), true);
+  assert.equal(refusedInPlace('support/appeals', 'player'), false);
+  assert.equal(refusedInPlace('account/journal/status', 'player'), true);
+  assert.equal(refusedInPlace('account/journal/status', 'platform_admin'), false);
+  assert.equal(mountedByGame('account/privacy/delete', 'player'), true);
+  assert.equal(mountedByGame('account/privacy/delete', 'anonymous'), false);
+  assert.equal(redirectDestination(url('/en/account/characters/new'), 'anonymous', 'en'), undefined);
+  assert.equal(mountedByGame('account/characters', 'player'), false);
+});
+
+test('filters keep the unavailable view only on the pages that own them', () => {
+  assert.ok(unavailableView(url('/en/online?world=1'), 'anonymous', 'en'));
+  assert.ok(unavailableView(url('/en/guilds?q=&page=1'), 'anonymous', 'en'));
+  assert.ok(unavailableView(url('/en/account/journal/reports?week=1'), 'player', 'en'));
+  assert.equal(unavailableView(url('/en/guilds?world=1'), 'anonymous', 'en'), undefined);
+  assert.equal(unavailableView(url('/en/houses?world=1'), 'anonymous', 'en'), undefined);
+});
+
+test('only links to feeds, exports and assets skip the browser page checks', () => {
+  assert.equal(documentType('news/rss.xml'), 'application/rss+xml');
+  assert.equal(documentType('admin/charts/web-sessions.csv'), 'text/csv');
+  assert.equal(documentType('news'), undefined);
+  assert.equal(documentType('admin/charts'), undefined);
+});
+
+test('period links are followed one step in each direction', () => {
+  const now = new Date('2026-12-22T00:00:00Z');
+  const month = value => distantPeriod(url(`/en/events/calendar/month?month=${value}`), now);
+  assert.deepEqual(['2026-10', '2026-11', '2026-12', '2027-01', '2027-02'].map(month), [true, false, false, false, true]);
+  assert.equal(distantPeriod(url('/en/events/calendar/month'), now), false);
+  const week = days => distantPeriod(url(`/en/account/journal/reports?week=${now.getTime() / 1000 - days * 86_400}`), now);
+  assert.deepEqual([8, 15, 22].map(week), [false, false, true]);
+  assert.equal(distantPeriod(url('/en/news?month=1990-01'), now), false);
+});
+
+test('staff pages follow the browser language unless the page belongs to one edition', () => {
+  const locale = path => documentLocale(url(path), 'en');
+  assert.equal(locale('/admin/news'), 'en');
+  assert.equal(locale('/admin/news?lang=pl'), 'pl');
+  assert.equal(locale('/admin/pages/rules/pl'), 'en');
+  assert.equal(locale('/admin/pages/terms-of-service/pl'), 'pl');
+  assert.equal(locale('/admin/pages/rules/preview/pl/1'), 'pl');
+  assert.equal(locale('/admin/world-status/pl/1'), 'pl');
+  assert.equal(locale('/'), 'pl');
 });

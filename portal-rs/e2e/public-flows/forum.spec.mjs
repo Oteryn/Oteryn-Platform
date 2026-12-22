@@ -3,6 +3,7 @@ import { expect, test } from '../fixtures.mjs';
 import { login, mailLink, submit } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { action, query, seededAccount, seededStaff } from '../staff-rbac-helpers.mjs';
+import { escapeRegex } from '../regex.mjs';
 import { heading, openPage, quality } from './checks.mjs';
 
 const form = command => `main form:is([action$="/actions/${command}"], [action*="/actions/${command}?"])`;
@@ -105,7 +106,7 @@ test('public forum readers see the thread and reply posted by signed-in players'
     await quality(page, lang);
 
     const notification = new URL(threadPath, page.url());
-    const link = await mailLink(page, author.email, new RegExp(RegExp.escape(notification.href)), 90_000);
+    const link = await mailLink(page, author.email, new RegExp(escapeRegex(notification.href)), 90_000);
     expect(link).toBe(notification.href);
   } finally {
     await Promise.all(contexts.map(context => context.close()));

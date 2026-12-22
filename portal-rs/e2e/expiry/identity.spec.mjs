@@ -93,7 +93,7 @@ test('sudo expiration prevents export and account closure', async ({ page, conte
   expect(data.account?.id === account.id && data.account?.email === account.email).toBe(true);
 
   await move(after);
-  redirected(await page.request.get(exportURL, { maxRedirects: 0 }), 303, `/${lang}/account/sudo?return=export`);
+  redirected(await page.request.get(exportURL, { maxRedirects: 0 }), 303, `/${lang}/account/sudo?return_to=export`);
   const refusedDownload = await page.request.post(exportURL, download);
   expect(refusedDownload.status()).toBe(403);
   expect((await refusedDownload.text()).includes(account.email)).toBe(false);

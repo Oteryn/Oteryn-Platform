@@ -90,10 +90,11 @@ export function database(db = pool()) {
         SELECT id, event, account_id, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') AS digest
         FROM public.oauth_security_events t
       `) : { rows: [] };
-      const { rows: [{ errors }] } = await client.query(
-        'SELECT COALESCE(sum(occurrence_count),0)::int AS errors FROM public.portal_errors');
+      const { rows: [{ errors, evidence }] } = await client.query(`
+        SELECT (SELECT COALESCE(sum(occurrence_count),0)::int FROM public.portal_errors) AS errors,
+               (SELECT count(*)::int FROM public.audit_evidence_records) AS evidence`);
       await client.query('COMMIT');
-      return { state, audit, session, activity, rates, rateCharge, oauthEvents, errors };
+      return { state, audit, session, activity, rates, rateCharge, oauthEvents, errors, evidence };
     } catch (error) {
       await client.query('ROLLBACK');
       throw error;
@@ -176,11 +177,16 @@ export function assertRefusalState(before, after, denialActions = [], oauthDenia
     changedOrRemovedAuditRows: changedAudit.length,
     addedAuditActions: addedActions,
   }, 'refusal database effects').toEqual({
-    changedNonAuditTables: serverErrors ? ['"public"."portal_error_rate"', '"public"."portal_errors"'] : [],
+    // A trigger adds one evidence record for each audit row, in the same statement.
+    changedNonAuditTables: [
+      ...(denialActions.length ? ['"public"."audit_evidence_records"'] : []),
+      ...(serverErrors ? ['"public"."portal_error_rate"', '"public"."portal_errors"'] : []),
+    ],
     changedOrRemovedAuditRows: 0,
     addedAuditActions: [...denialActions].sort(),
   });
   expect(after.errors - before.errors, 'recorded server errors').toBe(serverErrors);
+  expect(after.evidence - before.evidence, 'recorded audit evidence').toBe(denialActions.length);
   const previousEvents = new Map(before.oauthEvents.map(row => [row.id, row.digest]));
   const currentEvents = new Map(after.oauthEvents.map(row => [row.id, row.digest]));
   expect([...previousEvents].filter(([id, digest]) => currentEvents.get(id) !== digest)).toHaveLength(0);

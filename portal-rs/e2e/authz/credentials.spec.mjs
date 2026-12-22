@@ -66,7 +66,7 @@ async function exerciseRegistration(request, locale, anonymous) {
           "SELECT 1 FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email'",
           [accountId],
         );
-        expect(issued.length, 'only the anonymous resend selects the presented email').toBe(anonymous ? 1 : 0);
+        expect(issued.length, 'the resend serves the presented email, not the signed-in account').toBe(1);
       } finally {
         await response.dispose();
       }

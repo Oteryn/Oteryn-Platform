@@ -141,6 +141,11 @@ export const profiles = [
       PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY: 'oteryn-platform-e2e',
       PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY: 'store.wallet.e2e.oteryn.test',
       PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS: '["PREMIUM_TIME"]',
+      // The Store sells Premium only when a Game roster producer is known and the Game can read Premium snapshots.
+      PORTAL_LCFA_INTERNAL_IDENTITY: 'roster.wallet.e2e.oteryn.test',
+      PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_ENABLED: 'true',
+      PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY: 'premium.wallet.e2e.oteryn.test',
+      PLATFORM_BUILD_REVISION: '0'.repeat(40),
     },
     // The spec reads this file when it is imported; any JSON object will do for the listing.
     listEnv: { PORTAL_E2E_OUTBOX_ENV: 'package.json' },
