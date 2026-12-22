@@ -615,6 +615,8 @@ mod flag_boundary {
         // Operation authorization also mounts the shop router. Capture its route
         // independently so the existing shop prerequisites test the shop flag.
         command.env("OTERYN_COIN_OP_AUTH_ENABLED", "false");
+        // This flag takes a mode; "write" mounts every data browser route.
+        command.env("OTERYN_ADMIN_DATA_BROWSER", "write");
         command.envs(crate::game_routes::CHARACTER_CREATION_TEST_EXCHANGE);
         command.envs([
             // Restore notice and Store delivery are mutually exclusive at startup.
@@ -2004,6 +2006,7 @@ mod flag_boundary {
         "OTERYN_ADMIN_COMMERCE",
         "OTERYN_ADMIN_CONSOLE",
         "OTERYN_ADMIN_CONTROL",
+        "OTERYN_ADMIN_DATA_BROWSER",
         "OTERYN_ADMIN_INTEGRITY_FLAGS",
         "OTERYN_ADMIN_PANEL",
         "OTERYN_ADMIN_PLAYERS",
@@ -2229,6 +2232,7 @@ mod flag_boundary {
                     ("{name}", &["Boundary"]),
                     ("{token}", &[SESSION]),
                     ("{kind}", &["items", "creatures"]),
+                    ("{table}", &["accounts"]),
                     (
                         "{analytics}",
                         &["creatures", "activity", "levels", "health", "economy"],
@@ -2402,6 +2406,7 @@ mod flag_boundary {
                 "/console",
                 "/admin/console",
                 "/admin/control",
+                "/admin/data",
                 "/{lang}/admin/store/codes",
             ],
             registration_removed: false,
@@ -2488,6 +2493,12 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_CONTROL"],
             paths: &["/admin/control"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_ADMIN_DATA_BROWSER"],
+            paths: &["/admin/data"],
             registration_removed: true,
             disabled_status: None,
         },

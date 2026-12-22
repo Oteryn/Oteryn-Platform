@@ -312,7 +312,7 @@ pub(super) async fn browse<A: AccountStateReader + 'static>(
     let proof = context.session_proof.ok_or(Error::Denied)?;
     let mut tx = panel.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
-    let table = catalog::table(&mut tx, &name).await?;
+    let table = catalog::table(&mut tx, &name, panel.reviewed).await?;
     page.at_table(&table.name);
     let mut rows = match sql::browse(&mut tx, &table, &selection, &proof.session_hash).await {
         Ok(rows) => rows,
@@ -372,8 +372,8 @@ pub(super) async fn browse<A: AccountStateReader + 'static>(
     Ok(page.respond(StatusCode::OK))
 }
 
-async fn load_record(
-    pool: &sqlx::PgPool,
+async fn load_record<A>(
+    panel: &BrowserState<A>,
     context: CheckContext,
     page: &mut Page,
     name: &str,
@@ -381,9 +381,9 @@ async fn load_record(
     insert: bool,
     form: &Params,
 ) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = panel.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
-    let table = catalog::table(&mut tx, name).await?;
+    let table = catalog::table(&mut tx, name, panel.reviewed).await?;
     page.at_table(&table.name);
     let row = if insert {
         page.location.row_url = format!("{}/insert?lang={}", page.location.table_url, page.lang);
@@ -413,7 +413,7 @@ pub(super) async fn record<A: AccountStateReader + 'static>(
     let lang = language(query.get("lang").map(String::as_str), &headers);
     let mut page = Page::prepare(&panel, context, &session, mode, lang).await?;
     load_record(
-        &panel.pool,
+        &panel,
         context,
         &mut page,
         &name,
@@ -438,7 +438,7 @@ pub(super) async fn new_row<A: AccountStateReader + 'static>(
         return Err(Error::Denied);
     }
     load_record(
-        &panel.pool,
+        &panel,
         context,
         &mut page,
         &name,
@@ -505,6 +505,7 @@ async fn submit<A: AccountStateReader>(
     };
     let request = Mutation {
         table: name,
+        reviewed: panel.reviewed,
         query,
         form: &form,
         action,
@@ -528,7 +529,7 @@ async fn submit<A: AccountStateReader>(
         page.sudo = false;
     }
     if status != StatusCode::CONFLICT {
-        match load_record(&panel.pool, context, &mut page, name, query, insert, &form).await {
+        match load_record(panel, context, &mut page, name, query, insert, &form).await {
             Ok(()) | Err(Error::NotFound) => (),
             Err(error) => return Err(error),
         }
@@ -639,7 +640,7 @@ pub(super) async fn confirm<A: AccountStateReader + 'static>(
         return Ok(page.respond(StatusCode::UNPROCESSABLE_ENTITY));
     }
     let location = if let Some(name) = form.get("table") {
-        let table = catalog::table(&mut tx, name).await?;
+        let table = catalog::table(&mut tx, name, panel.reviewed).await?;
         table_path(&table.name)
     } else {
         PATH.into()

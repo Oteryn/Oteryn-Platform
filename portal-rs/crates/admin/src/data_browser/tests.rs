@@ -59,6 +59,7 @@ fn validates_exact_catalog_identifiers() -> Result<(), Error> {
             pk_position: None,
             binary: false,
         }],
+        reviewed: |_, _| true,
     };
     assert_eq!(catalog::match_table(&table.name, "Rows")?, "Rows");
     let (_, column) = table.column("First\"Name")?;
@@ -75,14 +76,14 @@ fn validates_exact_catalog_identifiers() -> Result<(), Error> {
 }
 
 #[test]
-fn md5_guard_binds_the_version_after_previous_arguments() {
+fn guard_binds_the_version_after_previous_arguments() {
     let mut query =
         sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE public.fixture AS t SET field = ");
     query.push_bind("new").push(" WHERE t.id = ").push_bind("1");
     sql::guard(&mut query, "submitted-version");
     assert_eq!(
         query.sql(),
-        "UPDATE public.fixture AS t SET field = $1 WHERE t.id = $2 AND pg_catalog.md5((t.*)::text) = $3"
+        "UPDATE public.fixture AS t SET field = $1 WHERE t.id = $2 AND t.xmin::text = $3"
     );
 }
 
@@ -108,9 +109,49 @@ fn masks_known_columns_that_embed_credentials() {
                 pk_position: None,
                 binary: false,
             }],
+            reviewed: |_, _| true,
         };
         assert!(table.masked(&table.columns[0]));
         assert!(!table.writable(&table.columns[0], false));
         assert!(!table.writable(&table.columns[0], true));
+    }
+}
+
+#[test]
+fn unlisted_columns_are_masked_and_read_only() {
+    let masked = |table: &str, column: &str| {
+        let table = catalog::Table {
+            name: table.into(),
+            partitioned: false,
+            columns: vec![catalog::Column {
+                name: column.into(),
+                cast: "text".into(),
+                nullable: true,
+                generated: false,
+                identity_always: false,
+                pk_position: None,
+                binary: false,
+            }],
+            reviewed: catalog::reviewed,
+        };
+        let column = &table.columns[0];
+        let masked = table.masked(column);
+        for insert in [false, true] {
+            assert_eq!(table.writable(column, insert), !masked);
+        }
+        masked
+    };
+    assert!(!masked("accounts", "status"));
+    assert!(masked("accounts", "added_by_a_later_migration"));
+    assert!(masked("table_added_by_a_later_migration", "status"));
+
+    let mut previous = None;
+    for listed in catalog::listed_columns() {
+        assert!(!masked(listed.0, listed.1), "{listed:?} is never shown");
+        assert!(
+            previous.is_none_or(|(table, _)| table <= listed.0),
+            "keep columns.txt sorted by table: {listed:?}"
+        );
+        previous = Some(listed);
     }
 }

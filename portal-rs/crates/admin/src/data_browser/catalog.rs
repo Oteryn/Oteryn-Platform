@@ -1,5 +1,6 @@
 use super::Error;
 use sqlx::{AssertSqlSafe, PgExecutor, PgPool};
+use std::{collections::BTreeSet, sync::LazyLock};
 
 pub(super) const MASK: &str = "•••";
 pub(super) const SENSITIVE: &[&str] = &[
@@ -25,6 +26,29 @@ pub(super) const SENSITIVE: &[&str] = &[
 pub(super) fn sensitive(name: &str, binary: bool) -> bool {
     let lower = name.to_ascii_lowercase();
     binary || SENSITIVE.iter().any(|word| lower.contains(word))
+}
+
+/// Decides whether a table column has been reviewed for display and editing.
+pub(super) type Reviewed = fn(table: &str, column: &str) -> bool;
+
+const COLUMNS: &str = include_str!("columns.txt");
+
+pub(super) fn listed_columns() -> impl Iterator<Item = (&'static str, &'static str)> {
+    COLUMNS
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once(": "))
+        .flat_map(|(table, columns)| {
+            columns
+                .split_ascii_whitespace()
+                .map(move |column| (table, column))
+        })
+}
+
+/// A column added by a later migration stays masked until it is listed.
+pub(super) fn reviewed(table: &str, column: &str) -> bool {
+    static LISTED: LazyLock<BTreeSet<(&str, &str)>> = LazyLock::new(|| listed_columns().collect());
+    LISTED.contains(&(table, column))
 }
 
 #[derive(sqlx::FromRow)]
@@ -71,6 +95,7 @@ pub(super) struct Table {
     pub name: String,
     pub partitioned: bool,
     pub columns: Vec<Column>,
+    pub reviewed: Reviewed,
 }
 
 impl Table {
@@ -83,8 +108,9 @@ impl Table {
     }
 
     pub fn masked(&self, column: &Column) -> bool {
-        // These storage fields can embed bearer credentials in otherwise generic columns.
-        sensitive(&column.name, column.binary)
+        // The name and storage rules still apply to listed columns.
+        !(self.reviewed)(&self.name, &column.name)
+            || sensitive(&column.name, column.binary)
             || matches!(
                 (self.name.as_str(), column.name.as_str()),
                 ("web_sessions", "data")
@@ -122,12 +148,17 @@ pub(super) fn match_table<'a>(catalog_name: &'a str, requested: &str) -> Result<
     }
 }
 
-pub(super) async fn table(db: &mut sqlx::PgConnection, requested: &str) -> Result<Table, Error> {
+pub(super) async fn table(
+    db: &mut sqlx::PgConnection,
+    requested: &str,
+    reviewed: Reviewed,
+) -> Result<Table, Error> {
     let relation = lookup_relation(db, requested).await?;
     let table = Table {
         name: relation.name,
         partitioned: relation.partitioned,
         columns: Vec::new(),
+        reviewed,
     };
     // Hold the relation definition stable from column introspection through execution.
     sqlx::query(AssertSqlSafe(format!(
