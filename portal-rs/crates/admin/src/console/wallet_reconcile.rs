@@ -222,7 +222,7 @@ WITH accounts AS MATERIALIZED (
         -- Their recorded quantities bound the restoration, including when paying debt.
         SELECT coalesce(sum(s.coins) FILTER (WHERE s.source_operation_id IS NULL), 0) AS debited,
                coalesce(sum(s.coins) FILTER (WHERE s.source_operation_id IS NOT NULL AND
-                   (o.kind IN ('release', 'transfer_reversal') OR
+                   (o.kind IN ('release', 'transfer_reversal', 'store_reversal') OR
                     (o.kind = 'adjustment' AND o.reason IN ('allocation-refund', 'bazaar-listing-deposit-refund',
                                                           'stripe-dispute-reinstatement')))),
                    0) AS returnable
@@ -395,6 +395,34 @@ mod tests {
                  (operation_id,position,purchase_id,coins,was_pending,source_operation_id,source_position) VALUES
                  ('00000000-0000-0000-0000-000000000015',1,'00000000-0000-0000-0000-000000000031',10,true,
                   '00000000-0000-0000-0000-000000000016',1);",
+            Some(ACCOUNT),
+        )
+        .await?;
+        assert_eq!(code, ExitCode::SUCCESS, "{output}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn store_reversal_allocations_count_toward_lot_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (code, output) = run_case(
+            "INSERT INTO wallet_operations (id,kind,account_id,amount,reference_id) VALUES
+                 ('00000000-0000-0000-0000-000000000015','store_purchase',
+                  '00000000-0000-0000-0000-000000000001',-10,NULL),
+                 ('00000000-0000-0000-0000-000000000016','store_reversal',
+                  '00000000-0000-0000-0000-000000000001',10,'00000000-0000-0000-0000-000000000015');
+             INSERT INTO wallet_entries (id,operation_id,account_id,available_delta,reserved_delta) VALUES
+                 ('00000000-0000-0000-0000-000000000025','00000000-0000-0000-0000-000000000015',
+                  '00000000-0000-0000-0000-000000000001',-10,0),
+                 ('00000000-0000-0000-0000-000000000026','00000000-0000-0000-0000-000000000016',
+                  '00000000-0000-0000-0000-000000000001',10,0);
+             INSERT INTO wallet_lot_allocations (operation_id,position,purchase_id,coins,was_pending) VALUES
+                 ('00000000-0000-0000-0000-000000000015',1,
+                  '00000000-0000-0000-0000-000000000031',10,true);
+             INSERT INTO wallet_lot_allocations
+                 (operation_id,position,purchase_id,coins,was_pending,source_operation_id,source_position) VALUES
+                 ('00000000-0000-0000-0000-000000000016',1,'00000000-0000-0000-0000-000000000031',10,true,
+                  '00000000-0000-0000-0000-000000000015',1);",
             Some(ACCOUNT),
         )
         .await?;
