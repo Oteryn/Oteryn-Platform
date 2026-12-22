@@ -63,6 +63,7 @@ struct Record {
     amount: i64,
     state: String,
     updated_at: OffsetDateTime,
+    standing: Option<String>,
 }
 
 struct Section {
