@@ -1405,13 +1405,13 @@ async fn postgres_staff_rename_settles_a_signed_domain_refusal() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let r = Published::open().await?;
     let f = &r.f;
-    let (requester, approver) = (f.staff(90).await?, f.staff(91).await?);
+    let requester = f.staff(90).await?;
     r.publish("Test Character", 8).await?;
     let id = r.preview(requester, &rename("Aldric", 8)).await?;
     advance_test(&f.service, requester, id, staff_reason()).await?;
     r.game_preview(id).await?;
     r.publish("Test Character", 8).await?;
-    advance_test(&f.service, approver, id, Action::Approve).await?;
+    advance_test(&f.service, requester, id, Action::Execute).await?;
     f.claim(id).await?;
     for unknown in ["CHAR_CMD_UNHEARD_OF", "ADM_UNHEARD_OF", "unrecognised"] {
         assert_eq!(f.refuse(id, unknown).await?, 400, "{unknown}");
