@@ -24,6 +24,7 @@ const boost = 'store:xp-boost-1';
 const wildcards = 'store:prey-wildcards-20';
 const outfit = 'store:outfit:citizen';
 const mount = 'store:mount:war_bear';
+const premium = 'store:premium-time';
 
 const texts = {
   en: {
@@ -44,8 +45,10 @@ const texts = {
       STORE_SERVICE_TARGET_INELIGIBLE: 'The character or hireling can no longer receive this service.',
       STORE_SERVICE_ALREADY_OWNED: 'You already have this service.',
     },
-    unavailable: 'This operation is unavailable. No success has been confirmed.',
-    conflict: 'A conflicting request already exists. Wait for its confirmed outcome.',
+    // The site shell replaces a plain browser refusal with its own error page.
+    conflict: {
+      title: 'Change conflict', description: 'The record changed or the action conflicts with its current state.',
+    },
     recorded: 'Request recorded',
   },
   pl: {
@@ -67,8 +70,9 @@ const texts = {
       STORE_SERVICE_TARGET_INELIGIBLE: 'Postać lub najemnik nie może już otrzymać tej usługi.',
       STORE_SERVICE_ALREADY_OWNED: 'Masz już tę usługę.',
     },
-    unavailable: 'Operacja jest niedostępna. Powodzenie nie zostało potwierdzone.',
-    conflict: 'Istnieje sprzeczne zgłoszenie. Poczekaj na potwierdzenie jego wyniku.',
+    conflict: {
+      title: 'Konflikt zmian', description: 'Rekord został zmieniony lub działanie jest sprzeczne z jego bieżącym stanem.',
+    },
     recorded: 'Zgłoszenie zapisane',
   },
 };
@@ -91,6 +95,7 @@ function priceList() {
   add(mount, 95, {
     product_id: 'oteryn.store.mount_unlock', unit_kind: 'COSMETIC', grant_key: 'oteryn:mount.war_bear',
   });
+  add(premium, 50, { product_id: 'oteryn.premium_time', unit_kind: 'PREMIUM_TIME', grant_key: 'premium_time' });
   return document;
 }
 
@@ -445,11 +450,12 @@ test('the portal checkout offers no service and refuses a posted one', async ({ 
   const revision = await activatePriceList(portalCommand);
   const { character, world } = await publishFixturePortfolio(buyer.id);
   expect((await page.goto(`/${lang}/shop`)).status()).toBe(200);
+  // The shop lists only Premium time. Its card shows that the active price list was
+  // rendered, so the missing service cards are not an empty page.
+  await expect(page.locator('main article h2')).toHaveText([premium]);
   for (const offer of [blessing, nameChange, hireling, boost, wildcards]) {
-    const card = page.locator('main article').filter({ has: page.getByRole('heading', { name: offer, exact: true }) });
-    await expect(card).toHaveCount(1);
-    await expect(card.locator('form')).toHaveCount(0);
-    await expect(card).toContainText(texts[lang].unavailable);
+    await expect(page.getByRole('heading', { name: offer, exact: true })).toHaveCount(0);
+    await expect(page.locator(`main input[name="offer"][value="${offer}"]`)).toHaveCount(0);
   }
 
   const { _csrf } = await formAt(page, `/${lang}/shop/coins`);
@@ -519,7 +525,8 @@ test('a portal rename and a Store rename of one character are never open togethe
   await openRename();
   const order = await buy(game, buyer, revision, nameChange);
   expect(await sendRename()).toBe(409);
-  await expect(page.locator('body')).toContainText(texts[lang].conflict);
+  await expect(page.locator('main h1')).toHaveText(texts[lang].conflict.title);
+  await expect(page.locator('main')).toContainText(texts[lang].conflict.description);
   expect(await portalOrders()).toEqual([]);
   await expectLedger(buyer, [debit(order)]);
 
