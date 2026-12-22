@@ -29,7 +29,7 @@ The runner lists the tests first and fails when a listed test is missing,
 skipped or not green. It keeps the private logs of a failed suite and prints
 their path. `node --test ci-suites.test.mjs`, which the build job runs, fails
 when no CI job starts a `*.spec.mjs` file. Add a new spec file to a profile, or
-to `notInCi` with the reason.
+to `notInCi` with the reason. Ten specs of `authz/` are there as open work.
 
 The launchers install the default legal pages after migrations in `local` and
 `testing`. With `OTERYN_ENV=preprod`, the cross-repository harness instead

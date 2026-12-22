@@ -152,22 +152,22 @@ export const profiles = [
   { name: 'worker-jobs', config: 'worker-jobs/playwright.config.mjs', command: ['worker-jobs/run.mjs'], privateOutput: true },
 ];
 
-// Open work in issue #2002: these need the stack of `authz/run.mjs all`. actor-cases passes but
-// takes about 25 minutes per project; the others still expect earlier answers from the portal,
-// partly through the generated authz/routes.json.
-const staleAuthz = 'Open in #2002: still expects earlier answers from the portal.';
+// Open work in issue #2002: these ten need the stack of `authz/run.mjs all`.
+const staleAuthz = 'Open in #2002: its fixtures still expect earlier answers from the portal.';
+const staleRoutes = 'Open in #2002: needs a correction in authz/generate.py and its routes.json.';
+const partlyGreen = 'Open in #2002: not yet green in all four projects.';
 
 // Spec files that this workflow does not start, by path or directory, each with its reason.
 export const notInCi = {
   'authz/actor-cases.spec.mjs': 'Open in #2002: needs about 25 minutes per project and is green in pl-1440 only so far.',
   'authz/browser-boundaries.spec.mjs': staleAuthz,
-  'authz/credentials.spec.mjs': staleAuthz,
-  'authz/matrix.spec.mjs': staleAuthz,
-  'authz/package-panels.spec.mjs': staleAuthz,
+  'authz/credentials.spec.mjs': partlyGreen,
+  'authz/matrix.spec.mjs': staleRoutes,
+  'authz/package-panels.spec.mjs': partlyGreen,
   'authz/protected.spec.mjs': staleAuthz,
-  'authz/sessions.spec.mjs': staleAuthz,
-  'authz/store-codes.spec.mjs': staleAuthz,
-  'authz/termination.spec.mjs': 'Open in #2002: green in en-390 only so far.',
+  'authz/sessions.spec.mjs': staleRoutes,
+  'authz/store-codes.spec.mjs': partlyGreen,
+  'authz/termination.spec.mjs': partlyGreen,
   'authz/wiki.spec.mjs': staleAuthz,
   'live/': 'Reads the public production site.',
   'prod/monitor.spec.mjs': 'Checks the production site; prod-synthetic-monitor.yml runs it.',
