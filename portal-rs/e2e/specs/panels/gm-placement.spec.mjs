@@ -13,9 +13,11 @@ const operation = 'character.transfer.placement';
 const test = commandTest([operation], true, projection);
 const copy = {
   en: { title: 'Move the character', permission: 'Your role does not permit this operation.', invalid: 'Check the target and parameters',
+    stale: 'The character changed since you opened this page.',
     queued: 'The transfer is approved and waits to be sent to the game.',
     held: 'The transfer was sent once and waits until the game proves its outcome.', receipt: 'Game receipt' },
   pl: { title: 'Przeniesienie postaci', permission: 'Twoja rola nie zezwala na tę operację.', invalid: 'Sprawdź cel i parametry',
+    stale: 'Postać zmieniła się od otwarcia tej strony.',
     queued: 'Przeniesienie jest zatwierdzone i czeka na wysłanie do gry.',
     held: 'Przeniesienie wysłano jeden raz i czeka, aż gra potwierdzi wynik.', receipt: 'Odpowiedź serwera gry' },
 };
@@ -180,11 +182,13 @@ test('unusable moves leave nothing in the Game queue @i18n', async ({
     // Game changed the character after the form was shown.
     await subject.publish(characterName, 9);
     await subject.refresh();
-    expect((await post(page, fields)).status()).toBe(409);
+    const late = await post(page, fields);
+    expect(late.status()).toBe(409);
+    expect(await late.text()).toContain(copy[lang].stale);
     expect(await query(
       "SELECT after->>'reason' AS reason FROM audit_log WHERE actor=$1 AND action='console.command.correction_refused' ORDER BY id",
       [actor.id],
-    )).toEqual([...invalid.map(() => ({ reason: 'invalid_input' })), { reason: 'conflict' }]);
+    )).toEqual([...invalid.map(() => ({ reason: 'invalid_input' })), { reason: 'stale_revision' }]);
 
     await withReviewer(browser, settings, info, async support => {
       await operator(support, lang, 'game_support');

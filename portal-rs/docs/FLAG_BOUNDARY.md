@@ -280,8 +280,12 @@ It needs a Game dry run and a second staff approver. Known limits:
   open, and until the published character revision has reached the revision in
   every succeeded correction receipt. If Game is restored to a lower revision,
   placements stay refused until the published revision passes those receipts.
-  Other corrections are refused while a placement is open. A correction that
-  Game accepted and never finished stays open.
+  Other corrections, renames included, are refused while a placement is open.
+  A correction or a placement that Game accepted and never finished stays open:
+  such a placement also blocks renames of the character.
+- A sent correction that timed out may still have changed the character. It
+  blocks a placement until the published character state is complete past the
+  end of the correction's execution window.
 - Platform checks the form of the recovery generation in a result. It cannot
   compare it with the current one in Game.
 

@@ -47,6 +47,7 @@ row locks; account sets and wallet sets are ordered by UUID.
 | `65001`; hash `70` | Statistics promotion/retention singleton and watch request, before corresponding statistics rows. |
 | hash `72`, `73`, `74`, `729`; `81005230117` | Player-data source/session/cut/share/places serialization, then projection rows. Ownership reads retain the shared character issuance and restore fences. |
 | hash `83` | Party post owner/request serialization before post writes. Staff moderation prepares the post through the RBAC resource callback. |
+| hash `20261222` of the character ID | Dispatch of a staff correction or placement of one character (`control/placement_commands.rs`): ordered accounts → RBAC → command intent row → shared projection rows → this key, then the request insert. Projection writers never take it. |
 | Session lease `94000004`; hash `91`, `92`; `94000003` | Collection PvP request/character and league lifecycle serialization before game/league rows. Shared league readers never upgrade. |
 | hash `90105`; hash `0` of `payment_provider_webhook:` binding | Coin purchase claim / provider webhook request before payment/claim effects. |
 | hash `0` email/identity/abuse bindings; hash `0` of `native-recovery-locator:` | Identity registration/abuse and native locator serialization before corresponding identity/locator rows. |

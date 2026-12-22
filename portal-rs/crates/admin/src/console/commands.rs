@@ -1510,6 +1510,9 @@ pub(super) fn status(error: &CommandError) -> StatusCode {
         CommandError::Store(C::Conflict)
         | CommandError::Expired
         | CommandError::Superseded
+        | CommandError::StaleRevision
+        | CommandError::CorrectionOpen
+        | CommandError::Unpublished
         | CommandError::Announcement => StatusCode::CONFLICT,
         CommandError::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         CommandError::Store(C::SelfApproval)
@@ -1527,6 +1530,9 @@ pub(super) fn error_key(error: &CommandError) -> &'static str {
         CommandError::Unavailable(reason) => reason,
         CommandError::Expired => "commands-status-expired",
         CommandError::Superseded => "commands-staff-superseded",
+        CommandError::StaleRevision => "commands-correction-stale",
+        CommandError::CorrectionOpen => "commands-correction-open",
+        CommandError::Unpublished => "commands-correction-unpublished",
         CommandError::RateLimited => "commands-staff-rate-limited",
         CommandError::Store(control::Error::SelfApproval) => "commands-self-approval",
         CommandError::Store(control::Error::InvalidInput) => "commands-invalid",
@@ -1667,6 +1673,29 @@ mod tests {
         assert!(html.contains("name=\"action\" value=\"reject\""));
         assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
         Ok(())
+    }
+
+    #[test]
+    fn waiting_corrections_have_texts_of_their_own() {
+        let errors = [
+            CommandError::StaleRevision,
+            CommandError::CorrectionOpen,
+            CommandError::Unpublished,
+            CommandError::Store(control::Error::Conflict),
+        ];
+        for error in &errors {
+            assert_eq!(status(error), StatusCode::CONFLICT);
+        }
+        for lang in ["en", "pl"] {
+            let texts = errors.each_ref().map(|error| {
+                let key = error_key(error);
+                assert!(!text(lang, key).is_empty(), "{lang}: {key}");
+                text(lang, key)
+            });
+            for (index, one) in texts.iter().enumerate() {
+                assert!(!texts[index + 1..].contains(one), "{lang}: {one}");
+            }
+        }
     }
 
     #[test]
