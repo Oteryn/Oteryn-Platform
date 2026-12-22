@@ -1640,14 +1640,16 @@ async fn scheduled_delivery_authorized(
 fn bounded(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
+/// A transport code, or a domain refusal that the pinned result contract names.
 fn valid_error(s: &str) -> bool {
-    s.strip_prefix("ADM_").is_some_and(|tail| {
-        !tail.is_empty()
-            && tail.len() <= 100
-            && tail
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    })
+    result_schema::known_error(s)
+        || s.strip_prefix("ADM_").is_some_and(|tail| {
+            !tail.is_empty()
+                && tail.len() <= 100
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
 }
 fn normalized_reason(reason: &Value) -> Value {
     let mut normalized = reason.clone();

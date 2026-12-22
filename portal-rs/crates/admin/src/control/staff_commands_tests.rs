@@ -202,12 +202,35 @@ impl Fixture {
         result: Value,
         preview: Value,
     ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+        self.post_as(id, "succeeded", Value::Null, result, preview)
+            .await
+    }
+
+    /// The agent posts a signed Game refusal.
+    async fn refuse(
+        &self,
+        id: Uuid,
+        code: &str,
+    ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+        let error = json!({"code": code, "message": "refused", "retryable": false});
+        self.post_as(id, "rejected", error, Value::Null, Value::Null)
+            .await
+    }
+
+    async fn post_as(
+        &self,
+        id: Uuid,
+        status: &str,
+        error: Value,
+        result: Value,
+        preview: Value,
+    ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
         let request = self.store.get(id).await?.ok_or(Error::NotFound)?;
         // A dry run states the Game revision it was computed on.
-        let revision = request.dry_run.then_some("rev-1");
+        let revision = (request.dry_run && error.is_null()).then_some("rev-1");
         let receipt = crate::control_http::tests::sign_envelope(json!({
             "request_id": id, "admin_operation_id": request.admin_operation_id,
-            "status": "succeeded", "error": null, "result": result,
+            "status": status, "error": error, "result": result,
             "dry_run_preview": preview, "game_ledger_id": null, "audit_event_ids": [],
             "effective_revision": revision, "progress": null,
             "completed_at": stamp(OffsetDateTime::now_utc())?,
