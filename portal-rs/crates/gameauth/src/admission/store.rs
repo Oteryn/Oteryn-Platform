@@ -87,6 +87,9 @@ impl AdmissionAuthority for Unavailable {
         Box::pin(async { Err(Error::Unavailable) })
     }
 }
+/// One round trip for the transaction and its lock wait limit.
+pub(super) const BEGIN: &str =
+    "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '2s'";
 pub(super) async fn lock(connection: &mut PgConnection, key: &[u8]) -> Result<(), Error> {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&key[..8]);
@@ -149,29 +152,31 @@ pub(super) async fn prepare_admission(
     // The route reads must see a publisher that committed while we waited
     // for the World fence, even if the connection has a different default.
     let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await
-        .map_err(|_| Error::Unavailable)?;
-    sqlx::query("SET LOCAL lock_timeout = '2s'")
-        .execute(&mut *tx)
+        .begin_with(BEGIN)
         .await
         .map_err(|_| Error::Unavailable)?;
     // A transaction lock also covers the absent-row case across all processes.
     lock(&mut tx, request.attempt_ref.as_bytes()).await?;
     // Locate without a row lock; account/security writers always lock the account first.
-    let located = sqlx::query_scalar::<_, Uuid>(
-        "SELECT account_id FROM native_admissions WHERE attempt_ref=$1",
+    // One attempt_ref namespace with §19.4 recoveries: every writer of either
+    // table holds the attempt lock, so no row can appear after this read.
+    let (located, recovered): (Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT (SELECT account_id FROM native_admissions WHERE attempt_ref=$1), EXISTS(SELECT 1 FROM native_recoveries WHERE attempt_ref=$1)",
     )
     .bind(request.attempt_ref)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|_| Error::Unavailable)?;
     let account_lock = match located {
         Some(account) => accounts.state(&mut tx, account).await.map(Some),
         None => Ok(None),
     };
-    let existing = sqlx::query("SELECT account_id, security_generation, ticket_hash, request_digest, response_body, expires_at_ms FROM native_admissions WHERE attempt_ref = $1 FOR UPDATE")
-        .bind(request.attempt_ref).fetch_optional(&mut *tx).await.map_err(|_| Error::Unavailable)?;
+    let existing = if located.is_some() {
+        sqlx::query("SELECT account_id, security_generation, ticket_hash, request_digest, response_body, expires_at_ms FROM native_admissions WHERE attempt_ref = $1 FOR UPDATE")
+            .bind(request.attempt_ref).fetch_optional(&mut *tx).await.map_err(|_| Error::Unavailable)?
+    } else {
+        None
+    };
     if let Some(row) = existing {
         let ticket: Vec<u8> = row
             .try_get("ticket_hash")
@@ -250,13 +255,6 @@ pub(super) async fn prepare_admission(
             response,
         });
     }
-    // One attempt_ref namespace with §19.4 recoveries, under the same lock.
-    let recovered: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM native_recoveries WHERE attempt_ref = $1)")
-            .bind(request.attempt_ref)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| Error::Unavailable)?;
     if recovered {
         return Err(Error::AttemptConflict.into());
     }

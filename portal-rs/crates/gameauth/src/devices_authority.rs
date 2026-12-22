@@ -88,7 +88,7 @@ impl NativeAuthority for PlatformAuthority {
         Box::pin(async move {
             match purpose {
                 Purpose::Ticket => {
-                    let issued = tickets::issue_on_connection(
+                    let (issued, expires_at) = tickets::issue_on_connection(
                         db,
                         tickets::Principal {
                             account_id: auth.account_id,
@@ -109,8 +109,6 @@ impl NativeAuthority for PlatformAuthority {
                         tickets::Error::Unauthorized => Failure::Denied,
                         _ => Failure::Unavailable,
                     })?;
-                    let expires_at: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM expires_at))::bigint FROM game_login_tickets WHERE ticket_hash=$1")
-                        .bind(hash(&issued.ticket)).fetch_one(db).await.map_err(unavailable)?;
                     Ok(NativeResult::Ticket {
                         ticket: issued.ticket,
                         expires_in: i64::from(issued.expires_in),
