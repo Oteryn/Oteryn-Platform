@@ -13,6 +13,9 @@ pub mod http;
 #[path = "delivery_wire.rs"]
 mod wire;
 use wire::*;
+#[path = "delivery_staff.rs"]
+mod staff;
+pub use staff::{ServiceRefundError, ServiceRefundRefusal};
 
 #[derive(Clone, Copy)]
 enum Profile<'a> {
@@ -351,9 +354,24 @@ impl Delivery {
     ) -> Result<Uuid, Error> {
         self.check()?;
         let mut tx = self.begin().await?;
+        let id = self
+            .request_service_refund_in(&mut tx, entitlement, reason)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+    /// The same request inside the caller's transaction. A caller that also locks
+    /// the account does so first.
+    pub async fn request_service_refund_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        entitlement: Uuid,
+        reason: ServiceReversal,
+    ) -> Result<Uuid, Error> {
+        self.check()?;
         // Receipts, purchases and restore notices decide under the same lock.
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let row = sqlx::query(
             "SELECT o.operation_id,o.intent_bytes,o.wire_version,
@@ -364,7 +382,7 @@ impl Delivery {
         )
         .bind(entitlement)
         .bind(ISSUER)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(Error::Invalid)?;
         if !row.try_get::<bool, _>("open")? {
@@ -375,7 +393,7 @@ impl Delivery {
              WHERE entitlement_id=$1 AND operation_kind='REVOKE_UNCLAIMED'",
         )
         .bind(entitlement)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         if let Some(existing) = existing {
             return Ok(existing);
@@ -399,17 +417,15 @@ impl Delivery {
             ServiceReversal::Chargeback => "CHARGEBACK",
         };
         members.push(("reversal_reason", text(reason)));
-        let id = issue(
-            &mut tx,
+        issue(
+            tx,
             "REVOKE_UNCLAIMED",
             row.try_get("operation_id")?,
             entitlement,
             version,
             members,
         )
-        .await?;
-        tx.commit().await?;
-        Ok(id)
+        .await
     }
     /// Called by the restore-notice owner inside its notice transaction, before
     /// locking any intent. The caller must validate and persist the notice and
