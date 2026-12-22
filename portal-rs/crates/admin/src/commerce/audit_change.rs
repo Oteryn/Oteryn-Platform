@@ -105,8 +105,11 @@ pub enum ValueDecision {
     ServiceRefundRequested {
         operation: Uuid,
     },
+    /// `credited` is lower than `owed` when a purchase that paid for the service
+    /// was itself reversed.
     ServiceRefundPaid {
-        coins: i64,
+        owed: i64,
+        credited: i64,
         ledger: Uuid,
     },
     ServiceRefundCancelled {
@@ -304,10 +307,14 @@ impl CommerceAudit {
                         "request_service_refund",
                         json!({"operation": operation}),
                     ),
-                    ValueDecision::ServiceRefundPaid { coins, ledger } => (
+                    ValueDecision::ServiceRefundPaid {
+                        owed,
+                        credited,
+                        ledger,
+                    } => (
                         "commerce.approved",
                         "pay_service_refund",
-                        json!({"coins": coins, "operation": ledger}),
+                        json!({"coins": owed, "credited": credited, "operation": ledger}),
                     ),
                     ValueDecision::ServiceRefundCancelled { command } => (
                         "commerce.cancelled",

@@ -32,9 +32,14 @@ A Store service has two refund steps on `/admin/commerce/operation-status`, foun
 by the unit or its delivery operation. `service-refund` asks Game to give up a
 service it has not decided; it moves no coins, and the receipt of Game decides the
 result. `service-refund-payout` pays a refund that Platform recorded as owed: the
-recorded amount, once, while the account is open and has room for it. Both need
+recorded amount, once, while the account is open and has room for it. Coins from a
+purchase whose payment was reversed stay out, so the result and the audit record
+name both the amount owed (`coins`) and the amount `credited`. Both need
 `payments.reconcile`, a second staff member, the payments and wallet flags and the
-Store delivery exchange. They work after the sale of services has ended.
+Store delivery exchange. "Exchange" means the resolved state of the internal
+routes, which the composition root passes in, not only its variables. While it is
+off no refund is offered, and a waiting request shows a notice and can only be
+cancelled. They work after the sale of services has ended.
 
 `PaymentActions` is the narrow T31 integration seam. The included
 `TestPaymentAdapter` is exclusively for deterministic non-production use with

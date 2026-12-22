@@ -1,6 +1,8 @@
 //! `SERVICE` units: `OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`.
 use super::*;
-use crate::delivery::{Delivery, ServiceRefundError, ServiceRefundRefusal, ServiceReversal};
+use crate::delivery::{
+    Delivery, ServiceRefundError, ServiceRefundPaid, ServiceRefundRefusal, ServiceReversal,
+};
 use oteryn_characters::commands::services as commands;
 use oteryn_wallet::MAX_BALANCE;
 
@@ -1080,7 +1082,7 @@ async fn pay(
     pool: &PgPool,
     delivery: &Delivery,
     entitlement: Uuid,
-) -> Result<i64, ServiceRefundError> {
+) -> Result<ServiceRefundPaid, ServiceRefundError> {
     let mut tx = pool.begin().await.unwrap();
     let paid = delivery
         .pay_owed_service_refund_in(&mut tx, entitlement)
@@ -1091,6 +1093,13 @@ async fn pay(
         tx.rollback().await.unwrap();
     }
     paid
+}
+/// The whole owed amount reached the balance.
+fn paid_in_full() -> Result<ServiceRefundPaid, ServiceRefundError> {
+    Ok(ServiceRefundPaid {
+        owed: PRICE,
+        credited: PRICE,
+    })
 }
 fn refused<T>(refusal: ServiceRefundRefusal) -> Result<T, ServiceRefundError> {
     Err(ServiceRefundError::Refused(refusal))
@@ -1150,7 +1159,7 @@ async fn owed_refund_waits_for_the_account_and_is_paid_once() {
     }
 
     shop.db.fund(ACCOUNT, -PRICE).await;
-    assert_eq!(pay(pool, &delivery, entitlement).await, Ok(PRICE));
+    assert_eq!(pay(pool, &delivery, entitlement).await, paid_in_full());
     let paid = unit("REFUNDED", None, MAX_BALANCE, 0, PRICE);
     assert_eq!(shop.unit(operation).await, paid);
     let reason: String = sqlx::query_scalar("SELECT reason FROM wallet_operations WHERE id=$1")
@@ -1177,6 +1186,73 @@ async fn owed_refund_waits_for_the_account_and_is_paid_once() {
         Err(ServiceRefundError::Store(Error::Invalid))
     );
     drop(db);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn payout_reports_what_a_reversed_purchase_left_out() {
+    const BOUGHT: i64 = 100;
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let (pool, account) = (&shop.db.pool, uuid(ACCOUNT).unwrap());
+    // A coin purchase pays for a part of the service.
+    let bought = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES($1,$2,'test',$1::uuid::text,499,'EUR','succeeded')",
+    )
+    .bind(bought)
+    .bind(account)
+    .execute(pool)
+    .await
+    .unwrap();
+    shop.db
+        .wallet()
+        .adjust(bought, account, BOUGHT, Uuid::now_v7(), "test purchase")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+             capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,
+             credited,remaining)
+         VALUES($1,$2,$1,'test',$1::uuid::text,'test:sandbox',true,now(),now(),0,'test',$3,$3)",
+    )
+    .bind(bought)
+    .bind(account)
+    .bind(BOUGHT)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (operation, entitlement, _) = shop.owe().await;
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1")
+            .bind(bought)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+
+    // Its payment is reversed before the refund is paid.
+    sqlx::query("UPDATE payment_intents SET state='chargeback' WHERE id=$1")
+        .bind(bought)
+        .execute(pool)
+        .await
+        .unwrap();
+    shop.status("active").await;
+    assert_eq!(
+        pay(pool, &shop.delivery, entitlement).await,
+        Ok(ServiceRefundPaid {
+            owed: PRICE,
+            credited: PRICE - BOUGHT,
+        })
+    );
+    // The Wallet operation keeps the full price, which is why it is not enough.
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("REFUNDED", None, FUNDS, 0, PRICE)
+    );
     shop.db.finish().await;
 }
 
@@ -1209,7 +1285,7 @@ async fn concurrent_payouts_and_a_repeated_receipt_credit_once() {
     results.sort_by_key(Result::is_err);
     assert_eq!(
         results,
-        [Ok(PRICE), refused(ServiceRefundRefusal::NothingOwed)]
+        [paid_in_full(), refused(ServiceRefundRefusal::NothingOwed)]
     );
     repeated.await.unwrap().unwrap();
     assert_eq!(

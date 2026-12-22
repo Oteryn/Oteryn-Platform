@@ -15,6 +15,14 @@ pub enum ServiceRefundRefusal {
     /// The Wallet cannot match the payout to the purchase. Needs a person.
     WalletRefused,
 }
+/// One paid refund.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceRefundPaid {
+    pub owed: i64,
+    /// What the Wallet credited, before it settled any coin debt. Coins from a
+    /// purchase whose payment was reversed stay out.
+    pub credited: i64,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRefundError {
     Refused(ServiceRefundRefusal),
@@ -102,14 +110,14 @@ impl Delivery {
         }
     }
 
-    /// Pay one owed refund: the recorded amount, under the operation key of the
+    /// Settle one owed refund: the recorded amount, under the operation key of the
     /// refund that the Wallet could not take. The credit and the cleared debt
     /// commit together, so a second payout finds nothing owed.
     pub async fn pay_owed_service_refund_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         entitlement: Uuid,
-    ) -> Result<i64, ServiceRefundError> {
+    ) -> Result<ServiceRefundPaid, ServiceRefundError> {
         self.check()?;
         // The account of a unit never changes, so this read needs no lock.
         let account: Uuid = sqlx::query_scalar(
@@ -137,6 +145,7 @@ impl Delivery {
             return Err(ServiceRefundRefusal::AccountClosed.into());
         }
         oteryn_wallet::refund_store_service_in(tx, entitlement, account, purchase, owed).await?;
+        let credited = oteryn_wallet::store_service_credited_in(tx, entitlement, account).await?;
         sqlx::query(
             "UPDATE store_fulfilment_units SET refund_owed=NULL,updated_at=clock_timestamp()
              WHERE entitlement_id=$1",
@@ -144,6 +153,6 @@ impl Delivery {
         .bind(entitlement)
         .execute(&mut **tx)
         .await?;
-        Ok(owed)
+        Ok(ServiceRefundPaid { owed, credited })
     }
 }

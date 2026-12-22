@@ -51,6 +51,66 @@ fn values() -> Values {
 }
 
 #[tokio::test]
+async fn staff_store_refunds_need_the_exchange_that_the_game_routes_mount() {
+    let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused").unwrap();
+    let with = |key: &str, value: Option<&str>| {
+        let mut values = values();
+        match value {
+            Some(value) => values.insert(key.into(), value.into()),
+            None => values.remove(key),
+        };
+        values
+    };
+    let delivery = "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED";
+    let purchase = "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED";
+    let (testing, production) = (Environment::Testing, Environment::Production);
+    for (name, values, environment, listener, available) in [
+        ("complete", values(), testing, true, true),
+        (
+            "sale off",
+            with(purchase, Some("false")),
+            testing,
+            true,
+            true,
+        ),
+        ("no listener", values(), testing, false, false),
+        ("production", values(), production, true, false),
+        ("delivery off", with(delivery, None), testing, true, false),
+        (
+            "no Store peer",
+            with(STORE_IDENTITY, None),
+            testing,
+            true,
+            false,
+        ),
+        // Valid variables whose route is still unavailable.
+        (
+            "opaque Store peer",
+            with(STORE_IDENTITY, Some("oteryn:store")),
+            testing,
+            true,
+            false,
+        ),
+        (
+            "shared identity",
+            with(PREMIUM_IDENTITY, Some(STORE)),
+            testing,
+            true,
+            false,
+        ),
+    ] {
+        let settings = Configuration::new(values)
+            .unwrap()
+            .staff_store_settings(environment, listener);
+        assert_eq!(
+            delivery::Delivery::new(pool.clone(), settings).enabled(),
+            available,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn db_browser_store_requires_delivery_and_premium_snapshot_for_fresh_checkout() {
     use axum::http::Request;
     const FORBIDDEN: StatusCode = StatusCode::FORBIDDEN;

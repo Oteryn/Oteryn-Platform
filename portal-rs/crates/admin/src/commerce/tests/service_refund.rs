@@ -427,16 +427,18 @@ async fn postgres_owed_service_refund_is_paid_once() {
     assert_eq!(shop.h.count("commerce_operations").await, 0);
 
     shop.status("active").await;
-    for (lang, title, note) in [
+    for (lang, title, note, limit) in [
         (
             "en",
             "Pay out the owed refund",
             "The recorded amount goes to the player",
+            "except coins from a purchase whose payment was reversed",
         ),
         (
             "pl",
             "Wypłać należny zwrot",
             "Zapisana kwota trafi na saldo coinów gracza jeden raz",
+            "bez coinów z zakupu, którego płatność cofnięto",
         ),
     ] {
         let html = staff.page(sold.unit, lang).await;
@@ -444,6 +446,7 @@ async fn postgres_owed_service_refund_is_paid_once() {
             "action=\"/admin/commerce/service-refund-payout\"",
             title,
             note,
+            limit,
             &format!(": {PRICE}</p>"),
         ] {
             assert!(html.contains(text), "{lang}: {text}");
@@ -508,6 +511,83 @@ async fn postgres_owed_service_refund_is_paid_once() {
     let audits = shop.audits(spare, "commerce.cancelled", "pay_service_refund");
     assert_eq!(audits.await, 1);
     assert!(!staff.page(sold.unit, "en").await.contains(path));
+    shop.h.close().await;
+}
+
+#[tokio::test]
+async fn postgres_payout_records_the_credit_next_to_the_amount_owed() {
+    const BOUGHT: i64 = 100;
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open().await else {
+        return;
+    };
+    let h = &shop.h;
+    // A coin purchase pays for a part of the service.
+    let bought = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+         VALUES($1,$2,'test',$1::uuid::text,499,'EUR','succeeded')",
+    )
+    .bind(bought)
+    .bind(h.target)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    h.effects()
+        .wallet
+        .adjust(bought, h.target, BOUGHT, h.actor, "Fixture purchase")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+             capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,
+             credited,remaining)
+         VALUES($1,$2,$1,'test',$1::uuid::text,'test:sandbox',true,now(),now(),0,'fixture',$3,$3)",
+    )
+    .bind(bought)
+    .bind(h.target)
+    .bind(BOUGHT)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let staff = shop.staff(h.actor).await;
+    let approver = shop.staff(h.second).await;
+    // One service uses the bought coins; the other is paid from the rest.
+    for credited in [PRICE - BOUGHT, PRICE] {
+        let sold = shop.sell().await;
+        let receipt = shop.receipt(sold).await;
+        shop.status("closed").await;
+        shop.delivery.receipt(&receipt).await.unwrap();
+        shop.status("active").await;
+        sqlx::query("UPDATE payment_intents SET state='chargeback' WHERE id=$1")
+            .bind(bought)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let before = shop.balance().await;
+        let request = Uuid::now_v7();
+        let (status, _) = staff
+            .propose("service-refund-payout", "en", sold.unit, request)
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let (status, _) = approver.approve("en", request).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(shop.balance().await, before + credited);
+        let (result, audit): (serde_json::Value, serde_json::Value) = sqlx::query_as(
+            "SELECT c.result,a.after->'result' FROM commerce_operations c
+             JOIN audit_log a ON a.request_id=c.id AND a.action='commerce.approved'
+             WHERE c.id=$1",
+        )
+        .bind(request)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+        let expected = serde_json::json!({
+            "operation": sold.unit, "coins": PRICE, "credited": credited,
+        });
+        assert_eq!(result, expected);
+        assert_eq!(audit, expected);
+    }
     shop.h.close().await;
 }
 
@@ -660,6 +740,51 @@ async fn postgres_service_refunds_deny_the_wrong_staff_and_a_closed_exchange() {
     let html = commerce_get(&app, &page, StatusCode::OK).await;
     assert!(html.contains(&sold.unit.to_string()));
     assert!(!html.contains("service-refund-title"));
+
+    // The queue says why the waiting request cannot be approved. It can be cancelled.
+    let spare = request(sold.unit, Command::RequestServiceRefund);
+    h.service().submit(actor, spare.clone()).await.unwrap();
+    let approve = format!("action=\"/admin/commerce/approvals/{}\"", spare.request_id);
+    let cancel = format!("/admin/commerce/cancellations/{}", spare.request_id);
+    let button =
+        |label: &str| format!("<button class=\"op-button\" type=\"submit\">{label}</button>");
+    let app = commerce_app(h, h.second, closed(), flags());
+    let (cookie, csrf) = login(app.clone()).await;
+    let open = shop.staff(h.second).await;
+    for (lang, label, notice) in [
+        (
+            "en",
+            "Approve as a second staff member",
+            "The Store exchange with Game is not available",
+        ),
+        (
+            "pl",
+            "Zatwierdź jako druga osoba z zespołu",
+            "Wymiana sklepu z grą jest niedostępna",
+        ),
+    ] {
+        let html = localized_page(&app, "/admin/commerce", &cookie, lang).await;
+        assert!(html.contains(&approve) && html.contains(&cancel), "{lang}");
+        assert!(html.contains(notice), "{lang}");
+        assert!(!html.contains(&button(label)), "{lang}");
+        let html = localized_page(&open.app, "/admin/commerce", &open.cookie, lang).await;
+        assert!(
+            html.contains(&approve) && html.contains(&button(label)),
+            "{lang}"
+        );
+        assert!(!html.contains(notice), "{lang}");
+    }
+    let withdraw = format!("_csrf={csrf}&reason=refund_withdrawn");
+    assert_eq!(
+        commerce_post(&app, &cancel, &cookie, withdraw).await,
+        StatusCode::SEE_OTHER
+    );
+    let audits = shop.audits(
+        spare.request_id,
+        "commerce.cancelled",
+        "request_service_refund",
+    );
+    assert_eq!(audits.await, 1);
 
     // A player who is also staff cannot decide about their own purchase.
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")

@@ -141,7 +141,7 @@ status-gold-state = Rozliczenie złota w grze
 service-refund = Poproś grę o zwrot za tę usługę
 service-refund-note = Ta operacja nie przenosi coinów. O wyniku decyduje gra: jeśli nie wykonała usługi, gracz dostanie pełny zwrot ceny; jeśli wykonała, usługa zostaje dostarczona.
 service-refund-payout = Wypłać należny zwrot
-service-refund-payout-note = Zapisana kwota trafi na saldo coinów gracza jeden raz. Konto musi być otwarte i mieć miejsce na te coiny.
+service-refund-payout-note = Zapisana kwota trafi na saldo coinów gracza jeden raz, bez coinów z zakupu, którego płatność cofnięto. Najpierw spłaca otwarty dług w coinach. Wynik zapisuje liczbę dodanych coinów. Konto musi być otwarte i mieć miejsce na te coiny.
 service-refund-unit = Identyfikator pozycji w sklepie
 service-refund-asked = Zwrot został już zgłoszony. Wynik przyjdzie z gry.
 service-refund-proposed = Wniosek dotyczący tej pozycji czeka już na zatwierdzenie.
@@ -182,6 +182,7 @@ refund-coin-quantity = Niewydane monety do zwrotu
 refund-spent = Zwrot przekracza liczbę niewydanych monet z tego zakupu.
 refund-already-requested = Złożono już wniosek o zwrot za ten zakup.
 refund-unavailable = Ten zakup nie kwalifikuje się do zwrotu.
+service-refund-unavailable = Wymiana sklepu z grą jest niedostępna, więc tego wniosku nie można teraz zatwierdzić. Nadal można go anulować.
 refund-provider-unavailable = Nie skonfigurowano zgodnego operatora zwrotów.
 refund-below-minor-unit = Kwota zwrotu jest mniejsza niż najmniejsza jednostka waluty.
 
