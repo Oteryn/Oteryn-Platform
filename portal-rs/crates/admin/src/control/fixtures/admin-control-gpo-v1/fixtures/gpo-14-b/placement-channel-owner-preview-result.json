@@ -1,0 +1,26 @@
+{
+  "admin_operation_id": "019a0ea7-0000-7000-8000-00000000000d",
+  "agent_build": "gpo-14b-fixture",
+  "agent_id": "game-agent-staging",
+  "audit_event_ids": [],
+  "completed_at": "2026-11-28T00:00:01Z",
+  "dry_run_preview": {
+    "digest": "xIZFZpC7P7KereOVAuyI_haQzLMgYIoeUFIPafSfDck",
+    "effects": [
+      {
+        "after_revision": "5",
+        "aggregate": "character_placement",
+        "before_revision": "4",
+        "id": "019a0ea7-0000-7000-8000-000000000002"
+      }
+    ]
+  },
+  "effective_revision": null,
+  "error": null,
+  "game_ledger_id": "019a0ea7-0000-7000-8000-000000000011",
+  "progress": null,
+  "request_id": "019a0ea7-0000-7000-8000-00000000000c",
+  "result": null,
+  "signature": "V7KRHgQUOtBw4ditAo0vY3jWuEu2tnV0q7JoGkE025bKHwKXIpA-rcNXAnomJLBNnoL2tCm8f9Vw8HD8sEDKCg",
+  "status": "succeeded"
+}

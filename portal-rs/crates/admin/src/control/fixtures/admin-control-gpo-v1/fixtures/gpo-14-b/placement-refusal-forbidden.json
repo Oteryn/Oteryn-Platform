@@ -1,0 +1,20 @@
+{
+  "admin_operation_id": "019a0ea7-0000-7000-8000-000000000008",
+  "agent_build": "gpo-14b-fixture",
+  "agent_id": "game-agent-staging",
+  "audit_event_ids": [],
+  "completed_at": "2026-11-28T00:01:01Z",
+  "dry_run_preview": null,
+  "effective_revision": null,
+  "error": {
+    "code": "ADM_FORBIDDEN",
+    "message": "AdmForbidden",
+    "retryable": false
+  },
+  "game_ledger_id": null,
+  "progress": null,
+  "request_id": "019a0ea7-0000-7000-8000-00000000000e",
+  "result": null,
+  "signature": "P-tYnPdrFKE1vzRVjGpTnXbmYDZPhaDy0Py6SdgqqzE6A85ys7DPuTZRqZLf6UndD6zU9KBZyM94Ruxu5ux6AQ",
+  "status": "rejected"
+}

@@ -1,0 +1,20 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "rejected",
+  "error": {
+    "code": "ADM_BUSY",
+    "message": "AdmBusy",
+    "retryable": true
+  },
+  "result": null,
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "RZIW_o3zTrhiRkPifZyk8yHnfey32NbeX-Fv0ys1mwX0nAZtR0k_N13hNa0ck-q-OPByXDbH9KWkFDnxeJSYDA"
+}

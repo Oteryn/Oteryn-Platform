@@ -1,0 +1,38 @@
+{
+  "actor": {
+    "admin_id": "a-17",
+    "ip_hash": "test-hash",
+    "mfa_at": "2026-11-05T11:59:00Z",
+    "permission": "game.player.deletion.status.read",
+    "roles": [
+      "game_viewer"
+    ],
+    "session_ref": "test-session",
+    "step_up_at": null
+  },
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "approvals": [],
+  "contract": "oteryn.admin-control.v1",
+  "dry_run": false,
+  "expires_at": "2026-11-05T12:01:00Z",
+  "issued_at": "2026-11-05T12:00:00Z",
+  "kind": "query",
+  "nonce": "AQEBAQEBAQEBAQEBAQEBAQ",
+  "operation": "character.deletion.status.get",
+  "operation_version": 1,
+  "params": {
+    "case_ref": "case-17",
+    "schedule_operation_id": "019a5620-0000-7000-8000-000000000014"
+  },
+  "reason": null,
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "risk_class": "R1",
+  "signature": "Rgsg8UICT-CWzeI_PVYgNZytm6o4VXLYAXM2m-fiwmiaUE64RDpPMXDs6dGSAEyVKF3nSl_hqC5OVDR6WqncDw",
+  "signer_key_id": "platform-admin-signer-1",
+  "target": {
+    "account_ref": "019a5620-0000-7000-8000-000000000013",
+    "character_id": "019a5620-0000-7000-8000-000000000012",
+    "node_id": null,
+    "world_id": "019a5620-0000-7000-8000-000000000011"
+  }
+}

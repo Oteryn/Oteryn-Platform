@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlacementResult",
+  "type": "object",
+  "properties": {
+    "account_id": {
+      "type": "string"
+    },
+    "character_id": {
+      "type": "string"
+    },
+    "character_revision": {
+      "type": "string"
+    },
+    "placement": {
+      "$ref": "#/$defs/PlacementOutcome"
+    },
+    "projection_epoch": {
+      "type": "string"
+    },
+    "projection_revision": {
+      "type": "string"
+    },
+    "recovery_generation": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "account_id",
+    "character_id",
+    "character_revision",
+    "projection_epoch",
+    "projection_revision",
+    "recovery_generation",
+    "placement"
+  ],
+  "$defs": {
+    "PlacementOutcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "channel_id": {
+              "type": "string"
+            },
+            "command": {
+              "type": "string",
+              "const": "TransferCharacterChannel"
+            },
+            "from_channel_id": {
+              "type": "string"
+            },
+            "world_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "world_id",
+            "from_channel_id",
+            "channel_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "const": "TransferCharacterWorld"
+            },
+            "from_world_id": {
+              "type": "string"
+            },
+            "world_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "command",
+            "from_world_id",
+            "world_id"
+          ]
+        }
+      ]
+    }
+  }
+}

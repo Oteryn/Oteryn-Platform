@@ -1,0 +1,63 @@
+{
+  "actor": {
+    "admin_id": "senior-gm",
+    "ip_hash": "COxUaBa32idkIvxW5beD9namgRq15KLOx4OrWnJJblA",
+    "mfa_at": "2026-11-28T00:00:00Z",
+    "permission": "game.player.transfer.placement",
+    "roles": [
+      "senior-gm"
+    ],
+    "session_ref": "019a0ea7-0000-7000-8000-00000000002b",
+    "step_up_at": "2026-11-28T00:00:00Z"
+  },
+  "admin_operation_id": "019a0ea7-0000-7000-8000-000000000028",
+  "approvals": [
+    {
+      "admin_id": "reviewing-gm",
+      "approval_id": "019a0ea7-0000-7000-8000-00000000002f",
+      "approved_at": "2026-11-28T00:00:30Z"
+    }
+  ],
+  "contract": "oteryn.admin-control.v1",
+  "dry_run": false,
+  "expires_at": "2026-11-28T00:05:00Z",
+  "issued_at": "2026-11-28T00:01:00Z",
+  "kind": "command",
+  "nonce": "IiIiIiIiIiIiIiIiIiIiIg",
+  "operation": "character.transfer.placement",
+  "operation_version": 1,
+  "params": {
+    "account_id": "019a0ea7-0000-7000-8000-000000000021",
+    "authorization": {
+      "profile": "staff_repair",
+      "repair_decision_ref": "019a0ea7-0000-7000-8000-000000000029"
+    },
+    "capacity_reservation_ref": "019a0ea7-0000-7000-8000-00000000002a",
+    "character_id": "019a0ea7-0000-7000-8000-000000000022",
+    "expected_character_revision": "4",
+    "expected_lifecycle_revision": "4",
+    "placement": {
+      "command": "TransferCharacterWorld",
+      "expected_from_world_id": "019a0ea7-0000-7000-8000-000000000023",
+      "target_world_id": "019a0ea7-0000-7000-8000-000000000026"
+    },
+    "preview_digest": "kEmFeF_lbFL_99he7Hgsf3NYWkiDcIuPHf-psFY5Xpo",
+    "transfer_operation_id": "019a0ea7-0000-7000-8000-000000000028",
+    "transfer_policy_revision": "2"
+  },
+  "reason": {
+    "code": "PLACEMENT_REPAIR",
+    "text": "Approved placement transfer",
+    "ticket_ref": "CASE-155"
+  },
+  "request_id": "019a0ea7-0000-7000-8000-00000000002e",
+  "risk_class": "R4",
+  "signature": "QOSx3aHtniS_E1dd5IRsD6ZIEiYUWzqe2LCpMsWl_-q2ZWWmIXtd0BKfnrkZ7jk6YQbMjYGgFOq1gnomtOenDg",
+  "signer_key_id": "placement-fixture",
+  "target": {
+    "account_ref": "019a0ea7-0000-7000-8000-000000000021",
+    "character_id": "019a0ea7-0000-7000-8000-000000000022",
+    "node_id": null,
+    "world_id": "019a0ea7-0000-7000-8000-000000000023"
+  }
+}
