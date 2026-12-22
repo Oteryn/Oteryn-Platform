@@ -664,8 +664,10 @@ test('An accepted appeal needs fresh step-up through the Game revoke audit write
     [stream])).toEqual([{ operation_id: fields.operation }]);
 
   // Without a current proof the appeal page asks for a new code before the decision.
-  await query("UPDATE web_sessions SET data=data-'admin_control_step_up' WHERE account_id=$1 RETURNING account_id",
-    [gm.account.id]);
+  expect(await query(
+    "UPDATE web_sessions SET data=data-'admin_control_step_up' WHERE account_id=$1 RETURNING account_id",
+    [gm.account.id],
+  )).not.toEqual([]);
   expect((await page.goto(appeal)).status()).toBe(200);
   const stepUp = page.locator('form[action$="/step-up"]');
   const challenge = await formPayload(stepUp);
