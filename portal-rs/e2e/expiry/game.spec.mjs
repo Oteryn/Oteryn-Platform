@@ -39,7 +39,7 @@ test('a game ticket crosses the redemption gate only before expiry', async ({ pa
   const serviceToken = (await fs.readFile(process.env.PORTAL_E2E_EXPIRY_ADMISSION_BEARER_FILE, 'utf8')).trim();
   const attempt = uuid7();
   const character = uuid7();
-  const request = () => page.request.post('http://127.0.0.1:8091/internal/v1/game-auth/native-admissions', {
+  const request = () => page.request.post(`http://${process.env.PORTAL_NATIVE_ADMISSION_BIND}/internal/v1/game-auth/native-admissions`, {
     headers: { authorization: `Bearer ${serviceToken}` }, maxRedirects: 0,
     data: {
       protocol_version: 2, game_login_ticket: ticket.ticket, attempt_ref: attempt, character_id: character,

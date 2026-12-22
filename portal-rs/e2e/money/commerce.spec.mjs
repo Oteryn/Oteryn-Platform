@@ -259,7 +259,7 @@ test('timed-out settlement stays pending until the signed event is redelivered',
   await balance(page, lang, account.id, 1234);
 });
 
-test('parallel refund and chargeback notices cannot reverse a delivered browser top-up', async ({ page }, info) => {
+test('parallel refund and chargeback notices reverse a delivered browser top-up once', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const account = seedAccount(lang);
   await loginSeeded(page, lang, account);
@@ -270,14 +270,28 @@ test('parallel refund and chargeback notices cannot reverse a delivered browser 
 
   const refunded = paymentEvent(intent, 'refunded');
   const chargeback = paymentEvent(intent, 'chargeback');
-  expectStatuses(await burst(index => webhook(page, index % 2 === 0 ? refunded : chargeback)), { 400: parallel });
+  const notices = await burst(index => webhook(page, index % 2 === 0 ? refunded : chargeback));
+  expectStatuses(notices.filter((_, index) => index % 2 === 1), { 204: parallel / 2 });
+  // A chargeback is final and refuses a later refund. A refund that settled first
+  // advances to the chargeback, and its replays stay accepted.
+  const refunds = notices.filter((_, index) => index % 2 === 0);
+  const refundFirst = refunds[0].status === 204;
+  expectStatuses(refunds, { [refundFirst ? 204 : 400]: parallel / 2 });
   expect(await query('SELECT state FROM payment_intents WHERE id=$1', [intent.id]))
-    .toEqual([{ state: 'succeeded' }]);
-  expect(await query('SELECT provider_event_id FROM payment_events WHERE intent_id=$1', [intent.id]))
-    .toEqual([{ provider_event_id: paid.event_id }]);
+    .toEqual([{ state: 'chargeback' }]);
+  expect(await query(
+    'SELECT provider_event_id, state FROM payment_events WHERE intent_id=$1 ORDER BY state', [intent.id],
+  )).toEqual([
+    { provider_event_id: chargeback.event_id, state: 'chargeback' },
+    ...refundFirst ? [{ provider_event_id: refunded.event_id, state: 'refunded' }] : [],
+    { provider_event_id: paid.event_id, state: 'succeeded' },
+  ]);
   expect(await query('SELECT kind, state FROM outbox WHERE idempotency_key=$1', [intent.id]))
     .toEqual([{ kind: 'wallet.top_up', state: 'done' }]);
-  await balance(page, lang, account.id, 1234);
+  expect(await query(
+    'SELECT payer, coins::text, debited::text FROM browser_topup_reversals WHERE intent_id=$1', [intent.id],
+  )).toEqual([{ payer: account.id, coins: '1234', debited: '1234' }]);
+  await balance(page, lang, account.id, 0);
 });
 
 

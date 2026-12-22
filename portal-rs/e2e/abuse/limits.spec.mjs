@@ -110,12 +110,6 @@ async function deniedInMinute(submit, lang) {
   expect(Number(header)).toBeLessThanOrEqual(Math.ceil(minuteEnd - before));
 }
 
-async function partyQuotaDenied(response) {
-  expect(response.status()).toBe(429);
-  expect(await response.text()).toBe('');
-  expect(response.headers()['retry-after']).toBeUndefined();
-}
-
 async function startMinute() {
   // Leave enough time for the sequence and make a constant 60-second header wrong.
   await expect.poll(async () => {
@@ -467,9 +461,9 @@ test('party caps five active and ten hourly posts, isolates an owner and resets'
 
     for (let i = 0; i < 5; i++) redirect(await create(a), 303, route);
     expect(await active(a)).toHaveLength(5);
-    await partyQuotaDenied(await create(a));
+    await denied(await create(a), lang);
     redirect(await create(b), 303, route);
-    await partyQuotaDenied(await create(a));
+    await denied(await create(a), lang);
 
     for (const { id } of await active(a)) await remove(id);
     for (let i = 0; i < 5; i++) {
@@ -478,9 +472,9 @@ test('party caps five active and ten hourly posts, isolates an owner and resets'
       await remove(id);
     }
     expect(await active(a)).toEqual([]);
-    await partyQuotaDenied(await create(a));
+    await denied(await create(a), lang);
     redirect(await create(b), 303, route);
-    await partyQuotaDenied(await create(a));
+    await denied(await create(a), lang);
     expect((await query(
       `UPDATE pd_party_posts SET created_at=clock_timestamp()-interval '1 hour 1 second'
        WHERE account_id=$1 AND status='removed' RETURNING id`, [a.id],
@@ -528,10 +522,10 @@ test('party reports accept twenty, isolate a second reporter and recover under e
 
     redirect(await report(a, targets[0]), 303, route);
     expect(await saved(a, targets[0])).toEqual([{ status: 'open' }]);
-    await partyQuotaDenied(await report(a, targets[1]));
+    await denied(await report(a, targets[1]), lang);
     redirect(await report(b, otherTargets[0]), 303, route);
     expect(await saved(b, otherTargets[0])).toEqual([{ status: 'open' }]);
-    await partyQuotaDenied(await report(a, targets[1]));
+    await denied(await report(a, targets[1]), lang);
     expect(await saved(a, targets[1])).toEqual([]);
 
     // Age all twenty reports out of the hourly window, then make only the
@@ -544,10 +538,10 @@ test('party reports accept twenty, isolate a second reporter and recover under e
     )).toHaveLength(20);
     redirect(await report(a, targets[2]), 303, route);
     expect(await saved(a, targets[2])).toEqual([{ status: 'open' }]);
-    await partyQuotaDenied(await report(a, targets[3]));
+    await denied(await report(a, targets[3]), lang);
     redirect(await report(b, otherTargets[1]), 303, route);
     expect(await saved(b, otherTargets[1])).toEqual([{ status: 'open' }]);
-    await partyQuotaDenied(await report(a, targets[3]));
+    await denied(await report(a, targets[3]), lang);
     expect(await saved(a, targets[3])).toEqual([]);
 
     expect(await query(
