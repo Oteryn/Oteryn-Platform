@@ -2242,12 +2242,22 @@ async fn account_changes_and_a_shared_sign_in_agree_in_both_orders() -> TestResu
                 sign_in.await??;
                 mutation.await??;
             }
-            let current = resolved(&db.pool, &session_token(&session).await?).await?;
-            assert_eq!(
-                current.account_id().await,
-                survives.then_some(account),
-                "{label}"
+            // The sign-in keeps the generation it proved, so an earlier change
+            // leaves a session that no request accepts as signed in.
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!("{COOKIE_NAME}={}", session_token(&session).await?).parse()?,
             );
+            let mut connection = db.pool.acquire().await?;
+            let accepted = signed_in_session(
+                &SessionLayer::new(db.pool.clone()),
+                &mut connection,
+                &headers,
+            )
+            .await?;
+            drop(connection);
+            assert_eq!(accepted.is_some(), survives, "{label}");
             let role: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT FROM account_roles WHERE account_id=$1)")
                     .bind(account)
