@@ -123,7 +123,7 @@ fn key_registry(
          "not_before":now.unix_timestamp() - 86400,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":if revoked { Some(now.unix_timestamp()) } else { None }},
         {"environment":"staging","key_id":"fixture-result","purpose":"result",
          "agent_id":"agent-a","epochs":[10],"public_key":URL_SAFE_NO_PAD.encode(result.verifying_key().as_bytes()),
-         "not_before":now.unix_timestamp() - 600,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
+         "not_before":now.unix_timestamp() - 86400,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
         {"environment":"staging","key_id":"fixture-successor","purpose":"result",
          "agent_id":"agent-b","epochs":[11],"public_key":URL_SAFE_NO_PAD.encode(successor.verifying_key().as_bytes()),
          "not_before":now.unix_timestamp() - 600,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
@@ -138,6 +138,64 @@ async fn gpo0_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
 #[tokio::test]
 async fn gpo0_account_ban_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
     postgres_replay_fixture("705").await
+}
+
+/// A staff ban whose receipt was lost: its evidence stays recordable and replayable.
+#[tokio::test]
+async fn gpo15_staff_ban_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("staff").await
+}
+
+/// The same for a correction of one character.
+#[tokio::test]
+async fn gpo2_staff_rename_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("rename").await
+}
+
+/// The world vector's delivery with a signed Agent result for one character.
+fn character_vector(vectors: &Value, name: &str) -> Value {
+    let (operation, permission, risk, params, result) = match name {
+        "staff" => (
+            "staff.ban",
+            "game.sanction.ban",
+            "R4",
+            json!({"sanction_id":"019a5620-0000-7000-8000-000000000014", "sanction_revision":3,
+                   "expires_at":null, "evidence_refs":["case:42"]}),
+            json!({"sanction_id":"019a5620-0000-7000-8000-000000000014", "sanction_revision":3,
+                   "enforcement":"applied"}),
+        ),
+        _ => (
+            catalog::RENAME,
+            "game.player.rename.staff",
+            "R3",
+            json!({"expected_character_revision":"8", "requested_name":"Aldric Vale",
+                   "evidence_ref":"case:42"}),
+            json!({"previous_name":"Test Character", "name":"Aldric Vale",
+                   "character_revision":"9", "projection_epoch":"1", "projection_revision":"9"}),
+        ),
+    };
+    let mut vector = vectors["704"].clone();
+    let request = &mut vector["historical_request"];
+    let digest = request["params"]["preview_digest"].take();
+    request["operation"] = json!(operation);
+    request["risk_class"] = json!(risk);
+    request["actor"]["permission"] = json!(permission);
+    request["target"]["character_id"] = json!("019a5620-0000-7000-8000-000000000012");
+    request["target"]["account_ref"] = json!("019a5620-0000-7000-8000-000000000013");
+    request["reason"]["ticket_ref"] = json!("CASE-42");
+    request["params"] = params;
+    request["params"]["preview_digest"] = digest;
+    let receipt = json!({
+        "request_id":request["request_id"], "admin_operation_id":request["admin_operation_id"],
+        "status":"succeeded", "error":null, "result":result,
+        "dry_run_preview":null, "game_ledger_id":null, "audit_event_ids":[],
+        "effective_revision":null, "progress":null, "completed_at":request["issued_at"],
+        "agent_id":"agent-a", "agent_build":"fixture", "signature":"",
+    });
+    vector["frame"]["payload"]["receipt_base64url"] =
+        json!(URL_SAFE_NO_PAD.encode(receipt.to_string()));
+    vector["frame"]["payload"]["evidence"]["receipt_kind"] = json!("agent_result");
+    vector
 }
 
 async fn postgres_replay_fixture(vector: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -204,9 +262,13 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     oteryn_db::migrate(pool).await?;
     let vectors: Value =
         serde_json::from_str(include_str!("../fixtures/replay/wire-704-705.json"))?;
-    let mut request = vectors[vector]["historical_request"].clone();
-    let mut evidence = vectors[vector]["frame"]["payload"]["evidence"].clone();
-    let fixture_receipt = vectors[vector]["frame"]["payload"]["receipt_base64url"]
+    let fixture = match vector {
+        "704" | "705" => vectors[vector].clone(),
+        name => character_vector(&vectors, name),
+    };
+    let mut request = fixture["historical_request"].clone();
+    let mut evidence = fixture["frame"]["payload"]["evidence"].clone();
+    let fixture_receipt = fixture["frame"]["payload"]["receipt_base64url"]
         .as_str()
         .ok_or(Error::Invalid)?;
     let mut receipt: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(fixture_receipt)?)?;
@@ -221,7 +283,8 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     sqlx::query(
         "INSERT INTO role_permissions(role_id,permission)
         SELECT id, unnest(ARRAY['game.world.config','game.world.read','game.ops.read',
-                                 'game.sanction.ban','game.sanction.read'])
+                                 'game.sanction.ban','game.sanction.read','game.player.read',
+                                 'game.player.rename.staff'])
         FROM roles WHERE key='game_operator' ON CONFLICT DO NOTHING",
     )
     .execute(pool)
@@ -230,7 +293,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .await?
         .replace_nanosecond(0)?;
     let issued = now
-        - if vector == "704" {
+        - if vector != "705" {
             Duration::hours(2)
         } else {
             Duration::seconds(12)
@@ -282,7 +345,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         (request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,dry_run,
          risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,canonical_envelope,signature,
          status,agent_id,delivered_at)
-         VALUES ($1,$13,$14,1,'command',$2,$3,$4,false,'R3',$5,$6,$7,$8,$9,$10,
+         VALUES ($1,$13,$14,1,'command',$2,$3,$4,false,$15,$5,$6,$7,$8,$9,$10,
                   'fixture-platform',$11,$12,'delivered','agent-a',$8)")
         .bind(work).bind(&request["target"]).bind(&request["params"])
         .bind(signer::params_digest(&canonical::Json(request["params"].clone()))?.as_slice())
@@ -291,7 +354,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .bind(signer::adm_x1_signing_bytes(&request)?)
         .bind(URL_SAFE_NO_PAD.decode(request["signature"].as_str().ok_or(Error::Invalid)?)?)
         .bind(request["admin_operation_id"].as_str().ok_or(Error::Invalid)?.parse::<Uuid>()?)
-        .bind(operation)
+        .bind(&operation).bind(request["risk_class"].as_str())
         .execute(pool).await?;
     sqlx::query(r#"INSERT INTO audit_log (action,target,before,after,request_id,actor) VALUES
         ('admin.control.transition',$1,'{"status":"queued"}','{"status":"delivered","owner_epoch":10}',$2,NULL),
@@ -318,7 +381,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     .execute(pool)
     .await?;
     receipt["completed_at"] = json!(signing_time(issued)?);
-    if world.is_none() {
+    if vector != "704" {
         sign(&mut receipt, 0x22)?;
     }
     let receipt = bytes(&receipt)?;
@@ -368,7 +431,11 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     };
     let ring = std::sync::Arc::new(ring);
     let signing = (ring.as_ref(), "platform-admin-signer-1");
-    let phase2 = store::Phase2Allowlist::new(vec!["world.state.set".into()])?;
+    let phase2 = store::Phase2Allowlist::new(vec![if world.is_some() {
+        operation.clone()
+    } else {
+        "world.state.set".into()
+    }])?;
     assert!(matches!(
         issue(pool, make(unscoped, &hash), signing, &keys, &phase2, None).await,
         Err(Error::Forbidden)
@@ -499,7 +566,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         sqlx::query(
             "UPDATE admin_control_agents SET advertised_operations=$1 WHERE agent_id='agent-a'",
         )
-        .bind(json!([{"operation":"world.state.set","operation_version":1,"kind":"command"}]))
+        .bind(json!([{"operation":operation,"operation_version":1,"kind":"command"}]))
         .execute(pool)
         .await?;
     } else {
@@ -814,7 +881,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     .await?;
     assert_eq!(frame_grants, 0);
     // Contract lines 123 and 166 require a separate frame-bound grant after staging.
-    let mut frame = vectors[vector]["frame"].clone();
+    let mut frame = fixture["frame"].clone();
     frame["dispatch_ref"] = json!(continuation_ref.to_string());
     frame["request_id"] = json!(continuation_assignment.delivery_id);
     frame["request_fingerprint"] = json!(continuation_assignment.request_fingerprint);

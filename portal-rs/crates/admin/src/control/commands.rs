@@ -742,7 +742,7 @@ impl Commands {
         op: &catalog::GameOperation,
         viewer: Uuid,
     ) -> Result<bool, CommandError> {
-        if self.command(op.name).is_err() {
+        if self.command(op.name).is_err() || staff::targets(op, &intent.target.0, viewer) {
             return Ok(false);
         }
         let now = OffsetDateTime::now_utc();
@@ -823,8 +823,11 @@ impl Commands {
             .fetch_one(&mut *tx)
             .await?;
         let mut intent: Intent = load_intent(&mut *tx, id).await?.ok_or(Error::NotFound)?;
+        if staff::targets(op, &intent.target.0, context.account) {
+            return Err(CommandError::Denied);
+        }
         if !matches!(action, Action::Cancel) {
-            parse_params(op, &intent.params.to_string())?;
+            staff::parse_intent(op, &intent)?;
         }
         let schedule = Self::schedule_in(&mut tx, id).await?;
         if (self.console_admission || review.binding.is_some())
@@ -856,7 +859,7 @@ impl Commands {
         }
         // Previously stored generic intents must not bypass the mapped world
         // observation or the Platform ownership rule when they are advanced.
-        parse_params(op, &intent.params.to_string())?;
+        staff::parse_intent(op, &intent)?;
         let world_link = world_preview(&mut *tx, id).await?;
         if !generic_command(op) && world_link.is_none() {
             return Err(Error::Conflict.into());
@@ -896,7 +899,9 @@ impl Commands {
         self.check_live_agent(&mut tx, op, &intent.target.0).await?;
         if !matches!(action, Action::Reject) {
             if is_staff(op) {
-                self.require_staff_intent(&mut tx, &intent, now).await?;
+                let confirming = matches!(action, Action::Confirm(_));
+                self.require_staff_intent(&mut tx, &mut intent, now, confirming)
+                    .await?;
             } else if correction::is_correction(op) {
                 self.require_correction(&mut tx, &intent.target.0, &intent.params)
                     .await?;
@@ -906,8 +911,8 @@ impl Commands {
         let approval = match action {
             Action::Confirm(reason) => {
                 let preview_id = requires_approval(op).then(Uuid::now_v7);
-                sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3 WHERE id=$1")
-                    .bind(id).bind(Json(&reason)).bind(Json(&actor)).execute(&mut *tx).await?;
+                sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3,params=$4 WHERE id=$1")
+                    .bind(id).bind(Json(&reason)).bind(Json(&actor)).bind(&intent.params).execute(&mut *tx).await?;
                 command_audit(
                     &mut tx,
                     id,
@@ -1353,8 +1358,22 @@ impl Intent {
             self.id,
             &self.operation,
             &self.target.0,
-            &self.params,
+            self.reviewed_params(false),
         ))?))
+    }
+
+    /// What a decision is bound to. A sanction revision exists only once the
+    /// requester confirmed, so the confirmation itself never depends on it.
+    fn reviewed_params(&self, review: bool) -> std::borrow::Cow<'_, Value> {
+        let staff = catalog::StaffOperation::lookup(&self.operation).is_some();
+        if review || !staff {
+            return std::borrow::Cow::Borrowed(&self.params);
+        }
+        let mut params = self.params.clone();
+        if let Some(params) = params.as_object_mut() {
+            params.remove("sanction_revision");
+        }
+        std::borrow::Cow::Owned(params)
     }
 
     fn validate_confirmation(&self, review: &Review) -> Result<(), Error> {
@@ -1374,7 +1393,7 @@ impl Intent {
             self.id,
             &self.operation,
             &self.target.0,
-            &self.params,
+            self.reviewed_params(review),
             preview,
             review,
         ))
@@ -1393,7 +1412,7 @@ impl Intent {
             verb,
             &self.operation,
             &self.target.0,
-            &self.params,
+            self.reviewed_params(review),
             review.then_some(&self.reason),
             schedule.map(|s| (s.due_at, if review { s.preview_id } else { None })),
         );

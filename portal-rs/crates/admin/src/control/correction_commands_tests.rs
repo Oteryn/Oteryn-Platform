@@ -49,6 +49,11 @@ impl Renames {
 
     /// Game publishes the character and a complete watermark, live for 30 seconds.
     async fn publish(&self, name: &str, character_revision: u64) -> TestResult {
+        self.publish_for(self.f.owner, name, character_revision)
+            .await
+    }
+
+    async fn publish_for(&self, owner: Uuid, name: &str, character_revision: u64) -> TestResult {
         self.f.refresh().await?;
         let revision = 1 + self
             .published
@@ -58,7 +63,7 @@ impl Renames {
         // The wire is strict about member order.
         let snapshot = format!(
             "{{\"contract_version\":2,\"operation\":\"PublishCharacterServiceStateV2\",\"source_authority\":\"{AUTHORITY}\",\"account_id\":\"{}\",\"character_id\":\"{}\",\"projection_epoch\":\"1\",\"projection_revision\":\"{revision}\",\"source_observed_at\":\"{at}\",\"character_revision\":\"{character_revision}\",\"world_id\":\"{}\",\"name\":\"{name}\",\"sex\":null,\"lifecycle\":\"ACTIVE\",\"deletion_operation_id\":null,\"deletion_scheduled_at\":null,\"deletion_effective_at\":null}}",
-            self.f.owner, self.f.character, self.f.world,
+            owner, self.f.character, self.f.world,
         );
         services.ingest(snapshot.as_bytes(), false).await?;
         let watermark = format!(
@@ -310,6 +315,39 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
         r.preview(requester, &rename("Aldric", 9)).await,
         Err(CommandError::Authorization(rbac::Error::Denied))
     ));
+    r.f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_rename_refuses_the_character_owner() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Renames::open().await?;
+    let f = &r.f;
+    let (requester, owner, approver) = (f.staff(78).await?, f.staff(79).await?, f.staff(80).await?);
+    f.give_character(owner.account).await?;
+    r.publish_for(owner.account, "Test Character", 8).await?;
+    assert!(matches!(
+        r.preview(owner, &rename("Aldric", 8)).await,
+        Err(CommandError::Denied)
+    ));
+    let id = r.preview(requester, &rename("Aldric", 8)).await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    r.game_preview(id).await?;
+    r.publish_for(owner.account, "Test Character", 8).await?;
+    let op = f.service.command(catalog::RENAME)?;
+    let intent = f.service.intent(id).await?;
+    assert!(!f.service.reviewable(&intent, op, owner.account).await?);
+    for action in [Action::Approve, Action::Reject] {
+        assert!(matches!(
+            advance_test(&f.service, owner, id, action).await,
+            Err(CommandError::Denied)
+        ));
+    }
+    assert!(f.store.get(id).await?.is_none());
+    assert_eq!(r.reasons().await?, ["denied", "denied", "denied"]);
+    advance_test(&f.service, approver, id, Action::Approve).await?;
+    assert!(f.store.get(id).await?.is_some());
     r.f.db.close().await;
     Ok(())
 }
