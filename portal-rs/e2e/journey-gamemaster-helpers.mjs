@@ -18,8 +18,6 @@ const seniorPermissions = [
   'game.player.item.compensate',
   'game.player.item.confiscate',
   'game.player.manage',
-  'game.player.item.compensate',
-  'game.player.item.confiscate',
   'game.player.moderate',
   'game.player.outfit.correct',
   'game.player.read',
