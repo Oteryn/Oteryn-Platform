@@ -18,6 +18,8 @@ const copy = {
     invalid: 'Check the target and parameters', receipt: 'Game receipt', again: 'Open a new preview to confirm it again',
     single: 'One person is enough', ready: 'Ready to carry out.', approval: 'second staff member',
     waiting: 'Waiting for the requester to carry it out', cancel: 'Cancel this command', cancelled: 'Cancelled',
+    refused: 'The game refused this check. Nothing was changed. This name is not available. Code: CHAR_CMD_NAME_UNAVAILABLE',
+    unconfirmed: 'The effect is unconfirmed',
     unavailable: 'The current name and state of this character cannot be confirmed right now.',
   },
   pl: {
@@ -25,6 +27,8 @@ const copy = {
     invalid: 'Sprawdź cel i parametry', receipt: 'Odpowiedź serwera gry', again: 'Otwórz nowy podgląd, aby potwierdzić ponownie',
     single: 'Wystarczy jedna osoba', ready: 'Gotowe do wykonania.', approval: 'drugą osobę',
     waiting: 'Czeka na wykonanie przez osobę zgłaszającą', cancel: 'Anuluj polecenie', cancelled: 'Anulowano',
+    refused: 'Gra odrzuciła to sprawdzenie. Niczego nie zmieniono. Ta nazwa jest niedostępna. Kod: CHAR_CMD_NAME_UNAVAILABLE',
+    unconfirmed: 'Skutek jest niepotwierdzony',
     unavailable: 'Nie można teraz potwierdzić obecnego imienia i stanu tej postaci.',
   },
 };
@@ -223,8 +227,10 @@ test('a rename that Game refused can be prepared again from the receipt @i18n', 
     await proveIdentity(page, requester, receipt, subject, game);
     await confirm(page, receipt, subject, game, subject.character);
     const [dryRun] = await game.poll();
-    await game.answer(dryRun, 'refusal');
+    await game.answer(dryRun, 'refusal:CHAR_CMD_NAME_UNAVAILABLE');
     expect((await page.goto(receipt.url)).status()).toBe(200);
+    await expect(page.getByRole('alert').filter({ hasText: copy[lang].refused })).toBeVisible();
+    await expect(page.locator('main')).not.toContainText(copy[lang].unconfirmed);
     const again = page.getByRole('link', { name: copy[lang].again, exact: true });
     await expect(again).toHaveAttribute('href', subject.path);
     await subject.refresh();

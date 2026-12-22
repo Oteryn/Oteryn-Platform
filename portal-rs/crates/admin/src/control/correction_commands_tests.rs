@@ -1397,3 +1397,34 @@ async fn postgres_item_previews_must_match_the_request() -> TestResult {
     r.f.db.close().await;
     Ok(())
 }
+
+/// Game refuses in its own words. The signed refusal settles the request, and
+/// a code outside the pinned contract does not.
+#[tokio::test]
+async fn postgres_staff_rename_settles_a_signed_domain_refusal() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(90).await?, f.staff(91).await?);
+    r.publish("Test Character", 8).await?;
+    let id = r.preview(requester, &rename("Aldric", 8)).await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    r.game_preview(id).await?;
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, id, Action::Approve).await?;
+    f.claim(id).await?;
+    for unknown in ["CHAR_CMD_UNHEARD_OF", "ADM_UNHEARD_OF", "unrecognised"] {
+        assert_eq!(f.refuse(id, unknown).await?, 400, "{unknown}");
+    }
+    assert_eq!(f.status(id).await?, Status::Delivered);
+    assert_eq!(f.refuse(id, "CHAR_CMD_NAME_UNAVAILABLE").await?, 200);
+    assert_eq!(f.status(id).await?, Status::Rejected);
+    let code: Option<String> =
+        sqlx::query_scalar("SELECT error_code FROM admin_control_results WHERE request_id=$1")
+            .bind(id)
+            .fetch_one(&f.db.pool)
+            .await?;
+    assert_eq!(code.as_deref(), Some("CHAR_CMD_NAME_UNAVAILABLE"));
+    r.f.db.close().await;
+    Ok(())
+}
