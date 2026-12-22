@@ -52,7 +52,7 @@ export async function exerciseCollection(request, locale, token, accountId, rout
           : 'crates/minigames/src/collection/http.rs:145';
         expect(response.status(), source).toBe(accountId && !cleanup ? 503 : 303);
         if (method === 'GET') await mirrorHead(request, path, target, response);
-        if (before) await verifyRefusal(before);
+        if (before) await verifyRefusal(before, [], response.status());
         if (!accountId) expect(response.headers().location).toBe(`/${locale}/login`);
         if (accountId && cleanup === 'battle') {
           const [row] = await query("SELECT state->>'outcome' AS outcome FROM collection_battles WHERE id=$1", [battle]);

@@ -2260,7 +2260,27 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 100,
+    "line": 99,
+    "action": "/console/commands/{id}",
+    "method": "POST",
+    "route_pattern": "/console/commands/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "acknowledge",
+      "action",
+      "binding",
+      "confirmation",
+      "receipt",
+      "review_digest"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/command_receipt.html",
+    "line": 114,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",

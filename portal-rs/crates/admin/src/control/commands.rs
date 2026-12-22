@@ -25,7 +25,9 @@ async fn load_intent<'e>(
 ) -> Result<Option<Intent>, sqlx::Error> {
     sqlx::query_as(
         "SELECT i.*, (SELECT actor FROM audit_log
-         WHERE request_id=i.id AND action='console.command.rejected') AS rejected_by
+         WHERE request_id=i.id AND action='console.command.rejected') AS rejected_by,
+         EXISTS (SELECT 1 FROM audit_log
+         WHERE request_id=i.id AND actor=i.requester AND action='console.command.cancelled') AS cancelled
          FROM admin_control_command_intents i WHERE i.id=$1",
     )
     .bind(id)
@@ -45,6 +47,40 @@ async fn immediate_preview_id<'e>(
     .fetch_optional(executor)
     .await?
     .flatten())
+}
+
+/// The successful Game dry run of this intent, still current and still what the actor reviewed.
+async fn bound_preview(
+    tx: &mut Tx<'_>,
+    intent: &Intent,
+    review: &Review,
+) -> Result<(Uuid, scheduled::PreviewReceipt, Vec<u8>), CommandError> {
+    ownership_lock(tx, true).await?;
+    let preview_id = immediate_preview_id(&mut **tx, intent.id)
+        .await?
+        .ok_or(Error::Unavailable)?;
+    let receipt = scheduled::preview_receipt(tx, preview_id)
+        .await?
+        .ok_or(Error::Unavailable)?;
+    let preview = scheduled::preview_digest(intent, None, &receipt)?;
+    review.check_digest(&digest_hex(&preview))?;
+    Ok((preview_id, receipt, preview))
+}
+
+async fn preview_bound(
+    tx: &mut Tx<'_>,
+    context: CheckContext,
+    id: Uuid,
+    receipt: &scheduled::PreviewReceipt,
+) -> Result<(), Error> {
+    command_audit(
+        tx,
+        id,
+        context.account,
+        "console.command.preview_bound",
+        json!({"agent_id": receipt.agent_id, "owner_epoch": receipt.owner_epoch.to_string()}),
+    )
+    .await
 }
 
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -86,6 +122,8 @@ pub(crate) struct Intent {
     pub approved_by: Option<Uuid>,
     pub dispatched: Option<Uuid>,
     pub rejected_by: Option<Uuid>,
+    /// Withdrawn by the requester before anything but a dry run was sent.
+    pub cancelled: bool,
 }
 
 const ALERT_ACK: &str = "ops.alerts.ack";
@@ -718,9 +756,9 @@ impl Commands {
     pub async fn pending(&self, viewer: Uuid, operations: &[&str]) -> Result<Vec<Intent>, Error> {
         self.enabled()?;
         Ok(sqlx::query_as(
-            "SELECT i.*, NULL::uuid AS rejected_by FROM admin_control_command_intents i
+            "SELECT i.*, NULL::uuid AS rejected_by, false AS cancelled FROM admin_control_command_intents i
              LEFT JOIN admin_control_scheduled_commands s ON s.intent_id=i.id
-             WHERE i.requester<>$1 AND i.operation=ANY($2) AND i.reason IS NOT NULL
+             WHERE i.requester<>$1 AND i.operation=ANY($2) AND i.operation<>$3 AND i.reason IS NOT NULL
              AND i.dispatched IS NULL AND i.created_at>clock_timestamp()-interval '15 minutes'
              AND NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=i.id
                              AND action='console.command.rejected')
@@ -734,6 +772,7 @@ impl Commands {
         )
         .bind(viewer)
         .bind(operations)
+        .bind(catalog::RENAME)
         .fetch_all(&self.pool)
         .await?)
     }
@@ -834,7 +873,7 @@ impl Commands {
         let schedule = Self::schedule_in(&mut tx, id).await?;
         if (self.console_admission || review.binding.is_some())
             && !matches!(action, Action::Cancel)
-            && (requires_approval(op) || schedule.is_some())
+            && (requires_preview(op) || schedule.is_some())
             && review.binding.as_deref()
                 != Some(
                     intent
@@ -856,6 +895,19 @@ impl Commands {
             return Ok(id);
         }
         if intent.replayed(context.account, op.minimum, &action)? {
+            tx.commit().await?;
+            return Ok(id);
+        }
+        // Withdrawing sends nothing, so it needs neither a live agent nor a step-up.
+        if matches!(action, Action::Cancel) {
+            command_audit(
+                &mut tx,
+                id,
+                context.account,
+                "console.command.cancelled",
+                json!({"operation": op.name}),
+            )
+            .await?;
             tx.commit().await?;
             return Ok(id);
         }
@@ -912,7 +964,7 @@ impl Commands {
         let mut reviewed_owner = None;
         let approval = match action {
             Action::Confirm(reason) => {
-                let preview_id = requires_approval(op).then(Uuid::now_v7);
+                let preview_id = requires_preview(op).then(Uuid::now_v7);
                 sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3,params=$4 WHERE id=$1")
                     .bind(id).bind(Json(&reason)).bind(Json(&actor)).bind(&intent.params).execute(&mut *tx).await?;
                 command_audit(
@@ -934,6 +986,38 @@ impl Commands {
                 None
             }
             Action::Cancel => return Err(Error::NotFound.into()),
+            Action::Execute => {
+                if !single_operator(op.name) {
+                    return Err(Error::NotFound.into());
+                }
+                let (preview_id, receipt, preview) =
+                    bound_preview(&mut tx, &intent, &review).await?;
+                preview_bound(&mut tx, context, id, &receipt).await?;
+                // The step-up of this action goes on the wire. The one given for
+                // the dry run stays in the confirmation audit.
+                sqlx::query(
+                    "UPDATE admin_control_command_intents SET requester_evidence=$2 WHERE id=$1",
+                )
+                .bind(id)
+                .bind(Json(&actor))
+                .execute(&mut *tx)
+                .await?;
+                command_audit(
+                    &mut tx,
+                    id,
+                    context.account,
+                    "console.command.executed",
+                    json!({
+                        "actor": actor, "reason": intent.reason, "preview_id": preview_id,
+                        "preview_digest": digest_hex(&preview),
+                    }),
+                )
+                .await?;
+                intent.requester_evidence = Some(Json(actor));
+                intent.params["preview_digest"] = receipt.preview["digest"].clone();
+                reviewed_owner = Some((receipt.agent_id, receipt.owner_epoch));
+                None
+            }
             Action::Approve | Action::Reject => {
                 for scope in permissions {
                     auth.check_subject_in(&mut tx, intent.requester, scope)
@@ -943,19 +1027,10 @@ impl Commands {
                 if !fresh_step(original.step_up_at.as_deref(), now) {
                     return Err(CommandError::Expired);
                 }
-                ownership_lock(&mut tx, true).await?;
-                let preview_id = immediate_preview_id(&mut *tx, id)
-                    .await?
-                    .ok_or(Error::Unavailable)?;
-                let receipt = scheduled::preview_receipt(&mut tx, preview_id)
-                    .await?
-                    .ok_or(Error::Unavailable)?;
-                let preview = scheduled::preview_digest(&intent, None, &receipt)?;
-                review.check_digest(&digest_hex(&preview))?;
                 let rejecting = matches!(action, Action::Reject);
+                let (_, receipt, preview) = bound_preview(&mut tx, &intent, &review).await?;
                 if !rejecting {
-                    command_audit(&mut tx, id, context.account, "console.command.preview_bound",
-                        json!({"agent_id": receipt.agent_id, "owner_epoch": receipt.owner_epoch.to_string()})).await?;
+                    preview_bound(&mut tx, context, id, &receipt).await?;
                 }
                 let approval = Approval {
                     approval_id: Uuid::now_v7(),
@@ -994,7 +1069,8 @@ impl Commands {
                 }
             }
         };
-        if !requires_approval(op) || approval.is_some() {
+        // Only the bound preview of an approval or of a single operator sets the owner.
+        if !requires_preview(op) || reviewed_owner.is_some() {
             self.dispatch(&mut tx, &intent, op, approval, intent.id)
                 .await?;
             if let Some((agent, epoch)) = reviewed_owner {
@@ -1053,7 +1129,7 @@ impl Commands {
         let reason = intent.reason.as_ref().ok_or(Error::Conflict)?.0.clone();
         let dry_run = id != intent.id;
         if !dry_run
-            && op.name == "node.drain"
+            && requires_second_person(op)
             && approval
                 .as_ref()
                 .is_none_or(|a| a.approver == intent.requester)
@@ -1311,6 +1387,8 @@ impl AnnouncementStatus {
 pub(crate) enum Action {
     Confirm(signer::Reason),
     Approve,
+    /// The requester of a single-operator command sends it after its Game preview.
+    Execute,
     Cancel,
     Reject,
 }
@@ -1340,6 +1418,7 @@ impl Action {
         match self {
             Self::Confirm(_) => "confirm",
             Self::Approve => "approve",
+            Self::Execute => "execute",
             Self::Reject => "reject",
             Self::Cancel => "cancel",
         }
@@ -1425,7 +1504,8 @@ impl Intent {
     }
 
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
-        (risk >= signer::RiskClass::R3 || self.operation == "node.drain")
+        !single_operator(&self.operation)
+            && (risk >= signer::RiskClass::R3 || self.operation == "node.drain")
             && self.ready_for_review(account, now)
     }
 
@@ -1434,8 +1514,35 @@ impl Intent {
             && self.reason.is_some()
             && self.dispatched.is_none()
             && self.rejected_by.is_none()
+            && !self.cancelled
             && self.created_at + Duration::minutes(15) > now
             && self.has_fresh_step(now)
+    }
+
+    /// Previewed by this account and still waiting for its confirmation.
+    pub(crate) fn confirmable(&self, account: Uuid, now: OffsetDateTime) -> bool {
+        self.requester == account
+            && self.reason.is_none()
+            && !self.closed()
+            && self.created_at + Duration::minutes(15) > now
+    }
+
+    /// Withdrawn or rejected before it was sent: no further decision.
+    fn closed(&self) -> bool {
+        self.cancelled || self.rejected_by.is_some()
+    }
+
+    /// Confirmed by this account and waiting for the same account to send it.
+    pub(crate) fn ready_to_execute(&self, account: Uuid, now: OffsetDateTime) -> bool {
+        self.reason.is_some() && self.withdrawable(account, now)
+    }
+
+    pub(crate) fn withdrawable(&self, account: Uuid, now: OffsetDateTime) -> bool {
+        single_operator(&self.operation)
+            && self.requester == account
+            && self.dispatched.is_none()
+            && !self.closed()
+            && self.created_at + Duration::minutes(15) > now
     }
 
     fn has_fresh_step(&self, now: OffsetDateTime) -> bool {
@@ -1450,9 +1557,20 @@ impl Intent {
         risk: signer::RiskClass,
         action: &Action,
     ) -> Result<bool, Error> {
+        let single = single_operator(&self.operation);
         match action {
-            Action::Cancel => Err(Error::NotFound),
+            Action::Execute | Action::Cancel if !single || self.requester != account => {
+                Err(Error::NotFound)
+            }
+            Action::Approve | Action::Reject if single => Err(Error::NotFound),
+            // Only the earlier two-person flow could reject a rename; that stays final.
+            Action::Execute | Action::Cancel if self.rejected_by.is_some() => Err(Error::Conflict),
+            Action::Cancel if self.dispatched.is_some() => Err(Error::Conflict),
+            Action::Cancel => Ok(self.cancelled),
             Action::Confirm(_) if self.requester != account => Err(Error::NotFound),
+            Action::Confirm(_) | Action::Execute if self.cancelled => Err(Error::Conflict),
+            Action::Execute if self.reason.is_none() => Err(Error::Conflict),
+            Action::Execute => Ok(self.dispatched.is_some()),
             Action::Confirm(reason) => match &self.reason {
                 Some(saved) if &saved.0 != reason => Err(Error::Conflict),
                 saved => Ok(saved.is_some()),
@@ -1549,8 +1667,20 @@ pub(super) fn command_authorizer(pool: &PgPool) -> rbac::Authorizer<web::PortalI
         })
 }
 
-pub(crate) fn requires_approval(op: &catalog::GameOperation) -> bool {
+/// Needs a Game dry run, a TOTP step-up and a decision bound to what was reviewed.
+pub(crate) fn requires_preview(op: &catalog::GameOperation) -> bool {
     op.minimum >= signer::RiskClass::R3 || op.name == "node.drain"
+}
+
+/// Needs a second person on top of [`requires_preview`].
+pub(crate) fn requires_second_person(op: &catalog::GameOperation) -> bool {
+    requires_preview(op) && !single_operator(op.name)
+}
+
+/// gpo-7: a staff rename "requires a successful Game dry run before execution
+/// and uses one requester". Every other previewed command needs two people.
+pub(crate) fn single_operator(operation: &str) -> bool {
+    operation == catalog::RENAME
 }
 
 pub(crate) fn panel_operation_supported(name: &str) -> bool {
@@ -1794,7 +1924,7 @@ pub(super) async fn actor_evidence(
     {
         return Err(CommandError::Sudo);
     }
-    let totp_time = if requires_approval(op) {
+    let totp_time = if requires_preview(op) {
         let bound = command_totp(&mut **tx, context, id).await?;
         let audited = recent_totp(
             tx,

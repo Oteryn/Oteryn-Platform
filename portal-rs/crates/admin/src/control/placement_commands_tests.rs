@@ -246,6 +246,14 @@ async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
             advance_test(&f.service, requester, id, Action::Approve).await,
             Err(CommandError::Store(Error::SelfApproval))
         ));
+        // Only a rename may be sent by one person.
+        for person in [requester, approver] {
+            assert!(matches!(
+                advance_test(&f.service, person, id, Action::Execute).await,
+                Err(CommandError::Store(Error::NotFound))
+            ));
+        }
+        assert!(f.store.get(id).await?.is_none(), "waits for approval");
         r.publish("Test Character", 8).await?;
         advance_test(&f.service, approver, id, Action::Approve).await?;
 

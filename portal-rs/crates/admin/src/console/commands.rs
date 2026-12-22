@@ -133,6 +133,7 @@ struct Detail {
     reason: Option<signer::Reason>,
     can_confirm: bool,
     can_approve: bool,
+    can_execute: bool,
     needs_sudo: bool,
     sudo_requires_totp: bool,
     requires_step_up: bool,
@@ -142,6 +143,8 @@ struct Detail {
     confirm_token: String,
     approve_token: String,
     reject_token: String,
+    execute_token: String,
+    single_operator: bool,
     status: String,
     result: Option<String>,
     csrf: String,
@@ -164,7 +167,9 @@ struct Detail {
 
 impl Detail {
     fn needs_totp(&self) -> bool {
-        (self.can_confirm || self.can_approve) && self.requires_step_up && !self.has_fresh_totp
+        (self.can_confirm || self.can_approve || self.can_execute)
+            && self.requires_step_up
+            && !self.has_fresh_totp
     }
 }
 
@@ -568,9 +573,7 @@ async fn render_detail(
         .is_none_or(|s| s.state == "pending" && s.cancellable());
     let can_confirm = enabled
         && pending
-        && fresh
-        && requester
-        && intent.reason.is_none()
+        && intent.confirmable(context.account, time::OffsetDateTime::now_utc())
         && announcement.is_none();
     let mut preview_issue = None;
     let (scheduled_preview, approval_digest) = if let Some((preview, digest)) = state
@@ -641,6 +644,10 @@ async fn render_detail(
             .reviewable(&intent, op, context.account)
             .await
             .map_err(|e| status(&e))?;
+    let single_operator = control::commands::single_operator(op.name);
+    let now = time::OffsetDateTime::now_utc();
+    let can_execute =
+        enabled && approval_digest.is_some() && intent.ready_to_execute(context.account, now);
     let mut result = None;
     let mut timed_out = false;
     let mut held = false;
@@ -789,19 +796,26 @@ async fn render_detail(
         text(lang, key)
     } else if intent.rejected_by.is_some() {
         text(lang, "commands-status-rejected")
+    } else if intent.cancelled {
+        text(lang, "commands-status-cancelled")
     } else if !fresh {
         text(lang, "commands-status-expired")
     } else if preview_issue.is_some() {
         text(lang, "commands-history-needs-reconfirmation")
     } else if intent.reason.is_some() && approval_digest.is_none() {
         text(lang, "commands-schedule-awaiting-preview")
+    } else if intent.reason.is_some() && single_operator {
+        text(lang, "commands-execute-ready")
     } else if intent.reason.is_some() {
         text(lang, "commands-pending")
     } else {
         text(lang, "commands-preview")
     };
-    let requires_step_up = control::commands::requires_approval(op);
-    let (needs_sudo, sudo_requires_totp, has_fresh_totp) = if can_confirm || can_approve {
+    let requires_step_up = control::commands::requires_preview(op);
+    let (needs_sudo, sudo_requires_totp, has_fresh_totp) = if can_confirm
+        || can_approve
+        || can_execute
+    {
         let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
         let mut connection = state
             .pool
@@ -855,8 +869,8 @@ async fn render_detail(
         approval_digest
     };
     let acknowledgement = ((requires_step_up || schedule.is_some())
-        && (can_confirm || can_approve))
-        .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve))
+        && (can_confirm || can_approve || can_execute))
+        .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve || can_execute))
         .transpose()?;
     let mut response = oteryn_web::render(&Detail {
         lang,
@@ -873,6 +887,7 @@ async fn render_detail(
         can_confirm,
         acknowledgement,
         can_approve,
+        can_execute,
         needs_sudo,
         sudo_requires_totp,
         requires_step_up,
@@ -888,6 +903,10 @@ async fn render_detail(
         reject_token: intent
             .decision_token("reject", schedule.as_ref())
             .map_err(|e| status(&e.into()))?,
+        execute_token: intent
+            .decision_token("execute", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
+        single_operator,
         status: status_label,
         result,
         csrf: csrf(&session).await?,
@@ -908,7 +927,10 @@ async fn render_detail(
             .as_ref()
             .filter(|_| op.name == "node.drain")
             .and_then(|s| s.preview_id),
-        can_cancel: requester && schedule.as_ref().is_some_and(Schedule::cancellable),
+        can_cancel: match &schedule {
+            Some(schedule) => requester && schedule.cancellable(),
+            None => intent.withdrawable(context.account, now),
+        },
         is_scheduled: schedule.is_some(),
         timed_out,
         message: error
@@ -1126,6 +1148,14 @@ enum Advance {
         confirmation: Option<String>,
         receipt: Option<Uuid>,
     },
+    Execute {
+        _csrf: String,
+        acknowledge: Option<String>,
+        review_digest: Option<String>,
+        binding: Option<String>,
+        confirmation: Option<String>,
+        receipt: Option<Uuid>,
+    },
     Cancel {
         _csrf: String,
     },
@@ -1193,6 +1223,11 @@ impl Advance {
                 receipt,
                 ..
             }
+            | Self::Execute {
+                confirmation,
+                receipt,
+                ..
+            }
             | Self::Reject {
                 confirmation,
                 receipt,
@@ -1233,12 +1268,12 @@ async fn advance(
     }
     let confirmation = match &form {
         Advance::Confirm { acknowledge, .. } => Some((acknowledge, false)),
-        Advance::Approve { acknowledge, .. } | Advance::Reject { acknowledge, .. } => {
-            Some((acknowledge, true))
-        }
+        Advance::Approve { acknowledge, .. }
+        | Advance::Execute { acknowledge, .. }
+        | Advance::Reject { acknowledge, .. } => Some((acknowledge, true)),
         Advance::Cancel { .. } => None,
     };
-    if (control::commands::requires_approval(op) || schedule.is_some())
+    if (control::commands::requires_preview(op) || schedule.is_some())
         && let Some((supplied, review)) = confirmation
         && !valid_acknowledgement(
             &intent,
@@ -1298,6 +1333,18 @@ async fn advance(
                 digest: review_digest,
             },
         ),
+        Advance::Execute {
+            review_digest,
+            binding,
+            ..
+        } => (
+            Action::Execute,
+            Review {
+                binding,
+                target: None,
+                digest: review_digest,
+            },
+        ),
         Advance::Cancel { .. } => (Action::Cancel, Review::default()),
         Advance::Reject {
             review_digest,
@@ -1343,7 +1390,10 @@ async fn sudo(
         .is_some_and(|s| !s.cancellable() || s.state != "pending")
         || intent.dispatched.is_some()
         || intent.rejected_by.is_some()
-        || (intent.requester == context.account && intent.reason.is_some())
+        || intent.cancelled
+        || (intent.requester == context.account
+            && intent.reason.is_some()
+            && !intent.ready_to_execute(context.account, time::OffsetDateTime::now_utc()))
     {
         return Err(StatusCode::CONFLICT);
     }
@@ -1382,7 +1432,7 @@ async fn sudo(
         .totp
         .as_deref()
         .filter(|value| value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit()));
-    let requires_totp = control::commands::requires_approval(op);
+    let requires_totp = control::commands::requires_preview(op);
     let Some(sudo_proof) = oteryn_identity::credentials::verify_sudo(
         &state.pool,
         &mut tx,
@@ -1577,6 +1627,7 @@ mod tests {
             can_confirm: false,
             acknowledgement: None,
             can_approve: false,
+            can_execute: false,
             needs_sudo: false,
             sudo_requires_totp: true,
             confirmation_target: None,
@@ -1584,6 +1635,8 @@ mod tests {
             confirm_token: String::new(),
             approve_token: String::new(),
             reject_token: String::new(),
+            execute_token: String::new(),
+            single_operator: false,
             status: text("en", &receipt_status(control::Status::Expired, false)),
             result: None,
             csrf: String::new(),
@@ -1610,6 +1663,73 @@ mod tests {
         assert!(html.contains("name=\"action\" value=\"approve\""));
         assert!(html.contains("name=\"action\" value=\"reject\""));
         assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
+        Ok(())
+    }
+
+    #[test]
+    fn rename_receipt_asks_only_its_requester() -> Result<(), askama::Error> {
+        for lang in ["en", "pl"] {
+            let mut receipt = restart_receipt();
+            receipt.lang = lang;
+            receipt.single_operator = true;
+            receipt.can_execute = true;
+            receipt.can_cancel = true;
+            // The step-up comes first, exactly as for an approval.
+            let html = receipt.render()?;
+            assert!(html.contains(crate::controls::http::CONSOLE_STEP_UP));
+            assert!(!html.contains("value=\"execute\""));
+            receipt.has_fresh_totp = true;
+            receipt.needs_sudo = true;
+            assert!(!receipt.render()?.contains("value=\"execute\""));
+            receipt.needs_sudo = false;
+            receipt.confirm_target = Some("character-1".into());
+            receipt.acknowledgement = Some("ack".into());
+            receipt.decision_digest = Some("reviewed".into());
+            receipt.execute_token = "bound".into();
+            receipt.schedule_issue = Some("issue".into());
+            receipt.status = text(lang, "commands-execute-ready");
+            let html = receipt.render()?;
+            for part in [
+                "name=\"action\" value=\"execute\"",
+                "name=\"binding\" value=\"bound\"",
+                "name=\"review_digest\" value=\"reviewed\"",
+                "name=\"acknowledge\" value=\"ack\" required",
+                "name=\"confirmation\" maxlength=\"256\" required",
+                "value=\"cancel\"",
+            ] {
+                assert!(html.contains(part), "{lang} {part}");
+            }
+            for key in ["commands-execute", "commands-withdraw"] {
+                assert!(html.contains(&format!(">{}</button>", text(lang, key))));
+            }
+            assert!(html.contains(&text(lang, "commands-execute-reconfirm")));
+            for key in [
+                "commands-pending",
+                "commands-self-approval",
+                "commands-approve",
+                "commands-schedule-reconfirm",
+                "commands-schedule-cancel",
+            ] {
+                assert!(!html.contains(&text(lang, key)), "{lang} {key}");
+            }
+            assert!(!html.contains("value=\"approve\""));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_form_is_bound_to_target_and_receipt() -> Result<(), serde_urlencoded::de::Error> {
+        let id = Uuid::now_v7();
+        let form: Advance = serde_urlencoded::from_str(&format!(
+            "action=execute&_csrf=t&confirmation=alpha&receipt={id}&binding=b&review_digest=d&acknowledge=a"
+        ))?;
+        assert!(form.confirms(id, Some("alpha")));
+        assert!(!form.confirms(id, Some("beta")));
+        assert!(!form.confirms(Uuid::now_v7(), Some("alpha")));
+        assert!(
+            serde_urlencoded::from_str::<Advance>("action=execute&_csrf=t&approve_binding=b")
+                .is_err()
+        );
         Ok(())
     }
 

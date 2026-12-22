@@ -16,8 +16,12 @@ WITH history AS (
             WHEN q.status='queued' THEN 'queued'
             WHEN q.status IN ('delivered','accepted','in_progress') THEN 'sent'
             WHEN s.state IN ('cancelled','needs-reconfirmation','scheduled') THEN s.state
+            WHEN i.operation=$8 AND EXISTS (SELECT 1 FROM audit_log
+                WHERE request_id=i.id AND actor=i.requester AND action='console.command.cancelled')
+                THEN 'cancelled'
             WHEN i.created_at+interval '15 minutes'<=clock_timestamp()
                 OR s.due_at<=clock_timestamp() THEN 'expired'
+            WHEN i.operation=$8 THEN 'pending-execution'
             ELSE 'pending-approval'
         END AS state
     FROM admin_control_command_intents i

@@ -21,7 +21,8 @@ pub mod wire;
 
 pub use ledger::{
     credit_reserved_payout_in, forfeit_reservation_to_house_in, incoming_capacity_in,
-    incoming_capacity_with_topup_in, refund_listing_deposit_in, reserve_incoming_in,
+    incoming_capacity_with_topup_in, refund_listing_deposit_in, refund_store_service_in,
+    release_store_service_in, reserve_incoming_in, reserve_store_service_in,
     reserved_incoming_capacity_in, unwind_purchase_reservations_in,
 };
 

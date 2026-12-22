@@ -399,7 +399,7 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
     ),
     rows!(
         "store_fulfilment_units",
-        "entitlement_id, line_id, unit_index, product_id, product_version, unit_kind, grant_key, grant_revision, quantity, state, created_at, updated_at"
+        "entitlement_id, line_id, unit_index, product_id, product_version, unit_kind, grant_key, grant_revision, quantity, state, refund_owed, created_at, updated_at"
     ),
     rows!(
         "store_orders",

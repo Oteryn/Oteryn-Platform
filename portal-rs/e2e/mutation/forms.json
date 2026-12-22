@@ -626,7 +626,29 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:100",
+      "source": "templates/admin/command_receipt.html:99",
+      "ordinal": 1,
+      "action": "/console/commands/{{ id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "review_digest",
+        "acknowledge",
+        "binding",
+        "receipt",
+        "confirmation"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "execute"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/command_receipt.html:114",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
