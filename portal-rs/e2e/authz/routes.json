@@ -16498,7 +16498,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/observability.rs:206",
+          "source": "crates/web/src/observability.rs:220",
           "guard": {
             "kind": "bearer"
           },
@@ -16512,7 +16512,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/observability.rs:206",
+          "source": "crates/web/src/observability.rs:220",
           "guard": {
             "kind": "bearer"
           },
