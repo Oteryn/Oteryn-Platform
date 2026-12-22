@@ -1374,9 +1374,21 @@ async fn coin_authorization_refuses_services_for_good() {
 #[tokio::test]
 async fn service_is_not_a_paid_purchase_for_referrals() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some(shop) = Shop::open(services()).await else {
+    let Some(mut shop) = Shop::open(services()).await else {
         return;
     };
+    // The campaign counts purchases only on connections that carry the deployment flag.
+    let options = sqlx::postgres::PgConnectOptions::clone(&shop.db.pool.connect_options());
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.options([
+            ("search_path", shop.db.schema.as_str()),
+            ("oteryn.referrals_enabled", "true"),
+        ]))
+        .await
+        .unwrap();
+    std::mem::replace(&mut shop.db.pool, pool).close().await;
+    shop.service = shop.db.service(services());
     let (buyer, inviter) = (uuid(ACCOUNT).unwrap(), Uuid::now_v7());
     sqlx::query(
         "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
