@@ -31,6 +31,9 @@ their path. `node --test ci-suites.test.mjs`, which the build job runs, fails
 when no CI job starts a `*.spec.mjs` file. Add a new spec file to a profile, or
 to `notInCi` with the reason. Ten specs of `authz/` are there as open work.
 
+The `login burst` suite measures many game logins that start at the same moment;
+see [Portal login burst](../../docs/testing/PORTAL_LOGIN_BURST.md).
+
 The launchers install the default legal pages after migrations in `local` and
 `testing`. With `OTERYN_ENV=preprod`, the cross-repository harness instead
 seeds approved signup fixtures in its fresh local database and checks both

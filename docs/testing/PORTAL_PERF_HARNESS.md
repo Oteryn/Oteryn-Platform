@@ -2,6 +2,8 @@
 
 The harness measures the [launch performance gate (§9.1) and public response budget (§8)](../architecture/OTERYN_PORTAL_RUST_PLAN.md#91-rollback-and-cutover-gate) against an already running, isolated staging fixture stack. The budget thresholds, operators, internal load multiplier, and Atlas download rate live in [budgets.json](../../portal-rs/e2e/perf/budgets.json).
 
+The [login burst](PORTAL_LOGIN_BURST.md) is a separate test: many players start a game login at the same moment instead of arriving at a fixed rate.
+
 ## Prepare the staging run
 
 - Use Node 22+, the locked dependencies in `portal-rs/e2e` (`npm ci`), and an installed Chromium selected by `CHROMIUM_PATH`. Use the same browser build, reference machine and CPU/GPU settings for comparisons. Trust the fixture CA in Chromium's certificate store. For Node HTTPS requests supply the fixture CA as `caFile`; the internal listener also requires the authorized fixture peer's `certFile` and `keyFile`.

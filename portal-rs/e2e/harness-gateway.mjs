@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url';
 import { clientId } from './gameapi-stack.mjs';
 import { probeStatus } from './support/probe-status.mjs';
 
-export async function withGatewayHarness({ steps, worldId, channelId, locale }, check) {
+// `origin` names a TLS edge that the caller runs in front of the portal, `binary` replaces the
+// portal binary, and `worker` also starts the worker.
+export async function withGatewayHarness({ steps, worldId, channelId, locale, origin: edgeOrigin, binary, worker = false }, check) {
   const names = ['HTTP', 'INTERNAL', 'ADMISSION', 'GATEWAY'];
   const reservations = names.map(() => createServer());
   let ports;
@@ -24,7 +26,7 @@ export async function withGatewayHarness({ steps, worldId, channelId, locale }, 
     await Promise.all(reservations.map(server => new Promise(resolve => server.close(resolve))));
   }
 
-  const origin = `http://127.0.0.1:${ports[0]}`;
+  const origin = edgeOrigin ?? `http://127.0.0.1:${ports[0]}`;
   const callback = `${origin}/${locale}/`;
   const scratch = await mkdtemp(path.join(tmpdir(), 'portal-e2e-gateway-'));
   try {
@@ -36,9 +38,11 @@ export async function withGatewayHarness({ steps, worldId, channelId, locale }, 
       /^PORTAL_E2E_(ADMIN_DATABASE_URL|BINARY|LLVM_BINARY|LLVM_PROFILES)$/.test(name)));
     const child = spawn(process.execPath, [
       fileURLToPath(new URL('./harness.mjs', import.meta.url)), '--gateway-login', '--seed-plan', plan,
+      ...worker ? ['--with-worker'] : [],
     ], {
       env: {
         ...env,
+        ...(binary && { PORTAL_E2E_BINARY: binary }),
         ...Object.fromEntries(names.map((name, i) => [`PORTAL_E2E_${name}_PORT`, ports[i]])),
         PORTAL_E2E_OUT: path.join(scratch, 'harness'),
         PORTAL_E2E_KEEP_DATABASE: '0',
