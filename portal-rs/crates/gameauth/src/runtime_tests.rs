@@ -577,7 +577,7 @@ async fn db_runtime_readers_in_open_transactions_share_the_assignment_lock() -> 
         .execute(&mut *writer)
         .await?;
     assert!(
-        assignment_matches(&mut writer, "node", &report, true)
+        assignment_matches(&mut writer, "node", &report)
             .await
             .is_err()
     );
