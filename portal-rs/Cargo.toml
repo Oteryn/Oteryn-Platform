@@ -51,48 +51,13 @@ serde_json_canonicalizer = "0.4.1"
 # Use the upstream TOML parser fix until it ships in an Askama release.
 askama = { git = "https://github.com/askama-rs/askama", rev = "3863808cf594054f7644979ed92caaafc878f378" }
 
-# Debug builds (local runs and every CI test shard) optimize the league snapshot validation
-# path. Without this, `oteryn-minigames` SeasonRow validation (per-character NFC and general
-# category checks) took about 93 ms per 1000-standing season in a debug build, so reading 14
-# full seasons came close to the 3 s league read bound and returned `Unavailable` on a loaded
-# runner (l5_league_fourteen_full_seasons_are_complete). Each override alone had no effect
-# (decode 92-93 ms per season); the three together bring it to about 17 ms.
-[profile.dev.package.oteryn-minigames]
-opt-level = 1
-
-# League ingest verifies an Ed25519 signature while holding its write fence;
-# unoptimized curve arithmetic made that hold approach the 100 ms lock bound.
-[profile.dev.package.curve25519-dalek]
+# Measurement branch: the build job of the workflow makes the binary with the dev
+# profile, so this profile takes the settings of the release profile.
+[profile.dev]
 opt-level = 3
-
-[profile.dev.package.ed25519-dalek]
-opt-level = 3
-
-[profile.dev.package.sha2]
-opt-level = 3
-
-[profile.dev.package.unicode-normalization]
-opt-level = 3
-
-[profile.dev.package.unicode-general-category]
-opt-level = 3
-
-# Browser qualification exercises the production Argon2id policy in a debug
-# build. Optimize the implementation so signing in several real fixture actors
-# fits the worker budget without changing the password-hash parameters.
-[profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
-opt-level = 3
-
-# Browser qualification uses the debug portal. Keep large editorial image
-# scans and re-encoding optimized there as they are in release builds.
-[profile.dev.package.image]
-opt-level = 2
-
-[profile.dev.package.oxiarc-jpeg]
-opt-level = 2
-
-[profile.dev.package.zune-jpeg]
-opt-level = 2
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = false
+incremental = false
+codegen-units = 16

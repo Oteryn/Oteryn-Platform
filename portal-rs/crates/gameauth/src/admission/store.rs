@@ -346,10 +346,12 @@ pub(super) async fn prepare_admission(
             }
         },
     };
+    let asked = std::time::Instant::now();
     sqlx::query("INSERT INTO native_admissions (attempt_ref, ticket_hash, request_digest, account_id, response_body, expires_at_ms, security_generation) VALUES ($1,$2,$3,$4,$5,$6,$7)")
         .bind(request.attempt_ref).bind(request.ticket_hash()).bind(request.digest()).bind(account.id).bind(&stored).bind(material.expires_at_ms)
         .bind(security_generation)
         .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
+    oteryn_db::burst::INSERT.waited(asked.elapsed());
     let response = final_validity(&mut tx, request, &response, material.expires_at_ms).await?;
     Ok(PreparedAttempt {
         commit: Some(tx),
@@ -401,10 +403,12 @@ pub(super) async fn finish_attempt<E: From<Error>>(
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Unavailable.into());
         }
+        let asked = std::time::Instant::now();
         tokio::time::timeout_at(deadline, tx.commit())
             .await
             .map_err(|_| Error::ReconciliationRequired)?
             .map_err(|_| Error::ReconciliationRequired)?;
+        oteryn_db::burst::COMMIT.waited(asked.elapsed());
     }
     attempt.response.finish().map_err(Into::into)
 }
@@ -434,8 +438,17 @@ async fn refusal_channels(
 /// later refund could not take back a refusal that the extra charge had caused.
 pub(super) async fn budget(pool: &PgPool, limit: u32) -> Result<(), Error> {
     use sha2::Digest;
-    let count: i64 = sqlx::query_scalar("INSERT INTO native_admission_budgets (credential_hash, window_start, requests) VALUES ($1, clock_timestamp(), 1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE native_admission_budgets.requests + 1 END, window_start = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE native_admission_budgets.window_start END RETURNING requests")
-        .bind(&sha2::Sha256::digest(b"native-admission-gateway")[..]).fetch_one(pool).await.map_err(|_| Error::Unavailable)?;
+    let asked = std::time::Instant::now();
+    let mut connection = pool.acquire().await.map_err(|_| Error::Unavailable)?;
+    let pooled = asked.elapsed();
+    let sent = std::time::Instant::now();
+    // The row is locked before RETURNING runs, so its clock marks the end of the wait.
+    let (count, locked, at): (i64, i64, i64) = sqlx::query_as("INSERT INTO native_admission_budgets (credential_hash, window_start, requests) VALUES ($1, clock_timestamp(), 1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE native_admission_budgets.requests + 1 END, window_start = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE native_admission_budgets.window_start END RETURNING requests, floor(extract(epoch FROM clock_timestamp() - statement_timestamp()) * 1000000)::bigint, floor(extract(epoch FROM clock_timestamp()) * 1000000)::bigint")
+        .bind(&sha2::Sha256::digest(b"native-admission-gateway")[..]).fetch_one(&mut *connection).await.map_err(|_| Error::Unavailable)?;
+    let statement = sent.elapsed();
+    drop(connection);
+    oteryn_db::burst::BUDGET_POOL.waited(pooled);
+    oteryn_db::burst::charge(count, at, locked, statement, pooled);
     if count > i64::from(limit) {
         Err(Error::RateLimited)
     } else {

@@ -8,6 +8,8 @@ import { now, Player } from './player.mjs';
 const preparing = 4;
 let stack;
 let burst;
+// The remembered device of each player, for a later burst.
+const devices = new Map();
 
 const handlers = {
   setup(message) {
@@ -27,18 +29,22 @@ const handlers = {
       const waiting = burst.players.values();
       await Promise.all(Array.from({ length: preparing }, async () => {
         for (const player of waiting) {
-          const { outcome, step, reason } = await player.run(['signIn'], now());
+          const { outcome, step, reason } = await player.run(stack.device ? ['signIn', 'enroll'] : ['signIn'], now());
+          devices.set(player.player.index, player.deviceCredential);
           if (outcome !== 'granted') failures.push({ step, reason });
           player.close();
         }
       }));
       burst.players = burst.players.map(player => Object.assign(new Player(player.player, stack), { accessToken: player.accessToken }));
     }
+    if (path === 'device') {
+      for (const player of burst.players) player.deviceCredential = devices.get(player.player.index);
+    }
     return { type: 'ready', failures };
   },
 
   async go({ at }) {
-    const steps = burst.path === 'full' ? ['signIn', 'enter'] : ['enter'];
+    const steps = { full: ['signIn', 'enter'], returning: ['enter'], device: ['enterDevice'] }[burst.path];
     const loop = monitorEventLoopDelay({ resolution: 10 });
     await delay(Math.max(0, at - now()));
     const cpu = process.cpuUsage();

@@ -15,6 +15,47 @@ use oteryn_identity::export;
 use oteryn_web::AppState;
 use tracing_subscriber::EnvFilter;
 
+/// Counts the waits for a database connection that the pool reports.
+struct ConnectionWaits;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ConnectionWaits {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Seconds(Option<f64>);
+        impl tracing::field::Visit for Seconds {
+            fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+                if field.name() == "acquired_after_secs" {
+                    self.0 = Some(value);
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        if event.metadata().target() != "sqlx::pool::acquire" {
+            return;
+        }
+        let mut seconds = Seconds(None);
+        event.record(&mut seconds);
+        if let Some(seconds) = seconds.0 {
+            oteryn_core::burst::CONNECTION.waited(std::time::Duration::from_secs_f64(seconds));
+        }
+    }
+}
+
+/// The same JSON log as before; the added pool events only go to the counters.
+fn start_logging() {
+    use tracing_subscriber::{
+        Layer, filter::Targets, layer::SubscriberExt, util::SubscriberInitExt,
+    };
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if let Ok(quiet) = "sqlx::pool::acquire=off".parse() {
+        filter = filter.add_directive(quiet);
+    }
+    let waits = Targets::new().with_target("sqlx::pool::acquire", tracing::Level::INFO);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().json().with_filter(filter))
+        .with(ConnectionWaits.with_filter(waits))
+        .init();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Serve,
@@ -178,12 +219,8 @@ async fn main() -> ExitCode {
         eprintln!("usage: oteryn-portal migrate");
         return ExitCode::from(2);
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .json()
-        .init();
+    start_logging();
+    oteryn_core::burst::start(arg.as_deref());
 
     if arg.as_deref() == Some("downloads-publish") {
         return oteryn_downloads::command::run().await;

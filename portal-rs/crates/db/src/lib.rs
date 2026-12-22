@@ -9,6 +9,7 @@ use sqlx::{
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub use oteryn_core::burst;
 mod display_name_cutover;
 
 /// Embedded migrations from `portal-rs/migrations`. Use [`migrate`] to apply
@@ -98,11 +99,18 @@ pub fn lazy_pool_sized(database_url: &str, max_connections: u32) -> Result<PgPoo
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(24);
-    Ok(PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect_lazy_with(
-            options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
-        ))
+    let mut pool = PgPoolOptions::new().max_connections(max_connections);
+    // Reports every wait for a connection; the binary counts the events.
+    if let Ok(level) = "info".parse() {
+        pool = pool.acquire_time_level(level);
+    }
+    burst::CONNECTION_LIMIT.fetch_max(
+        u64::from(pool.get_max_connections()),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    Ok(pool.connect_lazy_with(
+        options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
+    ))
 }
 
 /// Run database work within one acquisition and execution deadline, then

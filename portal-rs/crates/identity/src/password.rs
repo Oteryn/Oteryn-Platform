@@ -99,6 +99,8 @@ impl HashGate {
                 .await
                 .map_err(|_| Unavailable)?
         };
+        oteryn_db::burst::HASH_SLOT.waited(queued.elapsed());
+        oteryn_db::burst::HASH_LIMIT.store(self.limit as u64, Ordering::Relaxed);
         let waited = u64::try_from(queued.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.waited_micros.fetch_add(waited, Ordering::Relaxed);
         self.started.fetch_add(1, Ordering::Relaxed);

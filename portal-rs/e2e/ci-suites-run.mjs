@@ -81,7 +81,10 @@ async function runProfile(profile) {
 
 const args = process.argv.slice(2);
 if (args[0] === '--matrix') {
-  console.log(JSON.stringify({ include: Object.keys(legs).map(leg => ({ leg })) }));
+  console.log(JSON.stringify({ include: Object.keys(legs).filter(leg => leg === 'login-burst').map(leg => ({ leg })) }));
+} else if (args[0] === '--leg' && args[1] === 'login-burst') {
+  // Measurement branch: this leg compares several settings of one build.
+  await import('./login-burst/limits/run.mjs');
 } else {
   const names = args[0] === '--leg' ? legs[args[1]] : args;
   const selected = names?.map(name => profiles.find(profile => profile.name === name));

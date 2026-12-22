@@ -332,7 +332,9 @@ async fn track(
     }
     let request_id = Uuid::now_v7();
     request.extensions_mut().insert(RequestId(request_id));
-    let (mut response, panic_frame) = match catch_request(next.run(request)).await {
+    let method = request.method().clone();
+    let (caught, wall, cpu) = oteryn_db::burst::timed(catch_request(next.run(request))).await;
+    let (mut response, panic_frame) = match caught {
         Ok(response) => (response, None),
         Err(frame) => (
             (
@@ -380,6 +382,7 @@ async fn track(
             .entry("x-request-id")
             .or_insert(value);
     }
+    oteryn_db::burst::route(method.as_str(), route, wall, cpu);
     telemetry.measure(route, status, started.elapsed().as_secs_f64());
     response
 }

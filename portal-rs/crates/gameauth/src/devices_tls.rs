@@ -78,7 +78,15 @@ fn server_config(
 /// Serve native routes on an already bound listener; request trust is established by TLS.
 pub async fn serve(listener: tokio::net::TcpListener, config: rustls::ServerConfig, app: Router) {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let slots = Arc::new(tokio::sync::Semaphore::new(64));
+    use oteryn_core::burst;
+    use std::sync::atomic::Ordering::Relaxed;
+    // Measurement branch: the limit is a variable, 64 as in the product without it.
+    let limit = std::env::var("OTERYN_BURST_TLS_SLOTS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(64);
+    burst::TLS_LIMIT.store(limit as u64, Relaxed);
+    let slots = Arc::new(tokio::sync::Semaphore::new(limit));
     loop {
         let Ok((socket, peer)) = crate::accept::accept_with_retry(
             || listener.accept(),
@@ -89,15 +97,21 @@ pub async fn serve(listener: tokio::net::TcpListener, config: rustls::ServerConf
             return;
         };
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            burst::TLS_DROPPED.fetch_add(1, Relaxed);
             continue;
         };
+        let slot = burst::Slot::taken(limit.saturating_sub(slots.available_permits()));
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok(Ok(stream)) =
-                tokio::time::timeout(Duration::from_secs(5), acceptor.accept(socket)).await
-            else {
+            let _slot = slot;
+            let handshake = burst::TLS_HANDSHAKE.watch(tokio::time::timeout(
+                Duration::from_secs(5),
+                acceptor.accept(socket),
+            ));
+            let Ok(Ok(stream)) = handshake.await else {
+                burst::TLS_HANDSHAKE_FAILED.fetch_add(1, Relaxed);
                 return;
             };
             if stream.get_ref().1.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
@@ -123,7 +137,12 @@ pub async fn serve(listener: tokio::net::TcpListener, config: rustls::ServerConf
                 .header_read_timeout(Duration::from_secs(5))
                 .timer(hyper_util::rt::TokioTimer::new())
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(Duration::from_secs(60), connection).await;
+            if tokio::time::timeout(Duration::from_secs(60), connection)
+                .await
+                .is_err()
+            {
+                burst::TLS_EXPIRED.fetch_add(1, Relaxed);
+            }
         });
     }
 }

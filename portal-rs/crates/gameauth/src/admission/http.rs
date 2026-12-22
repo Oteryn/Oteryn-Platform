@@ -174,7 +174,7 @@ pub fn router(
     authority: Arc<dyn AdmissionAuthority>,
 ) -> Router {
     Router::new()
-        .route("/internal/v1/game-auth/native-admissions", post(handle))
+        .route("/internal/v1/game-auth/native-admissions", post(measured))
         .route("/internal/v1/game-auth/native-recoveries", post(recover))
         .route(
             "/internal/v1/game-auth/native-recoveries/revoke",
@@ -254,6 +254,11 @@ pub fn authenticated_release(routes: Router, tokens: Option<ServiceTokens>) -> R
     }))
 }
 
+async fn measured(app: State<App>, request: Request) -> Response {
+    oteryn_db::burst::ADMISSION
+        .watch(handle(app, request))
+        .await
+}
 async fn handle(State(app): State<App>, request: Request) -> Response {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     if let Err(refused) = authenticate(app.config.tokens.as_ref(), request.headers()) {

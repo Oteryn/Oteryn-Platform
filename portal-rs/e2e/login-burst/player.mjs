@@ -29,6 +29,10 @@ export class Player {
     this.agents = Object.fromEntries(['browser', 'api', 'gateway'].map(name => [name, new https.Agent({
       ca: stack.ca, servername: 'localhost', keepAlive: true, maxSockets: 1,
     })]));
+    // The device routes count requests by the address of the socket, so each player has its own.
+    if (stack.device) this.agents.device = new https.Agent({
+      ca: stack.ca, servername: 'localhost', keepAlive: true, maxSockets: 1, localAddress: player.deviceAddress,
+    });
   }
 
   close() {
@@ -40,10 +44,13 @@ export class Player {
     const record = { step };
     const started = performance.now();
     this.records.push(record);
+    let connecting = false;
     return new Promise((resolve, reject) => {
       const stop = error => {
         record.ms = performance.now() - started;
-        record.code = error.name === 'TimeoutError' ? 'timeout' : 'transport';
+        // A new device connection that ends before its handshake got no slot.
+        const dropped = agent === 'device' && connecting && record.handshakeMs === undefined && error.name !== 'TimeoutError';
+        record.code = error.name === 'TimeoutError' ? 'timeout' : dropped ? 'no_connection' : 'transport';
         reject(new Stop('failed', step, record.code));
       };
       const request = https.request({
@@ -52,7 +59,7 @@ export class Player {
         agent: this.agents[agent], signal: AbortSignal.timeout(requestDeadlineMs),
         headers: {
           host: target.host, 'user-agent': 'OterynLoginBurst/1', 'accept-language': 'en',
-          'x-forwarded-for': this.player.address, ...headers,
+          ...(agent !== 'device' && { 'x-forwarded-for': this.player.address }), ...headers,
           ...(body !== undefined && { 'content-length': Buffer.byteLength(body) }),
         },
       }, response => {
@@ -66,6 +73,7 @@ export class Player {
         });
       });
       request.once('socket', socket => {
+        connecting = socket.connecting;
         if (socket.connecting) socket.once('secureConnect', () => { record.handshakeMs = performance.now() - started; });
       });
       request.once('error', stop);
@@ -77,7 +85,15 @@ export class Player {
   // is recorded with its code and either repeated or ends the path.
   async #send(step, agent, url, options, status, attemptRef) {
     for (let attempt = 0; ; attempt += 1) {
-      const answer = await this.#exchange(step, agent, url, options);
+      let answer;
+      try {
+        answer = await this.#exchange(step, agent, url, options);
+      } catch (error) {
+        if (error.reason !== 'no_connection' || attempt === retryPausesMs.length) throw error;
+        this.retries += 1;
+        await delay(retryPausesMs[attempt]);
+        continue;
+      }
       if (answer.status === status) return answer;
       const { kind, code } = refusal(step, answer, attemptRef);
       Object.assign(answer.record, { kind, code });
@@ -159,7 +175,7 @@ export class Player {
 
   // Steps 2 to 4: character list, one-use ticket, admission grant.
   async enter() {
-    const { portal, gateway, route, login, ticketRequest } = this.stack;
+    const { portal, route, ticketRequest } = this.stack;
     const authorization = `Bearer ${this.accessToken}`;
     const listed = await this.#send('characters', 'api', `${portal}/api/v1/game-auth/native-characters`, { headers: { authorization } }, 200);
     this.#json('characters', listed, value => value.protocol_version === 2 && value.characters?.length === 1 &&
@@ -170,6 +186,39 @@ export class Player {
     }, 200);
     const { ticket } = this.#json('ticket', issued, value =>
       value.protocol_version === 1 && typeof value.ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.ticket));
+    await this.#admit(ticket);
+  }
+
+  async #deviceCall(step, route, authorization, body, valid) {
+    const answer = await this.#send(step, 'device', `${this.stack.device}/api/v1/game-auth/device-sessions${route}`, {
+      method: 'POST', headers: { authorization, 'content-type': 'application/json' }, body: JSON.stringify(body),
+    }, 200);
+    const value = this.#json(step, answer, found => found.protocol_version === 1 && typeof found.device_credential === 'string' && valid(found));
+    // Every answer replaces the credential of the device.
+    this.deviceCredential = value.device_credential;
+    return value;
+  }
+
+  // Remembers this device, while the access token is still unused.
+  async enroll() {
+    await this.#deviceCall('enroll', '', `Bearer ${this.accessToken}`, { protocol_version: 1, remember_device: true }, () => true);
+  }
+
+  // The same steps as enter(), with the remembered device in place of the access token.
+  async enterDevice() {
+    const body = { protocol_version: 1, client_id: this.stack.clientId };
+    const authorization = () => `OterynDevice ${this.deviceCredential}`;
+    await this.#deviceCall('device characters', '/native-characters', authorization(), body, value =>
+      value.characters?.length === 1 && value.characters[0].character_id === this.player.characterId);
+    const { ticket } = await this.#deviceCall('device ticket', '/tickets', authorization(), body, value =>
+      typeof value.ticket === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.ticket));
+    // The client needs this connection no longer, so it gives its slot back.
+    this.agents.device.destroy();
+    await this.#admit(ticket);
+  }
+
+  async #admit(ticket) {
+    const { gateway, route, login } = this.stack;
     this.attemptRef = uuid7();
     this.admission = await this.#send('gateway', 'gateway', `${gateway}/v1/login`, {
       method: 'POST', headers: { 'content-type': 'application/json' },

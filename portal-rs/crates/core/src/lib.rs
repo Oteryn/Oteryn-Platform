@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+pub mod burst;
 pub mod secret_file;
 
 /// World reads require at least one flag and every supplied flag must enable reads.

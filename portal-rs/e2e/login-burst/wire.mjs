@@ -83,6 +83,10 @@ export function refusal(step, { status, body, headers }, attemptRef) {
     if (status === 503) return body === '' ? { kind: 'retry', code: 'unavailable' } : { kind: 'malformed', code: 'unknown_body' };
     if (status === 429) return { kind: 'other', code: 'rate_limited' };
   }
+  if (step.startsWith('device ') || step === 'enroll') {
+    if (status === 503) return { kind: 'retry', code: 'unavailable' };
+    if (status === 429) return { kind: 'other', code: 'rate_limited' };
+  }
   const code = word(parse(body)?.error);
   if (step === 'token' && !code) return { kind: 'malformed', code: 'unknown_body' };
   // No contract names a 5xx for the browser pages or the token route.

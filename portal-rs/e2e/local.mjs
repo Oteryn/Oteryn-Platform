@@ -1,3 +1,5 @@
+// Measurement branch: the main corpus does not run here, so its runner is free at once.
+throw new Error('Not started on the measurement branch');
 // Disposable local services. Run only against a dedicated local PostgreSQL instance.
 import fs from 'node:fs';
 import path from 'node:path';

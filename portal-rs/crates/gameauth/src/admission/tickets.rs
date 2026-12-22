@@ -182,7 +182,7 @@ impl AdmissionAuthority for NativeTickets {
                 grant::select(db, runtime, world, request.channel_id, 0).await?
             };
             // The trust self-check is refreshed before the issuer clock is read.
-            signer.prepare_on(db).await?;
+            oteryn_db::burst::TRUST.watch(signer.prepare_on(db)).await?;
             let checked_at = grant::revalidate(db, runtime, world, &route, &report).await?;
             let iat = u64::try_from(checked_at).map_err(|_| Error::Unavailable)?;
             if request.protocol == 3 {
@@ -201,7 +201,9 @@ impl AdmissionAuthority for NativeTickets {
             })?;
             let expires_at = iat + u64::from(ttl);
             require_live_feed(db, &self.projection_authority).await?;
-            let token = signer.sign_async(&payload, expires_at, iat).await?;
+            let token = oteryn_db::burst::SIGN
+                .watch(signer.sign_async(&payload, expires_at, iat))
+                .await?;
             grant::revalidate(db, runtime, world, &route, &report).await?;
             if request.protocol == 3 {
                 grant::unshared(db, world, route.channel, &route.endpoint).await?;

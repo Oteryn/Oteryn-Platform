@@ -271,10 +271,12 @@ async fn write_reservation<S: KeyStorage + Send + 'static>(
 ) -> Result<(), Error> {
     crate::blocking::run(move || {
         let _permit = permit;
-        ring.lock()
-            .map_err(|_| Error::Unavailable)?
-            .reserve(expires_at.saturating_add(RESERVE_SECONDS))
-            .map_err(|error| signing_refusal(error, Error::Unavailable))
+        oteryn_db::burst::SIGN_WORK.work(|| {
+            ring.lock()
+                .map_err(|_| Error::Unavailable)?
+                .reserve(expires_at.saturating_add(RESERVE_SECONDS))
+                .map_err(|error| signing_refusal(error, Error::Unavailable))
+        })
     })
     .await
     .map_err(|_| Error::Unavailable)?

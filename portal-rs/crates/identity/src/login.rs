@@ -155,15 +155,19 @@ async fn verify_authorized(
     // The password verifier compares derived hashes in constant time. Missing accounts
     // perform the same policy-cost verification in the same queue; CPU work never blocks
     // the async executor.
+    let asked = std::time::Instant::now();
     let (verified, replacement) = gate
         .run(move || {
-            let verified = password::verify(&input.password, &hash);
-            let replacement = if upgrade_hash && verified && password::needs_rehash(&hash) {
-                Some(password::hash(&input.password))
-            } else {
-                None
-            };
-            (verified, replacement)
+            oteryn_db::burst::HASH_START.waited(asked.elapsed());
+            oteryn_db::burst::HASH.work(move || {
+                let verified = password::verify(&input.password, &hash);
+                let replacement = if upgrade_hash && verified && password::needs_rehash(&hash) {
+                    Some(oteryn_db::burst::REHASH.work(|| password::hash(&input.password)))
+                } else {
+                    None
+                };
+                (verified, replacement)
+            })
         })
         .await?;
     let Some(account) = account.filter(|_| verified) else {

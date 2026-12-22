@@ -17,14 +17,18 @@ import { localPostgresUrl } from '../postgres-url.mjs';
 import { mailSinkOptions } from '../support/mail-sink.mjs';
 import { uuid7 } from '../support/bazaar-game.mjs';
 import { startGame } from './game.mjs';
+import { counterDelta } from './limits/report.mjs';
 import { now } from './player.mjs';
 import { openFileLimit, ownConnections, running, sampleDatabase, sampleProcesses, servicePids } from './sampler.mjs';
 import { markdown, summarize, target } from './stats.mjs';
 
 // Undefined leaves the setting out, so the portal uses its own default of 600.
-const budgets = [{ limit: 120, setting: '120' }, { limit: 600, setting: undefined }];
+// limits/run.mjs names the settings of one configuration and a directory for the counters.
+const limits = process.env.PORTAL_E2E_BURST_LIMITS ? JSON.parse(process.env.PORTAL_E2E_BURST_LIMITS) : undefined;
+const budgets = limits ? [{ limit: 2000, setting: '2000' }] : [{ limit: 120, setting: '120' }, { limit: 600, setting: undefined }];
+const paths = limits ? ['full', 'returning', 'device'] : ['full', 'returning'];
 // The first account of each size: only the last burst repeats the accounts of the others.
-const sizes = [{ players: 50, first: 0 }, { players: 200, first: 50 }, { players: 500, first: 250 }, { players: 1000, first: 0 }];
+const sizes = limits?.sizes ?? [{ players: 50, first: 0 }, { players: 200, first: 50 }, { players: 500, first: 250 }, { players: 1000, first: 0 }];
 const accounts = Math.max(...sizes.map(size => size.first + size.players));
 const generators = 4;
 const answerDeadlineMs = 10 * 60_000;
@@ -46,7 +50,7 @@ async function freePorts(count) {
 // The harness passes on only the variables it knows. The deployment sets the others on the
 // services, so a launcher adds them; `exec` keeps the process id for the sampling. The worker
 // does not start with account login on and no mail server.
-function writeLauncher(file, setting, mail) {
+function writeLauncher(file, setting, mail, devicePort) {
   const quote = value => `'${value.replaceAll("'", `'\\''`)}'`;
   writeFileSync(file, [
     '#!/bin/sh',
@@ -57,6 +61,15 @@ function writeLauncher(file, setting, mail) {
     `export OTERYN_SMTP_USERNAME=${quote(mail.username)} OTERYN_SMTP_PASSWORD=${quote(mail.password)}`,
     'export OTERYN_SMTP_FROM=portal@local.test OTERYN_MAIL_FROM=portal@local.test',
     ...setting ? [`export PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE=${setting}`] : [],
+    ...limits ? [
+      `export OTERYN_DATABASE_MAX_CONNECTIONS=${limits.pool} OTERYN_BURST_TLS_SLOTS=${limits.slots}`,
+      `export OTERYN_BURST_FILE=${quote(path.join(limits.counters, 'counters'))}`,
+      'if [ "$1" = serve ]; then',
+      `  export OTERYN_NATIVE_TLS_BIND=127.0.0.1:${devicePort} OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED=true`,
+      '  export OTERYN_NATIVE_TLS_CERT_FILE="$OTERYN_INTERNAL_TLS_CERT_FILE" OTERYN_NATIVE_TLS_KEY_FILE="$OTERYN_INTERNAL_TLS_KEY_FILE"',
+      '  export OTERYN_NATIVE_DEVICE_PROJECTION_AUTHORITY="$OTERYN_LCFA_SOURCE_AUTHORITY"',
+      'fi',
+    ] : [],
     `exec ${quote(process.env.PORTAL_E2E_BINARY)} "$@"`, '',
   ].join('\n'), { mode: 0o755 });
 }
@@ -98,23 +111,60 @@ async function createPlayers(database, template, secret) {
     .map(({ id, email, index }) => ({ index, email, password: secret, accountId: id, characterId: uuid7(), name: `Burst${letters(index)}` }));
 }
 
+// Publishes one Character through the producer and copies its snapshot for the others: the
+// producer may send only some hundred a minute.
+async function seedCharacters(database, game, players) {
+  await game.publishCharacters(players.slice(0, 1));
+  const [first, ...others] = players;
+  const lists = ['accountId', 'characterId', 'name'].map(name => others.map(player => player[name]));
+  await database.query(`INSERT INTO account_character_snapshots
+      (account_id, source_authority, projection_epoch, projection_revision, source_observed_at, content_digest)
+    SELECT account, source_authority, projection_epoch, projection_revision, source_observed_at, content_digest
+    FROM account_character_snapshots, unnest($2::uuid[]) account WHERE account_id = $1`, [first.accountId, lists[0]]);
+  await database.query(`INSERT INTO account_characters (account_id, character_id, world_id, name, availability)
+    SELECT account, character, $1, name, 'AVAILABLE' FROM unnest($2::uuid[], $3::uuid[], $4::text[]) row (account, character, name)`,
+  [worldId, ...lists]);
+  await database.query('ANALYZE account_character_snapshots, account_characters');
+}
+
+// The services write their counters five times a second, so half a second later a file is complete.
+async function readCounters() {
+  if (!limits) return {};
+  await delay(500);
+  return Object.fromEntries(['serve', 'worker', 'gateway'].map(role =>
+    [role, JSON.parse(readFileSync(path.join(limits.counters, `counters.${role}`), 'utf8'))]));
+}
+
+// Jiffies of the whole host: user, nice, system, idle, iowait, irq, softirq, steal.
+const hostTicks = () => readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1, 9).map(Number);
+function hostUse(before, after, seconds) {
+  const ticks = after.map((value, index) => value - before[index]);
+  const all = ticks.reduce((sum, value) => sum + value, 0);
+  const busy = all - ticks[3] - ticks[4] - ticks[7];
+  return { cpuSeconds: round(busy / 100), busyShare: round(busy / 100 / seconds / os.cpus().length), stealShare: round(ticks[7] / all) };
+}
+
 async function measure({ budget, path: kind, players, fleet, database, sampling, groups, game }) {
   const shares = fleet.map((_, share) => players.filter((_, index) => index % fleet.length === share));
   const ready = await Promise.all(fleet.map((process, index) => process.ask({ type: 'load', path: kind, players: shares[index] })));
   // Stands for a minute without logins: every burst starts with a full admission budget.
   await database.query('DELETE FROM native_admission_budgets');
   await delay(2000);
+  const countersBefore = await readCounters();
   game.beats();
+  const hostBefore = hostTicks();
   const stopDatabase = sampleDatabase(sampling);
   const stopProcesses = sampleProcesses(groups);
   const at = now() + 1000;
-  let done, system, samples;
+  let done, system, samples, hostAfter;
   try {
     done = await Promise.all(fleet.map(process => process.ask({ type: 'go', at })));
   } finally {
     system = stopProcesses();
+    hostAfter = hostTicks();
     samples = await stopDatabase();
   }
+  const countersAfter = await readCounters();
   const results = done.flatMap(message => message.results);
   const { rows: [counter] } = await database.query('SELECT requests::int FROM native_admission_budgets');
   const { rows: admissions } = await database.query(
@@ -127,6 +177,11 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
       counted: counter?.requests ?? 0, preparation: ready.flatMap(message => message.failures),
     }),
     system, database: samples, heartbeats: game.beats(),
+    ...limits && {
+      counters: Object.fromEntries(Object.keys(countersAfter).map(role => [role, counterDelta(countersBefore[role], countersAfter[role])])),
+      // Over the span of the burst, which starts a second after the first sample.
+      host: hostUse(hostBefore, hostAfter, Math.max(1, ...results.map(result => result.wholeMs ?? 0)) / 1000),
+    },
     load: {
       processes: load.map(process => Object.fromEntries(Object.entries(process).map(([name, value]) => [name, round(value)]))),
       // One busy thread per process is the ceiling. Past this mark part of the time is ours, not the portal's.
@@ -136,7 +191,7 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
   };
 }
 
-async function runStack({ budget, ports: [portalPort, gatewayPort], mail, callback, secret, report, result, save }) {
+async function runStack({ budget, ports: [portalPort, gatewayPort, devicePort], mail, callback, secret, report, result, save }) {
   const phases = {};
   result.phaseSeconds[budget.limit] = phases;
   const timed = async (name, work) => {
@@ -185,11 +240,12 @@ async function runStack({ budget, ports: [portalPort, gatewayPort], mail, callba
 
     game = await startGame(report, route);
     const players = await timed('accounts', () => createPlayers(database, report.seed.player.accountId, secret));
-    await timed('characters', () => game.publishCharacters(players));
+    await timed('characters', () => limits ? seedCharacters(database, game, players) : game.publishCharacters(players));
     const { input } = read('../../crates/gateway/tests/fixtures/go_vectors.jsonl').trim().split('\n')
       .map(line => JSON.parse(line)).find(vector => vector.kind === 'request' && vector.output);
     const stack = {
       portal: `https://localhost:${portalPort}`, gateway: `https://localhost:${gatewayPort}`,
+      ...limits && { device: `https://localhost:${devicePort}` },
       ca: readFileSync(report.caFile, 'utf8'), clientId, callback, route, login: JSON.parse(input),
       ticketRequest: read('../../../docs/contracts/fixtures/native-oauth-ticket-v1/ticket-request.json'),
       admissionKey: { kid: report.admissionKey.keyId, x: report.admissionKey.publicKey },
@@ -198,11 +254,12 @@ async function runStack({ budget, ports: [portalPort, gatewayPort], mail, callba
 
     let source = 0;
     for (const size of sizes) {
-      for (const kind of ['full', 'returning']) {
+      for (const kind of paths) {
         // Every player of every burst has its own client address, as at the real edge.
         const chosen = players.slice(size.first, size.first + size.players).map(player => {
           source += 1;
-          return { ...player, address: `10.${20 + (source >> 16)}.${(source >> 8) & 255}.${source & 255}` };
+          const rest = `${20 + (source >> 16)}.${(source >> 8) & 255}.${source & 255}`;
+          return { ...player, address: `10.${rest}`, deviceAddress: `127.${rest}` };
         });
         const burst = await timed(`${kind} ${size.players}`, () =>
           measure({ budget, path: kind, players: chosen, fleet, database, sampling, groups, game }));
@@ -248,13 +305,13 @@ test('players that start together all reach their admission', async ({}, info) =
 
   try {
     for (const budget of budgets) {
-      const [mailPort, ...ports] = await freePorts(3);
+      const [mailPort, ...ports] = await freePorts(4);
       const mail = { port: mailPort, username: 'local', password: password() };
       const secret = password();
       // The launcher holds the password of the mail receiver, so it stays out of the uploaded directory.
       const launcherDirectory = mkdtempSync(path.join(os.tmpdir(), 'login-burst-launcher-'));
       const binary = path.join(launcherDirectory, 'portal');
-      writeLauncher(binary, budget.setting, mail);
+      writeLauncher(binary, budget.setting, mail, ports[2]);
       const steps = [
         { name: 'player', entity: 'account', args: { email: 'burst-template@example.invalid', password: secret, locale: 'en' } },
         { entity: 'oauth-native-client', args: { clientId } },
@@ -281,6 +338,8 @@ test('players that start together all reach their admission', async ({}, info) =
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
     await info.attach('login-burst.json', { path: file, contentType: 'application/json' });
   }
+  // The limits runner judges its runs itself: refused players are a result there.
+  if (limits) return;
   expect(result.violations).toEqual([]);
   expect(result.bursts).toHaveLength(budgets.length * sizes.length * 2);
 });
