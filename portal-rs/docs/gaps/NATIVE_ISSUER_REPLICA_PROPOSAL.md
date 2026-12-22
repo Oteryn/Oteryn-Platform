@@ -71,6 +71,12 @@ time then comes from one of these:
   the switch to a new key, waiting 5 s (old trust cache) + 30 s (longest grant) +
   5 s + clock uncertainty covers every grant, whatever was signed. That is
   40 seconds plus clock uncertainty, and nothing has to be recorded per grant.
+  `last_expiry` then no longer decides when a key may retire. The switch records
+  one absolute "not before" time, taken from the database clock, and retirement
+  compares the database clock with it. A restart of the custody command must not
+  move that time earlier. If the clock steps back after the switch, the wait gets
+  longer. A clock that was ahead at the switch and is then corrected is covered
+  only up to the clock uncertainty; a larger step needs an operator's decision.
 - **B2, reservations in the database.** Each issuer keeps its reserved bound in a
   row of its own. This is more precise than needed and adds state to clean up.
 
@@ -78,7 +84,10 @@ B1 needs one new fact in the trust registry: which trusted key is current. Today
 both keys of a rotation are trusted and only custody knows which one signs. An
 issuer would then sign only with the key the registry calls current, and re-sign
 with either trusted key. It also needs a way to load a new key file: a restart
-per issuer is enough, one after the other.
+per issuer is enough, one after the other. An issuer keeps the private key in
+memory, so after a retirement or an emergency revocation every issuer must also
+restart, or drop the key, before the key counts as removed. The registry check
+stops new signatures before that.
 
 Every issuer host holds the private key and its wrapping key. A second host
 therefore doubles the places the key can leak from.
@@ -116,8 +125,8 @@ first signature after a start confirms custody with one write.
 2. Registry: record the current key of each scope, with the same revision witness
    as the trust set.
 3. Custody: read-only open for issuers, a single writing command, and removal of
-   `last_expiry` updates from issuers. The file format can stay, because the
-   field remains valid as a lower bound.
+   `last_expiry` updates from issuers. The file format can stay, but
+   the field must no longer be used for retirement: without updates it is too low.
 4. Readiness: today it proves that custody is writable. For a read-only issuer it
    must instead prove that the loaded key is the registry's current key.
 5. Tests: two issuers on one database (one attempt, one grant, same bytes on
@@ -131,7 +140,7 @@ first signature after a start confirms custody with one write.
 | §9.1 | The private key may exist in up to N named issuer runtimes, each with its own service user, read-only key file and wrapping-key delivery. One separate custody command is the only writer. |
 | §9.2 | The registry marks one trusted key of a scope as current. The issuer self-check also requires that the key it signs with is current. The limit of two trusted keys stays. |
 | §9.3 step 4 | The switch is a registry change. Issuers load the new key file before it. |
-| §9.3 step 5 | Retire at the switch + 5 s trust cache + 30 s longest grant + 5 s + clock uncertainty, instead of from the last signed attempt. Emergency revocation is unchanged. |
+| §9.3 step 5 | Retire at the switch + 5 s trust cache + 30 s longest grant + 5 s + clock uncertainty, recorded at the switch as one absolute time on the database clock, instead of from `last_expiry`. Then restart every issuer, so that none keeps the old key in memory. Emergency revocation is unchanged in the registry and needs the same restart. |
 | §17A.6 | A second host needs the mutual TLS of U14 between Gateway and issuer, and a way for the Gateway to choose an issuer. |
 | §17A.7 | "One writer at a time" stays true for the custody command; issuers become readers. Define key file delivery and access audit per host. |
 | §19.5 | The same rules apply to the recovery scope on its own, with its own files and current key. |

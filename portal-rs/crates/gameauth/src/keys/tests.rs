@@ -601,17 +601,31 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
     assert!(matches!(unavailable, Err(Error::Unavailable)));
     assert_eq!(fs::read(&path)?, persisted);
 
-    // Readiness retries on the running signer. A concurrent grant must retain
+    // Readiness retries on the running signer.
+    readiness.release_ready().await?;
+    drop(signer);
+
+    // A reopened signer must write before its first grant. That grant must retain
     // its newer expiry across either ordering of the two custody writes.
-    let payload = format!(r#"{{"new":true,"exp":{}}}"#, now + 30);
+    let signer = open_signer()?;
+    let readiness: &dyn GrantSigner = &signer;
+    signer.prepare().await?;
+    let issued = db.now().await?;
+    let payload = format!(r#"{{"new":true,"exp":{}}}"#, issued + 30);
     let (ready, token) = tokio::join!(
         readiness.release_ready(),
-        signer.sign_async(payload.as_bytes(), now + 30, now),
+        signer.sign_async(payload.as_bytes(), issued + 30, issued),
     );
     ready?;
     let token = token?;
     let (input, _) = token.rsplit_once('.').ok_or("missing signature")?;
     drop(signer);
+    let ring = Keyring::open_scoped(settings.clone(), scope, storage()?)?;
+    assert!(
+        ring.record(&key.key_id)?.last_expiry > issued + 30,
+        "the reservation is durable"
+    );
+    drop(ring);
 
     let restarted = open_signer()?;
     restarted.release_ready().await?;
@@ -624,12 +638,16 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
         previous
     );
     assert_eq!(
-        restarted.resign_async(input, now + 30, replayed_at).await?,
+        restarted
+            .resign_async(input, issued + 30, replayed_at)
+            .await?,
         token
     );
-    // The reserved custody bound is higher, but this grant ends at `now + 30`.
+    // The reserved custody bound is higher, but this grant ends at `issued + 30`.
     assert!(matches!(
-        restarted.resign_async(input, now + 31, replayed_at).await,
+        restarted
+            .resign_async(input, issued + 31, replayed_at)
+            .await,
         Err(Error::ReconciliationRequired)
     ));
     registry.revoke(&key.key_id).await?;

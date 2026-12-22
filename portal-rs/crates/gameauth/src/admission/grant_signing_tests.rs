@@ -216,6 +216,54 @@ async fn an_exhausted_range_is_renewed_once_and_signs_nothing_before_it_is_durab
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trust_refresh_during_the_write_does_not_refuse_the_waiting_request() -> TestResult {
+    // One second passed for the registry while the request waited.
+    let (disk, key, signer) = provision()?;
+    disk.stall();
+    let mut requests = burst(&signer, 1, NOW);
+    disk.started(SETUP_WRITES + 1).await?;
+    observe(&signer, trust(NOW + 1, &[&key])?)?;
+    disk.resume();
+    let token = requests.join_next().await.ok_or("request")???;
+    input(&key, &token)?;
+
+    // A snapshot from further ahead than the wait explains is refused as before.
+    let (disk, key, signer) = provision()?;
+    disk.stall();
+    let mut requests = burst(&signer, 1, NOW);
+    disk.started(SETUP_WRITES + 1).await?;
+    observe(&signer, trust(NOW + PATIENCE.as_secs() + 5, &[&key])?)?;
+    disk.resume();
+    let refused = requests.join_next().await.ok_or("request")??;
+    assert_eq!(refused, Err(Error::Unavailable));
+
+    // So is a key that lost its trust during the wait.
+    let (disk, _, signer) = provision()?;
+    disk.stall();
+    let mut requests = burst(&signer, 1, NOW);
+    disk.started(SETUP_WRITES + 1).await?;
+    observe(&signer, trust(NOW + 1, &[])?)?;
+    disk.resume();
+    let refused = requests.join_next().await.ok_or("request")??;
+    assert_eq!(refused, Err(Error::Unavailable));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_request_leaves_its_write_to_the_next_one() -> TestResult {
+    let (disk, key, signer) = provision()?;
+    disk.stall();
+    let mut cancelled = burst(&signer, 1, NOW);
+    disk.started(SETUP_WRITES + 1).await?;
+    cancelled.shutdown().await;
+    let waiting = burst(&signer, BURST, NOW);
+    disk.resume();
+    assert_eq!(all(&key, waiting).await?.len(), BURST);
+    assert_eq!(disk.writes(), SETUP_WRITES + 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signatures_inside_the_range_need_no_write_or_custody_lock() -> TestResult {
     let (disk, key, signer) = provision()?;
     sign(&signer, BURST, NOW, TTL).await?;

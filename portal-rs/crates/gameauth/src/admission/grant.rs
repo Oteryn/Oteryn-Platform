@@ -193,15 +193,24 @@ impl<S: KeyStorage> KeyringSigner<S> {
     }
     /// Signs from the last durable state, without I/O and next to any other
     /// signature. `None` when the expiry must be reserved first. The flag tells
-    /// that the reserved range runs out soon.
+    /// that the reserved range runs out soon. `waited` is the time since `now` was
+    /// read, when the caller waited for a write in between.
     fn sign_live(
         &self,
         payload: &[u8],
         expires_at: u64,
         now: u64,
+        waited: Option<Duration>,
     ) -> Result<Option<(String, bool)>, Error> {
         let refused = |error: keys::KeyError| signing_refusal(error, Error::Unavailable);
         let trust = self.trusted(Error::Unavailable)?;
+        // Another request may have refreshed the trust during the wait. `now` then
+        // follows that snapshot, by no more than the measured wait: both are whole
+        // seconds, so one more second can lie between them.
+        let now = waited.map_or(now, |waited| {
+            let latest = now.saturating_add(waited.as_secs()).saturating_add(1);
+            now.max(trust.observed_at().min(latest))
+        });
         self.live
             .with(|live| -> Result<Option<(String, bool)>, Error> {
                 let kid = live.active_key_id().ok_or(Error::Unavailable)?;
@@ -304,12 +313,13 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
         now: u64,
     ) -> Future<'a, String> {
         Box::pin(async move {
-            let signed = match self.sign_live(payload, expires_at, now)? {
+            let asked = Instant::now();
+            let signed = match self.sign_live(payload, expires_at, now, None)? {
                 Some(signed) => signed,
                 None => {
                     self.reserve(expires_at).await?;
                     // Trust and key state are checked again after the wait.
-                    self.sign_live(payload, expires_at, now)?
+                    self.sign_live(payload, expires_at, now, Some(asked.elapsed()))?
                         .ok_or(Error::Unavailable)?
                 }
             };
@@ -364,7 +374,8 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
     }
     /// Blocks on custody I/O when the expiry must be reserved first.
     fn sign(&self, payload: &[u8], expires_at: u64, now: u64) -> Result<String, Error> {
-        if let Some((token, _)) = self.sign_live(payload, expires_at, now)? {
+        let asked = Instant::now();
+        if let Some((token, _)) = self.sign_live(payload, expires_at, now, None)? {
             return Ok(token);
         }
         self.ring
@@ -372,7 +383,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
             .map_err(|_| Error::Unavailable)?
             .reserve(expires_at.saturating_add(RESERVE_SECONDS))
             .map_err(|error| signing_refusal(error, Error::Unavailable))?;
-        self.sign_live(payload, expires_at, now)?
+        self.sign_live(payload, expires_at, now, Some(asked.elapsed()))?
             .map(|(token, _)| token)
             .ok_or(Error::Unavailable)
     }
