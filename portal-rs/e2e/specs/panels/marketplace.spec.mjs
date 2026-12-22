@@ -5,8 +5,8 @@ import {actor as gameActor, listing} from '../../game-sim-helpers.mjs';
 
 const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
 const labels = {
-  pl: {title: 'Aktywność na Bazarze', matched: 'Dopasowano', leading: 'Prowadzisz w licytacji', outbid: 'W licytacji prowadzi inny gracz', unavailable: /Operacje gry.*są niedostępne/},
-  en: {title: 'Bazaar activity', matched: 'Matched', leading: 'You are the highest bidder', outbid: 'Another player leads the auction', unavailable: /Live Game custody.*unavailable/},
+  pl: {title: 'Aktywność na Bazarze', matched: 'Dopasowano', leading: 'Prowadzisz w licytacji', outbid: 'W licytacji prowadzi inny gracz', settling: 'Licytacja zamknięta, trwa rozliczenie', unavailable: /Operacje gry.*są niedostępne/},
+  en: {title: 'Bazaar activity', matched: 'Matched', leading: 'You are the highest bidder', outbid: 'Another player leads the auction', settling: 'The auction is closed and being settled', unavailable: /Live Game custody.*unavailable/},
 };
 
 async function actor(db, context, locale) {
@@ -107,6 +107,8 @@ test('a bidder sees their place in item and character auctions @i18n @layout', a
   const route = `/${lang}/account/bazaar/activity`;
   const db = pool();
   const [item, character] = [randomUUID(), randomUUID()];
+  // Longer than any digit run in an identifier or a timestamp.
+  const leaderMaximum = '913913913913913';
   try {
     const seller = await actor(db, page.context(), lang);
     const bidder = await actor(db, page.context(), lang);
@@ -116,8 +118,8 @@ test('a bidder sees their place in item and character auctions @i18n @layout', a
     ]) {
       await db.query(
         `INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state,leader,leader_max,reservation)
-         VALUES ($1,$2,$3,'auction',$4,117,false,now()+interval '1 day','active',$5,913,$1)`,
-        [id, seller.id, kind, currency, leader],
+         VALUES ($1,$2,$3,'auction',$4,117,false,now()+interval '1 day','active',$5,$6,$1)`,
+        [id, seller.id, kind, currency, leader, leaderMaximum],
       );
       await db.query(
         `INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
@@ -131,8 +133,17 @@ test('a bidder sees their place in item and character auctions @i18n @layout', a
     const bid = listing => page.locator(`[data-activity="bids"] [data-listing="${listing}"]`);
     await expect(bid(item)).toContainText(label.leading);
     await expect(bid(character)).toContainText(label.outbid);
-    await expect(page.locator('main')).not.toContainText('913');
+    await expect(page.locator('main')).not.toContainText(leaderMaximum);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(info.project.use.viewport.width);
+
+    // Bidding is over, but the listing stays active until it is settled.
+    await db.query("UPDATE bazaar_listings SET ends_at=now()-interval '1 minute' WHERE id = ANY($1)", [[item, character]]);
+    expect((await page.goto(route)).status()).toBe(200);
+    for (const listing of [item, character]) {
+      await expect(bid(listing)).toContainText(label.settling);
+      await expect(bid(listing)).not.toContainText(label.leading);
+      await expect(bid(listing)).not.toContainText(label.outbid);
+    }
 
     await seller.signIn();
     expect((await page.goto(route)).status()).toBe(200);

@@ -658,6 +658,7 @@ bazaar-activity-settlement_refused = Delivery refused
 bazaar-activity-settlement_payout_refused = Gold payout refused
 bazaar-activity-bid_leading = You are the highest bidder
 bazaar-activity-bid_outbid = Another player leads the auction
+bazaar-activity-bid_settling = The auction is closed and being settled
 bazaar-activity-bid_won = You won the auction
 bazaar-activity-bid_lost = Another player won the auction
 bazaar-activity-bid_closed = The auction ended without a sale

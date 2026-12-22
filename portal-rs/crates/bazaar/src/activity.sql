@@ -93,15 +93,27 @@ WITH owned_listings AS (
                              AND o.intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN')))
 ), bid_standing AS (
     -- The bidder's place in an auction. The leader's identity and maximum stay private.
-    SELECT id AS listing_id,
-           CASE WHEN state IN ('cancelled', 'expired', 'annulled') THEN 'bid_closed'
-                WHEN leader IS NULL THEN NULL
-                WHEN state = 'active' THEN CASE WHEN leader = $1 THEN 'bid_leading' ELSE 'bid_outbid' END
-                WHEN state IN ('matched', 'awaiting_delivery', 'completed')
-                    THEN CASE WHEN leader = $1 THEN 'bid_won' ELSE 'bid_lost' END
+    -- Only the payer learns that funding failed; everyone else sees a closed auction
+    -- being settled until the listing itself ends.
+    SELECT l.id AS listing_id,
+           CASE WHEN l.state IN ('cancelled', 'expired', 'annulled') THEN 'bid_closed'
+                WHEN l.state = 'active' AND funding.state IN ('payment-annulled', 'funding-failed')
+                    THEN 'bid_closed'
+                WHEN l.state = 'active' AND (l.ends_at <= statement_timestamp()
+                        OR coalesce(a.cancel_requested, false)
+                        OR EXISTS (SELECT 1 FROM bazaar_auction_payment_windows w
+                                   WHERE w.listing_id = l.id))
+                    THEN 'bid_settling'
+                WHEN l.leader IS NULL THEN NULL
+                WHEN l.state = 'active'
+                    THEN CASE WHEN l.leader = $1 THEN 'bid_leading' ELSE 'bid_outbid' END
+                WHEN l.state IN ('matched', 'awaiting_delivery', 'completed')
+                    THEN CASE WHEN l.leader = $1 THEN 'bid_won' ELSE 'bid_lost' END
            END AS standing
-    FROM bazaar_listings
-    WHERE form = 'auction' AND ($2 IS NULL OR id = $2)
+    FROM bazaar_listings l
+    LEFT JOIN bazaar_authority_assets a ON a.listing_id = l.id
+    LEFT JOIN auction_funding funding ON funding.listing_id = l.id AND funding.buyer = $1
+    WHERE l.form = 'auction' AND ($2 IS NULL OR l.id = $2)
 ), activity AS (
     SELECT 0 AS section, l.id, l.id AS listing, l.kind::text AS kind,
            l.currency::text AS currency, l.price AS amount,

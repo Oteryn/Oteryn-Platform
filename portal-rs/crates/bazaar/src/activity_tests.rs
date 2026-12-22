@@ -317,6 +317,25 @@ async fn check_funding_activity(
         .bind(losing_bidder)
         .execute(pool)
         .await?;
+        sqlx::query(
+            "INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
+             VALUES (uuidv7(),$1,$2,100,'winning-bid',$2,100,'2019-12-31')",
+        )
+        .bind(listing)
+        .bind(buyer)
+        .execute(pool)
+        .await?;
+        // Failed funding clears the leader; every other step keeps it.
+        if scenario != "failure" {
+            sqlx::query(
+                "UPDATE bazaar_listings SET leader=$2,leader_max=100,reservation=$3 WHERE id=$1",
+            )
+            .bind(listing)
+            .bind(buyer)
+            .bind(reservation)
+            .execute(pool)
+            .await?;
+        }
         if matches!(scenario, "open" | "elapsed" | "annulment") {
             let key: Uuid = sqlx::query_scalar(
                 "INSERT INTO bazaar_auction_payment_windows
@@ -458,12 +477,37 @@ async fn check_funding_activity(
             assert_eq!(html.contains("Bid recorded"), expected == StatusCode::OK);
             assert!(!html.contains(label), "{scenario}: private funding state");
         }
+        let (payer, others) = match scenario {
+            "open" | "elapsed" => ("bid_settling", "bid_settling"),
+            "failure" | "annulment" => ("bid_closed", "bid_settling"),
+            _ => ("bid_won", "bid_lost"),
+        };
+        for (cookie, standing) in [(buyer_cookie, payer), (losing_cookie.as_str(), others)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{ROUTE}?listing={listing}"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+            assert_eq!(html.matches("data-standing").count(), 1, "{scenario}");
+            assert!(
+                html.contains(&format!("data-standing=\"{standing}\"")),
+                "{scenario}: expected {standing}"
+            );
+        }
     }
     Ok(())
 }
 
-/// Own bids, both listing kinds: (kind, currency, state, leader, English, Polish).
+/// Longer than any digit run in an identifier or a timestamp.
+const LEADER_MAXIMUM: i64 = 913_913_913_913_913;
+
+/// Own bids, both listing kinds: (kind, currency, state, phase, leader, English, Polish).
 type Standing = (
+    &'static str,
     &'static str,
     &'static str,
     &'static str,
@@ -471,11 +515,12 @@ type Standing = (
     &'static str,
     &'static str,
 );
-const STANDINGS: [Standing; 9] = [
+const STANDINGS: [Standing; 13] = [
     (
         "character",
         "coins",
         "active",
+        "open",
         Some(true),
         "You are the highest bidder",
         "Prowadzisz w licytacji",
@@ -484,6 +529,7 @@ const STANDINGS: [Standing; 9] = [
         "item",
         "gold",
         "active",
+        "open",
         Some(false),
         "Another player leads the auction",
         "W licytacji prowadzi inny gracz",
@@ -492,6 +538,7 @@ const STANDINGS: [Standing; 9] = [
         "item",
         "coins",
         "awaiting_delivery",
+        "open",
         Some(true),
         "You won the auction",
         "Wygrana licytacja",
@@ -500,6 +547,7 @@ const STANDINGS: [Standing; 9] = [
         "character",
         "gold",
         "completed",
+        "open",
         Some(true),
         "You won the auction",
         "Wygrana licytacja",
@@ -508,6 +556,7 @@ const STANDINGS: [Standing; 9] = [
         "character",
         "coins",
         "completed",
+        "open",
         Some(false),
         "Another player won the auction",
         "Licytację wygrał inny gracz",
@@ -516,6 +565,7 @@ const STANDINGS: [Standing; 9] = [
         "item",
         "coins",
         "cancelled",
+        "open",
         Some(true),
         "The auction ended without a sale",
         "Licytacja zakończona bez sprzedaży",
@@ -524,6 +574,7 @@ const STANDINGS: [Standing; 9] = [
         "character",
         "gold",
         "expired",
+        "open",
         None,
         "The auction ended without a sale",
         "Licytacja zakończona bez sprzedaży",
@@ -532,11 +583,48 @@ const STANDINGS: [Standing; 9] = [
         "character",
         "coins",
         "annulled",
+        "open",
         None,
         "The auction ended without a sale",
         "Licytacja zakończona bez sprzedaży",
     ),
-    ("item", "gold", "active", None, "", ""),
+    ("item", "gold", "active", "open", None, "", ""),
+    (
+        "character",
+        "coins",
+        "active",
+        "ended",
+        Some(true),
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "item",
+        "gold",
+        "active",
+        "ended",
+        Some(false),
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "item",
+        "coins",
+        "active",
+        "cancelling",
+        Some(true),
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
+    (
+        "character",
+        "gold",
+        "active",
+        "cancelling",
+        None,
+        "The auction is closed and being settled",
+        "Licytacja zamknięta, trwa rozliczenie",
+    ),
 ];
 
 async fn check_bid_standing(pool: &PgPool) -> TestResult {
@@ -544,15 +632,15 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
     let (bidder, bidder_cookie) = signed_in(pool).await?;
     let (rival, _) = signed_in(pool).await?;
     let app = router(pool.clone(), true);
-    for (kind, currency, state, leads, en, pl) in STANDINGS {
+    for (kind, currency, state, phase, leads, en, pl) in STANDINGS {
         let listing = Uuid::now_v7();
         let leader = leads.map(|own| if own { bidder } else { rival });
         sqlx::query(
             "INSERT INTO bazaar_listings
                (id,owner,kind,form,currency,price,accept_offers,ends_at,state,leader,leader_max,reservation)
              VALUES ($1,$2,$3::text::bazaar_kind,'auction',$4::text::bazaar_currency,100,false,
-                     now()+interval '1 day',$5::text::bazaar_state,$6,
-                     CASE WHEN $6 IS NOT NULL THEN 913 END,CASE WHEN $6 IS NOT NULL THEN $1 END)",
+                     now()+CASE WHEN $7 THEN interval '-1 minute' ELSE interval '1 day' END,
+                     $5::text::bazaar_state,$6,CASE WHEN $6 IS NOT NULL THEN $8 END,CASE WHEN $6 IS NOT NULL THEN $1 END)",
         )
         .bind(listing)
         .bind(seller)
@@ -560,8 +648,22 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
         .bind(currency)
         .bind(state)
         .bind(leader)
+        .bind(phase == "ended")
+        .bind(LEADER_MAXIMUM)
         .execute(pool)
         .await?;
+        if phase == "cancelling" {
+            sqlx::query(
+                "INSERT INTO bazaar_authority_assets
+                   (listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,
+                    session_hash,quantity,publication_consent,input_binding,cancel_requested)
+                 VALUES ($1,uuidv7(),uuidv7(),uuidv7(),uuidv7(),1,$2,1,true,'standing-test',true)",
+            )
+            .bind(listing)
+            .bind([0_u8; 32].as_slice())
+            .execute(pool)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
              VALUES ($1,$2,$3,371,'standing-test',$3,100,now())",
@@ -588,15 +690,15 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
                 assert_eq!(
                     html.contains("data-standing"),
                     shown,
-                    "{lang}: {kind} {state} {leads:?}"
+                    "{lang}: {kind} {state} {phase} {leads:?}"
                 );
                 assert_eq!(
                     shown && html.contains(expected),
                     shown,
-                    "{lang}: {kind} {state} {leads:?}"
+                    "{lang}: {kind} {state} {phase} {leads:?}"
                 );
                 // The rival's private maximum stays private.
-                assert!(!html.contains("913"));
+                assert!(!html.contains(&LEADER_MAXIMUM.to_string()));
                 assert!(!html.contains(&rival.to_string()));
             }
         }
