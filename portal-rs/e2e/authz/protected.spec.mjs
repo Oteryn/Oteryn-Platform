@@ -3,7 +3,7 @@ import { mirrorHead } from './head.mjs';
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import { query, sudoFields } from '../staff-rbac-helpers.mjs';
-import { actorDefinitions, csrfPage, openActor, sessionHash as hashSession } from './actors.mjs';
+import { actorDefinitions, csrfPage, openActor, permits, sessionHash as hashSession } from './actors.mjs';
 import { assertRefusalState, database } from './database.mjs';
 import { editorialRoutes, exerciseEditorial } from './editorial.mjs';
 
@@ -29,11 +29,7 @@ function expectedRead(fixture, definition) {
   if (definition.restricted && fixture.restrictedStatus) return fixture.restrictedStatus;
   const { guard } = fixture;
   if (guard.kind !== 'staff') return fixture.status;
-  const permits = permission => definition.permissions.includes(permission);
-  const allowed = guard.all.every(permits)
-    && (!guard.any || guard.any.some(permits))
-    && (!guard.anyAll || guard.anyAll.some(group => group.every(permits)));
-  return allowed ? fixture.status : fixture.deniedStatus;
+  return permits(guard, definition.permissions) ? fixture.status : fixture.deniedStatus;
 }
 
 test.describe('protected reads and identity writes', () => {

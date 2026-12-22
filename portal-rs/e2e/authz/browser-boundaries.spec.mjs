@@ -4,6 +4,7 @@ import { expect, test } from '@playwright/test';
 import { png } from '../content-helpers.mjs';
 import { matchedRouteHeader, publicRegistrations } from '../sec-headers/registrations.mjs';
 import { csrfPage, openActor } from './actors.mjs';
+import { withEmailChangeWorker } from './email-change-worker.mjs';
 import { staffLogin } from '../staff-login.mjs';
 
 const cases = JSON.parse(readFileSync(new URL('./browser-boundaries.json', import.meta.url)));
@@ -90,7 +91,7 @@ test('browser boundary writes enforce guest, account, and CSRF refusals', async 
   // Each malformed request has its own trusted source in the local reverse proxy.
   // Locale aliases share the same recovery and signup abuse budgets.
   const subnet = randomInt(256);
-  await withActors(locale, async (guest, player) => {
+  await withEmailChangeWorker(() => withActors(locale, async (guest, player) => {
     const guestToken = await csrfPage(guest, '/' + locale + '/login');
     const playerToken = await csrfPage(player, '/' + locale + '/');
     for (const [index, raw] of cases.filter(row => row.method !== 'GET').entries()) {
@@ -110,7 +111,7 @@ test('browser boundary writes enforce guest, account, and CSRF refusals', async 
         expect.soft(matches, 'Axum registration for ' + target).toContain(row.path);
       });
     }
-  });
+  }));
 });
 
 test('metrics require the configured bearer for GET and HEAD', async ({ request }) => {
