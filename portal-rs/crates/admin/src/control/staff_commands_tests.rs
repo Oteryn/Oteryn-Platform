@@ -1,6 +1,9 @@
 use super::super::staff::{Expiry, StaffInput};
 use super::*;
 
+#[path = "correction_commands_tests.rs"]
+mod correction;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Fixture {
@@ -54,6 +57,10 @@ fn ban(expiry: Expiry) -> StaffInput {
 
 impl Fixture {
     async fn open() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with(names()).await
+    }
+
+    async fn open_with(operations: Vec<String>) -> Result<Self, Box<dyn std::error::Error>> {
         let db = crate::control::tests::Database::open()
             .await
             .ok_or("PostgreSQL required")?;
@@ -97,7 +104,7 @@ impl Fixture {
             validity(),
         )?)?;
         let store = Store::new(pool.clone(), Config { enabled: true })
-            .with_phase2_allowlist(Phase2Allowlist::new(names())?);
+            .with_phase2_allowlist(Phase2Allowlist::new(operations.clone())?);
         let service = Commands::new(
             pool.clone(),
             store.clone(),
@@ -110,7 +117,7 @@ impl Fixture {
                 agent_id: "agent-a".into(),
                 build: "phase2".into(),
                 catalog_digest: vec![1; 32],
-                advertised_operations: names()
+                advertised_operations: operations
                     .into_iter()
                     .map(|operation| AdvertisedOperation {
                         operation,
@@ -805,7 +812,7 @@ async fn postgres_staff_limit_reads_only_recent_audit_rows() -> TestResult {
     sqlx::query("ANALYZE audit_log").execute(&f.db.pool).await?;
     let explain = format!("EXPLAIN {}", staff::RECENT);
     let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
-        .bind(staff::ADMITTED)
+        .bind([staff::ADMITTED])
         .bind(Uuid::now_v7())
         .fetch_all(&f.db.pool)
         .await?;

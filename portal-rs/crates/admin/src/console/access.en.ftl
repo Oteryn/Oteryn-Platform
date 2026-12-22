@@ -110,7 +110,7 @@ result-key-current = Key current
 game-effects = Game-changing operations
 
 remediation = Character remediation
-remediation-blocked = These corrections await Game contract acceptance. Review a correction to see the required evidence and controls.
+remediation-blocked = These corrections await Game contract acceptance. Review a correction to see the required evidence and controls. When a correction is enabled on this server, its form is on the character page.
 remediation-target = Eligible target and current revisions
 remediation-preview = Verified dry-run preview
 remediation-approval = Independent approval bound to the preview

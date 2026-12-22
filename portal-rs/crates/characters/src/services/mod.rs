@@ -15,6 +15,7 @@ use crate::{
 pub use browser::{SudoProof, show, submit};
 pub use operator::{operator_status, operator_status_available};
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck, WalletFlags};
+pub use projection::StaffView;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 pub use transport::PROJECTION_GROUP;
@@ -933,6 +934,13 @@ fn source(v: &oteryn_internal_api::canonical::Value, expected: &str) -> Result<(
     }
     Ok(())
 }
+/// Platform's syntax check only. Game decides uniqueness and policy.
+pub fn valid_requested_name(name: &str) -> bool {
+    (2..=29).contains(&name.len())
+        && name
+            .split(' ')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()))
+}
 fn action_json(action: &Action) -> Result<String, Error> {
     let v = match action {
         Action::Schedule => serde_json::json!({"action":"schedule"}),
@@ -943,11 +951,7 @@ fn action_json(action: &Action) -> Result<String, Error> {
             serde_json::json!({"action":"cancel","deletion_operation_id":deletion_operation_id.to_string()})
         }
         Action::Rename { requested_name } => {
-            if !(2..=29).contains(&requested_name.len())
-                || requested_name
-                    .split(' ')
-                    .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphabetic()))
-            {
+            if !valid_requested_name(requested_name) {
                 return Err(Error::BadInput);
             }
             serde_json::json!({"action":"rename","requested_name":requested_name})

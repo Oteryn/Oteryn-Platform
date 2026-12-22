@@ -386,9 +386,10 @@ impl History {
 }
 
 fn operation(work: &store::Request) -> Result<&'static catalog::GameOperation, Error> {
-    let op = catalog::phase2_operation(&work.operation)
+    let op = catalog::dispatched_operation(&work.operation)
         .filter(|op| {
             op.kind == signer::Kind::Command
+                // Phase 2 and the corrections share this version.
                 && work.operation_version == catalog::PHASE2_VERSION
                 && work.kind == store::Kind::Command
         })
@@ -694,7 +695,7 @@ async fn issue(
     // Historical account-ban outcomes remain disclosable after enforcement
     // moved to Platform. Other fresh replays follow the current claim gate.
     let historical_account_ban = op.name == "sanction.ban.account";
-    if !historical_account_ban && phase2.operation(op.name, work.operation_version).is_none() {
+    if !historical_account_ban && phase2.dispatched(op.name, work.operation_version).is_none() {
         return Err(Error::Forbidden);
     }
     let owner = dispatch::route_owner(&mut *tx, env, &evidence.route)

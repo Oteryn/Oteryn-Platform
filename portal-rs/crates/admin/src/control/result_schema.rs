@@ -185,6 +185,10 @@ pub(super) fn valid_operation_receipt(
                 && result.progress.is_none()
                 && if request.dry_run {
                     result.result.0.is_null()
+                        || result
+                            .dry_run_preview
+                            .as_ref()
+                            .is_some_and(|preview| previewed(request, &preview.0, &result.result.0))
                 } else {
                     valid_operation_result(
                         &request.operation,
@@ -293,6 +297,12 @@ pub(crate) fn valid_operation_result(
     if staff && result.get("enforcement").and_then(Value::as_str) != Some("applied") {
         return false;
     }
+    if operation == super::catalog::RENAME && !renamed(params, result) {
+        return false;
+    }
+    if !corrected(operation, params, result) {
+        return false;
+    }
     let echoes: &[(&str, &str)] = match operation {
         "analytics.query" => {
             return query_form(operation, params).is_some_and(|form| {
@@ -330,6 +340,88 @@ pub(crate) fn valid_operation_result(
                 .get(expected)
                 .is_some_and(|value| result.get(actual) == Some(value))
         })
+}
+
+/// The effect names what was asked for. The pinned result schemas also admit a
+/// dry-run body, which is never the result of an executed correction.
+fn corrected(operation: &str, params: &Value, result: &Value) -> bool {
+    use super::catalog::{COMPENSATE, CONFISCATE, OUTFIT};
+    let same = |result: &Value, keys: &[&str]| keys.iter().all(|key| result[key] == params[key]);
+    match operation {
+        OUTFIT => {
+            let look = &result["display_look"];
+            // Without a requested mount, Game reports the one it kept.
+            same(look, &["outfit_key", "colours", "addons"])
+                && (params["mount_key"].is_null() || same(look, &["mount_key"]))
+        }
+        COMPENSATE => {
+            result.get("preview").is_none()
+                && same(result, &["quantity"])
+                && result["remaining_quantity"]
+                    .as_i64()
+                    .is_some_and(|left| left >= 0)
+        }
+        CONFISCATE => {
+            result.get("preview").is_none() && same(result, &["quantity", "item_instance_id"])
+        }
+        _ => true,
+    }
+}
+
+/// An item correction's dry run may carry the pinned preview body. It has to
+/// preview this request, under the preview that the approver will accept.
+fn previewed(request: &store::Request, preview: &Value, body: &Value) -> bool {
+    use super::catalog::{COMPENSATE, CONFISCATE};
+    let echoes: &[(&str, &str)] = match request.operation.as_str() {
+        COMPENSATE => &[
+            ("loss_id", "loss_id"),
+            ("provenance_ref", "provenance_ref"),
+            ("item_definition_key", "definition_key"),
+            ("definition_revision", "definition_revision"),
+            ("quantity", "quantity"),
+            ("expected_inventory_revision", "inventory_revision"),
+            ("expected_loss_revision", "loss_revision"),
+        ],
+        CONFISCATE => &[
+            ("item_instance_id", "item_instance_id"),
+            ("item_definition_key", "item_definition_key"),
+            ("definition_revision", "definition_revision"),
+            ("quantity", "quantity"),
+            ("provenance_ref", "provenance_ref"),
+            ("line_id", "line_id"),
+            ("custody_location", "custody_location"),
+            ("expected_inventory_revision", "inventory_revision"),
+            ("expected_custody_revision", "custody_revision"),
+        ],
+        _ => return false,
+    };
+    // The schema also admits the executed effect, which has no `preview`.
+    body.get("preview") == Some(preview)
+        && valid_success(&request.operation, request.operation_version, body)
+        && body
+            .get("remaining_quantity")
+            .is_none_or(|left| left.as_i64().is_some_and(|left| left >= 0))
+        && echoes.iter().all(|(asked, answered)| {
+            request
+                .params
+                .get(asked)
+                .is_some_and(|value| body.get(answered) == Some(value))
+        })
+}
+
+/// Game returns the canonical spelling of the requested name at a later revision.
+fn renamed(params: &Value, result: &Value) -> bool {
+    let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let number = |value: &Value, key: &str| text(value, key)?.parse::<u64>().ok();
+    text(params, "requested_name")
+        .zip(text(result, "name"))
+        .is_some_and(|(asked, name)| asked.eq_ignore_ascii_case(&name))
+        && number(params, "expected_character_revision")
+            .zip(number(result, "character_revision"))
+            .is_some_and(|(before, after)| before < after)
+        && ["projection_epoch", "projection_revision"]
+            .iter()
+            .all(|key| number(result, key).is_some())
 }
 
 // Game reports completion in whole seconds. Legacy Platform queries could
