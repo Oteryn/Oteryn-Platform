@@ -4,7 +4,7 @@
 
 `ACCEPTED FOR IMPLEMENTATION — DEFAULT-OFF`
 
-Both sides agreed on 2026-12-22 to revision 2, the text and fixtures of Platform commit `7506c28a1cb541522c749b3fc9884458cdb100df`. Only this status changed afterwards. Revision 1 was agreed at `8dc4d874afaf8d76611c5d4969f07c46ca97804c`; revision 2 changes none of its intent or receipt bytes, and its rules are marked "(r2)".
+Both sides agreed on 2026-12-22 to revision 2, the text and fixtures of Platform commit `7506c28a1cb541522c749b3fc9884458cdb100df`. The review of that commit led to a few more "(r2)" rules, which **await the agreement of Oteryn-Game**. Revision 1 was agreed at `8dc4d874afaf8d76611c5d4969f07c46ca97804c`; revision 2 changes none of its intent or receipt bytes, and its rules are marked "(r2)".
 
 Amends the [Store wire contract](OTERYN_V2_STORE_WIRE_CONTRACT.md) §2.2, §5.3, §5.5, §5.6, §6, §7 and §11, the S-5 price list, and the [Store purchase delivery contract](OTERYN_V2_STORE_PURCHASE_DELIVERY_CONTRACT.md) §3 and §8.2, for one new unit kind. Everything not named here stays as it is, byte for byte.
 
@@ -40,7 +40,9 @@ Rules for every `SERVICE` unit:
 - `store:hireling:25440` stays `ITEM`: it delivers a real item.
 - `prey-list-expansion` is `SERVICE` wherever a catalogue lists it. Platform's runtime-catalogue import maps it, `charm-expansion` and the hireling unlock, rename and sex change to `SERVICE` instead of `ITEM`.
 
-The kind is part of the catalogue bytes, so the change gives a new `catalog_revision`. Orders and intents already written keep the kind they were sold under. Neither side rewrites them. A purchase that Game sent under the old revision gets its stored answer, or `PURCHASE_DISABLED` with no debit.
+The kind is part of the catalogue bytes, so the change gives a new `catalog_revision`. Orders and intents already written keep the kind they were sold under. Neither side rewrites them. A purchase that Game sent under the old revision gets its stored answer, or `STALE_QUOTE` with no debit (wire §5.3, step 3).
+
+(r2) The Game runtime catalogue has no kind member: Platform assigns the kind at import, and the same file keeps its revision and its stored offers. Game therefore publishes a changed file before `SERVICE` is enabled on a stack that uses it. While `SERVICE` is enabled, Platform answers `OFFER_UNAVAILABLE`, with no debit, for an offer that §1 makes a `SERVICE` but that the active revision still holds as another kind.
 
 ## 2. Purchase
 
@@ -50,7 +52,7 @@ The kind is part of the catalogue bytes, so the change gives a new `catalog_revi
 - Before the first attempt Game checks that the service can be applied, reserves it where a limit or a name is involved, and stores that choice with the `purchase_request_id`. A failed check costs nothing: no request is sent.
 - (r2) Game releases that reservation on every stored `200` answer other than `ACCEPTED`, on a rejected delivery and on the `409` of the intent read (§7). A `409` to the purchase does not prove that nothing was charged: Game keeps the reservation, alarms and does not retry.
 - Platform refuses with `PURCHASE_DISABLED` unless `SERVICE` is in `enabled_unit_kinds`.
-- Funding uses the rule of `ITEM` units.
+- Funding uses the rule of `ITEM` units: matured coins only. (r2) Where [coin maturity](OTERYN_V2_COIN_MATURITY_AMENDMENT_2026-11-29.md) is active, `SERVICE` is not sold yet: the answer is `PURCHASE_DISABLED`, with no debit, never an endless `503`. Its v2 purchase route needs a later amendment.
 - (r2) The purchase transaction reserves incoming Wallet capacity for the full price, so that a later refund always fits under the balance limit. The reservation also blocks closing the account through Platform. A refund consumes it, a `COMMITTED` receipt releases it. Without capacity the answer is `OFFER_UNAVAILABLE`, with no debit.
 - (r2) Pending `SERVICE` deliveries can wait for the player, so they do not count towards `max_pending_operations`. Instead one account may have at most 32 undecided `SERVICE` units. Above that the answer is `OFFER_UNAVAILABLE`, with no debit.
 - (r2) Character name and sex change also exist as Character Authority commands (portal). Only one of the two paths may be open for a character. In the purchase transaction Platform answers `OFFER_UNAVAILABLE`, with no debit, for `store:character-name-change` and `store:character-sex-change` while such a command is undecided for that character. Platform also refuses to issue one while a `SERVICE` unit with `grant_key` `store:character-name-change` or `store:character-sex-change` is undecided for it. If a portal command still arrives while Game holds a Store name or sex change, Game finally refuses it with `CHAR_CMD_LIFECYCLE_CONFLICT`, so the two never wait for each other. Delivery contract §3 keeps Profile D for the portal commands. The Store offers follow this amendment. The two paths have separate prices, and the portal sex change is free today: the owner decides about that before the offer goes on sale.
@@ -98,7 +100,7 @@ The service is refundable only while Game has not applied it. After `COMMITTED` 
 **Refusal by Game.** When Platform stores a `REJECTED` receipt for a `SERVICE` DELIVER, it does all of this in the same transaction:
 
 1. credits the full price paid for the unit to the same Wallet, with operation type `store_reversal` and idempotency key `store-service-refund:` + `entitlement_id`;
-2. returns the coins to the funding lots they came from, with their original maturity;
+2. returns the coins to the funding lots they came from, with their original maturity. (r2) Coin maturity §1 applies first: open coin debt is recovered before anything becomes spendable, and coins of a reversed purchase never come back as a refund;
 3. revokes the entitlement and marks the unit `REFUNDED`.
 
 The player's history shows the credit as `STORE_REVERSAL`. The one exception is `STORE_OPERATION_CONFLICT`: it does not prove that nothing was applied, so the unit goes to manual review and no coins move.
@@ -118,6 +120,8 @@ This replaces, for `SERVICE` only, the discretionary support refund of S-6.
 | already rejected, other than `STORE_OPERATION_CONFLICT` | `COMMITTED` / `STORE_OK`, `revoked_quantity` = `1` | the stored receipt, unchanged |
 | (r2) rejected with `STORE_OPERATION_CONFLICT` | `REJECTED` / `STORE_OPERATION_CONFLICT` | the stored receipt, unchanged; the unit stays in manual review |
 
+(r2) The transaction that marks the unit `REFUNDED` also closes an open `REVOKE_UNCLAIMED` for it. That operation is then neither listed as pending nor counted as outstanding. A receipt that Game has already decided for it is still accepted and credits nothing. A chargeback while the DELIVER is pending uses the same `REVOKE_UNCLAIMED` with reason `CHARGEBACK`; the credit follows step 2 above.
+
 Only the DELIVER receipt moves money. The REVOKE_UNCLAIMED receipt never credits, so the two receipts can arrive in any order and the player is credited once.
 
 (r2) `STORE_LINE_ALREADY_CLAIMED` here is the ordinary end of a lost race. The unit stays delivered, needs no manual review and does not restrict the account.
@@ -129,7 +133,7 @@ Only the DELIVER receipt moves money. The REVOKE_UNCLAIMED receipt never credits
 | Situation | Player sees | Coins |
 |---|---|---|
 | check fails before purchase | the reason, nothing sold | not charged |
-| Game refuses after payment | the reason, "coins returned" once Platform accepted the receipt | returned in full |
+| Game refuses after payment | the reason, and that the refund appears in the coin history | returned in full; (r2) an owed refund or a manual review is paid or settled by support, so Game never states that coins were already returned |
 | answer lost, or character offline | "being processed" | charged, delivered or returned later |
 | applied | the effect | charged |
 
@@ -149,7 +153,7 @@ Wire §7 applies, with one addition: a refunded unit must never be delivered.
   Platform never answers `409` on this route for another reason.
 - The order after a restore is fixed: Game sends the restore notice of the new recovery generation, Platform accepts it, and only then does Game read the intent. Game applies a service only after a read made in the current generation. A read from before the accepted notice does not count.
 - A `COMMITTED` service whose effect the restore lost is reopened and decided again once. If Game now rejects it, §5 refunds it. The effect and its receipt share one transaction, so a missing receipt in the restored store proves a missing effect.
-- In the reconcile listing a refunded DELIVER is `REJECTED`. If Game has no receipt for it, that is the local decision above, not an alarm.
+- In the reconcile listing a refunded DELIVER is `REJECTED`. If Game has no receipt for it, or (r2) for the `REVOKE_UNCLAIMED` of a `REFUNDED` unit, that is the local decision above, not an alarm.
 - (r2) If Game holds a `COMMITTED` effect for a unit that Platform holds as `REFUNDED`, a store from an abandoned timeline was restored. Platform answers its receipt with `409` and alarms, and both sides leave coins and effect alone until a person decides. A second restore never uses a point of an abandoned timeline.
 - (r2) Reopening a `COMMITTED` service reserves incoming capacity again where it fits. Where it does not, the notice still succeeds and §5 covers a later refusal.
 
@@ -190,3 +194,6 @@ Rollback: remove `SERVICE` from `enabled_unit_kinds`. Paid operations keep being
 18. (r2) Portal rename and Store rename for the same character: only one is open at a time.
 19. (r2) A refused purchase releases the reserved name.
 20. (r2) The 33rd undecided service of one account is refused with no debit. The purchases of other accounts go on.
+21. (r2) Refund request and rejection in both orders, also across a restore: no operation stays pending or outstanding.
+22. (r2) Chargeback of the funding purchase while the delivery is pending: the reversed coins do not become spendable again.
+23. (r2) Coin maturity active, or a revision that still holds the offer as another kind: terminal refusal, no debit.

@@ -1,0 +1,14 @@
+{
+  "contract_version": 1,
+  "operation": "PurchaseStoreOfferV1",
+  "source_authority": "oteryn-game/store-consumer",
+  "purchase_request_id": "0192b6a0-4c00-7000-8000-000000000422",
+  "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+  "character_id": "0192b6a0-4c00-7000-8000-000000000201",
+  "world_id": "0192b6a0-4c00-7000-8000-000000000301",
+  "catalog_revision": "1f6ee35b3b46aa4e5e1a36d7eb0e0b76ce08fa78907a91e3aac5ad22bb11050d",
+  "offer_key": "store:character-name-change",
+  "currency": "COINS",
+  "unit_price": "250",
+  "quantity": 1
+}
