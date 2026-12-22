@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -11,7 +12,7 @@ import { trustHarnessCa } from '../trust.mjs';
 localPostgresUrl(process.env.PORTAL_E2E_ADMIN_DATABASE_URL);
 
 const e2e = fileURLToPath(new URL('..', import.meta.url));
-const parent = path.join(e2e, '.harness');
+const parent = process.env.PORTAL_E2E_KEEP_LOGS === '1' ? os.tmpdir() : path.join(e2e, '.harness');
 fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
 const scratch = fs.mkdtempSync(path.join(parent, 'crawl-'));
 const out = path.join(scratch, 'portal');

@@ -29,6 +29,8 @@ async function runProfile(profile) {
     TMPDIR: scratch,
     PORTAL_E2E_CHROMIUM_HOME: scratch,
     PLAYWRIGHT_JSON_OUTPUT_FILE: results,
+    // Commands with their own scratch keep their logs in ours, for printLogs.
+    PORTAL_E2E_KEEP_LOGS: '1',
   };
   // Playwright empties its output directory first, so each profile gets its own.
   const output = path.join(import.meta.dirname, 'test-results', profile.name.replaceAll(' ', '-'));

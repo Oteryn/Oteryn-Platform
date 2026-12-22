@@ -19,7 +19,7 @@ const oauthCallback = ['https://localhost:18443/__oauth/callback'];
 // `listEnv` holds what a config needs to be listed without a stack. `privateOutput` leaves
 // the evidence in the private scratch that the command chose, out of the uploaded artifact.
 export const profiles = [
-  { name: 'abuse', config: 'abuse/playwright.config.mjs', command: ['abuse/run.mjs'] },
+  { name: 'abuse', config: 'abuse/playwright.config.mjs', command: ['abuse/run.mjs'], env: { PORTAL_E2E_ABUSE_KEEP_LOGS: '1' } },
   {
     name: 'account-flows', config: 'account-flows/playwright.config.mjs',
     launch: ['account-flows/start.sh', '$PORTAL_E2E_BINARY'],
@@ -74,7 +74,7 @@ export const profiles = [
     },
   },
   { name: 'double-submit', config: 'double-submit/playwright.config.mjs' },
-  { name: 'expiry', config: 'expiry/playwright.config.mjs', launch: ['expiry/launch.mjs'] },
+  { name: 'expiry', config: 'expiry/playwright.config.mjs', launch: ['expiry/launch.mjs'], privateOutput: true },
   {
     name: 'game-reads', config: 'game-reads.playwright.config.mjs',
     command: ['node_modules/@playwright/test/cli.js', 'test', '--config', 'game-reads.playwright.config.mjs'],
