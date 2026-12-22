@@ -558,8 +558,8 @@
         "GET"
       ],
       "sources": [
-        "crates/admin/src/console/approvals.rs:113",
-        "crates/admin/src/console/approvals.rs:114"
+        "crates/admin/src/console/approvals.rs:112",
+        "crates/admin/src/console/approvals.rs:113"
       ]
     },
     {
@@ -589,7 +589,7 @@
         "POST"
       ],
       "sources": [
-        "crates/admin/src/console/character_actions.rs:24"
+        "crates/admin/src/console/character_actions.rs:34"
       ]
     },
     {
@@ -5797,56 +5797,64 @@
       "route": "/{lang}/pass",
       "crate": "minigames",
       "flags": [
+        "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED"
       ],
       "methods": [
         "GET"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:131"
+        "crates/minigames/src/pass/web.rs:133"
       ]
     },
     {
       "route": "/{lang}/pass/{season}/buy",
       "crate": "minigames",
       "flags": [
+        "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:140"
+        "crates/minigames/src/pass/web.rs:142"
       ]
     },
     {
       "route": "/{lang}/pass/{season}/claim",
       "crate": "minigames",
       "flags": [
+        "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:144"
+        "crates/minigames/src/pass/web.rs:146"
       ]
     },
     {
       "route": "/{lang}/pass/{season}/progress",
       "crate": "minigames",
       "flags": [
+        "OTERYN_PREMIUM_ENABLED",
         "OTERYN_SEASON_PASS_ENABLED",
+        "OTERYN_SEASON_PASS_REWARDS_ENABLED",
         "OTERYN_SEASON_PASS_WALLET_ENABLED"
       ],
       "methods": [
         "POST"
       ],
       "sources": [
-        "crates/minigames/src/pass/web.rs:148"
+        "crates/minigames/src/pass/web.rs:150"
       ]
     },
     {

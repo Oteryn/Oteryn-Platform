@@ -159,7 +159,12 @@ struct StatusPage {
     lang: String,
     csrf: String,
     paid: bool,
+    rewards: bool,
     seasons: Vec<ScheduledSeason>,
+    draft: String,
+    notice: Option<&'static str>,
+    max_reward_days: i32,
+    max_season_days: i32,
 }
 impl StatusPage {
     fn t(&self, key: &str) -> String {
@@ -172,6 +177,25 @@ struct DefinitionForm {
     #[serde(rename = "_csrf")]
     _csrf: String,
     definition: String,
+    /// Forms without a button name publish, as they did before the editor.
+    #[serde(default)]
+    action: Action,
+    // Strings, because a browser posts empty number inputs as empty text.
+    #[serde(default)]
+    reward_kind: String,
+    #[serde(default)]
+    reward_track: String,
+    #[serde(default)]
+    reward_points: String,
+    #[serde(default)]
+    reward_days: String,
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Action {
+    #[default]
+    Publish,
+    AddReward,
 }
 
 async fn status(
@@ -182,32 +206,53 @@ async fn status(
     if let Err(status) = web::locale(&lang) {
         return status.into_response();
     }
-    let result = async {
-        let pool = operator.mfa.pool();
-        let mut tx = crate::browser::begin(&pool).await?;
-        operator.authorize(&mut tx, &session).await?;
-        let seasons = sqlx::query_as(
-            "SELECT id,starts_at,ends_at,starts_at<=statement_timestamp() AS active
+    operator
+        .page(lang, &session, StatusCode::OK, String::new(), None)
+        .await
+}
+
+impl Operator {
+    /// The schedule and the editor. A draft is only shown again, never stored.
+    async fn page(
+        &self,
+        lang: String,
+        session: &BrowserSession,
+        status: StatusCode,
+        draft: String,
+        notice: Option<&'static str>,
+    ) -> Response {
+        let result = async {
+            let pool = self.mfa.pool();
+            let mut tx = crate::browser::begin(&pool).await?;
+            self.authorize(&mut tx, session).await?;
+            let seasons = sqlx::query_as(
+                "SELECT id,starts_at,ends_at,starts_at<=statement_timestamp() AS active
              FROM pass_seasons WHERE ends_at>statement_timestamp()
              ORDER BY starts_at LIMIT 10",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok::<_, Error>(StatusPage {
-            lang: lang.clone(),
-            csrf: session.csrf_token().await?,
-            paid: operator.flags.paid,
-            seasons,
-        })
-    }
-    .await;
-    match result {
-        Ok(page) => match page.render() {
-            Ok(html) => axum::response::Html(html).into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
-        Err(error) => web::refusal(lang, error),
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, Error>(StatusPage {
+                lang: lang.clone(),
+                csrf: session.csrf_token().await?,
+                paid: self.flags.paid,
+                rewards: self.flags.rewards,
+                seasons,
+                draft,
+                notice,
+                max_reward_days: PASS_REWARD_MAX_DAYS,
+                max_season_days: PASS_SEASON_MAX_DAYS,
+            })
+        }
+        .await;
+        match result {
+            Ok(page) => match page.render() {
+                Ok(html) => (status, axum::response::Html(html)).into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            },
+            Err(error) => web::refusal(lang, error),
+        }
     }
 }
 
@@ -219,6 +264,29 @@ async fn publish(
 ) -> Response {
     if let Err(status) = web::locale(&lang) {
         return status.into_response();
+    }
+    let refused = StatusCode::UNPROCESSABLE_ENTITY;
+    if matches!(form.action, Action::AddReward) {
+        let (status, draft, notice) = match form.with_reward() {
+            Ok(draft) => (StatusCode::OK, draft, "reward-added"),
+            Err(Error::RewardsUnavailable) => (refused, form.definition, "rewards-unavailable"),
+            Err(_) => (refused, form.definition, "reward-invalid"),
+        };
+        return operator
+            .page(lang, &session, status, draft, Some(notice))
+            .await;
+    }
+    // Publication is permanent, so a reward typed but not added stops it.
+    if form.has_pending_reward() {
+        return operator
+            .page(
+                lang,
+                &session,
+                refused,
+                form.definition,
+                Some("reward-pending"),
+            )
+            .await;
     }
     match operator.publish(&session, &form.definition).await {
         Ok(()) => Redirect::to(&publication_path(&lang)).into_response(),
@@ -236,6 +304,9 @@ impl Operator {
         let mut tx = crate::browser::begin(&pool).await?;
         let actor = self.authorize(&mut tx, session).await?;
         let season = parse_definition(definition)?;
+        if !self.flags.rewards || !season.rewards.iter().all(|r| r.kind.has_delivery()) {
+            return Err(Error::RewardsUnavailable);
+        }
         publish_definition(&mut tx, &season).await?;
         sqlx::query(
             "INSERT INTO audit_log(actor,action,target,before,after,request_id)
@@ -246,12 +317,71 @@ impl Operator {
         .bind(serde_json::json!({
             "challenges": season.challenges.len(),
             "rewards": season.rewards.len(),
+            "granted": season.rewards.iter().map(|r| serde_json::json!({
+                "id": r.id,
+                "track": if r.paid { "paid" } else { "free" },
+                "points": r.xp,
+                "kind": r.kind.key(),
+                "premium_days": r.premium_days,
+            })).collect::<Vec<_>>(),
         }))
         .bind(Uuid::now_v7())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+impl DefinitionForm {
+    fn has_pending_reward(&self) -> bool {
+        !self.reward_points.trim().is_empty() || !self.reward_days.trim().is_empty()
+    }
+
+    /// The definition with this reward added. The whole result must be valid,
+    /// so the season limit is checked as well.
+    fn with_reward(&self) -> Result<String> {
+        if self.reward_kind != RewardKind::PremiumTime.key() {
+            return Err(if self.reward_kind == RewardKind::Cosmetic.key() {
+                Error::RewardsUnavailable
+            } else {
+                Error::Invalid
+            });
+        }
+        let paid = match self.reward_track.as_str() {
+            "paid" => true,
+            "free" => false,
+            _ => return Err(Error::Invalid),
+        };
+        let points: i64 = self
+            .reward_points
+            .trim()
+            .parse()
+            .map_err(|_| Error::Invalid)?;
+        let days: i32 = self
+            .reward_days
+            .trim()
+            .parse()
+            .map_err(|_| Error::Invalid)?;
+        let mut draft: serde_json::Value =
+            serde_json::from_str(&self.definition).map_err(|_| Error::Invalid)?;
+        draft
+            .as_object_mut()
+            .ok_or(Error::Invalid)?
+            .entry("rewards")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or(Error::Invalid)?
+            .push(serde_json::json!({
+                "id": Uuid::now_v7(),
+                "paid": paid,
+                "xp": points,
+                "kind": RewardKind::PremiumTime.key(),
+                "premium_days": days,
+            }));
+        let draft = serde_json::to_string_pretty(&draft).map_err(|_| Error::Invalid)?;
+        parse_definition(&draft)?;
+        Ok(draft)
     }
 }
 
@@ -315,6 +445,71 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn editor_adds_only_valid_premium_rewards() -> Result<()> {
+        let draft = serde_json::json!({
+            "id": Uuid::now_v7(),
+            "starts_at": "2030-01-01T00:00:00Z",
+            "ends_at": "2030-02-12T00:00:00Z",
+            "price": 50,
+            "challenges": [{
+                "id": Uuid::now_v7(), "source": "portal",
+                "metric": PUZZLES_SOLVED, "target": 3, "xp": 5,
+            }],
+        })
+        .to_string();
+        let form =
+            |definition: &str, kind: &str, track: &str, points: &str, days: &str| DefinitionForm {
+                _csrf: String::new(),
+                definition: definition.into(),
+                action: Action::AddReward,
+                reward_kind: kind.into(),
+                reward_track: track.into(),
+                reward_points: points.into(),
+                reward_days: days.into(),
+            };
+        let one = form(&draft, "PREMIUM_TIME", "free", "5", "30").with_reward()?;
+        let two = form(&one, "PREMIUM_TIME", "paid", " 4 ", "26").with_reward()?;
+        let season = parse_definition(&two)?;
+        assert_eq!(
+            season
+                .rewards
+                .iter()
+                .map(|r| (r.kind, r.paid, r.xp, r.premium_days))
+                .collect::<Vec<_>>(),
+            [
+                (RewardKind::PremiumTime, false, 5, Some(30)),
+                (RewardKind::PremiumTime, true, 4, Some(26)),
+            ]
+        );
+        for (definition, kind, track, points, days) in [
+            (two.as_str(), "PREMIUM_TIME", "free", "5", "1"),
+            (&draft, "PREMIUM_TIME", "free", "5", "31"),
+            (&draft, "PREMIUM_TIME", "free", "5", "0"),
+            (&draft, "PREMIUM_TIME", "free", "5", ""),
+            (&draft, "PREMIUM_TIME", "free", "", "7"),
+            (&draft, "PREMIUM_TIME", "free", "6", "7"),
+            (&draft, "PREMIUM_TIME", "both", "5", "7"),
+            (&draft, "COINS", "free", "5", "7"),
+            ("[]", "PREMIUM_TIME", "free", "5", "7"),
+            ("", "PREMIUM_TIME", "free", "5", "7"),
+        ] {
+            assert!(
+                matches!(
+                    form(definition, kind, track, points, days).with_reward(),
+                    Err(Error::Invalid)
+                ),
+                "{kind} {track} {points} {days}"
+            );
+        }
+        assert!(matches!(
+            form(&draft, "COSMETIC", "free", "5", "").with_reward(),
+            Err(Error::RewardsUnavailable)
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn staff_publication_and_schedule_use_current_permission()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -382,7 +577,7 @@ mod tests {
             .to_owned();
         let csrf = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
 
-        let operator = Operator {
+        let mut operator = Operator {
             mfa: Mfa::new(db.pool.clone(), [7; 32]),
             host: "staff.example.invalid".into(),
             flags: Flags {
@@ -390,10 +585,13 @@ mod tests {
                 ..Flags::default()
             },
         };
-        let app = operator.router().layer(Extension(CsrfConfig {
+        let trusted = Extension(CsrfConfig {
             trusted_origins: vec!["https://public.example.invalid".into()],
             ..CsrfConfig::default()
-        }));
+        });
+        let rewards_off = operator.router().layer(trusted.clone());
+        operator.flags.rewards = true;
+        let app = operator.router().layer(trusted);
         let path = "/en/admin/pass/operator";
         let season = Uuid::now_v7();
         let start = OffsetDateTime::now_utc() + Duration::days(45);
@@ -408,24 +606,34 @@ mod tests {
             }],
             "rewards": [{
                 "id": Uuid::now_v7(), "paid": false,
-                "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+                "xp": 5, "kind": "PREMIUM_TIME", "premium_days": 7,
             }],
         });
-        let post_from =
-            |definition: &str, origin: &str| -> std::result::Result<_, axum::http::Error> {
-                let body = format!(
-                    "_csrf={csrf}&definition={}",
-                    definition.replace('+', "%2B").replace('&', "%26")
-                );
-                Ok(app.clone().oneshot(
-                    Request::post(path)
-                        .header(header::HOST, &operator.host)
-                        .header(header::ORIGIN, origin)
-                        .header(header::COOKIE, &cookie)
-                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                        .body(Body::from(body))?,
-                ))
-            };
+        let mut cosmetic = definition.clone();
+        cosmetic["rewards"][0] = serde_json::json!({
+            "id": Uuid::now_v7(), "paid": false,
+            "xp": 5, "grant_key": "test.frame", "grant_revision": "1",
+        });
+        let cosmetic = cosmetic.to_string();
+        let post_to = |app: &Router,
+                       definition: &str,
+                       origin: &str,
+                       editor: &str|
+         -> std::result::Result<_, axum::http::Error> {
+            let body = format!(
+                "_csrf={csrf}&definition={}{editor}",
+                definition.replace('+', "%2B").replace('&', "%26")
+            );
+            Ok(app.clone().oneshot(
+                Request::post(path)
+                    .header(header::HOST, &operator.host)
+                    .header(header::ORIGIN, origin)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            ))
+        };
+        let post_from = |definition: &str, origin: &str| post_to(&app, definition, origin, "");
         let post = |definition: &str| post_from(definition, "https://staff.example.invalid");
         let definition = definition.to_string();
         assert_eq!(post(&definition)?.await?.status(), StatusCode::FORBIDDEN);
@@ -456,6 +664,47 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
+        let staff = "https://staff.example.invalid";
+        for (app, definition) in [(&rewards_off, &definition), (&app, &cosmetic)] {
+            let response = post_to(app, definition, staff, "")?.await?;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let html = String::from_utf8(to_bytes(response.into_body(), 64000).await?.to_vec())?;
+            assert!(html.contains(&web::text("en", "rewards-unavailable")));
+        }
+        // Adding a reward returns the longer draft and stores nothing.
+        for (editor, status, notice) in [
+            (
+                "&action=add-reward&reward_kind=PREMIUM_TIME&reward_track=paid&reward_points=5&reward_days=9",
+                StatusCode::OK,
+                "reward-added",
+            ),
+            (
+                "&action=add-reward&reward_kind=PREMIUM_TIME&reward_track=paid&reward_points=5&reward_days=31",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "reward-invalid",
+            ),
+            (
+                "&action=publish&reward_kind=PREMIUM_TIME&reward_track=paid&reward_points=&reward_days=9",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "reward-pending",
+            ),
+        ] {
+            let response = post_to(&app, &definition, staff, editor)?.await?;
+            assert_eq!(response.status(), status);
+            let html = String::from_utf8(to_bytes(response.into_body(), 64000).await?.to_vec())?;
+            assert!(html.contains(&web::text("en", notice)));
+            assert!(html.contains(&season.to_string()));
+            assert_eq!(
+                html.matches("PREMIUM_TIME").count(),
+                // The select option, the first reward and, when added, the second.
+                if status == StatusCode::OK { 3 } else { 2 }
+            );
+        }
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM pass_seasons WHERE id=$1")
+            .bind(season)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(stored, 0);
         assert_eq!(post(&definition)?.await?.status(), StatusCode::SEE_OTHER);
         assert_eq!(post(&definition)?.await?.status(), StatusCode::CONFLICT);
         let response = app
@@ -472,6 +721,14 @@ mod tests {
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE target=$1 AND actor=$2 AND action='pass.season.published'")
             .bind(season.to_string()).bind(account).fetch_one(&db.pool).await?;
         assert_eq!(count, 1);
+        let granted: serde_json::Value = sqlx::query_scalar(
+            "SELECT after->'granted'->0 FROM audit_log WHERE target=$1 AND action='pass.season.published'",
+        )
+        .bind(season.to_string())
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(granted["kind"], "PREMIUM_TIME");
+        assert_eq!(granted["premium_days"], 7);
         db.close().await
     }
 }

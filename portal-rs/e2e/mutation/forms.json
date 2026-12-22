@@ -3277,16 +3277,28 @@
       ]
     },
     {
-      "source": "templates/pass/operator.html:43",
+      "source": "templates/pass/operator.html:45",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/pass/operator",
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "definition"
+        "definition",
+        "reward_kind",
+        "reward_track",
+        "reward_points",
+        "reward_days",
+        "action"
       ],
       "submits": [
-        {}
+        {
+          "name": "action",
+          "value": "add-reward"
+        },
+        {
+          "name": "action",
+          "value": "publish"
+        }
       ]
     },
     {
@@ -3307,7 +3319,7 @@
       ]
     },
     {
-      "source": "templates/pass/page.html:43",
+      "source": "templates/pass/page.html:46",
       "ordinal": 1,
       "action": "/{{ lang }}/pass/{{ view.season }}/progress",
       "actionVariants": [],
@@ -3320,7 +3332,7 @@
       ]
     },
     {
-      "source": "templates/pass/page.html:73",
+      "source": "templates/pass/page.html:76",
       "ordinal": 1,
       "action": "/{{ lang }}/pass/{{ view.season }}/claim",
       "actionVariants": [],
@@ -3333,6 +3345,24 @@
         {
           "name": "operation",
           "value": "{{ reward.operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/pass/page.html:111",
+      "ordinal": 1,
+      "action": "/{{ lang }}/pass/{{ item.season }}/claim",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "reward"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ item.reward.operation }}"
         },
         {}
       ]
@@ -8366,7 +8396,7 @@
       "route": "/{lang}/pass/{season}/buy",
       "sources": [
         {
-          "source": "crates/minigames/src/pass/web.rs:140",
+          "source": "crates/minigames/src/pass/web.rs:142",
           "handler": "buy::"
         }
       ]
@@ -8376,7 +8406,7 @@
       "route": "/{lang}/pass/{season}/claim",
       "sources": [
         {
-          "source": "crates/minigames/src/pass/web.rs:144",
+          "source": "crates/minigames/src/pass/web.rs:146",
           "handler": "claim::"
         }
       ]
@@ -8386,7 +8416,7 @@
       "route": "/{lang}/pass/{season}/progress",
       "sources": [
         {
-          "source": "crates/minigames/src/pass/web.rs:148",
+          "source": "crates/minigames/src/pass/web.rs:150",
           "handler": "sync_puzzles::"
         }
       ]

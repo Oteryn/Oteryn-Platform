@@ -18,7 +18,7 @@ through the environment.
 Use a staging deployment with login, registration, test email delivery through
 `/__mailpit`, badges and the league, daily puzzles and collection surfaces.
 Enable World reads for puzzles and collection. The suite expects cold league,
-puzzle and private collection data, disabled public community projections, party,
-referrals, season pass and downloads, and a public listener with producer routes
-unavailable. Signup creates a synthetic account for each locale and viewport
+puzzle and private collection data, no active season, disabled public community
+projections, party, referrals and downloads, and a public listener with producer
+routes unavailable. Signup creates a synthetic account for each locale and viewport
 and verifies it through its own email.

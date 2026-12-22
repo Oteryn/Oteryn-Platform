@@ -14,14 +14,13 @@ With the host file absent, the standard staging configuration and fixtures apply
 
 Every staging deployment sells with the portal's built-in dummy payment
 provider. No host file, Game peer or payment provider account is needed for
-coin top-up, account coin purchase, coin gifts, coin and Premium-day codes, and
-the wallet and payment history. The staging CLI creates a new test payment key on
+coin top-up, account coin purchase, coin gifts, coin and Premium-day codes, the
+season pass with its Premium-day rewards, and the wallet and payment history. The staging CLI creates a new test payment key on
 each deploy and sets two example packages named as tests. Their prices are
 examples. The portal accepts this provider only outside production.
 
 The CLI owns these switches and refuses them in the host file. Still off:
 
-- Season Pass: its rewards cannot be claimed yet.
 - Bazaar: it needs its own Game peer, keys and fence files.
 - Coin maturity and coin operation authorization: with either on, the Store
   refuses services.

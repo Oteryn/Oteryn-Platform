@@ -156,7 +156,7 @@ test('season pass keeps unavailable progress private and refuses missing-season 
   await page.goto(`/${lang}/account/notifications`);
   for (const [action, fields, refusedStatus] of [
     ['buy', {operation: absent}, 403], // The enabled Wallet refuses a nonexistent season.
-    ['claim', {operation: absent, reward: absent}, 404],
+    ['claim', {operation: absent, reward: absent}, 403], // Enabled rewards refuse it too.
   ]) {
     const mutation = `${target}/${absent}/${action}`;
     await csrfRejected(page, mutation, fields);

@@ -3218,6 +3218,7 @@ dependencies = [
  "oteryn-db",
  "oteryn-identity",
  "oteryn-playerdata",
+ "oteryn-store",
  "oteryn-ui",
  "oteryn-wallet",
  "oteryn-web",

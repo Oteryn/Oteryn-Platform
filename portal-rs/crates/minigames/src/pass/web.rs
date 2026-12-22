@@ -39,6 +39,7 @@ struct Page {
     csrf: String,
     operation: Uuid,
     overview: Option<Overview>,
+    past: Vec<PastReward>,
     show_puzzles_link: bool,
 }
 pub(super) fn text(lang: &str, id: &str) -> String {
@@ -96,6 +97,7 @@ impl Page {
             csrf,
             operation: Uuid::now_v7(),
             overview,
+            past: Vec::new(),
             show_puzzles_link: crate::puzzles::configured_flags_from(lookup).daily_puzzles,
         }
     }
@@ -160,8 +162,8 @@ pub fn router<A: Authority + 'static, P: Payment + 'static, R: Rewards + 'static
         .layer(axum::middleware::from_fn(crate::browser::deadline))
         .with_state(Arc::new(passes))
 }
-/// Platform progress uses the account authority. Spending stays testing-only,
-/// and Game delivery stays unavailable until the Store adapter is qualified.
+/// Platform progress uses the account authority. Spending and Premium rewards
+/// stay testing-only, and cosmetics wait for the Game contract.
 /// The second result reports whether the staff publication route was mounted.
 pub fn configured_router(pool: PgPool) -> (Router, bool) {
     let enabled = std::env::var("OTERYN_SEASON_PASS_ENABLED").as_deref() == Ok("true");
@@ -171,7 +173,11 @@ pub fn configured_router(pool: PgPool) -> (Router, bool) {
         paid: enabled
             && testing
             && std::env::var("OTERYN_SEASON_PASS_WALLET_ENABLED").as_deref() == Ok("true"),
-        rewards: false,
+        // Premium days need the Premium ledger, so its flag must be on too.
+        rewards: enabled
+            && testing
+            && std::env::var("OTERYN_SEASON_PASS_REWARDS_ENABLED").as_deref() == Ok("true")
+            && std::env::var("OTERYN_PREMIUM_ENABLED").as_deref() == Ok("true"),
     };
     let csrf = CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
@@ -186,7 +192,7 @@ pub fn configured_router(pool: PgPool) -> (Router, bool) {
         flags,
         platform::AccountAuthority,
         payment,
-        Unavailable,
+        platform::PremiumRewards::new(pool.clone(), flags.rewards),
     );
     let operator = operator::Operator::configured(pool.clone(), flags);
     let player = router(pool, passes, flags, csrf);
@@ -269,16 +275,20 @@ pub(super) fn refusal(lang: String, error: Error) -> Response {
         Error::Disabled => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::Denied => StatusCode::FORBIDDEN,
-        Error::Conflict => StatusCode::CONFLICT,
+        Error::Conflict | Error::RewardsUnavailable | Error::PremiumLimit => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     let mut page = Page::new(lang, String::new(), None);
-    if matches!(error, Error::Conflict | Error::Invalid | Error::Denied) {
-        page.unavailable = page.t(match error {
-            Error::Conflict => "conflict",
-            Error::Invalid => "invalid",
-            _ => "denied",
-        });
+    let message = match error {
+        Error::Conflict => Some("conflict"),
+        Error::Invalid => Some("invalid"),
+        Error::Denied => Some("denied"),
+        Error::RewardsUnavailable => Some("rewards-unavailable"),
+        Error::PremiumLimit => Some("premium-limit"),
+        Error::Disabled | Error::Unavailable | Error::Database(_) => None,
+    };
+    if let Some(message) = message {
+        page.unavailable = page.t(message);
     }
     page.response(status)
 }
@@ -298,7 +308,20 @@ async fn page<A: Authority, P: Payment, R: Rewards>(
         Err(Error::Unavailable) => (None, StatusCode::SERVICE_UNAVAILABLE),
         Err(error) => return refusal(lang, error),
     };
-    Page::new(lang, session.csrf, overview).response(status)
+    let past = match passes.past_rewards(session.account_id).await {
+        Ok(past) => past,
+        Err(error) => return refusal(lang, error),
+    };
+    let mut page = Page::new(lang, session.csrf, overview);
+    // Between seasons the page still serves rewards earned earlier.
+    let status = if past.is_empty() {
+        status
+    } else {
+        page.unavailable = page.t("no-active-season");
+        StatusCode::OK
+    };
+    page.past = past;
+    page.response(status)
 }
 
 #[derive(Debug, Deserialize)]
@@ -393,6 +416,7 @@ mod tests {
     fn missing_journal_progress_has_no_numeric_value() -> std::result::Result<(), askama::Error> {
         let view = Overview {
             can_buy: false,
+            deliverable: true,
             season: Uuid::now_v7(),
             ends_at: time::OffsetDateTime::now_utc(),
             price: 10,
@@ -419,6 +443,7 @@ mod tests {
     fn pass_puzzle_link_requires_effective_world() -> std::result::Result<(), askama::Error> {
         let view = Overview {
             can_buy: false,
+            deliverable: true,
             season: Uuid::now_v7(),
             ends_at: time::OffsetDateTime::now_utc(),
             price: 10,
@@ -455,6 +480,73 @@ mod tests {
                     )
                     .render()?;
                 assert_eq!(html.contains(&format!("href=\"/{lang}/puzzles\"")), shown);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reward_pages_show_exact_days_and_clear_refusals()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let reward = |claim, eligible| RewardView {
+            operation: Uuid::now_v7(),
+            definition: Reward {
+                id: Uuid::now_v7(),
+                paid: true,
+                xp: 5,
+                kind: RewardKind::PremiumTime,
+                grant_key: PREMIUM_KEY.into(),
+                grant_revision: PREMIUM_REVISION.into(),
+                premium_days: Some(9),
+            },
+            claim,
+            eligible,
+        };
+        let claim = Claim {
+            operation: Uuid::now_v7(),
+            delivery: Uuid::now_v7(),
+        };
+        let view = |deliverable, reward| Overview {
+            can_buy: deliverable,
+            deliverable,
+            season: Uuid::now_v7(),
+            ends_at: time::OffsetDateTime::now_utc(),
+            price: 10,
+            progress: Progress { xp: 0, paid: false },
+            challenges: Vec::new(),
+            rewards: vec![reward],
+        };
+        for lang in ["pl", "en"] {
+            let days = format!("{}: 9", text(lang, "premium-days"));
+            let page = |overview| Page::new(lang.into(), String::new(), overview);
+            let open = page(Some(view(true, reward(None, false)))).render()?;
+            assert!(open.contains(&days) && open.contains("/buy\""));
+            let closed = page(Some(view(false, reward(None, false)))).render()?;
+            assert!(closed.contains(&days) && !closed.contains("/buy\""));
+            assert!(closed.contains(&text(lang, "rewards-unavailable")));
+            let claimed = page(Some(view(true, reward(Some(claim), false)))).render()?;
+            assert!(claimed.contains(&text(lang, "premium-added")));
+
+            let season = Uuid::now_v7();
+            let mut between = page(None);
+            between.past = vec![PastReward {
+                season,
+                reward: reward(None, true),
+            }];
+            let between = between.render()?;
+            assert!(between.contains(&days));
+            assert!(between.contains(&format!("/{lang}/pass/{season}/claim")));
+
+            for (error, message) in [
+                (Error::RewardsUnavailable, "rewards-unavailable"),
+                (Error::PremiumLimit, "premium-limit"),
+            ] {
+                let response = refusal(lang.into(), error);
+                assert_eq!(response.status(), StatusCode::CONFLICT);
+                let html = axum::body::to_bytes(response.into_body(), 64000).await?;
+                let message = text(lang, message);
+                assert!(!message.is_empty());
+                assert!(String::from_utf8(html.to_vec())?.contains(&message));
             }
         }
         Ok(())

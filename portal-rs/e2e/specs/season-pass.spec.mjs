@@ -3,15 +3,19 @@ import path from 'node:path';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, password, pool } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
+import { messages } from '../public-depth-helpers.mjs';
 import { paidTopup, uuid7 } from '../staff-commerce-helpers.mjs';
 
-test('season pass spends sandbox coins once and keeps Game claims closed', async ({ page }, info) => {
+test('season pass spends sandbox coins once and gives its Premium days once', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const pass = `/${lang}/pass`;
+  const labels = messages('templates/pass', lang);
+  const days = 7;
   const season = uuid7();
   const reward = uuid7();
   const account = { email: `pass-${uuid7()}@example.invalid`, password: password() };
   const buy = `${pass}/${season}/buy`;
+  const claim = `${pass}/${season}/claim`;
   const binary = process.env.PORTAL_E2E_BINARY || path.resolve(
     process.env.CARGO_TARGET_DIR || '../target', 'debug/oteryn-portal',
   );
@@ -30,8 +34,8 @@ test('season pass spends sandbox coins once and keeps Game claims closed', async
       VALUES ($1,statement_timestamp()-interval '1 day',statement_timestamp()+interval '41 days',100)`, [season]);
     await db.query(`INSERT INTO pass_challenges(id,season_id,source,metric,target,xp)
       VALUES ($1,$2,'journal','synthetic.challenge',1,1)`, [uuid7(), season]);
-    await db.query(`INSERT INTO pass_rewards(id,season_id,track,xp,grant_key,grant_revision)
-      VALUES ($1,$2,'free',1,'synthetic.reward','1')`, [reward, season]);
+    await db.query(`INSERT INTO pass_rewards(id,season_id,track,xp,kind,grant_key,grant_revision,premium_days)
+      VALUES ($1,$2,'paid',1,'PREMIUM_TIME','premium_time','1',$3)`, [reward, season, days]);
 
     const anonymous = await page.request.get(pass, { maxRedirects: 0 });
     expect(anonymous.status()).toBe(303);
@@ -66,7 +70,10 @@ test('season pass spends sandbox coins once and keeps Game claims closed', async
       }
     }
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
-    await expect(page.locator('main')).toContainText('synthetic.reward');
+    // The exact reward is visible before the purchase.
+    const rewardCard = page.locator('article').filter({ hasText: `${labels['premium-days']}: ${days}` });
+    await expect(rewardCard).toHaveCount(1);
+    await expect(rewardCard).toContainText(labels['paid-required']);
     expect(await query('SELECT season_id FROM pass_progress WHERE account_id=$1 AND season_id=$2',
       [seeded.accountId, season])).toEqual([]);
     expect(await sessionTimestamps()).toEqual(before);
@@ -83,12 +90,25 @@ test('season pass spends sandbox coins once and keeps Game claims closed', async
     expect((await post(buy, { price: '1' })).status()).toBe(422);
     expect((await post(buy, {})).status()).toBe(403);
     expect(await query('SELECT id FROM wallet_operations WHERE id=$1', [operation])).toEqual([]);
+    // Points alone do not open a paid reward.
+    await db.query('INSERT INTO pass_progress(account_id,season_id,xp) VALUES ($1,$2,1)', [seeded.accountId, season]);
+    expect((await post(claim, { operation: uuid7(), reward })).status()).toBe(403);
+    await db.query('DELETE FROM pass_progress WHERE account_id=$1 AND season_id=$2', [seeded.accountId, season]);
 
     const funding = await paidTopup(page, lang, db);
     expect(funding.coins).toBe('1234');
     expect((await page.goto(pass)).status()).toBe(200);
     operation = await form.locator('[name=operation]').inputValue();
     csrf = await form.locator('[name=_csrf]').inputValue();
+    // A season with a reward that cannot be delivered is not sold.
+    const cosmetic = uuid7();
+    await db.query(`INSERT INTO pass_rewards(id,season_id,track,xp,grant_key,grant_revision)
+      VALUES ($1,$2,'free',1,'synthetic.frame','1')`, [cosmetic, season]);
+    const refused = await post(buy, {});
+    expect(refused.status()).toBe(409);
+    expect(await refused.text()).toContain(labels['rewards-unavailable']);
+    expect(await query('SELECT id FROM wallet_operations WHERE id=$1', [operation])).toEqual([]);
+    await db.query('DELETE FROM pass_rewards WHERE id=$1', [cosmetic]);
     await expect(form).toHaveAttribute('method', 'post');
     const buyUrl = new URL(buy, page.url()).href;
     const [first] = await Promise.all([
@@ -101,7 +121,7 @@ test('season pass spends sandbox coins once and keeps Game claims closed', async
     expect((await post(buy, {})).status()).toBe(303);
     expect((await post(buy, { operation: uuid7() })).status()).toBe(409);
     expect((await post(`${pass}/${uuid7()}/buy`, {})).status()).toBe(409);
-    expect((await post(`${pass}/${season}/claim`, { operation: uuid7(), reward })).status()).toBe(404);
+    expect((await post(claim, { operation: uuid7(), reward })).status()).toBe(403);
     expect((await page.goto(pass)).status()).toBe(200);
     await expect(form).toHaveCount(0);
     await expect(page.locator('form[action$="/claim"]')).toHaveCount(0);
@@ -118,7 +138,32 @@ test('season pass spends sandbox coins once and keeps Game claims closed', async
     expect(await query("SELECT target,after->>'available' AS available FROM audit_log WHERE action='pass.purchase.debited' AND request_id=$1", [operation]))
       .toEqual([{ target: seeded.accountId, available: '1134' }]);
     expect(await query('SELECT id FROM pass_claims WHERE season_id=$1', [season])).toEqual([]);
+
+    // The journal challenge has no accepted Game source yet, so the points come from the fixture.
+    await db.query('UPDATE pass_progress SET xp=1 WHERE account_id=$1 AND season_id=$2', [seeded.accountId, season]);
+    await page.goto(pass);
+    const claimForm = page.locator(`form[action="${claim}"]`);
+    const claimed = await claimForm.locator('[name=operation]').inputValue();
+    await csrfRejected(page, claim, { operation: claimed, reward });
+    expect((await post(claim, { operation: claimed, reward: 'invalid' })).status()).toBe(422);
+    const [granted] = await Promise.all([
+      page.waitForResponse(response => response.url() === new URL(claim, buyUrl).href && response.request().method() === 'POST'),
+      claimForm.getByRole('button', { name: `${labels.claim}: ${labels['premium-days']}: ${days}`, exact: true }).click(),
+    ]);
+    expect(granted.status()).toBe(303);
+    await expect(rewardCard).toContainText(labels['premium-added']);
+    await expect(claimForm).toHaveCount(0);
+    expect((await post(claim, { operation: claimed, reward })).status()).toBe(303);
+    expect((await post(claim, { operation: uuid7(), reward })).status()).toBe(409);
+    expect(await query('SELECT id,reward_id FROM pass_claims WHERE season_id=$1', [season]))
+      .toEqual([{ id: claimed, reward_id: reward }]);
+    // The Game Premium snapshot reads this ledger.
+    expect(await query(`SELECT l.request_id=c.delivery_id AS linked,
+      (EXTRACT(EPOCH FROM l.effective_until-l.effective_from)/86400)::int AS days
+      FROM premium_ledger l JOIN pass_claims c ON c.account_id=l.account_id
+      WHERE l.account_id=$1`, [seeded.accountId])).toEqual([{ linked: true, days }]);
   } finally {
+    await db.query('DELETE FROM pass_claims WHERE season_id=$1', [season]);
     await db.query('DELETE FROM pass_progress WHERE season_id=$1', [season]);
     await db.query('DELETE FROM pass_rewards WHERE season_id=$1', [season]);
     await db.query('DELETE FROM pass_challenges WHERE season_id=$1', [season]);

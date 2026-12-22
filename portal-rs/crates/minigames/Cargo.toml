@@ -18,6 +18,7 @@ oteryn-web.workspace = true
 oteryn-world.workspace = true
 oteryn-identity.workspace = true
 oteryn-atlas.workspace = true
+oteryn-store.workspace = true
 axum = "0.8.8"
 askama = "0.16.1"
 fluent-bundle = "0.16"

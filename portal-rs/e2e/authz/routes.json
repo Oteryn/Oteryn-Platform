@@ -25229,7 +25229,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:131",
+          "source": "crates/minigames/src/pass/web.rs:133",
           "guard": {
             "kind": "logged-in"
           }
@@ -25242,7 +25242,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:131",
+          "source": "crates/minigames/src/pass/web.rs:133",
           "guard": {
             "kind": "logged-in"
           },
@@ -25256,7 +25256,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:140",
+          "source": "crates/minigames/src/pass/web.rs:142",
           "guard": {
             "kind": "logged-in"
           }
@@ -25269,7 +25269,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:144",
+          "source": "crates/minigames/src/pass/web.rs:146",
           "guard": {
             "kind": "logged-in"
           }
@@ -25282,7 +25282,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:148",
+          "source": "crates/minigames/src/pass/web.rs:150",
           "guard": {
             "kind": "logged-in"
           }
