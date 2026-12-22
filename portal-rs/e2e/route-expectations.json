@@ -5392,5 +5392,55 @@
         "reason": "A forged CSRF token is refused for the GM."
       }
     ]
+  },
+  {
+    "crate": "identity",
+    "route": "/account/security/email/manage",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/account/security/email/manage",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/moderation/enforcement/{id}/step-up",
+    "actor": "game_master_senior",
+    "spec": "specs/panels/gm-enforce.spec.mjs",
+    "case": "An accepted appeal needs fresh step-up through the Game revoke audit write",
+    "method": "POST",
+    "status": 303,
+    "reason": "fresh TOTP persists the proof before the appeal decision",
+    "outcome": "successful write",
+    "additionalChecks": [
+      {
+        "method": "POST",
+        "status": 422,
+        "reason": "A malformed code is refused."
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/flags",
+    "actor": "staff",
+    "method": "GET",
+    "status": 404,
+    "reason": "The integrity panel is unmounted without OTERYN_ADMIN_INTEGRITY_FLAGS."
+  },
+  {
+    "crate": "admin",
+    "route": "/console/integrity/flags/{id}",
+    "actor": "anonymous",
+    "method": "POST",
+    "status": 404,
+    "reason": "The integrity review mutation is unmounted without OTERYN_ADMIN_INTEGRITY_FLAGS."
   }
 ]

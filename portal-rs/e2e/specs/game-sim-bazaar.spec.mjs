@@ -141,3 +141,21 @@ test('reporting documents unavailable moderation account authority without inven
   const db=pool();try{expect((await db.query('SELECT id FROM bazaar_reports WHERE listing_id=$1',[lot.id])).rows).toEqual([]);}finally{await db.end();}
  }finally{for(const a of actors)await a.context.close();}
 });
+
+test('player saves and deletes a bazaar search; a save without a name is refused',async({browser},info)=>{
+ test.setTimeout(240000);
+ const lang=info.project.metadata.locale,path=`/${lang}/bazaar/discovery`;
+ const player=await actor(browser,info);
+ try{
+  await player.page.goto(path);
+  const name=`Saved ${uuid7()}`;
+  await submit(player.page,'form:has(button[value=save])',{name});
+  const saved=player.page.locator('li').filter({hasText:name});
+  await expect(saved.getByRole('link',{name,exact:true})).toBeVisible();
+  expect((await post(player.page,path,{action:'save'})).status(),'a save needs a name').toBe(422);
+  await player.page.reload();
+  await expect(saved).toHaveCount(1);
+  await saved.locator('button[value=delete]').click();
+  await expect(saved).toHaveCount(0);
+ }finally{await player.context.close();}
+});
