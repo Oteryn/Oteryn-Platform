@@ -337,7 +337,7 @@ public_projection_conflicts: family subject epoch revision
 public_projection_state: id highest_epoch
 public_snapshots: family subject is_watermark epoch version watermark payload previous_snapshot profile_name_observed_at
 puzzle_browser_publication_receipts [read-only]: actor puzzle_id
-puzzles_daily [read-only]: id day kind world_version definition created_at updated_at publication_id
+puzzles_daily [read-only]: id day kind world_version created_at updated_at publication_id
 puzzles_publications [read-only]: id
 puzzles_streaks: account_id last_completed current_streak best_streak created_at updated_at
 referral_activity [read-only]: account_id last_activity created_at updated_at

@@ -345,11 +345,13 @@ fn tables_with_a_checked_process_are_not_writable() {
             "{name} covers no listed table"
         );
     }
-    // These identifiers open an invitation. The rest of the row stays readable.
+    // The rest of each row stays readable. The first three open an invitation.
     for (table, column) in [
         ("referral_email_invitations", "id"),
         ("referral_email_attempts", "invitation_id"),
         ("referral_links", "code"),
+        // The definition holds the answer of today's puzzle.
+        ("puzzles_daily", "definition"),
     ] {
         assert_eq!(catalog::reviewed(table, column), catalog::Access::Masked);
     }
