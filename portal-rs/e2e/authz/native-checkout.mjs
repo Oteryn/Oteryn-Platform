@@ -79,9 +79,9 @@ export async function exerciseNativeCheckout(request, locale, token, accountId, 
           if (ownership && method === 'GET') {
             const html = await response.text();
             expect(/<html\b[^>]*\blang="(pl|en)"/.exec(html)?.[1], "checkout document locale").toBe(locale);
-            const heading = locale === 'pl' ? 'Zakup monet w trybie testowym' : 'Sandbox coin checkout';
+            const heading = locale === 'pl' ? 'Testowy zakup coinów' : 'Sandbox coin checkout';
             expect(html.includes(`<h1>${heading}</h1>`), 'localized checkout heading').toBe(true);
-            const payment = locale === 'pl' ? 'Zakończ płatność testową' : 'Complete test payment';
+            const payment = locale === 'pl' ? 'Dokończ płatność testową' : 'Complete test payment';
             expect(html.includes(payment), 'an eligible payer sees the localized payment action').toBe(!barred);
             expect(html.includes('name="action"'), 'payment forms need an eligible payer').toBe(!barred);
           }
