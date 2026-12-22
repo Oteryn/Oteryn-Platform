@@ -173,7 +173,7 @@ fn unlisted_columns_are_masked_and_read_only() {
         );
     }
 
-    let mut previous = None;
+    let mut previous: Option<(&str, &str, catalog::Access)> = None;
     for listed in catalog::listed_columns() {
         assert!(!masked(listed.0, listed.1), "{listed:?} is never shown");
         assert!(
