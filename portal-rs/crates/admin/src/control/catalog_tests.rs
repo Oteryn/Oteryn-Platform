@@ -348,10 +348,7 @@ fn phase3_operations_are_pinned_known_and_not_advertised() {
 /// named here as not offered.
 #[test]
 fn gpo_operations_match_their_pinned_contract() -> Result<(), Box<dyn std::error::Error>> {
-    const NOT_OFFERED: &[&str] = &[
-        "character.transfer.placement",
-        "incident.evidence.timeline.list",
-    ];
+    const NOT_OFFERED: &[&str] = &["incident.evidence.timeline.list"];
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/control/fixtures/admin-control-gpo-v1");
     let mut pinned = BTreeSet::new();
@@ -368,6 +365,22 @@ fn gpo_operations_match_their_pinned_contract() -> Result<(), Box<dyn std::error
         .map(str::to_owned)
         .collect();
     assert_eq!(pinned, known);
+    for fixture in [
+        include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-14-b/placement-world-staff-request.json"
+        ),
+        include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-14-b/placement-channel-owner-request.json"
+        ),
+    ] {
+        let request: Value = serde_json::from_str(fixture)?;
+        let op = correction_operation(PLACEMENT).ok_or("placement")?;
+        assert_eq!(request["operation"], op.name);
+        assert_eq!(request["actor"]["permission"], op.permission);
+        assert_eq!(request["risk_class"], json!(op.minimum));
+        assert_eq!(request["kind"], json!(op.kind));
+        assert_eq!(request["operation_version"], json!(PHASE2_VERSION));
+    }
     let request: Value = serde_json::from_str(include_str!(
         "fixtures/admin-control-gpo-v1/fixtures/gpo-6/request.json"
     ))?;

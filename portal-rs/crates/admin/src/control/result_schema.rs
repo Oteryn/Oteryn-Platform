@@ -186,6 +186,8 @@ pub(super) fn valid_operation_receipt(
         Succeeded => {
             result.error.is_none()
                 && result.progress.is_none()
+                && (request.operation != super::catalog::PLACEMENT
+                    || placement_receipt(request, result))
                 && if request.dry_run {
                     result.result.0.is_null()
                         || result
@@ -306,6 +308,9 @@ pub(crate) fn valid_operation_result(
     if !corrected(operation, params, result) {
         return false;
     }
+    if operation == super::catalog::PLACEMENT && !placed(params, result) {
+        return false;
+    }
     if operation == super::catalog::DELETION_STATUS && !deletion_status(params, result) {
         return false;
     }
@@ -413,6 +418,60 @@ fn previewed(request: &store::Request, preview: &Value, body: &Value) -> bool {
                 .get(asked)
                 .is_some_and(|value| body.get(answered) == Some(value))
         })
+}
+
+/// Game moved this character, once, from and to what was asked for.
+fn placed(params: &Value, result: &Value) -> bool {
+    let (asked, moved) = (&params["placement"], &result["placement"]);
+    let places = if asked["command"] == "TransferCharacterWorld" {
+        moved["from_world_id"] == asked["expected_from_world_id"]
+            && moved["world_id"] == asked["target_world_id"]
+    } else {
+        moved["world_id"] == asked["world_id"]
+            && moved["from_channel_id"] == asked["expected_from_channel_id"]
+            && moved["channel_id"] == asked["target_channel_id"]
+    };
+    places
+        && moved["command"] == asked["command"]
+        && ["account_id", "character_id"]
+            .iter()
+            .all(|key| result[key] == params[key])
+        && decimal(&params["expected_character_revision"])
+            .zip(decimal(&result["character_revision"]))
+            .is_some_and(|(before, after)| before < after)
+        && [
+            "projection_epoch",
+            "projection_revision",
+            "recovery_generation",
+        ]
+        .iter()
+        .all(|key| decimal(&result[key]).is_some())
+}
+
+/// Both stages name the Game ledger. A dry run states the one effect that the
+/// approver accepts.
+fn placement_receipt(request: &store::Request, result: &signer::ResultEnvelope) -> bool {
+    let effects = result
+        .dry_run_preview
+        .as_ref()
+        .and_then(|preview| preview.0["effects"].as_array());
+    let expected = &request.params["expected_character_revision"];
+    result
+        .game_ledger_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        && (!request.dry_run
+            || effects.is_some_and(|effects| {
+                effects.len() == 1
+                    && effects.iter().all(|effect| {
+                        effect["aggregate"] == "character_placement"
+                            && effect["id"] == request.params["character_id"]
+                            && effect["before_revision"] == *expected
+                            && decimal(expected)
+                                .zip(decimal(&effect["after_revision"]))
+                                .is_some_and(|(before, after)| before < after)
+                    })
+            }))
 }
 
 /// A tombstone belongs to the schedule that was asked about.

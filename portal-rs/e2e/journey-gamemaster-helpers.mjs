@@ -23,6 +23,7 @@ const seniorPermissions = [
   'game.player.outfit.correct',
   'game.player.read',
   'game.player.rename.staff',
+  'game.player.transfer.placement',
   'game.player.value.write',
   'game.sanction.ban',
   'game.sanction.enforce',

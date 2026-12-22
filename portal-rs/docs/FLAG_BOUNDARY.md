@@ -253,6 +253,28 @@ flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
 
 The localized character actions route (`GP:/{lang}/admin/console/characters/{world_id}/{character_id}`) requires both `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED`. Kick, message and teleport also require their exact entry in `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`, a current world agent advertising the pinned operation, and staff authorization.
 
+### Staff placement and deletion status
+
+`character.deletion.status.get` and `character.transfer.placement` appear on
+the same character page once `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` names
+them. The list is empty by default. Production use of either operation needs
+its own owner decision.
+
+A placement moves one character to another World or Channel as a staff repair.
+It needs a Game dry run and a second staff approver. Known limits:
+
+- Only the `staff_repair` authorization is offered. `owner_consent` is not
+  offered: Platform keeps no record of a player's consent to a move.
+- The repair decision is an identifier that the operator types, with a
+  mandatory ticket. The approver checks it. Platform cannot look it up.
+- The move is sent once, under the transfer ID shown on the form. Until a
+  signed success arrives, a refused, failed or timed-out move blocks further
+  moves of that character, and the page says so. No agreed route delivers
+  Game's settlement or no-effect evidence yet, so nothing in Platform releases
+  such a character.
+- Platform checks the form of the recovery generation in a result. It cannot
+  compare it with the current one in Game.
+
 ### ADM2 command approvals and scheduling
 
 Run the normal SQLx migrator for the command-intent and scheduled-command

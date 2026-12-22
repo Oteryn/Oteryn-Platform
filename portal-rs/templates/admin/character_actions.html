@@ -59,6 +59,9 @@
   {% if !corrections.is_empty() %}
   {% include "admin/character_corrections.html" %}
   {% endif %}
+  {% if let Some(placement) = placement %}
+  {% include "admin/character_placement.html" %}
+  {% endif %}
   {% if let Some(deletion) = deletion %}
   {% include "admin/character_deletion.html" %}
   {% endif %}

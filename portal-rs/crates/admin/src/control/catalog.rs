@@ -350,16 +350,17 @@ pub(super) fn phase3_operation(name: &str) -> Option<&'static GameOperation> {
 
 /// Accepted staff corrections of one character that the panel dispatches
 /// (`docs/contracts/PANEL_PROPOSED_GAME_OPERATIONS.md`).
-pub(crate) const CORRECTIONS: [&str; 4] = [RENAME, OUTFIT, COMPENSATE, CONFISCATE];
+pub(crate) const CORRECTIONS: [&str; 5] = [RENAME, OUTFIT, COMPENSATE, CONFISCATE, PLACEMENT];
 pub(crate) const RENAME: &str = "character.rename.staff";
 pub(crate) const OUTFIT: &str = "character.outfit.correct";
 pub(crate) const COMPENSATE: &str = "character.item.compensate";
 pub(crate) const CONFISCATE: &str = "character.item.confiscate";
+pub(crate) const PLACEMENT: &str = "character.transfer.placement";
 
 pub(crate) fn correction_operation(name: &str) -> Option<&'static GameOperation> {
     CORRECTIONS
         .contains(&name)
-        .then(|| phase3_operation(name))
+        .then(|| phase3_operation(name).or_else(|| phase2_operation(name)))
         .flatten()
 }
 
@@ -374,6 +375,7 @@ pub(super) fn dispatched_operation(name: &str) -> Option<&'static GameOperation>
 pub const GPO_OPERATIONS: &[GameOperation] = game_operations! {
     "admin-control-gpo-v1";
     "character.deletion.status.get", 1, Query, R1, "game.player.deletion.status.read";
+    "character.transfer.placement", 2, Command, R4, "game.player.transfer.placement";
 };
 
 /// Reads the schedule or the tombstone of one deleted character.

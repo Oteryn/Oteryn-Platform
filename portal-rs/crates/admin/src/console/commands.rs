@@ -158,6 +158,8 @@ struct Detail {
     announcement: Option<&'static str>,
     acknowledgement: Option<String>,
     ticket_required: bool,
+    /// A sent placement that Game has not proven yet.
+    held: bool,
 }
 
 impl Detail {
@@ -625,6 +627,7 @@ async fn render_detail(
             .map_err(|e| status(&e))?;
     let mut result = None;
     let mut timed_out = false;
+    let mut held = false;
     let status_label = if schedule
         .as_ref()
         .is_some_and(|s| s.state == "needs-reconfirmation")
@@ -637,6 +640,8 @@ async fn render_detail(
             .await
             .map_err(|e| status(&e.into()))?
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        held =
+            op.name == control::catalog::PLACEMENT && request.status != control::Status::Succeeded;
         let invalid_receipt: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
             AND action='console.command.result_refused')
@@ -844,6 +849,7 @@ async fn render_detail(
         effect: text(lang, &op.name.replace('.', "-")),
         risk: format!("{:?}", control::catalog::risk(op, &intent.params)),
         ticket_required: control::commands::owner_bound(op),
+        held,
         target: pretty(&intent.target.0)?,
         confirm_target: target_confirmation(op, &intent).map(str::to_owned),
         params: pretty(&intent.params)?,
@@ -1522,6 +1528,7 @@ mod tests {
             risk: "R3".into(),
             target: "world-a".into(),
             ticket_required: false,
+            held: false,
             params: "{}".into(),
             reason: None,
             can_confirm: false,

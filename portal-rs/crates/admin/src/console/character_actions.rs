@@ -26,6 +26,9 @@ use correction_forms::Correction;
 #[path = "character_deletion.rs"]
 mod deletion_form;
 use deletion_form::DeletionForm;
+#[path = "character_placement.rs"]
+mod placement_form;
+use placement_form::PlacementForm;
 
 const PATH: &str = "/{lang}/admin/console/characters/{world_id}/{character_id}";
 
@@ -98,6 +101,7 @@ struct Page<'a> {
     rename: Option<RenameForm>,
     corrections: Vec<Correction>,
     deletion: Option<DeletionForm>,
+    placement: Option<PlacementForm>,
 }
 
 impl Page<'_> {
@@ -344,6 +348,7 @@ async fn page(
         view.deletion,
     )
     .await?;
+    let placement = placement_form::form(&state, actor, owner.as_ref(), (world, character)).await?;
     let query =
         serde_urlencoded::to_string([("lang", lang), ("world", world), ("character", character)])
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -383,6 +388,7 @@ async fn page(
         rename,
         corrections,
         deletion,
+        placement,
         csrf: commands::csrf(&session).await?,
         support_sanctions: std::env::var("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED").as_deref()
             == Ok("true")
@@ -413,8 +419,7 @@ async fn preview(
     Extension(_csrf): Extension<oteryn_web::csrf::Verified>,
     session: Option<Extension<BrowserSession>>,
     channel: Option<Extension<StoredChannel>>,
-    Path(path): Path<CharacterPath>,
-    Query(selection): Query<Selection>,
+    (Path(path), Query(selection)): (Path<CharacterPath>, Query<Selection>),
     Form(form): Form<Vec<(String, String)>>,
 ) -> Result<Response, StatusCode> {
     let (lang, target) = target(path)?;
@@ -426,6 +431,9 @@ async fn preview(
     }
     if selection.operation == control::catalog::RENAME {
         return rename_form::preview(&state, actor, lang, &target, form).await;
+    }
+    if selection.operation == control::catalog::PLACEMENT {
+        return placement_form::preview(&state, actor, lang, &target, form).await;
     }
     if selection.operation == control::catalog::DELETION_STATUS {
         return deletion_form::submit(

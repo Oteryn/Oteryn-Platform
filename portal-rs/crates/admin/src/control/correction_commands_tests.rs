@@ -2,6 +2,9 @@ use super::*;
 use crate::control::commands::correction::{NamelockRef, RenameInput};
 use oteryn_characters::services::{Services, Settings};
 
+#[path = "placement_commands_tests.rs"]
+mod placement;
+
 const AUTHORITY: &str = "oteryn:character-services:primary";
 const REFUSED: &str = "console.command.correction_refused";
 
@@ -40,7 +43,7 @@ impl Published {
             "INSERT INTO role_permissions(role_id,permission)
              SELECT id,p FROM roles, unnest(ARRAY['game.player.rename.staff',
                 'game.player.outfit.correct','game.player.item.compensate',
-                'game.player.item.confiscate']) p
+                'game.player.item.confiscate','game.player.transfer.placement']) p
              WHERE key='game_operator' ON CONFLICT DO NOTHING",
         )
         .execute(&f.db.pool)

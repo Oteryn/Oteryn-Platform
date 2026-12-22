@@ -1,0 +1,457 @@
+use super::*;
+use crate::control::commands::placement::{Move, PlacementInput, moves_target};
+
+macro_rules! pinned {
+    ($name:literal) => {
+        serde_json::from_str::<Value>(include_str!(concat!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-14-b/",
+            $name,
+            ".json"
+        )))
+    };
+}
+
+fn id(value: &Value) -> Result<Uuid, Box<dyn std::error::Error>> {
+    Ok(value.as_str().ok_or("not an id")?.parse()?)
+}
+
+fn placement(movement: Move) -> PlacementInput {
+    PlacementInput {
+        transfer_operation: Uuid::now_v7(),
+        expected_revision: 8,
+        capacity_reservation: Uuid::now_v7(),
+        policy_revision: 2,
+        repair_decision: Uuid::now_v7(),
+        movement,
+    }
+}
+
+fn to_world() -> PlacementInput {
+    placement(Move::World {
+        target: Uuid::now_v7(),
+    })
+}
+
+fn to_channel() -> PlacementInput {
+    placement(Move::Channel {
+        from: Uuid::now_v7(),
+        target: Uuid::now_v7(),
+    })
+}
+
+async fn submit(
+    r: &Published,
+    actor: CheckContext,
+    input: Option<&PlacementInput>,
+) -> Result<Uuid, CommandError> {
+    r.publish("Test Character", 8)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    r.f.service
+        .preview_placement(
+            actor,
+            (&r.f.world.to_string(), &r.f.character.to_string()),
+            input,
+        )
+        .await
+}
+
+fn dry_run(f: &Fixture) -> Value {
+    json!({"digest": "preview-digest", "effects": [{
+        "aggregate": "character_placement", "id": f.character,
+        "before_revision": "8", "after_revision": "9",
+    }]})
+}
+
+/// The requester confirms and Game answers the dry run.
+async fn previewed(f: &Fixture, requester: CheckContext, id: Uuid) -> TestResult {
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    let preview = f
+        .service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    f.claim(preview).await?;
+    assert_eq!(f.post(preview, Value::Null, dry_run(f)).await?, 200);
+    Ok(())
+}
+
+fn moved(f: &Fixture, input: &PlacementInput) -> Value {
+    json!({
+        "account_id": f.owner, "character_id": f.character, "character_revision": "9",
+        "projection_epoch": "1", "projection_revision": "9", "recovery_generation": "7",
+        "placement": match input.movement {
+            Move::World { target } => json!({
+                "command": "TransferCharacterWorld", "from_world_id": f.world, "world_id": target,
+            }),
+            Move::Channel { from, target } => json!({
+                "command": "TransferCharacterChannel", "world_id": f.world,
+                "from_channel_id": from, "channel_id": target,
+            }),
+        },
+    })
+}
+
+#[test]
+fn placement_parameters_match_the_pinned_requests() -> TestResult {
+    let op = catalog::correction_operation(catalog::PLACEMENT).ok_or("placement")?;
+    let request = pinned!("placement-world-staff-preview-request")?;
+    let expected = &request["params"];
+    let input = PlacementInput {
+        transfer_operation: id(&expected["transfer_operation_id"])?,
+        expected_revision: 4,
+        capacity_reservation: id(&expected["capacity_reservation_ref"])?,
+        policy_revision: 2,
+        repair_decision: id(&expected["authorization"]["repair_decision_ref"])?,
+        movement: Move::World {
+            target: id(&expected["placement"]["target_world_id"])?,
+        },
+    };
+    let target: Target = serde_json::from_value(request["target"].clone())?;
+    let world = id(&request["target"]["world_id"])?;
+    let character = id(&request["target"]["character_id"])?;
+    let mut params = input.params(world, character);
+    params["account_id"] = request["target"]["account_ref"].clone();
+    assert_eq!(&params, expected);
+    assert!(parse_params(op, &params.to_string()).is_ok());
+    assert!(moves_target(&target, &params));
+    assert!(validate_target(op, &target, &params).is_ok());
+
+    // The Channel fixture is an owner's; the move itself has the same shape.
+    let channel = pinned!("placement-channel-owner-request")?;
+    let move_to = &channel["params"]["placement"];
+    let built = PlacementInput {
+        movement: Move::Channel {
+            from: id(&move_to["expected_from_channel_id"])?,
+            target: id(&move_to["target_channel_id"])?,
+        },
+        ..input
+    }
+    .params(id(&channel["target"]["world_id"])?, character);
+    assert_eq!(&built["placement"], move_to);
+    // An owner's consent needs its own record, which Platform does not hold.
+    assert!(!moves_target(
+        &serde_json::from_value(channel["target"].clone())?,
+        &channel["params"]
+    ));
+
+    for (key, wrong) in [
+        ("account_id", json!(Uuid::now_v7())),
+        ("character_id", json!(Uuid::now_v7())),
+        ("expected_character_revision", json!("5")),
+        ("expected_lifecycle_revision", json!("5")),
+        ("transfer_policy_revision", json!("99999999999999999999")),
+    ] {
+        assert!(!moves_target(&target, &with(&params, key, wrong)), "{key}");
+    }
+    for (key, wrong) in [
+        ("expected_from_world_id", json!(Uuid::now_v7())),
+        ("target_world_id", json!(world)),
+    ] {
+        let placement = with(&params["placement"], key, wrong);
+        assert!(
+            !moves_target(&target, &with(&params, "placement", placement)),
+            "{key}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn placement_results_match_the_pinned_receipts() -> TestResult {
+    let valid = |params: &Value, result: &Value| {
+        result_schema::valid_operation_result(catalog::PLACEMENT, 1, params, result)
+    };
+    for (request, receipt) in [
+        (
+            pinned!("placement-world-staff-request")?,
+            pinned!("placement-world-staff-committed")?,
+        ),
+        (
+            pinned!("placement-channel-owner-request")?,
+            pinned!("placement-channel-owner-committed")?,
+        ),
+    ] {
+        let (params, result) = (&request["params"], &receipt["result"]);
+        assert!(valid(params, result));
+        for (key, wrong) in [
+            ("account_id", json!(Uuid::now_v7())),
+            ("character_id", json!(Uuid::now_v7())),
+            (
+                "character_revision",
+                params["expected_character_revision"].clone(),
+            ),
+            ("character_revision", json!("05")),
+            ("projection_epoch", json!("0")),
+            ("projection_revision", json!("x")),
+            ("recovery_generation", json!("0")),
+            ("recovery_generation", json!("18446744073709551616")),
+        ] {
+            assert!(!valid(params, &with(result, key, wrong)), "{key}");
+        }
+        for key in result["placement"].as_object().ok_or("placement")?.keys() {
+            let placement = with(&result["placement"], key, json!(Uuid::now_v7()));
+            assert!(
+                !valid(params, &with(result, "placement", placement)),
+                "{key}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_placement_reaches_a_signed_game_receipt() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(92).await?, f.staff(93).await?);
+    for input in [to_world(), to_channel()] {
+        let id = submit(&r, requester, Some(&input)).await?;
+        assert!(f.store.get(id).await?.is_none(), "preview only");
+        advance_test(&f.service, requester, id, staff_reason()).await?;
+        let preview = f
+            .service
+            .initial_preview_id(id, None)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let request = f.store.get(preview).await?.ok_or(Error::NotFound)?;
+        // The dry run has identities of its own and settles nothing.
+        assert!(request.dry_run);
+        assert_eq!(request.admin_operation_id, preview);
+        assert_eq!(request.risk_class, RiskClass::R4);
+        f.claim(preview).await?;
+        let body = dry_run(f);
+        for wrong in [
+            json!({"digest": "preview-digest", "effects": []}),
+            json!({"digest": "preview-digest",
+                   "effects": [body["effects"][0], body["effects"][0]]}),
+        ] {
+            assert_ne!(f.post(preview, Value::Null, wrong).await?, 200);
+        }
+        for (key, wrong) in [
+            ("aggregate", json!("inventory")),
+            ("id", json!(Uuid::now_v7())),
+            ("before_revision", json!("7")),
+            ("after_revision", json!("8")),
+        ] {
+            let effects = json!([with(&body["effects"][0], key, wrong)]);
+            let wrong = with(&body, "effects", effects);
+            assert_ne!(f.post(preview, Value::Null, wrong).await?, 200, "{key}");
+        }
+        assert_ne!(f.post(preview, moved(f, &input), body.clone()).await?, 200);
+        assert_eq!(f.post(preview, Value::Null, body).await?, 200);
+        assert!(!f.service.placement_held(f.character).await?);
+        assert!(matches!(
+            advance_test(&f.service, requester, id, Action::Approve).await,
+            Err(CommandError::Store(Error::SelfApproval))
+        ));
+        r.publish("Test Character", 8).await?;
+        advance_test(&f.service, approver, id, Action::Approve).await?;
+
+        // Executed under the operation id that the capacity permit names.
+        let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+        assert_eq!(request.admin_operation_id, input.transfer_operation);
+        assert_eq!(request.risk_class, RiskClass::R4);
+        assert_eq!(request.target.account_ref, Some(f.owner.to_string()));
+        let mut params = input.params(f.world, f.character);
+        params["account_id"] = json!(f.owner);
+        params["preview_digest"] = json!("preview-digest");
+        assert_eq!(request.params, params);
+        let audits = f
+            .audits("console.command.correction_dispatched", Some(id))
+            .await?;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].0["world_id"], json!(f.world));
+        assert_eq!(audits[0].0["character_revision"], "8");
+        assert_eq!(audits[0].1["approver"], json!(approver.account));
+        assert!(f.service.placement_held(f.character).await?);
+
+        let result = moved(f, &input);
+        f.claim(id).await?;
+        f.ledger.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_ne!(f.post(id, result.clone(), Value::Null).await?, 200);
+        f.ledger.store(true, std::sync::atomic::Ordering::SeqCst);
+        let other = with(&result, "character_id", json!(Uuid::now_v7()));
+        assert_ne!(f.post(id, other, Value::Null).await?, 200);
+        assert_eq!(f.post(id, result, Value::Null).await?, 200);
+        assert_eq!(f.status(id).await?, Status::Succeeded);
+        assert!(!f.service.placement_held(f.character).await?);
+
+        // The settled operation id moves nothing again.
+        assert!(matches!(
+            submit(&r, requester, Some(&input)).await,
+            Err(CommandError::Store(Error::Conflict))
+        ));
+    }
+    r.f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_placement_refuses_and_audits() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let requester = f.staff(94).await?;
+    let channel = Uuid::now_v7();
+    let bad = [
+        None,
+        Some(placement(Move::World { target: f.world })),
+        Some(placement(Move::World {
+            target: Uuid::nil(),
+        })),
+        Some(placement(Move::Channel {
+            from: channel,
+            target: channel,
+        })),
+        Some(PlacementInput {
+            transfer_operation: Uuid::nil(),
+            ..to_world()
+        }),
+        Some(PlacementInput {
+            capacity_reservation: Uuid::nil(),
+            ..to_world()
+        }),
+        Some(PlacementInput {
+            repair_decision: Uuid::nil(),
+            ..to_world()
+        }),
+        Some(PlacementInput {
+            policy_revision: 0,
+            ..to_world()
+        }),
+        Some(PlacementInput {
+            expected_revision: 0,
+            ..to_world()
+        }),
+    ];
+    for input in &bad {
+        assert!(
+            matches!(
+                submit(&r, requester, input.as_ref()).await,
+                Err(CommandError::Store(Error::InvalidInput))
+            ),
+            "{input:?}"
+        );
+    }
+    let stale = PlacementInput {
+        expected_revision: 7,
+        ..to_world()
+    };
+    assert!(matches!(
+        submit(&r, requester, Some(&stale)).await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    let reasons = r.reasons().await?;
+    assert_eq!(reasons.len(), bad.len() + 1);
+    assert_eq!(
+        reasons.iter().filter(|r| **r == "invalid_input").count(),
+        bad.len()
+    );
+    // Its own permission decides.
+    submit(&r, requester, Some(&to_world())).await?;
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE permission='game.player.transfer.placement'
+         AND role_id=(SELECT id FROM roles WHERE key='game_operator')",
+    )
+    .execute(&f.db.pool)
+    .await?;
+    assert!(matches!(
+        submit(&r, requester, Some(&to_world())).await,
+        Err(CommandError::Authorization(rbac::Error::Denied))
+    ));
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// A sent move is never sent again and blocks every other one until Game
+/// proves its outcome. A refusal alone is no proof.
+#[tokio::test]
+async fn postgres_unproven_placement_holds_the_character() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(95).await?, f.staff(96).await?);
+    let (first, second) = (to_world(), to_channel());
+    let sent = submit(&r, requester, Some(&first)).await?;
+    // Two people may prepare the same operation; one of them sends it.
+    let same = submit(&r, requester, Some(&first)).await?;
+    let other = submit(&r, requester, Some(&second)).await?;
+    for id in [sent, same, other] {
+        r.publish("Test Character", 8).await?;
+        previewed(f, requester, id).await?;
+    }
+    r.publish("Test Character", 8).await?;
+    let attempt = |id| advance_test(&f.service, approver, id, Action::Approve);
+    let race = tokio::join!(attempt(sent), attempt(same), attempt(other));
+    let won = (race.0.is_ok(), race.1.is_ok(), race.2.is_ok());
+    assert_eq!(
+        [won.0, won.1, won.2].iter().filter(|won| **won).count(),
+        1,
+        "{won:?}"
+    );
+    let executed: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT request_id FROM admin_control_requests
+         WHERE operation='character.transfer.placement' AND NOT dry_run",
+    )
+    .fetch_all(&f.db.pool)
+    .await?;
+    let [winner] = executed[..] else {
+        return Err("one placement".into());
+    };
+    for id in [sent, same, other].into_iter().filter(|id| *id != winner) {
+        assert!(matches!(
+            advance_test(&f.service, approver, id, Action::Approve).await,
+            Err(CommandError::Unavailable("character-placement-held"))
+        ));
+    }
+
+    f.claim(winner).await?;
+    assert_eq!(f.refuse(winner, "ADM_BUSY").await?, 200);
+    assert_eq!(f.status(winner).await?, Status::Rejected);
+    for input in [to_world(), to_channel()] {
+        assert!(matches!(
+            submit(&r, requester, Some(&input)).await,
+            Err(CommandError::Unavailable("character-placement-held"))
+        ));
+    }
+    assert!(f.service.placement_held(f.character).await?);
+    // Approving again returns the same receipt and sends nothing.
+    r.publish("Test Character", 8).await?;
+    advance_test(&f.service, approver, winner, Action::Approve).await?;
+    let requests: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_control_requests
+         WHERE operation='character.transfer.placement' AND NOT dry_run",
+    )
+    .fetch_one(&f.db.pool)
+    .await?;
+    assert_eq!(requests, 1);
+    // Other corrections do not depend on the placement.
+    correct(&r, requester, catalog::OUTFIT, Some(outfit())).await?;
+    r.f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_placement_refuses_the_character_owner() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut r = Published::open().await?;
+    let (requester, owner) = (r.f.staff(97).await?, r.f.staff(98).await?);
+    r.f.give_character(owner.account).await?;
+    r.owner = owner.account;
+    assert!(matches!(
+        submit(&r, owner, Some(&to_world())).await,
+        Err(CommandError::Denied)
+    ));
+    let id = submit(&r, requester, Some(&to_world())).await?;
+    previewed(&r.f, requester, id).await?;
+    r.publish("Test Character", 8).await?;
+    assert!(matches!(
+        advance_test(&r.f.service, owner, id, Action::Approve).await,
+        Err(CommandError::Denied)
+    ));
+    assert!(r.f.store.get(id).await?.is_none());
+    r.f.db.close().await;
+    Ok(())
+}
