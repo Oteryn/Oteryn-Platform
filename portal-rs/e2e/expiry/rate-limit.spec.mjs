@@ -22,7 +22,7 @@ test('the exhausted login window stops charging new requests after expiry', asyn
   const key = loginBucket(account.email);
   const buckets = async () => (await db.query(`SELECT window_start,count::int AS count
     FROM web_rate_limits WHERE limiter_name='identity-login' AND key_hash=$1 ORDER BY window_start`, [key])).rows;
-  await waitForLoginBudget(7);
+  await waitForLoginBudget(8);
   for (let count = 1; count <= 5; count += 1) {
     redirected(await login('Incorrect local password!'), 302, path);
   }
@@ -41,6 +41,8 @@ test('the exhausted login window stops charging new requests after expiry', asyn
   // request sees the same state that it would see on the next minute boundary.
   const past = await one(db, `UPDATE web_rate_limits SET window_start=date_trunc('minute',clock_timestamp())-interval '60 seconds'
     WHERE limiter_name='identity-login' AND key_hash=$1 AND window_start=$2 RETURNING window_start`, [key, spent[0].window_start]);
+  redirected(await login('Incorrect local password!'), 302, path);
+  // The verified password returns its own slot and leaves the refused attempt charged.
   redirected(await login(account.password), 302, `/${lang}/`);
   expect(await sessions()).toEqual({ count: 1 });
   expect((await page.goto(`/${lang}/account/sessions`)).status()).toBe(200);

@@ -27,9 +27,11 @@ test('account closure grace gates the worker’s first CloseAccount command', as
 
   await move(before);
   expect((await page.goto(path)).status()).toBe(200);
-  await expect(page.locator('main [role=status]')).toHaveText(text(lang,
-    'Deletion is scheduled. You can cancel before finalization.',
-    'Usunięcie konta jest zaplanowane. Możesz je anulować przed zakończeniem.'));
+  const status = page.locator('main [role=status][data-closure-status=closure-scheduled]');
+  await expect(status.locator('p').first()).toHaveText(text(lang,
+    'Account deletion is scheduled. The account remains open during the grace period.',
+    'Usunięcie konta zostało zaplanowane. Konto pozostaje otwarte w okresie karencji.'));
+  await expect(status.locator('code')).toHaveText(pending.id);
   await expect(page.locator('form[action$="/cancel"] button')).toHaveText(text(lang,
     'Cancel deletion', 'Anuluj usunięcie'));
   await sweep(db, 'identity.finalize-terminations', commands, []);

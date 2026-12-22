@@ -172,7 +172,7 @@ export async function run({ config, args, portalOptions = {}, harnessEnv = {}, b
         try {
           releaseCa?.();
         } finally {
-          fs.rmSync(scratch, { recursive: true, force: true });
+          if (process.env.PORTAL_E2E_KEEP_LOGS !== '1') fs.rmSync(scratch, { recursive: true, force: true });
           process.off('SIGINT', onInterrupt);
           process.off('SIGTERM', onTerminate);
         }

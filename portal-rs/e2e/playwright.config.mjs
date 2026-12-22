@@ -39,7 +39,7 @@ export default defineConfig({
   grepInvert: /@uncredited-payment|@game-publisher/,
   timeout: 120_000, expect: { timeout: 10_000 },
   fullyParallel: false, workers: 1, retries: 0,
-  reporter: [['./standalone.mjs'], ['list'], ['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || 'test-results/results.json' }]],
+  reporter: [[fileURLToPath(new URL('./standalone.mjs', import.meta.url))], ['list'], ['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || 'test-results/results.json' }]],
   use: { baseURL: process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443',
     actionTimeout: 30_000, navigationTimeout: 30_000, browserName: 'chromium', launchOptions: {
       executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'],

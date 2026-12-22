@@ -45,7 +45,9 @@ export async function listing(seller,buyer,lang,kind='item') {
  const seeded=await seller.page.request.post('/__bazaar_game/seed',{data:{seller:seller.id,buyer:buyer.id,kind,asset_id:asset,seller_character_id:character,buyer_character_id:destination}});
  expect(seeded.status(),'existing fake Game must seed the asset').toBe(201);
  await seller.page.goto(`/${lang}/account/bazaar/sell`);
- await seller.page.locator('[name=kind]').selectOption(kind);
+ // Coin maturity folds the currency into the auction type; every lot here is priced in coins.
+ const paired=await seller.page.locator('[name=currency][value=PAIR]').count();
+ await seller.page.locator('[name=kind]').selectOption(paired?`${kind}-coins`:kind);
  await submit(seller.page,'main form',{world_id:'0192a000-0000-7000-8000-000000000012',seller_character_id:character,asset_id:asset,expected_revision:'7',quantity:'1',definition_key:'fixture-sword',definition_revision:'v1',starting_bid:'100',duration_days:'1',publish_snapshot:true});
  await expect(seller.page,'listing must be persisted before activation').toHaveURL(/\/bazaar\/[a-f0-9-]+$/);
  const id=new URL(seller.page.url()).pathname.split('/').at(-1);
