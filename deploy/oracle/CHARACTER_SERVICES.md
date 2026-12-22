@@ -9,8 +9,59 @@ Compose v2.30 or later for literal environment files. `OTERYN_ENV` stays
 `testing` and cannot be overridden.
 
 With the host file absent, the standard staging configuration and fixtures apply.
-Store, payments, Bazaar, commerce, shop, refunds and season pass remain off and
-their settings are refused. The Wallet switch is for the character rename fee.
+
+### Paid services
+
+Every staging deployment sells with the portal's built-in dummy payment
+provider. No host file, Game peer or payment provider account is needed for
+coin top-up, account coin purchase, coin gifts, coin and Premium-day codes, and
+the wallet and payment history. The staging CLI creates a new test payment key on
+each deploy and sets two example packages named as tests. Their prices are
+examples. The portal accepts this provider only outside production.
+
+The CLI owns these switches and refuses them in the host file. Still off:
+
+- Season Pass: its rewards cannot be claimed yet.
+- Bazaar: it needs its own Game peer, keys and fence files.
+- Coin maturity and coin operation authorization: with either on, the Store
+  refuses services.
+- Refunds and the staff commerce panel: sandbox refunds need coin maturity.
+- Cosmetic Store products: the portal refuses them.
+- Free sex change in the portal: the Store sells it.
+
+### Store purchase and delivery
+
+Store purchase needs the Game keys below and a catalogue file.
+
+| Key | Holds | Format | Source |
+| --- | --- | --- | --- |
+| `PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY` | Store wire source authority | 1–128 ASCII letters, digits or `._:/-` | Game coordinator |
+| `PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY` | Store peer identity | Single DNS SAN | Game peer certificate SAN |
+| `PRODUCTS_ENTITLEMENTS_PREMIUM_SNAPSHOT_MTLS_CLIENT_IDENTITY` | Premium snapshot peer identity | Single DNS SAN | Game peer certificate SAN |
+| `PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS` | Product kinds on sale; optional | JSON list from `ITEM`, `PREMIUM_TIME` and `SERVICE`; default `["ITEM","PREMIUM_TIME"]` | Owner and Game coordinator |
+
+The first three are all or none. With them, the four `OTERYN_INTERNAL_TLS_*`
+keys, `PORTAL_LCFA_INTERNAL_IDENTITY` and `OTERYN_LCFA_SOURCE_AUTHORITY` are
+required, and also `PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY` when the
+restore-notice switch is on. The Store and Premium identities must differ from
+each other and from every other identity in the file. The CLI refuses anything
+incomplete before it touches the running stack. It then turns on purchase,
+delivery and Premium snapshots itself.
+
+Add `SERVICE` only after the rollout steps in section 9 of
+`docs/contracts/OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`: the Game
+catalogue and the scenarios come first.
+
+The catalogue is `/opt/oteryn-staging/store-catalog.json`, the Store catalogue
+JSON from the Game coordinator. It must be a regular file owned by root:root,
+not writable by group or others, at most 16 MiB. The CLI copies it, mounts the
+copy read-only and loads it with `seed store-catalog` after the test accounts.
+Without the file, purchase stays off and delivery stays on. A file the portal
+rejects stops the deployment after the old stack is down, so take it unchanged
+from a build that passed the Game catalogue checks.
+
+The deployment summary (`staging-deploy.py logs`) starts with one line that says
+whether Store purchase is on, with its kinds, or why it is off.
 
 ### Character routes and identities
 
@@ -27,7 +78,7 @@ their settings are refused. The Wallet switch is for the character rename fee.
 | `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED` | Private v2 command switch | Boolean | Owner |
 | `PORTAL_CHARACTER_SERVICES_PROJECTION_ENABLED` | Private v2 snapshot and watermark switch | Boolean | Owner |
 | `PORTAL_GAME_RESTORE_NOTICE_ENABLED` | Private restore-notice switch | Boolean | Owner |
-| `OTERYN_WALLET_ENABLED` | Wallet switch required for paid rename | Boolean | Owner |
+| `OTERYN_WALLET_ENABLED` | Wallet switch; `false` is refused because sandbox sales use the wallet | Boolean | Owner |
 | `OTERYN_LCFA_ENABLED` | Owner roster projection switch | Boolean | Owner |
 | `OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY` | Browser v2 command authority matching the private command authority | Authority identifier | Game coordinator |
 | `OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY` | Browser v2 projection authority matching the private projection authority | Authority identifier | Game coordinator |

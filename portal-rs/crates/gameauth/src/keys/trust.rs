@@ -40,6 +40,30 @@ impl TrustSnapshot {
     pub(crate) fn observed_at(&self) -> u64 {
         self.observed_at
     }
+    /// A fresh-scope snapshot without a registry, for signer tests.
+    #[cfg(test)]
+    pub(crate) fn fixed(
+        settings: &Settings,
+        observed_at: u64,
+        trusted: &[&PublicKey],
+    ) -> Result<Self, KeyError> {
+        let mut keys = BTreeMap::new();
+        for key in trusted {
+            keys.insert(
+                key.key_id.clone(),
+                TrustedKey {
+                    public_key: decode_key(&key.public_key)?,
+                    trusted_since: 0,
+                },
+            );
+        }
+        Ok(Self {
+            scope: Scope::Fresh,
+            purpose: settings.key_purpose.clone(),
+            observed_at,
+            keys,
+        })
+    }
 }
 impl SigningTrust for TrustSnapshot {
     fn trusted_key(
@@ -131,11 +155,11 @@ impl PublicTrustRegistry {
         action: AdmissionKeyAction,
         kid: &str,
     ) -> Result<(KeyState, PublicKey), KeyError> {
-        if !valid_id(kid) || self.scope != Scope::Fresh || ring.scope != self.scope {
+        if !valid_id(kid) || self.scope != Scope::Fresh || ring.live.scope != self.scope {
             return Err(KeyError::BadInput);
         }
         ring.enabled()?;
-        if ring.settings.key_purpose != self.settings.key_purpose {
+        if ring.live.settings.key_purpose != self.settings.key_purpose {
             return Err(KeyError::InvalidState);
         }
         if action == AdmissionKeyAction::Stage {
@@ -157,7 +181,8 @@ impl PublicTrustRegistry {
         if action == AdmissionKeyAction::Activate {
             let snapshot = self.snapshot().await?;
             if state == KeyState::Active {
-                ring.check_trust(ring.record(kid)?, snapshot.observed_at, &snapshot)?;
+                ring.live
+                    .check_trust(ring.record(kid)?, snapshot.observed_at, &snapshot)?;
             } else {
                 ring.activate(kid, snapshot.observed_at, &snapshot)?;
             }

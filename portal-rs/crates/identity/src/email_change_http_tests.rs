@@ -1194,12 +1194,10 @@ async fn email_owner(
         .enroll(account, "test-password")
         .await?
         .ok_or("enroll refused")?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
     let totp = totp_rs::Builder::new()
         .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret)?)
         .build()?;
+    let now = oteryn_db::test_support::unix_seconds_early_in_totp_step().await;
     mfa.confirm(
         account,
         "test-password",

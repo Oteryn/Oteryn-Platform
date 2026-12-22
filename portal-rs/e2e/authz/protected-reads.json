@@ -192,7 +192,7 @@
   },
   {
     "path": "/admin/control/step-up",
-    "target": "/admin/control/step-up",
+    "target": "/admin/control/step-up?request_id=019a541b-a000-7000-8000-000000000001",
     "status": 200,
     "anonymousStatus": 303,
     "source": "crates/admin/src/control/controls_http.rs:42",
@@ -233,15 +233,15 @@
   {
     "path": "/api/v1/account/summary",
     "target": "/api/v1/account/summary",
-    "status": 503,
-    "anonymousStatus": 503,
+    "status": 401,
+    "anonymousStatus": 401,
     "source": "crates/player-api/src/account_feed.rs:154"
   },
   {
     "path": "/api/v1/feed",
     "target": "/api/v1/feed",
-    "status": 503,
-    "anonymousStatus": 503,
+    "status": 401,
+    "anonymousStatus": 401,
     "source": "crates/player-api/src/account_feed.rs:154"
   },
   {
@@ -263,7 +263,8 @@
     "target": "/api/v1/native-account/coin-purchases/catalogue",
     "status": 401,
     "anonymousStatus": 401,
-    "source": "crates/payments/src/coin_http.rs:32"
+    "source": "crates/payments/src/coin_http.rs:32",
+    "headStatus": 405
   },
   {
     "path": "/api/v1/stats/watches",
@@ -568,9 +569,11 @@
   {
     "path": "/{lang}/account/bazaar/{listing}/report",
     "target": "/{lang}/account/bazaar/019a541b-a000-7000-8000-000000000001/report",
-    "status": 200,
+    "status": 404,
     "anonymousStatus": 303,
-    "source": "crates/bazaar/src/moderation_web.rs:86"
+    "source": "crates/bazaar/src/moderation_web.rs:86",
+    "restrictedStatus": 403,
+    "restrictedSource": "crates/bazaar/src/moderation.rs:187"
   },
   {
     "path": "/{lang}/account/characters/new",
@@ -663,7 +666,7 @@
   {
     "path": "/{lang}/atlas/places",
     "target": "/{lang}/atlas/places",
-    "status": 503,
+    "status": 200,
     "anonymousStatus": 303,
     "source": "crates/playerdata/src/places/http.rs:36"
   },
@@ -817,13 +820,15 @@
     "target": "/{locale}/account/journal/reports",
     "status": 503,
     "anonymousStatus": 303,
-    "source": "crates/playerdata/src/reports/http.rs:230"
+    "source": "crates/playerdata/src/reports/http.rs:230",
+    "reportReturn": true
   },
   {
     "path": "/{locale}/account/journal/reports/notes/export",
     "target": "/{locale}/account/journal/reports/notes/export",
     "status": 200,
     "anonymousStatus": 303,
-    "source": "crates/playerdata/src/reports/http.rs:235"
+    "source": "crates/playerdata/src/reports/http.rs:235",
+    "reportReturn": true
   }
 ]

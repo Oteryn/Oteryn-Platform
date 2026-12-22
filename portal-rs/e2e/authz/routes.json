@@ -534,33 +534,6 @@
     },
     {
       "listener": "gateway",
-      "path": "/",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/gateway/src/lib.rs:1430",
-          "guard": {
-            "kind": "anonymous"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "gateway",
-      "path": "/",
-      "method": "HEAD",
-      "registrations": [
-        {
-          "source": "crates/gateway/src/lib.rs:1430",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
-        }
-      ]
-    },
-    {
-      "listener": "gateway",
       "path": "/health",
       "method": "GET",
       "registrations": [
@@ -8357,7 +8330,7 @@
             ],
             "any": [
               "support.tickets.manage",
-              "support.tickets.manage"
+              "account.security.kick"
             ]
           }
         }
@@ -8377,7 +8350,7 @@
             ],
             "any": [
               "support.tickets.manage",
-              "support.tickets.manage"
+              "account.security.kick"
             ]
           },
           "implicitFrom": "GET"
@@ -8398,16 +8371,56 @@
             ],
             "actions": {
               "logout": "support.tickets.manage",
-              "kick": "payments.coin_hold.release",
+              "kick": "account.security.kick",
               "release-coin-hold": "payments.coin_hold.release",
               "verify-identity": "support.tickets.manage",
               "request-reset": "support.tickets.manage",
-              "approve-reset": "admin.roles.manage"
+              "approve-reset": "admin.roles.manage",
+              "note": "support.tickets.manage",
+              "review-flag": "account.flags.edit",
+              "account-status": "account.status.edit",
+              "account-email": "account.email.edit",
+              "edit-email": "players.account.edit.email",
+              "edit-display-name": "players.account.edit.display-name",
+              "edit-locale": "players.account.edit.locale",
+              "edit-public-account-association": "players.account.edit.public-account-association",
+              "edit-public-status-visible": "players.account.edit.public-status-visible",
+              "edit-character-profiles-hidden": "players.account.edit.character-profiles-hidden"
             },
             "actionAll": {
               "approve-reset": [
                 "admin.access",
                 "admin.roles.manage",
+                "support.tickets.manage"
+              ],
+              "note": [
+                "support.tickets.manage"
+              ],
+              "review-flag": [
+                "support.tickets.manage"
+              ],
+              "account-status": [
+                "support.tickets.manage"
+              ],
+              "account-email": [
+                "support.tickets.manage"
+              ],
+              "edit-email": [
+                "support.tickets.manage"
+              ],
+              "edit-display-name": [
+                "support.tickets.manage"
+              ],
+              "edit-locale": [
+                "support.tickets.manage"
+              ],
+              "edit-public-account-association": [
+                "support.tickets.manage"
+              ],
+              "edit-public-status-visible": [
+                "support.tickets.manage"
+              ],
+              "edit-character-profiles-hidden": [
                 "support.tickets.manage"
               ]
             }
@@ -9567,6 +9580,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9757,6 +9771,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9780,6 +9795,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9840,6 +9856,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
