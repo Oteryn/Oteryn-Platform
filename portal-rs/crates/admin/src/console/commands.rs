@@ -1110,7 +1110,7 @@ fn target_confirmation<'a>(
     op: &control::catalog::GameOperation,
     intent: &'a Intent,
 ) -> Option<&'a str> {
-    if op.minimum != signer::RiskClass::R3 {
+    if op.minimum < signer::RiskClass::R3 {
         return None;
     }
     intent

@@ -62,6 +62,21 @@ const results = {
     character_revision: String(Number(params.expected_character_revision) + 1),
     projection_epoch: '1', projection_revision: '2',
   }),
+  'character.outfit.correct': ({ params }) => ({
+    display_look: {
+      outfit_key: params.outfit_key, colours: params.colours, addons: params.addons,
+      ...params.mount_key && { mount_key: params.mount_key },
+    },
+    appearance_revision: 'appearance-2', character_revision: '9', projection_revision: '2',
+  }),
+  'character.item.compensate': ({ params }) => ({
+    item_instance_id: 'e2e-granted-item', quantity: params.quantity, inventory_revision: 'inventory-2',
+    custody_revision: 'custody-1', loss_revision: 'loss-2', remaining_quantity: 0,
+  }),
+  'character.item.confiscate': ({ params }) => ({
+    item_instance_id: params.item_instance_id, quantity: params.quantity, inventory_revision: 'inventory-2',
+    custody_revision: 'custody-2',
+  }),
   'world.restart': request => ({
     restarted_node_ids: [nodeId],
     save_receipt: { save_receipt_id: restartSaveReceipt, saved_at: request.issued_at },

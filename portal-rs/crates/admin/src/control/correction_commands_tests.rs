@@ -315,15 +315,284 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
 }
 
 #[tokio::test]
-async fn staff_rename_is_disabled_and_listed_only_as_a_filter_by_default() -> TestResult {
+async fn corrections_are_disabled_and_listed_only_as_a_filter_by_default() -> TestResult {
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let store = Store::new(pool.clone(), Config { enabled: true });
     let commands = Commands::new(pool, store, None, true);
+    for name in catalog::CORRECTIONS {
+        assert!(matches!(commands.command(name), Err(Error::Disabled)));
+        assert!(definitions().all(|op| op.name != name));
+        assert!(all_definitions().any(|op| op.name == name));
+    }
+    Ok(())
+}
+
+fn outfit() -> Value {
+    json!({
+        "outfit_key": "outfit.citizen", "colours": [1, 2, 3, 4], "addons": 3,
+        "content_revision": "content-8", "expected_appearance_revision": "5",
+        "expected_entitlement_revision": "6", "evidence_ref": "case:42",
+    })
+}
+
+fn compensation() -> Value {
+    json!({
+        "expected_inventory_revision": "11", "item_definition_key": "item:sword",
+        "definition_revision": "r1", "quantity": 2, "provenance_ref": "loss-log:9",
+        "line_id": "line-1", "loss_id": "loss-1", "expected_loss_revision": "3",
+    })
+}
+
+fn confiscation() -> Value {
+    json!({
+        "expected_inventory_revision": "11", "item_definition_key": "item:sword",
+        "definition_revision": "r1", "quantity": 1, "provenance_ref": "trade-log:9",
+        "line_id": "line-1", "item_instance_id": "item-1",
+        "custody_location": "character_backpack", "expected_custody_revision": "4",
+    })
+}
+
+async fn corrections() -> Result<Fixture, Box<dyn std::error::Error>> {
+    let f = Fixture::open_with(
+        catalog::CORRECTIONS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         SELECT id,p FROM roles, unnest(ARRAY['game.player.outfit.correct',
+            'game.player.item.compensate','game.player.item.confiscate']) p
+         WHERE key='game_operator' ON CONFLICT DO NOTHING",
+    )
+    .execute(&f.db.pool)
+    .await?;
+    Ok(f)
+}
+
+async fn correct(
+    f: &Fixture,
+    actor: CheckContext,
+    operation: &str,
+    params: Option<Value>,
+) -> Result<Uuid, CommandError> {
+    f.refresh().await?;
+    f.service
+        .preview_correction(
+            actor,
+            operation,
+            (&f.world.to_string(), &f.character.to_string()),
+            params,
+        )
+        .await
+}
+
+/// A posted result that does not carry out the correction never settles it.
+async fn settles_only_with(f: &Fixture, id: Uuid, wrong: &[Value], right: Value) -> TestResult {
+    f.claim(id).await?;
+    for result in wrong {
+        assert_ne!(f.post(id, result.clone(), Value::Null).await?, 200);
+        assert_ne!(f.status(id).await?, Status::Succeeded, "{result}");
+    }
+    assert_eq!(f.post(id, right, Value::Null).await?, 200);
+    assert_eq!(f.status(id).await?, Status::Succeeded);
+    Ok(())
+}
+
+fn with(value: &Value, key: &str, change: Value) -> Value {
+    let mut value = value.clone();
+    value[key] = change;
+    value
+}
+
+#[tokio::test]
+async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = corrections().await?;
+    let (requester, approver) = (f.staff(75).await?, f.staff(76).await?);
+
+    // R2: the requester's confirmation is enough.
+    let id = correct(&f, requester, catalog::OUTFIT, Some(outfit())).await?;
+    assert!(f.store.get(id).await?.is_none(), "preview only");
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+    assert_eq!(request.params, outfit());
+    assert_eq!(request.target.account_ref, Some(f.owner.to_string()));
+    let look = json!({"outfit_key": "outfit.citizen", "colours": [1, 2, 3, 4], "addons": 3});
+    let result = json!({
+        "display_look": look, "appearance_revision": "6", "character_revision": "9",
+        "projection_revision": "10",
+    });
+    let other = with(&result, "display_look", with(&look, "addons", json!(0)));
+    settles_only_with(&f, id, &[other], result).await?;
+    let audits = f
+        .audits("console.command.correction_dispatched", Some(id))
+        .await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(
+        audits[0].0,
+        json!({"expected_appearance_revision": "5", "expected_entitlement_revision": "6"})
+    );
+    assert_eq!(audits[0].1["risk"], "R2");
+
+    // R3: a second person and the Game preview.
+    let id = correct(&f, requester, catalog::COMPENSATE, Some(compensation())).await?;
+    f.approve(requester, approver, id).await?;
+    let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+    assert_eq!(
+        request.params,
+        with(&compensation(), "preview_digest", json!("preview-digest"))
+    );
+    let result = json!({
+        "item_instance_id": "item-7", "quantity": 2, "inventory_revision": "12",
+        "custody_revision": "1", "loss_revision": "4", "remaining_quantity": 0,
+    });
+    let preview_body = json!({
+        "loss_id": "loss-1", "provenance_ref": "loss-log:9", "definition_key": "item:sword",
+        "definition_revision": "r1", "quantity": 2, "remaining_quantity": 2,
+        "inventory_revision": "11", "loss_revision": "3",
+        "preview": {"digest": "preview-digest", "effects": []},
+    });
+    settles_only_with(
+        &f,
+        id,
+        &[with(&result, "quantity", json!(1)), preview_body],
+        result,
+    )
+    .await?;
+
+    // R4: the same path, executed only with the approved preview.
+    let id = correct(&f, requester, catalog::CONFISCATE, Some(confiscation())).await?;
+    f.approve(requester, approver, id).await?;
+    let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+    assert_eq!(request.params["preview_digest"], "preview-digest");
+    let audits = f
+        .audits("console.command.correction_dispatched", Some(id))
+        .await?;
+    assert_eq!(audits[0].1["risk"], "R4");
+    assert_eq!(audits[0].1["approver"], json!(approver.account));
+    let result = json!({
+        "item_instance_id": "item-1", "quantity": 1, "inventory_revision": "12",
+        "custody_revision": "5",
+    });
+    settles_only_with(
+        &f,
+        id,
+        &[with(&result, "item_instance_id", json!("item-2"))],
+        result,
+    )
+    .await?;
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_outfit_and_item_corrections_refuse_and_audit() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = corrections().await?;
+    let requester = f.staff(77).await?;
+    let bad = [
+        (catalog::OUTFIT, None),
+        (
+            catalog::OUTFIT,
+            Some(with(&outfit(), "colours", json!([1, 2, 3]))),
+        ),
+        (
+            catalog::OUTFIT,
+            Some(with(&outfit(), "colours", json!([1, 2, 3, 65_536]))),
+        ),
+        (
+            catalog::OUTFIT,
+            Some(with(&outfit(), "evidence_ref", json!("a b"))),
+        ),
+        (
+            catalog::OUTFIT,
+            Some(with(&outfit(), "mount_key", json!(""))),
+        ),
+        (
+            catalog::COMPENSATE,
+            Some(with(&compensation(), "quantity", json!(101))),
+        ),
+        (
+            catalog::COMPENSATE,
+            Some(with(&compensation(), "preview_digest", json!("forged"))),
+        ),
+        (
+            catalog::COMPENSATE,
+            Some(with(&compensation(), "loss_id", json!("a".repeat(129)))),
+        ),
+        (
+            catalog::CONFISCATE,
+            Some(with(&confiscation(), "custody_location", json!("depot"))),
+        ),
+        (
+            catalog::CONFISCATE,
+            Some(with(&confiscation(), "quantity", json!(0))),
+        ),
+    ];
+    for (operation, params) in &bad {
+        assert!(
+            matches!(
+                correct(&f, requester, operation, params.clone()).await,
+                Err(CommandError::Store(Error::InvalidInput))
+            ),
+            "{operation} {params:?}"
+        );
+    }
+    let refused = f.audits(REFUSED, None).await?;
+    assert_eq!(refused.len(), bad.len());
+    assert!(
+        refused
+            .iter()
+            .all(|(_, after)| after["reason"] == "invalid_input")
+    );
+
+    // Lapsed ownership evidence stops a prepared correction.
+    let id = correct(&f, requester, catalog::OUTFIT, Some(outfit())).await?;
+    sqlx::query(
+        "UPDATE account_character_feed SET complete_through=complete_through-120 WHERE id=1",
+    )
+    .execute(&f.db.pool)
+    .await?;
     assert!(matches!(
-        commands.command(catalog::RENAME),
-        Err(Error::Disabled)
+        advance_test(&f.service, requester, id, staff_reason()).await,
+        Err(CommandError::Unavailable(
+            "commands-staff-owner-unavailable"
+        ))
     ));
-    assert!(definitions().all(|op| op.name != catalog::RENAME));
-    assert!(all_definitions().any(|op| op.name == catalog::RENAME));
+    assert!(f.store.get(id).await?.is_none());
+
+    // Each correction has its own permission.
+    for (operation, permission, params) in [
+        (catalog::OUTFIT, "game.player.outfit.correct", outfit()),
+        (
+            catalog::COMPENSATE,
+            "game.player.item.compensate",
+            compensation(),
+        ),
+        (
+            catalog::CONFISCATE,
+            "game.player.item.confiscate",
+            confiscation(),
+        ),
+    ] {
+        correct(&f, requester, operation, Some(params.clone())).await?;
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE permission=$1
+             AND role_id=(SELECT id FROM roles WHERE key='game_operator')",
+        )
+        .bind(permission)
+        .execute(&f.db.pool)
+        .await?;
+        assert!(
+            matches!(
+                correct(&f, requester, operation, Some(params)).await,
+                Err(CommandError::Authorization(rbac::Error::Denied))
+            ),
+            "{operation}"
+        );
+    }
+    f.db.close().await;
     Ok(())
 }

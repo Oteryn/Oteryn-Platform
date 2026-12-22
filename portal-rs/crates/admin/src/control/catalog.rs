@@ -347,8 +347,11 @@ pub(super) fn phase3_operation(name: &str) -> Option<&'static GameOperation> {
 
 /// Accepted staff corrections of one character that the panel dispatches
 /// (`docs/contracts/PANEL_PROPOSED_GAME_OPERATIONS.md`).
-pub(crate) const CORRECTIONS: [&str; 1] = [RENAME];
+pub(crate) const CORRECTIONS: [&str; 4] = [RENAME, OUTFIT, COMPENSATE, CONFISCATE];
 pub(crate) const RENAME: &str = "character.rename.staff";
+pub(crate) const OUTFIT: &str = "character.outfit.correct";
+pub(crate) const COMPENSATE: &str = "character.item.compensate";
+pub(crate) const CONFISCATE: &str = "character.item.confiscate";
 
 pub(crate) fn correction_operation(name: &str) -> Option<&'static GameOperation> {
     CORRECTIONS

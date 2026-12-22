@@ -1,7 +1,9 @@
 //! Browser dispatch of the accepted staff corrections of one character.
 //!
-//! The server resolves the owner account and proves the character state the
-//! operator saw. A correction carries no paid service: it never touches a wallet.
+//! The server resolves the owner account. A rename also proves the character
+//! state the operator saw. Platform holds no appearance, inventory or loss
+//! state: Game checks the revisions those corrections name. A correction
+//! carries no paid service: it never touches a wallet.
 use super::*;
 use oteryn_characters::services::{self, Services, StaffView};
 
@@ -10,6 +12,8 @@ const DISPATCHED: &str = "console.command.correction_dispatched";
 pub(super) const REFUSED: &str = "console.command.correction_refused";
 const STATE_UNAVAILABLE: CommandError =
     CommandError::Unavailable("commands-character-state-unavailable");
+
+const MAX_TOKEN: usize = 128;
 
 /// The moderation decision a rename answers.
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +56,38 @@ impl RenameInput {
     }
 }
 
+/// Keys, references and revisions that Game issues and Platform only passes on.
+fn valid_token(value: &str) -> bool {
+    (1..=MAX_TOKEN).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
+/// The pinned schema bounds numbers but leaves every text open.
+fn valid_text(op: &catalog::GameOperation, params: &Value) -> bool {
+    op.name == catalog::RENAME
+        || params
+            .as_object()
+            .is_some_and(|fields| fields.values().filter_map(Value::as_str).all(valid_token))
+}
+
+/// What Platform can state about the target before the correction: the
+/// published character for a rename, else the revisions the operator named.
+fn before(view: Option<&StaffView>, params: &Value) -> Value {
+    if let Some(view) = view {
+        return json!({"name": view.name, "character_revision": view.character_revision.to_string()});
+    }
+    params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| name.starts_with("expected_"))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 pub(crate) fn is_correction(op: &catalog::GameOperation) -> bool {
     catalog::correction_operation(op.name).is_some()
 }
@@ -63,10 +99,6 @@ fn state_error(error: &oteryn_characters::commands::Error) -> CommandError {
         }
         _ => STATE_UNAVAILABLE,
     }
-}
-
-fn state(view: &StaffView) -> Value {
-    json!({"name": view.name, "character_revision": view.character_revision.to_string()})
 }
 
 impl Commands {
@@ -94,21 +126,25 @@ impl Commands {
         Ok(view)
     }
 
-    /// Prove the owner and the exact character revision the command names.
+    /// Prove the owner and, for a rename, the exact character revision it names.
     pub(super) async fn require_correction(
         &self,
         tx: &mut Tx<'_>,
+        op: &catalog::GameOperation,
         target: &Target,
         params: &Value,
-    ) -> Result<StaffView, CommandError> {
+    ) -> Result<Option<StaffView>, CommandError> {
         staff::prove_owner(tx, target).await?;
+        if op.name != catalog::RENAME {
+            return Ok(None);
+        }
         let view = self.character_state(tx, target).await?;
         if params["expected_character_revision"].as_str()
             != Some(&view.character_revision.to_string())
         {
             return Err(Error::Conflict.into());
         }
-        Ok(view)
+        Ok(Some(view))
     }
 
     /// What the form shows. The caller has checked the operator's permission.
@@ -137,9 +173,26 @@ impl Commands {
         character: &str,
         input: &RenameInput,
     ) -> Result<Uuid, CommandError> {
-        let op = self.command(catalog::RENAME)?;
+        let params = input.valid().then(|| input.params());
+        self.preview_correction(context, catalog::RENAME, (world, character), params)
+            .await
+    }
+
+    /// `None` parameters are a form that could not be read: refused and audited.
+    pub(crate) async fn preview_correction(
+        &self,
+        context: CheckContext,
+        operation: &str,
+        (world, character): (&str, &str),
+        params: Option<Value>,
+    ) -> Result<Uuid, CommandError> {
+        let op = self
+            .command(operation)
+            .ok()
+            .filter(|op| is_correction(op))
+            .ok_or(Error::Disabled)?;
         let result = self
-            .admit_rename(context, op, (world, character), input)
+            .admit_correction(context, op, (world, character), params)
             .await;
         if let Err(error) = &result {
             let target = match (world.parse::<Uuid>(), character.parse::<Uuid>()) {
@@ -152,12 +205,12 @@ impl Commands {
         result
     }
 
-    async fn admit_rename(
+    async fn admit_correction(
         &self,
         context: CheckContext,
         op: &catalog::GameOperation,
         (world, character): (&str, &str),
-        input: &RenameInput,
+        params: Option<Value>,
     ) -> Result<Uuid, CommandError> {
         let world: Uuid = world.parse().map_err(|_| Error::InvalidInput)?;
         let character: Uuid = character.parse().map_err(|_| Error::InvalidInput)?;
@@ -166,7 +219,8 @@ impl Commands {
         for permission in &permissions {
             self.authorizer().check(context, *permission).await?;
         }
-        if !input.valid() {
+        let params = parse_params(op, &params.ok_or(Error::InvalidInput)?.to_string())?;
+        if !valid_text(op, &params) {
             return Err(Error::InvalidInput.into());
         }
         let mut tx = self.pool.begin().await?;
@@ -179,10 +233,14 @@ impl Commands {
             account_ref: Some(account.to_string()),
             node_id: None,
         };
-        let params = parse_params(op, &input.params().to_string())?;
         validate_target(op, &target, &params)?;
-        let before = self.require_correction(&mut tx, &target, &params).await?;
-        if before.name == input.requested_name {
+        let view = self
+            .require_correction(&mut tx, op, &target, &params)
+            .await?;
+        if view
+            .as_ref()
+            .is_some_and(|view| Some(view.name.as_str()) == params["requested_name"].as_str())
+        {
             return Err(Error::InvalidInput.into());
         }
         staff::within_limits(&mut tx, ADMITTED, context.account).await?;
@@ -196,7 +254,7 @@ impl Commands {
             context.account,
             ADMITTED,
             &format!("{world}/{character}"),
-            state(&before),
+            before(view.as_ref(), &params),
             json!({"operation": op.name, "risk": catalog::risk(op, &params), "params": params}),
         )
         .await?;
@@ -204,7 +262,7 @@ impl Commands {
         Ok(id)
     }
 
-    /// The Game receipt holds the final name; this row holds what was asked of it.
+    /// The Game receipt holds the result; this row holds what was asked of it.
     pub(super) async fn record_correction_dispatch(
         &self,
         tx: &mut Tx<'_>,
@@ -212,8 +270,8 @@ impl Commands {
         op: &catalog::GameOperation,
         approver: Option<Uuid>,
     ) -> Result<(), CommandError> {
-        let before = self
-            .require_correction(tx, &intent.target.0, &intent.params)
+        let view = self
+            .require_correction(tx, op, &intent.target.0, &intent.params)
             .await?;
         staff::within_limits(tx, DISPATCHED, intent.requester).await?;
         staff::staff_audit(
@@ -222,7 +280,7 @@ impl Commands {
             intent.requester,
             DISPATCHED,
             &intent.id.to_string(),
-            state(&before),
+            before(view.as_ref(), &intent.params),
             json!({
                 "operation": op.name, "risk": catalog::risk(op, &intent.params),
                 "approver": approver, "params": intent.params,

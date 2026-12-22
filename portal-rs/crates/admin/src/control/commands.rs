@@ -898,7 +898,7 @@ impl Commands {
             if is_staff(op) {
                 self.require_staff_intent(&mut tx, &intent, now).await?;
             } else if correction::is_correction(op) {
-                self.require_correction(&mut tx, &intent.target.0, &intent.params)
+                self.require_correction(&mut tx, op, &intent.target.0, &intent.params)
                     .await?;
             }
         }
@@ -1439,7 +1439,7 @@ impl Intent {
                 Err(Error::SelfApproval)
             }
             Action::Approve | Action::Reject
-                if (risk != signer::RiskClass::R3 && self.operation != "node.drain")
+                if (risk < signer::RiskClass::R3 && self.operation != "node.drain")
                     || self.reason.is_none() =>
             {
                 Err(Error::NotFound)
@@ -1528,7 +1528,7 @@ pub(super) fn command_authorizer(pool: &PgPool) -> rbac::Authorizer<web::PortalI
 }
 
 pub(crate) fn requires_approval(op: &catalog::GameOperation) -> bool {
-    op.minimum == signer::RiskClass::R3 || op.name == "node.drain"
+    op.minimum >= signer::RiskClass::R3 || op.name == "node.drain"
 }
 
 pub(crate) fn panel_operation_supported(name: &str) -> bool {

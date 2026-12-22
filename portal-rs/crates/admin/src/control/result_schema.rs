@@ -296,6 +296,9 @@ pub(crate) fn valid_operation_result(
     if operation == super::catalog::RENAME && !renamed(params, result) {
         return false;
     }
+    if !corrected(operation, params, result) {
+        return false;
+    }
     let echoes: &[(&str, &str)] = match operation {
         "analytics.query" => {
             return query_form(operation, params).is_some_and(|form| {
@@ -333,6 +336,32 @@ pub(crate) fn valid_operation_result(
                 .get(expected)
                 .is_some_and(|value| result.get(actual) == Some(value))
         })
+}
+
+/// The effect names what was asked for. The pinned result schemas also admit a
+/// dry-run body, which is never the result of an executed correction.
+fn corrected(operation: &str, params: &Value, result: &Value) -> bool {
+    use super::catalog::{COMPENSATE, CONFISCATE, OUTFIT};
+    let same = |result: &Value, keys: &[&str]| keys.iter().all(|key| result[key] == params[key]);
+    match operation {
+        OUTFIT => {
+            let look = &result["display_look"];
+            // Without a requested mount, Game reports the one it kept.
+            same(look, &["outfit_key", "colours", "addons"])
+                && (params["mount_key"].is_null() || same(look, &["mount_key"]))
+        }
+        COMPENSATE => {
+            result.get("preview").is_none()
+                && same(result, &["quantity"])
+                && result["remaining_quantity"]
+                    .as_i64()
+                    .is_some_and(|left| left >= 0)
+        }
+        CONFISCATE => {
+            result.get("preview").is_none() && same(result, &["quantity", "item_instance_id"])
+        }
+        _ => true,
+    }
 }
 
 /// Game returns the canonical spelling of the requested name at a later revision.

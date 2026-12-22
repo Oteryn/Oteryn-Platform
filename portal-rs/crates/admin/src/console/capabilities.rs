@@ -169,14 +169,14 @@ mod tests {
             .connect_lazy("postgres://unused@localhost/unused")?;
         let phase_3: Vec<_> = catalog::GAME_OPERATIONS
             .iter()
-            .filter(|op| op.phase == 3 && op.name != catalog::RENAME)
+            .filter(|op| op.phase == 3 && catalog::correction_operation(op.name).is_none())
             .map(|op| op.name)
             .collect();
         assert!(!phase_3.is_empty());
         let allowlist = control::Phase2Allowlist::new(
             phase_3
                 .iter()
-                .chain(&[catalog::RENAME])
+                .chain(&catalog::CORRECTIONS)
                 .map(|name| (*name).to_owned())
                 .collect(),
         )?;
@@ -195,12 +195,14 @@ mod tests {
             assert!(row.allowed, "{name}");
             assert_eq!(row.state(), "unavailable", "{name}");
         }
-        // The staff rename has a browser path: allowlisted, it waits for an agent.
-        let rename = listed
-            .iter()
-            .find(|row| row.operation == catalog::RENAME)
-            .ok_or(catalog::RENAME)?;
-        assert_eq!(rename.state(), "capabilities-not-offered");
+        // Corrections have a browser path: allowlisted, they wait for an agent.
+        for name in catalog::CORRECTIONS {
+            let row = listed
+                .iter()
+                .find(|row| row.operation == name)
+                .ok_or(name)?;
+            assert_eq!(row.state(), "capabilities-not-offered", "{name}");
+        }
         for row in listed
             .iter()
             .filter(|row| !phase_3.contains(&row.operation))
