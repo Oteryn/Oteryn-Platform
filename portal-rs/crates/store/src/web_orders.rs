@@ -75,6 +75,9 @@ struct Unit {
     state: String,
     updated_at: String,
     receipt: Option<String>,
+    /// The final answer of Game for a refunded service.
+    refund_code: Option<String>,
+    refund_owed: bool,
 }
 
 const HISTORY: &str = "SELECT o.order_id,l.offer_key,l.quantity,o.total_price,
@@ -93,7 +96,13 @@ const DETAIL: &str = "SELECT o.order_id,l.offer_key,l.quantity,o.total_price,
 const UNITS: &str = "SELECT o.order_id,u.product_id,u.quantity,COALESCE(op.display_state,u.state) AS state,
     to_char(GREATEST(u.updated_at, r.updated_at, op.updated_at)
         AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
-    r.outcome AS receipt
+    r.outcome AS receipt,
+    CASE WHEN u.state='REFUNDED' THEN (
+        SELECT d.result_code FROM store_operations s JOIN store_receipts d USING(operation_id)
+        WHERE s.entitlement_id=u.entitlement_id AND s.operation_kind='DELIVER'
+          AND d.superseded_by_restore_event_id IS NULL
+    ) END AS refund_code,
+    u.refund_owed IS NOT NULL AS refund_owed
     FROM store_orders o JOIN store_order_lines l USING(order_id)
     JOIN store_fulfilment_units u USING(line_id)
     LEFT JOIN LATERAL (
@@ -104,7 +113,7 @@ const UNITS: &str = "SELECT o.order_id,u.product_id,u.quantity,COALESCE(op.displ
         FROM store_operations s
         WHERE s.entitlement_id=u.entitlement_id
         ORDER BY (s.state='REOPENED') DESC, s.source_revision DESC LIMIT 1
-    ) op ON op.display_state IS NOT NULL
+    ) op ON op.display_state IS NOT NULL AND u.state<>'REFUNDED'
     LEFT JOIN LATERAL (
         SELECT r.outcome,r.updated_at FROM store_operations s JOIN store_receipts r USING(operation_id)
         WHERE s.entitlement_id=u.entitlement_id AND r.superseded_by_restore_event_id IS NULL
@@ -142,6 +151,7 @@ struct Paging {
 <article class="op-card"><h3>{{ unit.product_id }} × {{ unit.quantity }}</h3>
 <p>{{ unit.state_label(chrome) }}</p>
 {% if let Some(receipt) = unit.receipt_key() %}<p>{{ chrome.text(receipt) }}</p>{% endif %}
+{% if let Some(refund) = unit.refund_key() %}<p>{{ chrome.text(refund) }}</p>{% endif %}
 <p>{{ chrome.text("commerce-updated") }} {{ unit.updated_at }} UTC</p></article>
 {% else %}<p>{{ chrome.text("commerce-no-deliveries") }}</p>{% endfor %}
 </section>
@@ -182,11 +192,28 @@ impl Unit {
     }
 
     fn receipt_key(&self) -> Option<&'static str> {
-        match self.receipt.as_deref() {
-            Some("COMMITTED") => Some("commerce-receipt-committed"),
-            Some("REJECTED") => Some("commerce-receipt-rejected"),
+        match (self.refund_code.as_deref(), self.receipt.as_deref()) {
+            (Some(code), _) => Some(match code {
+                "STORE_SERVICE_NAME_UNAVAILABLE" => "commerce-refused-name",
+                "STORE_SERVICE_ALREADY_OWNED" => "commerce-refused-owned",
+                "STORE_SERVICE_LIMIT_REACHED" => "commerce-refused-limit",
+                "STORE_SERVICE_TARGET_INELIGIBLE" => "commerce-refused-target",
+                "STORE_LINE_REVOKED" => "commerce-refused-revoked",
+                _ => "commerce-refused-other",
+            }),
+            (None, Some("COMMITTED")) => Some("commerce-receipt-committed"),
+            (None, Some("REJECTED")) => Some("commerce-receipt-rejected"),
             _ => None,
         }
+    }
+
+    fn refund_key(&self) -> Option<&'static str> {
+        self.refund_code.as_ref()?;
+        Some(if self.refund_owed {
+            "commerce-refund-owed"
+        } else {
+            "commerce-refund-returned"
+        })
     }
 }
 
@@ -204,6 +231,7 @@ fn state_label(state: &str, chrome: &Chrome) -> String {
         "REVOKED" => "commerce-state-revoked",
         "RECLAIMED" => "commerce-state-reclaimed",
         "MANUAL_REVIEW" => "commerce-state-manual-review",
+        "REFUNDED" => "commerce-state-refunded",
         "REVERSAL_PARTIAL" => "commerce-state-reversal-partial",
         _ => "commerce-state-unknown",
     })

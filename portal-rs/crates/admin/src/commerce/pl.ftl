@@ -112,6 +112,7 @@ status-reopened = Oczekuje na nowe potwierdzenie z gry po odtworzeniu
 status-store-committed = Przyjęto potwierdzenie z gry
 status-store-rejected = Gra zarejestrowała odmowę
 status-unit-state = Stan realizacji pozycji
+status-refund-owed = Zwrot należny graczowi (coiny)
 status-order = Zamówienie w sklepie
 status-revision = Wersja źródłowa
 status-binding = Skrót zlecenia

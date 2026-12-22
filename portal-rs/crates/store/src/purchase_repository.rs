@@ -13,6 +13,11 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
+/// Services can wait for the player, so each account has its own bound.
+const MAX_OPEN_SERVICES: i64 = 32;
+const NAME_CHANGE: &str = "store:character-name-change";
+const SEX_CHANGE: &str = "store:character-sex-change";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountState {
     Active,
@@ -163,15 +168,28 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             && rollout
             && offer.purchasable
             && !offer.units.is_empty()
+            // Only Game can check the character and hold the player's choice.
+            && !offer.is_service()
+            && !self.is_outdated(offer)
             && offer.has_supported_grants()
             && self.unit_kinds_enabled(offer)
+    }
+
+    /// Selling services starts with a catalogue that holds them as services.
+    fn is_outdated(&self, offer: &Offer) -> bool {
+        offer.is_outdated_service()
+            && self
+                .settings
+                .enabled_unit_kinds
+                .iter()
+                .any(|kind| kind == "SERVICE")
     }
 
     fn unit_kinds_enabled(&self, offer: &crate::catalog::Offer) -> bool {
         offer.units.iter().all(|unit| {
             self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
                 && match unit.unit_kind.as_str() {
-                    "ITEM" => true,
+                    "ITEM" | "SERVICE" => true,
                     "PREMIUM_TIME" => {
                         self.settings.premium_snapshot_available && self.premium.enabled()
                     }
@@ -187,6 +205,74 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         } else {
             Err(Error::Unavailable)
         }
+    }
+    /// A world sells its Prey unlocks through one contract only. Offers of both
+    /// make the configuration invalid for every purchase of that world.
+    async fn check_prey(
+        &self,
+        connection: impl sqlx::PgExecutor<'_>,
+        world: &str,
+    ) -> Result<(), Error> {
+        if !self
+            .settings
+            .enabled_unit_kinds
+            .iter()
+            .any(|kind| kind == "SERVICE")
+            || !self.settings.sells_prey_v2(world)
+        {
+            return Ok(());
+        }
+        let on_sale: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM store_active_catalog a JOIN store_offers o USING(catalog_revision)
+                CROSS JOIN LATERAL (
+                    SELECT convert_from(o.canonical_bytes,'UTF8')::jsonb AS offer
+                ) d CROSS JOIN LATERAL jsonb_array_elements(d.offer->'units') unit
+                WHERE a.id=1 AND (d.offer->>'purchasable')::boolean
+                  AND unit->>'unit_kind'='SERVICE'
+                  AND (unit->>'grant_key'='permanent-prey-slot'
+                       OR unit->>'grant_key' LIKE 'store:prey-wildcards-%'))",
+        )
+        .fetch_one(connection)
+        .await?;
+        if on_sale {
+            tracing::error!("products_entitlements.store_prey_sold_twice");
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+    /// Whether one more undecided service fits both limits, and no portal command
+    /// changes the name or sex of the character. The caller holds the issuer lock.
+    async fn service_open(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: &str,
+        grant: &str,
+    ) -> Result<bool, sqlx::Error> {
+        if matches!(grant, NAME_CHANGE | SEX_CHANGE) {
+            // Character Authority holds this lock from its own check to commit.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+                .execute(&mut **tx)
+                .await?;
+        }
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FILTER (WHERE u.account_id=$1) < $2 AND count(*) < $5
+                     FROM store_operations o JOIN store_fulfilment_units u USING(entitlement_id)
+                     WHERE u.unit_kind='SERVICE'
+                       AND o.operation_kind='DELIVER' AND o.state IN ('PENDING','REOPENED'))
+                AND NOT ($3 AND EXISTS (
+                     SELECT FROM character_commands
+                     WHERE state='PENDING' AND command IN ('RenameCharacter','ChangeCharacterSex')
+                       AND binding_json::jsonb->>'character_id'=$4))",
+        )
+        .bind(account)
+        .bind(MAX_OPEN_SERVICES)
+        .bind(matches!(grant, NAME_CHANGE | SEX_CHANGE))
+        .bind(character)
+        .bind(i64::from(self.settings.max_pending_services))
+        .fetch_one(&mut **tx)
+        .await
     }
     fn source(&self, source: &str) -> Result<(), Error> {
         use subtle::ConstantTimeEq;
@@ -302,6 +388,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .selected_v2()
             .ok_or(Error::Unavailable)?
             .verify_quote(&quote)?;
+        self.check_prey(&self.pool, &quote.world_id).await?;
         self.ensure_native_catalog().await?;
         let active: Option<String> =
             sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog WHERE id=1")
@@ -418,6 +505,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         catalog_ready: bool,
     ) -> Result<Vec<u8>, oteryn_db::retry::TransactionError<Error>> {
         let mut tx = self.begin().await?;
+        self.check_prey(&mut *tx, &request.world_id).await?;
         native_intent::lock_operation_in(&mut tx, key).await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,29))")
             .bind(format!("store-purchase:{key}"))
@@ -535,12 +623,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         // Fulfilment rejections need unit review. A committed DELIVER is
         // ordinary evidence for a rejected CLAIM. Require a current rejection
         // and continue to fence unknown review causes and reversal evidence.
+        // A refund request for a service decides nothing by itself.
         let review: bool = sqlx::query_scalar(
             "SELECT EXISTS (
             SELECT 1 FROM store_fulfilment_units u WHERE u.account_id=$1 AND
             (u.state='REVERSAL_PARTIAL' OR (u.state='MANUAL_REVIEW' AND COALESCE((
                 SELECT bool_or(r.operation_kind NOT IN ('DELIVER','CLAIM') OR r.outcome <> 'REJECTED')
-                    FILTER (WHERE (r.operation_kind,r.outcome) <> ('DELIVER','COMMITTED'))
+                    FILTER (WHERE (r.operation_kind,r.outcome) <> ('DELIVER','COMMITTED')
+                        AND NOT (u.unit_kind='SERVICE' AND r.operation_kind='REVOKE_UNCLAIMED'))
                 FROM store_operations o JOIN store_receipts r USING(operation_id)
                 WHERE o.entitlement_id=u.entitlement_id AND r.superseded_by_restore_event_id IS NULL
             ),true))))",
@@ -566,6 +656,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         .fetch_one(&mut *tx)
         .await?;
         let active = active.ok_or(Error::Unavailable)?;
+        // Activation can have replaced the catalogue that was checked first.
+        self.check_prey(&mut *tx, &request.world_id).await?;
         if request.catalog_revision != active {
             return finish(tx, browser_session, request, raw, "STALE_QUOTE", vec![]).await;
         }
@@ -588,7 +680,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             .await;
         };
         let offer: Offer = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-        if !offer.purchasable || offer.units.is_empty() || !offer.has_supported_grants() {
+        if !offer.purchasable
+            || offer.units.is_empty()
+            || !offer.has_supported_grants()
+            || self.is_outdated(&offer)
+        {
             return finish(
                 tx,
                 browser_session,
@@ -599,12 +695,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )
             .await;
         }
+        // Services have no route yet that proves matured coins or a coin authorization to Game.
+        let unproven = matches!(channel, PurchaseChannel::Legacy) && op_auth::enabled();
+        let unfunded = offer.is_service() && (self.coin_maturity || unproven);
         // Require usable fulfilment for every unit and browser eligibility for browser orders.
         let eligible = match channel {
             PurchaseChannel::Browser { .. } => self.allows_browser_offer(&offer),
             _ => self.unit_kinds_enabled(&offer),
         };
-        if !eligible {
+        if !eligible || unfunded {
             return finish(
                 tx,
                 browser_session,
@@ -640,6 +739,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let total = total.ok_or(Error::Unavailable)?;
         let allows_pending = offer.allows_pending_coins();
+        let service = offer.is_service();
         // When maturity is active, v1 Game checkout can still buy qualified
         // own-use value. Other fresh Game effects require the scoped v2 route.
         if self.coin_maturity && matches!(channel, PurchaseChannel::Legacy) && !allows_pending {
@@ -677,9 +777,35 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             }
             unit.quantity = quantity as u16;
         }
-        let pending: i64=sqlx::query_scalar("SELECT COUNT(*) FROM store_operations WHERE operation_kind='DELIVER' AND state IN ('PENDING','REOPENED')").fetch_one(&mut *tx).await?;
-        if pending + units.len() as i64 > i64::from(self.settings.max_pending_operations) {
-            return Err(Error::Unavailable.into());
+        if service {
+            for unit in &units {
+                if !self
+                    .service_open(&mut tx, account, &request.character_id, &unit.grant_key)
+                    .await?
+                {
+                    return finish(
+                        tx,
+                        browser_session,
+                        request,
+                        raw,
+                        "OFFER_UNAVAILABLE",
+                        vec![],
+                    )
+                    .await;
+                }
+            }
+        } else {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM store_operations o
+                 WHERE operation_kind='DELIVER' AND state IN ('PENDING','REOPENED')
+                   AND NOT EXISTS (SELECT FROM store_fulfilment_units u
+                       WHERE u.entitlement_id=o.entitlement_id AND u.unit_kind='SERVICE')",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if pending + units.len() as i64 > i64::from(self.settings.max_pending_operations) {
+                return Err(Error::Unavailable.into());
+            }
         }
         if matches!(channel, PurchaseChannel::Browser { .. })
             && let Some(authority) = &self.browser_roster_authority
@@ -906,36 +1032,67 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )
             .fetch_one(&mut *tx)
             .await?;
-            let intent = encode(
-                &object([
-                    (
-                        "contract_version",
-                        number(u64::from(request.contract_version)),
-                    ),
-                    ("operation_kind", text("DELIVER")),
-                    ("issuer_authority", text("OTERYN_PLATFORM_STORE_AUTHORITY")),
-                    ("source_revision", text(sequence)),
-                    ("operation_id", text(operation)),
-                    ("order_id", text(order)),
-                    ("entitlement_id", text(entitlement)),
-                    ("account_id", text(account)),
-                    ("product_id", text(&unit.product_id)),
-                    ("product_version", text(&unit.product_version)),
-                    ("unit_kind", text(&unit.unit_kind)),
-                    ("catalog_revision", text(&active)),
-                    ("offer_key", text(&request.offer_key)),
-                    ("grant_key", text(&unit.grant_key)),
-                    ("grant_revision", text(&unit.grant_revision)),
-                    ("quantity", number(u64::from(unit.quantity))),
-                    ("issued_at_source", text(issued)),
-                    ("audience", text("OTERYN_GAME_STORE")),
-                ]),
-                4096,
-            )?;
+            let mut members = vec![
+                (
+                    "contract_version",
+                    number(u64::from(request.contract_version)),
+                ),
+                ("operation_kind", text("DELIVER")),
+                ("issuer_authority", text("OTERYN_PLATFORM_STORE_AUTHORITY")),
+                ("source_revision", text(sequence)),
+                ("operation_id", text(operation)),
+                ("order_id", text(order)),
+            ];
+            // Game finds its purchase and the character from the intent alone.
+            if service {
+                members.push(("purchase_request_id", text(key)));
+            }
+            members.extend([
+                ("entitlement_id", text(entitlement)),
+                ("account_id", text(account)),
+            ]);
+            if service {
+                members.extend([
+                    ("character_id", text(&request.character_id)),
+                    ("world_id", text(&request.world_id)),
+                ]);
+            }
+            members.extend([
+                ("product_id", text(&unit.product_id)),
+                ("product_version", text(&unit.product_version)),
+                ("unit_kind", text(&unit.unit_kind)),
+                ("catalog_revision", text(&active)),
+                ("offer_key", text(&request.offer_key)),
+                ("grant_key", text(&unit.grant_key)),
+                ("grant_revision", text(&unit.grant_revision)),
+                ("quantity", number(u64::from(unit.quantity))),
+                ("issued_at_source", text(issued)),
+                ("audience", text("OTERYN_GAME_STORE")),
+            ]);
+            let intent = encode(&object(members), 4096)?;
             sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$3,$4,$5,$6)")
                 .bind(sequence).bind(operation).bind(entitlement).bind(&intent).bind(hex::encode(Sha256::digest(&intent))).bind(i16::from(request.contract_version)).execute(&mut *tx).await?;
         }
         for (unit, entitlement, _) in &answer_units {
+            // Hold room for a full refund. It also keeps the account open.
+            if service
+                && !oteryn_wallet::reserve_store_service_in(&mut tx, *entitlement, account, total)
+                    .await
+                    .map_err(Error::from)?
+            {
+                sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
+                    .execute(&mut *tx)
+                    .await?;
+                return finish(
+                    tx,
+                    browser_session,
+                    request,
+                    raw,
+                    "OFFER_UNAVAILABLE",
+                    vec![],
+                )
+                .await;
+            }
             if unit.unit_kind == "PREMIUM_TIME" {
                 match self
                     .premium
@@ -961,7 +1118,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 }
             }
         }
-        if referrals {
+        // A service can still be refunded, so it does not count as a paid purchase.
+        if referrals && !service {
             let days: i32 = units
                 .iter()
                 .filter(|unit| unit.unit_kind == "PREMIUM_TIME")
@@ -1027,6 +1185,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 cursor = entry.sequence;
                 let kind = match entry.kind.as_str() {
                     "store_purchase" => "STORE_PURCHASE",
+                    "store_reversal" => "STORE_REVERSAL",
                     "top_up" => "COIN_PACKAGE_CREDIT",
                     "adjustment" if entry.available_delta < 0 => {
                         let reversed: bool = sqlx::query_scalar(
@@ -1085,11 +1244,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     }
                     _ => "OTHER",
                 };
-                let order = if entry.kind == "store_purchase" {
-                    Some(sqlx::query("SELECT o.order_id,l.offer_key,l.quantity FROM store_orders o JOIN store_order_lines l USING(order_id) WHERE o.wallet_operation_id=$1 AND o.account_id=$2")
-                        .bind(entry.operation_id).bind(account).fetch_optional(&mut *tx).await?.ok_or(Error::Unavailable)?)
-                } else {
-                    None
+                let order = match entry.kind.as_str() {
+                    "store_purchase" => Some(sqlx::query("SELECT o.order_id,l.offer_key,l.quantity FROM store_orders o JOIN store_order_lines l USING(order_id) WHERE o.wallet_operation_id=$1 AND o.account_id=$2")
+                        .bind(entry.operation_id).bind(account).fetch_optional(&mut *tx).await?.ok_or(Error::Unavailable)?),
+                    // The refund of a service has the entitlement as its key.
+                    "store_reversal" => Some(sqlx::query("SELECT o.order_id,l.offer_key,l.quantity FROM store_fulfilment_units u JOIN store_order_lines l USING(line_id) JOIN store_orders o USING(order_id) WHERE u.entitlement_id=$1 AND o.account_id=$2")
+                        .bind(entry.operation_id).bind(account).fetch_optional(&mut *tx).await?.ok_or(Error::Unavailable)?),
+                    _ => None,
                 };
                 let (order_id, offer_key, quantity) = match order {
                     Some(row) => (

@@ -54,7 +54,7 @@ impl Evidence {
 async fn store(pool: &PgPool, id: Uuid, locale: Locale) -> Result<Option<Evidence>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT o.operation_kind, o.state, o.binding_digest, o.source_revision,
-                u.state AS unit_state, l.order_id, r.receipt_digest, r.outcome, r.result_code,
+                u.state AS unit_state, u.refund_owed, l.order_id, r.receipt_digest, r.outcome, r.result_code,
                 r.recovery_generation::text AS receipt_generation,
                 fence.new_recovery_generation::text AS fence_generation,
                 restore.restore_event_id
@@ -92,6 +92,10 @@ async fn store(pool: &PgPool, id: Uuid, locale: Locale) -> Result<Option<Evidenc
         },
     );
     evidence.add("status-unit-state", row.try_get::<&str, _>("unit_state")?);
+    evidence.optional(
+        "status-refund-owed",
+        row.try_get::<Option<i64>, _>("refund_owed")?,
+    );
     evidence.add("status-order", row.try_get::<Uuid, _>("order_id")?);
     evidence.add("status-revision", row.try_get::<i64, _>("source_revision")?);
     evidence.add("status-binding", row.try_get::<&str, _>("binding_digest")?);
