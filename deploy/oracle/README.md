@@ -675,6 +675,19 @@ requires it. The runner checks the effective worker configuration before
 stopping services. Coordinate retained environment changes under
 `state/actions/deployment.lock`.
 
+### Game login budget
+
+`PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` in the live portal's environment
+sets how many game login requests all players together may make in a minute. The
+default is 600 and the highest value is 2000. With a value outside its range the
+portal refuses every game login, and its login readiness check fails.
+
+For a value above 600, install the new binary first, then raise the setting.
+Lower the setting before going back to an older binary, because an older one
+refuses every login above 600. The automatic rollback of a deploy restores the
+older image and keeps the setting, so raise the setting only after the deploy
+has finished.
+
 ### Portal image artifact (deploy-image)
 
 The host runs the image that CI built, scanned and attested. It never builds the

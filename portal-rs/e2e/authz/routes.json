@@ -313,13 +313,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:168",
+          "source": "crates/gameauth/src/admission/http.rs:177",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:219"
+            "source": "crates/gameauth/src/admission/http.rs:228"
           }
         }
       ]
@@ -330,13 +330,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:169",
+          "source": "crates/gameauth/src/admission/http.rs:178",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:219"
+            "source": "crates/gameauth/src/admission/http.rs:228"
           }
         }
       ]
@@ -347,13 +347,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:170",
+          "source": "crates/gameauth/src/admission/http.rs:179",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:219"
+            "source": "crates/gameauth/src/admission/http.rs:228"
           }
         }
       ]

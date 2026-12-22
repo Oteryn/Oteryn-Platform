@@ -429,6 +429,9 @@ async fn refusal_channels(
         None => Ok(Vec::new()),
     }
 }
+/// Charges every request, a repeated login included. To spare the repeat, the
+/// charge would have to wait for a lookup or hold the shared row during one. A
+/// later refund could not take back a refusal that the extra charge had caused.
 pub(super) async fn budget(pool: &PgPool, limit: u32) -> Result<(), Error> {
     use sha2::Digest;
     let count: i64 = sqlx::query_scalar("INSERT INTO native_admission_budgets (credential_hash, window_start, requests) VALUES ($1, clock_timestamp(), 1) ON CONFLICT (credential_hash) DO UPDATE SET requests = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN 1 ELSE native_admission_budgets.requests + 1 END, window_start = CASE WHEN native_admission_budgets.window_start <= clock_timestamp() - interval '60 seconds' THEN clock_timestamp() ELSE native_admission_budgets.window_start END RETURNING requests")
@@ -438,6 +441,25 @@ pub(super) async fn budget(pool: &PgPool, limit: u32) -> Result<(), Error> {
     } else {
         Ok(())
     }
+}
+/// The primary key is the only condition, so any request costs one index probe.
+pub(super) const LIVE_REPEAT: &str = "SELECT ticket_hash, request_digest, expires_at_ms, floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint FROM native_admissions WHERE attempt_ref = $1";
+/// Whether this exact request is a committed admission that can still be
+/// replayed. It takes no lock and decides nothing else: the admission
+/// transaction repeats these checks under its locks, with all others.
+pub(super) async fn is_live_repeat(
+    pool: &PgPool,
+    request: &AdmissionRequest,
+) -> Result<bool, Error> {
+    let stored: Option<(Vec<u8>, Vec<u8>, i64, i64)> = sqlx::query_as(LIVE_REPEAT)
+        .bind(request.attempt_ref)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok(stored.is_some_and(|(ticket, digest, expires, now)| {
+        bool::from(ticket.ct_eq(request.ticket_hash()) & digest.ct_eq(request.digest()))
+            && wire::replay_validity(expires, now).is_ok()
+    }))
 }
 
 async fn final_validity(
