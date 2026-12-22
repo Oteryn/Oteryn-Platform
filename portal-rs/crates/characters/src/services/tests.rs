@@ -2042,7 +2042,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
-    let body = to_bytes(refused.into_body(), 65536).await.unwrap();
+    let body = to_bytes(refused.into_body(), 1 << 20).await.unwrap();
     assert!(String::from_utf8_lossy(&body).contains(&browser::text("en", "bad-input")));
     let public_post = |csrf: &str| {
         HttpRequest::post(format!("/en/account/characters/{c}/services"))
@@ -2899,7 +2899,7 @@ async fn refusal_pages_keep_the_specific_text() {
                     .unwrap()
                     .starts_with("text/html")
             );
-            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
             let html = String::from_utf8_lossy(&body);
             let message = browser::text(lang, key);
             assert!(
