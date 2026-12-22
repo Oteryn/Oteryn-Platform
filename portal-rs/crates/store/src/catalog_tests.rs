@@ -182,6 +182,55 @@ fn runtime_catalogue_rejects_invalid_source_and_fulfilment() {
     }
 }
 
+/// Everything that Game applies once is a service. The hireling lamp is an item.
+#[test]
+fn runtime_unlocks_become_services() {
+    let mut document: serde_json::Value = serde_json::from_str(GAME_RUNTIME).unwrap();
+    let mut offer = document["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|offer| offer["key"] == "store:charm-expansion")
+        .unwrap()
+        .clone();
+    let mut kind = |offer: &serde_json::Value| {
+        document["offers"] = serde_json::json!([offer]);
+        let catalogue = Catalog::parse(document.to_string().as_bytes()).unwrap();
+        let [sold] = catalogue.offers() else {
+            panic!("one offer")
+        };
+        assert!(!sold.is_outdated_service());
+        assert_eq!(sold.units[0].unit_kind == "SERVICE", sold.is_service());
+        (
+            sold.units[0].unit_kind.clone(),
+            sold.units[0].product_id.clone(),
+        )
+    };
+    let service = ("SERVICE".into(), "oteryn.store.character_service".into());
+    assert_eq!(kind(&offer), service);
+    offer["key"] = "store:prey-list-expansion".into();
+    offer["unlock_key"] = "prey-list-expansion".into();
+    assert_eq!(kind(&offer), service);
+    offer.as_object_mut().unwrap().remove("unlock_key");
+    for (id, effect) in [
+        (1001, "unlock"),
+        (2009, "unlock"),
+        (25438, "rename"),
+        (25437, "sex_change"),
+    ] {
+        offer["key"] = format!("store:hireling:{id}").into();
+        offer["hireling"] = serde_json::json!({"source_id": id, "effect": effect});
+        assert_eq!(kind(&offer), service, "{id}");
+    }
+    offer["key"] = "store:hireling:25440".into();
+    offer["hireling"] = serde_json::json!({"source_id": 25440, "effect": "hire"});
+    offer["item"] = serde_json::json!({"key": "oteryn:item.tibia.i29432", "revision": "definition-r1", "charges": 1});
+    assert_eq!(
+        kind(&offer),
+        ("ITEM".into(), "oteryn.store.item_grant".into())
+    );
+}
+
 /// Regression (owner D1): a Game offer key keeps `:`; the import used to refuse it,
 /// so a purchase quoting it could only answer `OFFER_UNAVAILABLE`.
 fn game_key_premium() -> String {
