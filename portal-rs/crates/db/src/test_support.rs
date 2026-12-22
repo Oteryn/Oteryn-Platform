@@ -248,6 +248,23 @@ pub async fn global_lock_guard() -> Result<Option<GlobalLockGuard>, sqlx::Error>
     }))
 }
 
+/// Unix time with at least 15 seconds left in its 30-second TOTP step.
+///
+/// A fixture that confirms with the previous step's code needs that margin: the
+/// code is refused once the next step starts.
+pub async fn unix_seconds_early_in_totp_step() -> u64 {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now % 30 < 15 {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_secs(30 - now % 30)).await;
+    }
+}
+
 /// Persist a chargeback hold and its unresolved reversal for an existing payer.
 pub async fn coin_chargeback_hold(
     pool: &sqlx::PgPool,
