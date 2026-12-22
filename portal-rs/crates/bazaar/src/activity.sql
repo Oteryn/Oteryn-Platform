@@ -91,6 +91,45 @@ WITH owned_listings AS (
         AND NOT EXISTS (SELECT 1 FROM bazaar_game_outbox o WHERE o.listing_id=l.id
                         AND (o.command='ReturnBazaarItem' OR (o.command='BindBazaarCharacterTransfer'
                              AND o.intent::jsonb->>'purpose'='BAZAAR_ESCROW_RETURN')))
+), own_auctions AS (
+    SELECT listing_id FROM bazaar_bids
+    WHERE account = $1 AND ($2 IS NULL OR listing_id = $2)
+    UNION
+    SELECT listing_id FROM bazaar_authority_gold_bids
+    WHERE buyer = $1 AND ($2 IS NULL OR listing_id = $2)
+), bid_standing AS (
+    -- The bidder's place in an auction. The leader's identity and maximum stay private.
+    -- Only the payer learns that funding failed; everyone else sees a closed auction
+    -- being settled until the listing itself ends.
+    SELECT l.id AS listing_id,
+           CASE WHEN l.state IN ('cancelled', 'expired', 'annulled') THEN 'bid_closed'
+                WHEN l.state = 'active'
+                     AND funding.state IN ('payment-annulled', 'funding-failed', 'funding-reversal')
+                    THEN 'bid_closed'
+                -- A reversed payment leaves a matched sale open until it is resolved.
+                WHEN l.state IN ('matched', 'awaiting_delivery') AND funding.state = 'funding-reversal'
+                    THEN 'bid_settling'
+                WHEN l.state = 'active' AND coalesce(a.cancel_requested, false) THEN 'bid_settling'
+                -- A held listing neither takes bids nor settles.
+                WHEN l.state = 'active' AND (h.listing_id IS NOT NULL
+                        OR (l.kind = 'item' AND bazaar_item_restricted(l.id, l.price)))
+                    THEN 'suspended'
+                WHEN l.state = 'active' AND (l.ends_at <= statement_timestamp()
+                        OR EXISTS (SELECT 1 FROM bazaar_auction_payment_windows w
+                                   WHERE w.listing_id = l.id))
+                    THEN 'bid_settling'
+                WHEN l.leader IS NULL THEN NULL
+                WHEN l.state = 'active'
+                    THEN CASE WHEN l.leader = $1 THEN 'bid_leading' ELSE 'bid_outbid' END
+                WHEN l.state IN ('matched', 'awaiting_delivery', 'completed')
+                    THEN CASE WHEN l.leader = $1 THEN 'bid_won' ELSE 'bid_lost' END
+           END AS standing
+    FROM own_auctions own
+    JOIN bazaar_listings l ON l.id = own.listing_id
+    LEFT JOIN bazaar_authority_assets a ON a.listing_id = l.id
+    LEFT JOIN bazaar_moderation_holds h ON h.listing_id = l.id
+    LEFT JOIN auction_funding funding ON funding.listing_id = l.id AND funding.buyer = $1
+    WHERE l.form = 'auction'
 ), activity AS (
     SELECT 0 AS section, l.id, l.id AS listing, l.kind::text AS kind,
            l.currency::text AS currency, l.price AS amount,
@@ -115,7 +154,8 @@ WITH owned_listings AS (
                         FROM bazaar_authority_browser_requests r
                         WHERE r.listing_id = l.id AND r.actor = l.owner AND r.action = 'cancel'
                     )
-               END) AS updated_at
+               END) AS updated_at,
+           NULL::text AS standing
     FROM owned_listings l
     LEFT JOIN listing_changes change ON change.row_id = l.id
     LEFT JOIN bazaar_authority_assets a ON a.listing_id = l.id
@@ -123,8 +163,9 @@ WITH owned_listings AS (
     LEFT JOIN auction_funding funding ON funding.listing_id = l.id
     UNION ALL
     SELECT 1, b.id, l.id, l.kind::text, l.currency::text, b.maximum,
-           'recorded', b.created_at
+           'recorded', b.created_at, standing.standing
     FROM bazaar_bids b JOIN bazaar_listings l ON l.id = b.listing_id
+    LEFT JOIN bid_standing standing ON standing.listing_id = l.id
     WHERE b.account = $1 AND ($2 IS NULL OR b.listing_id = $2)
     AND NOT EXISTS (
         SELECT 1 FROM bazaar_authority_gold_bids g
@@ -138,8 +179,12 @@ WITH owned_listings AS (
                     THEN CASE WHEN g.release_accepted THEN 'accepted' ELSE 'refused' END
                 ELSE g.phase END,
            CASE WHEN g.phase = 'pending' THEN h.created_at
-                ELSE coalesce(b.created_at, hold_receipt.created_at, h.created_at) END
+                ELSE coalesce(b.created_at, hold_receipt.created_at, h.created_at) END,
+           -- A pending or refused bid never took part.
+           CASE WHEN g.phase = 'accepted' OR (g.phase = 'releasing' AND g.release_accepted)
+                THEN standing.standing END
     FROM bazaar_authority_gold_bids g JOIN bazaar_listings l ON l.id = g.listing_id
+    LEFT JOIN bid_standing standing ON standing.listing_id = l.id
     JOIN bazaar_game_outbox h ON h.operation_id = g.hold_operation_id
     LEFT JOIN bazaar_bids b ON b.listing_id = g.listing_id
         AND b.account = g.buyer AND b.idempotency_key = g.request_id::text
@@ -161,7 +206,8 @@ WITH owned_listings AS (
                 ELSE 'settlement_pending' END,
            greatest(s.updated_at, s.completed_at, l.updated_at, refusal.updated_at,
                     CASE WHEN s.completed_at IS NULL AND funding.state = 'funding-reversal'
-                         THEN funding.updated_at END)
+                         THEN funding.updated_at END),
+           NULL
     FROM settlements s JOIN bazaar_listings l ON l.id = s.listing_id
     LEFT JOIN bazaar_authority_assets a ON a.listing_id = s.listing_id
     LEFT JOIN legacy_settlement_expiries expiry ON expiry.sale_id = s.id AND expiry.listing_id = s.listing_id
@@ -196,18 +242,18 @@ WITH owned_listings AS (
     UNION ALL
     -- The winner can have a funding disposition before a settlement exists.
     SELECT 2, l.id, l.id, l.kind::text, l.currency::text, l.price,
-           funding.state, funding.updated_at
+           funding.state, funding.updated_at, NULL
     FROM auction_funding funding JOIN bazaar_listings l ON l.id = funding.listing_id
     WHERE funding.buyer = $1 AND funding.state IS NOT NULL AND l.state <> 'completed'
       AND NOT EXISTS (SELECT 1 FROM bazaar_settlements s WHERE s.listing_id = l.id)
     UNION ALL
-    SELECT 2, s.id, l.id, l.kind::text, l.currency::text, s.gross_amount, 'matched', s.updated_at
+    SELECT 2, s.id, l.id, l.kind::text, l.currency::text, s.gross_amount, 'matched', s.updated_at, NULL
     FROM bazaar_item_sales s JOIN bazaar_listings l ON l.id = s.listing_id
     WHERE (s.buyer = $1 OR s.seller = $1) AND ($2 IS NULL OR s.listing_id = $2)
     AND NOT EXISTS (SELECT 1 FROM bazaar_settlements settled WHERE settled.listing_id = l.id)
     AND NOT EXISTS (SELECT 1 FROM bazaar_authority_gold_sales settled WHERE settled.listing_id = l.id)
 )
-SELECT section, listing, kind, currency, amount, state, updated_at
+SELECT section, listing, kind, currency, amount, state, updated_at, standing
 FROM (
     SELECT *, row_number() OVER (PARTITION BY section ORDER BY updated_at DESC, id DESC) AS position
     FROM activity

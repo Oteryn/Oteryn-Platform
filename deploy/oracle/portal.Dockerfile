@@ -1,6 +1,6 @@
-# Image for the live portal on oteryn-vps (/opt/oteryn-portal), built by
-# actions-deploy.py from the qualified source archive with `portal-rs` as the
-# context:
+# Image for the live portal on oteryn-vps (/opt/oteryn-portal). The Container
+# supply chain workflow builds, scans and attests it with `portal-rs` as the
+# context, and actions-deploy.py loads that archive on the host:
 #
 #   docker build --build-arg OTERYN_BUILD_COMMIT=<full-sha> -f deploy/oracle/portal.Dockerfile -t oteryn-portal:<short8>-arm64 portal-rs
 #
