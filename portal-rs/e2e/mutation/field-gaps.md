@@ -8,7 +8,7 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 634 | 621 |
+| admin | 638 | 625 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
@@ -100,13 +100,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/character_cases.html:26` · `GET /admin/character-cases` · `operation`, `ticket`
 - `templates/admin/character_cases.html:59` · `POST /admin/character-cases` · `character`, `destination`, `evidence`, `expected_revision`, `id`, `name`, `operation`, `reviewer`, `schedule`, `sex`, `ticket`, `vocation`, `world`
 - `templates/admin/character_cases.html:161` · `POST /admin/character-cases/review` · `decision`, `note`, `revision`
+- `templates/admin/character_sanctions.html:11` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `evidence_refs`, `kind`, `minutes`, `sanction_id`
 - `templates/admin/charts/index.html:19` · `GET /admin/charts` · `from`, `lang`, `range`, `to`, `world`
 - `templates/admin/client_build.html:61` · `GET /admin/client-build` · `channel`, `lang`, `minimum`, `mode`, `release`, `sequence`, `unknown`
 - `templates/admin/command_history.html:12` · `GET /console/commands/history` · `actor`, `lang`, `operation`, `state`, `target`
 - `templates/admin/command_receipt.html:50` · `POST /console/commands/{id}/sudo` · `password`, `totp`
 - `templates/admin/command_receipt.html:57` · `POST /console/commands/{id}` · `acknowledge`, `action`, `binding`, `code`, `confirmation`, `reason`, `receipt`, `review_digest`, `ticket_ref`
-- `templates/admin/command_receipt.html:74` · `POST /console/commands/{id}` · `acknowledge`, `action`, `approve_binding`, `confirmation`, `receipt`, `reject_binding`, `review_digest`, `reviewed_intent`, `reviewed_preview`
-- `templates/admin/command_receipt.html:95` · `POST /console/commands/{id}` · `action`
+- `templates/admin/command_receipt.html:78` · `POST /console/commands/{id}` · `acknowledge`, `action`, `approve_binding`, `confirmation`, `receipt`, `reject_binding`, `review_digest`, `reviewed_intent`, `reviewed_preview`
+- `templates/admin/command_receipt.html:99` · `POST /console/commands/{id}` · `action`
 - `templates/admin/commands.html:37` · `POST /console/commands` · `account_ref`, `character_id`, `due_at`, `node_id`, `null.{{ field.name }}`, `operation`, `param.{{ field.name }}`, `params`, `world_id`
 - `templates/admin/commands.html:37` · `POST /console/integrity/commands` · `account_ref`, `character_id`, `due_at`, `node_id`, `null.{{ field.name }}`, `operation`, `param.{{ field.name }}`, `params`, `world_id`
 - `templates/admin/commands_typed.html:17` · `POST /console/commands/typed` · `account_ref`, `character_id`, `node_id`, `operation`, `param.{{ field.path }}`, `world_id`

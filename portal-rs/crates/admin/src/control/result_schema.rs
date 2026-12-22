@@ -1,5 +1,5 @@
 //! ADM-01 receipts selected by the stored operation and version.
-use super::catalog::{ECONOMY_QUERIES, GAME_OPERATIONS, GameOperation};
+use super::catalog::{ECONOMY_QUERIES, GAME_OPERATIONS, GameOperation, STAFF_OPERATIONS};
 use super::{signer, store};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock};
@@ -30,25 +30,37 @@ pub(super) fn valid_preview(value: &Value) -> bool {
 type Validators = HashMap<(&'static str, Option<&'static str>), jsonschema::Validator>;
 
 static V1: LazyLock<Option<Validators>> =
-    LazyLock::new(|| operation_schemas(|op| op.result_schema, |query| query.result_schema));
+    LazyLock::new(|| operation_schemas(|op| op.result_schema, |query| query.result_schema, ""));
 
-static PARAMS: LazyLock<Option<Validators>> =
-    LazyLock::new(|| operation_schemas(|op| op.params_schema, |query| query.params_schema));
+static PARAMS: LazyLock<Option<Validators>> = LazyLock::new(|| {
+    operation_schemas(
+        |op| op.params_schema,
+        |query| query.params_schema,
+        "/properties/params",
+    )
+});
 
 fn operation_schemas(
     operation_schema: impl Fn(&GameOperation) -> &'static str,
     named_schema: impl Fn(&super::catalog::EconomyQuery) -> &'static str,
+    staff_part: &str,
 ) -> Option<Validators> {
     GAME_OPERATIONS
         .iter()
-        .map(|op| ((op.name, None), operation_schema(op)))
+        .map(|op| ((op.name, None), operation_schema(op), ""))
         .chain(
             ECONOMY_QUERIES
                 .iter()
-                .map(|query| (("analytics.query", Some(query.id)), named_schema(query))),
+                .map(|query| (("analytics.query", Some(query.id)), named_schema(query), "")),
         )
-        .map(|(key, schema)| {
-            let mut schema = serde_json::from_str(schema).ok()?;
+        .chain(
+            STAFF_OPERATIONS
+                .iter()
+                .map(|op| ((op.name, None), operation_schema(op), staff_part)),
+        )
+        .map(|(key, schema, part)| {
+            let schema: Value = serde_json::from_str(schema).ok()?;
+            let mut schema = schema.pointer(part)?.clone();
             enforce_integer_formats(&mut schema);
             let validator = jsonschema::validator_for(&schema).ok()?;
             Some((key, validator))
@@ -276,6 +288,11 @@ pub(crate) fn valid_operation_result(
     if operation == "sanction.revoke" && result.get("profile") != params.get("profile") {
         return false;
     }
+    let staff = super::catalog::StaffOperation::lookup(operation).is_some();
+    // The profile maps `pending` to accepted/in-progress, never to success.
+    if staff && result.get("enforcement").and_then(Value::as_str) != Some("applied") {
+        return false;
+    }
     let echoes: &[(&str, &str)] = match operation {
         "analytics.query" => {
             return query_form(operation, params).is_some_and(|form| {
@@ -301,6 +318,10 @@ pub(crate) fn valid_operation_result(
         "player.kick" => &[("expected_session_generation", "fenced_session_generation")],
         "world.state.set" => &[("state", "state")],
         "world.motd.set" => &[("text", "text")],
+        _ if staff => &[
+            ("sanction_id", "sanction_id"),
+            ("sanction_revision", "sanction_revision"),
+        ],
         _ => &[],
     };
     valid_success(operation, version, result)

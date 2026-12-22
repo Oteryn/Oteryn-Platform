@@ -1,14 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { adminAgent, ledgerId, readStaffFixture, restartSaveReceipt, worldId } from '../../admin-agent.mjs';
-import { expect, test as base } from '../../fixtures.mjs';
+import { adminAgent, ledgerId, restartSaveReceipt, worldId } from '../../admin-agent.mjs';
+import { expect } from '../../fixtures.mjs';
 import { isolatedClientSourceHeaders, submit } from '../../helpers.mjs';
-import { registerFixtureOrigin } from '../../ledger/record.mjs';
-import { fixtureDatabasePool } from '../../local-database.mjs';
-import { freshTotpCode, query, seededLogin, seededMfaAccount, seededStaff } from '../../staff-rbac-helpers.mjs';
-import { trustHarnessCa } from '../../trust.mjs';
-import { startPhase2Harness } from './phase2-harness.mjs';
+import { query, seededStaff } from '../../staff-rbac-helpers.mjs';
+import { clickDecision, commandTest, operator, stepUp } from './gm-command-helpers.mjs';
 
 const commands = '/console/commands';
 const operation = 'world.restart';
@@ -25,68 +19,8 @@ const copy = {
   },
 };
 
-const commandTest = (operations, enabled = true) => base.extend({
-  commandHarness: [async ({}, use) => {
-    const directory = await mkdtemp(join(tmpdir(), 'gm-commands-'));
-    try {
-      const harness = await startPhase2Harness(directory, operations, enabled);
-      try {
-        const { settings, env, seedBinary } = readStaffFixture(harness.out);
-        const releaseCa = trustHarnessCa(settings.caFile);
-        try {
-          const pool = fixtureDatabasePool(env.OTERYN_DATABASE_URL);
-          const unregister = registerFixtureOrigin(settings.origin, pool);
-          const database = new URL(env.OTERYN_DATABASE_URL);
-          database.searchParams.delete('hostaddr');
-          const overrides = {
-            ...env, PORTAL_E2E_DATABASE_URL: database.href, PORTAL_E2E_BINARY: seedBinary,
-          };
-          const previous = Object.keys(overrides).map(key => [key, process.env[key]]);
-          Object.assign(process.env, overrides);
-          try {
-            await use(settings);
-          } finally {
-            for (const [key, value] of previous) {
-              if (value === undefined) delete process.env[key];
-              else process.env[key] = value;
-            }
-            unregister();
-            await pool.end();
-          }
-        } finally {
-          releaseCa();
-        }
-      } finally {
-        await harness.close();
-      }
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  }, { scope: 'worker' }],
-  browser: [async ({ playwright, browserName, launchOptions, commandHarness: _harness }, use) => {
-    const browser = await playwright[browserName].launch(launchOptions);
-    try {
-      await use(browser);
-    } finally {
-      await browser.close();
-    }
-  }, { scope: 'worker' }],
-  baseURL: async ({ commandHarness }, use) => use(commandHarness.origin),
-  extraHTTPHeaders: async ({}, use) => use(isolatedClientSourceHeaders()),
-});
-
 const url = (path, values) => `${path}?${new URLSearchParams(values)}`;
 const formFields = form => form.evaluate(element => Object.fromEntries(new FormData(element)));
-
-async function operator(page, lang) {
-  const account = await seededMfaAccount(lang);
-  expect(await query(
-    "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_operator' RETURNING role_id",
-    [account.id],
-  )).toHaveLength(1);
-  await seededLogin(page, lang, account);
-  return account;
-}
 
 function post(page, route, form, source) {
   return page.request.post(route, {
@@ -94,32 +28,9 @@ function post(page, route, form, source) {
   });
 }
 
-async function clickDecision(page, button, receiptPath) {
-  const destination = new URL(receiptPath, page.url()).href;
-  const [response] = await Promise.all([
-    page.waitForResponse(candidate => candidate.request().isNavigationRequest()
-      && candidate.request().method() === 'POST'
-      && candidate.url() === destination),
-    button.click(),
-  ]);
-  expect(response.status()).toBe(303);
-  expect(response.headers().location).toBe(receiptPath);
-  await page.waitForLoadState('domcontentloaded');
-}
-
 async function csrfFromSudo(page, lang) {
   expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
   return page.locator('main form [name=_csrf]').inputValue();
-}
-
-async function stepUp(page, account, receipt) {
-  await page.locator('a[href^="/console/commands/step-up?"]').click();
-  await submit(page, 'main form', { code: await freshTotpCode(account) });
-  expect((await page.goto(receipt)).status()).toBe(200);
-  await submit(page, 'main form[action*="/sudo?"]', {
-    password: account.password, totp: await freshTotpCode(account),
-  });
-  await expect(page).toHaveURL(receipt);
 }
 
 async function expectAudit(page, lang, id, requester, approver) {

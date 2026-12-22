@@ -14,6 +14,10 @@ use axum::{
 };
 use serde_json::{Map, Value};
 
+#[path = "character_sanctions.rs"]
+mod staff_forms;
+use staff_forms::StaffForms;
+
 const PATH: &str = "/{lang}/admin/console/characters/{world_id}/{character_id}";
 
 pub(super) fn routes(state: &Commands) -> Router {
@@ -81,6 +85,7 @@ struct Page<'a> {
     sanctions: bool,
     enforcement: Option<String>,
     support_sanctions: bool,
+    staff: Option<StaffForms>,
 }
 
 impl Page<'_> {
@@ -252,12 +257,19 @@ fn disabled(
     }
 }
 
+#[derive(Deserialize)]
+struct View {
+    /// Show bans older than this command in the lift form.
+    bans_before: Option<Uuid>,
+}
+
 async fn page(
     State(state): State<Commands>,
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     enforcement: Option<Extension<super::enforcement::BrowserEnabled>>,
     Path(path): Path<CharacterPath>,
+    Query(view): Query<View>,
 ) -> Result<Response, StatusCode> {
     let (lang, target) = target(path)?;
     let auth = state.authorizer();
@@ -297,6 +309,15 @@ async fn page(
             },
         });
     }
+    let staff = staff_forms::forms(
+        &state,
+        actor,
+        lang,
+        owner.as_ref(),
+        (world, character),
+        view.bans_before,
+    )
+    .await?;
     let query =
         serde_urlencoded::to_string([("lang", lang), ("world", world), ("character", character)])
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -332,6 +353,7 @@ async fn page(
         dossier,
         sanctions: sanction_read,
         enforcement,
+        staff,
         csrf: commands::csrf(&session).await?,
         support_sanctions: std::env::var("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED").as_deref()
             == Ok("true")
@@ -365,6 +387,12 @@ async fn preview(
     Form(form): Form<Vec<(String, String)>>,
 ) -> Result<Response, StatusCode> {
     let (lang, target) = target(path)?;
+    if let Some(op) = control::catalog::STAFF_OPERATIONS
+        .iter()
+        .find(|op| op.name == selection.operation)
+    {
+        return staff_forms::preview(&state, actor, lang, op, &target, form).await;
+    }
     let op = operations()
         .find(|op| op.name == selection.operation)
         .ok_or(StatusCode::NOT_FOUND)?;

@@ -584,6 +584,10 @@ impl Store {
         envelope.expires_at = expires_at
             .format(&Rfc3339)
             .map_err(|_| Error::InvalidInput)?;
+        // The staff profile fixes the exact risk, preview and expiry of each request.
+        if catalog::StaffOperation::lookup(&envelope.operation).is_some() {
+            catalog::validate_staff_request(&envelope).map_err(|_| Error::InvalidInput)?;
+        }
         let nonce = envelope.request_id.as_bytes().to_vec();
         envelope.nonce = URL_SAFE_NO_PAD.encode(&nonce);
         keys.sign(&mut envelope, key_id, now.unix_timestamp())
@@ -1014,7 +1018,7 @@ impl Store {
                     SELECT 1 FROM admin_control_scheduled_commands s
                     WHERE s.intent_id=r.request_id AND s.intent_id=ANY($13)
                       AND s.state='executed' AND s.approval_expires_at>clock_timestamp()))
-                AND ((r.risk_class<>'R3' AND r.operation<>'node.drain') OR r.dry_run OR NOT EXISTS (
+                AND ((r.risk_class NOT IN ('R3','R4') AND r.operation<>'node.drain') OR r.dry_run OR NOT EXISTS (
                     SELECT 1 FROM admin_control_command_intents i WHERE i.id=r.request_id
                 ) OR r.request_id=ANY($13) OR EXISTS (
                     SELECT 1 FROM audit_log checked WHERE checked.request_id=r.request_id

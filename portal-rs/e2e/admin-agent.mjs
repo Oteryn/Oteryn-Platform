@@ -46,7 +46,17 @@ export const wrongAccountSanctionCharacterId = '019b0760-0000-7000-8000-00000000
 
 export const restartSaveReceipt = 'e2e-scheduled-save';
 
+const staffSanction = ({ params }) => ({
+  sanction_id: params.sanction_id, sanction_revision: params.sanction_revision, enforcement: 'applied',
+});
+
 const results = {
+  // Platform registers staff.* only when the operation allowlist names it.
+  'staff.warning': staffSanction,
+  'staff.notation': staffSanction,
+  'staff.namelock': staffSanction,
+  'staff.ban': staffSanction,
+  'staff.unban': staffSanction,
   'world.restart': request => ({
     restarted_node_ids: [nodeId],
     save_receipt: { save_receipt_id: restartSaveReceipt, saved_at: request.issued_at },

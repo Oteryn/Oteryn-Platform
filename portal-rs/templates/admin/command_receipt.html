@@ -16,7 +16,7 @@
   <p>{{ self.label("commands-receipt") }} <code>{{ id }}</code> · {{ risk }} · {{ status }}</p>
   {% if let Some(due) = due_at %}<p>{{ self.label("commands-schedule-time") }} <time>{{ due }}</time></p>{% endif %}
   {% if let Some(issue) = schedule_issue %}<p role="alert">{{ issue }}</p>
-  <a href="/console/commands?lang={{ lang }}&amp;operation={{ op }}">{{ self.label("commands-schedule-reconfirm") }}</a>{% endif %}
+  <a href="{{ reconfirm }}">{{ self.label("commands-schedule-reconfirm") }}</a>{% endif %}
   {% if timed_out %}<p>{{ self.label("commands-history-timeout-help") }}</p>{% endif %}
   {% if let Some((receipt, label)) = related %}
   <p><a href="/console/commands/{{ receipt }}?lang={{ lang }}">{{ self.label(label) }}</a></p>
@@ -67,7 +67,11 @@
     {% endif %}
     <label>{{ self.label("commands-reason-code") }} <input class="op-input" name="code" maxlength="64" pattern="[A-Z0-9_]+" required></label>
     <label>{{ self.label("commands-reason") }} <input class="op-input" name="reason" maxlength="2000" required></label>
+    {% if ticket_required %}
+    <label>{{ self.label("commands-ticket-required") }} <input class="op-input" name="ticket_ref" maxlength="128" required></label>
+    {% else %}
     <label>{{ self.label("commands-ticket") }} <input class="op-input" name="ticket_ref" maxlength="128"></label>
+    {% endif %}
     <button class="op-button">{{ self.label("commands-confirm") }}</button>
   </form>
   {% else if can_approve %}
