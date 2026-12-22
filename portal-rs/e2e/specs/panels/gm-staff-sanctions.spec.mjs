@@ -11,12 +11,12 @@ const copy = {
   en: {
     title: 'Staff sanctions', permission: 'Your role does not permit this operation.',
     noBans: 'There is no ban from this panel to lift.', invalid: 'Check the target and parameters',
-    receipt: 'Game receipt', again: 'Open a new preview for confirmation and approval', superseded: 'A newer sanction decision exists for this account.',
+    receipt: 'Game receipt', again: 'Open a new preview for confirmation and approval', superseded: 'A newer sanction decision exists for this account.', older: 'Older bans',
   },
   pl: {
     title: 'Sankcje personelu', permission: 'Twoja rola nie zezwala na tę operację.',
     noBans: 'Nie ma blokady z tego panelu, którą można zdjąć.', invalid: 'Sprawdź cel i parametry',
-    receipt: 'Odpowiedź serwera gry', again: 'Otwórz nowy podgląd do potwierdzenia i zatwierdzenia', superseded: 'To konto ma już nowszą decyzję o sankcji.',
+    receipt: 'Odpowiedź serwera gry', again: 'Otwórz nowy podgląd do potwierdzenia i zatwierdzenia', superseded: 'To konto ma już nowszą decyzję o sankcji.', older: 'Starsze blokady',
   },
 };
 
@@ -123,6 +123,26 @@ async function execution(game, receipt, subject, expected) {
 const audits = (id, action) => query(
   'SELECT actor,before,after FROM audit_log WHERE request_id=$1 AND action=$2', [id, action],
 );
+/** Fifty newer dispatched bans of the same character. Returns a cleanup. */
+async function newerBans(id) {
+  const copies = Array.from({ length: 50 }, () => uuid7());
+  await query(
+    `INSERT INTO admin_control_requests
+     SELECT (jsonb_populate_record(r,jsonb_build_object('request_id',n,'admin_operation_id',n,
+       'nonce','\\x'||replace(n::text,'-','')))).*
+     FROM admin_control_requests r, unnest($2::uuid[]) n WHERE request_id=$1`, [id, copies],
+  );
+  await query(
+    `INSERT INTO admin_control_command_intents
+     SELECT (jsonb_populate_record(i,jsonb_build_object('id',n,'dispatched',n,'created_at',clock_timestamp(),
+       'params',jsonb_set(i.params,'{sanction_id}',to_jsonb(n::text))))).*
+     FROM admin_control_command_intents i, unnest($2::uuid[]) n WHERE id=$1`, [id, copies],
+  );
+  return async () => {
+    await query('DELETE FROM admin_control_command_intents WHERE id=ANY($1)', [copies]);
+    await query('DELETE FROM admin_control_requests WHERE request_id=ANY($1)', [copies]);
+  };
+}
 const stored = id => query('SELECT status FROM admin_control_requests WHERE request_id=$1', [id]);
 
 async function withReviewer(browser, settings, info, run) {
@@ -206,10 +226,17 @@ commandTest(operations)('a permanent ban needs a second person and can be lifted
       await game.heartbeat();
       expect((await page.goto(subject.path)).status()).toBe(200);
       const option = page.locator(`${form('staff.unban', 'lift')} option`);
+      // A ban behind many newer ones stays within reach.
+      const cleanup = await newerBans(ban.id);
+      await page.reload();
+      await expect(option).toHaveCount(50);
+      await expect(page.locator(`option[value="${banned.params.sanction_id}"]`)).toHaveCount(0);
+      await page.getByRole('link', { name: copy[lang].older, exact: true }).click();
       await expect(option).toHaveCount(1);
       await expect(option).toHaveAttribute('value', banned.params.sanction_id);
       await page.locator(form('staff.unban', 'lift')).getByRole('button').click();
       await expect(page.getByRole('heading', { name: 'staff.unban', exact: true })).toBeVisible();
+      await cleanup();
       const { pathname, search } = new URL(page.url());
       const lift = { id: pathname.split('/').at(-1), path: pathname + search, url: page.url() };
       await proveIdentity(page, requester, lift, subject, game);
@@ -304,11 +331,12 @@ commandTest(operations)('refusals leave nothing in the Game queue @i18n', async 
     expect((await page.goto(subject.path)).status()).toBe(200);
     const selector = form('staff.ban', 'temporary');
     const action = await page.locator(selector).getAttribute('action');
+    await expect(page.locator(`${selector} [name=minutes]`)).toHaveAttribute('min', '30');
     const fields = await page.locator(selector).evaluate(node => Object.fromEntries(new FormData(node)));
     const post = (actorPage, target, values) => actorPage.request.post(target, {
       form: values, maxRedirects: 0, headers: { origin: settings.origin },
     });
-    for (const bad of [{ minutes: '0' }, { minutes: 'soon' }, { minutes: '60', evidence_refs: 'bad/ref' }, { minutes: '60', extra: 'x' }]) {
+    for (const bad of [{ minutes: '0' }, { minutes: '29' }, { minutes: 'soon' }, { minutes: '60', evidence_refs: 'bad/ref' }, { minutes: '60', extra: 'x' }]) {
       const response = await post(page, action, { ...fields, ...bad });
       expect(response.status()).toBe(400);
       expect(await response.text()).toContain(copy[lang].invalid);
@@ -316,7 +344,7 @@ commandTest(operations)('refusals leave nothing in the Game queue @i18n', async 
     expect((await post(page, action, { ...fields, minutes: '60', _csrf: '' })).status()).toBe(403);
     expect(await query(
       "SELECT after->>'reason' AS reason FROM audit_log WHERE actor=$1 AND action='console.command.staff_refused'", [actor.id],
-    )).toEqual(Array(4).fill({ reason: 'invalid_input' }));
+    )).toEqual(Array(5).fill({ reason: 'invalid_input' }));
 
     // Support may warn but not ban.
     await withReviewer(browser, settings, info, async support => {

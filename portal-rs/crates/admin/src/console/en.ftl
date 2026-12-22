@@ -585,4 +585,6 @@ character-sanctions-permanent = Permanent
 character-sanctions-minutes = Duration in minutes
 character-sanctions-ban = Ban to lift
 character-sanctions-until = until
+character-sanctions-older = Older bans
+character-sanctions-newest = Newest bans
 character-sanctions-evidence = Evidence references, separated by spaces (optional)

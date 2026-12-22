@@ -146,6 +146,12 @@ async fn gpo15_staff_ban_replay_postgres() -> Result<(), Box<dyn std::error::Err
     postgres_replay_fixture("staff").await
 }
 
+/// The first approval is still fresh here, so no new one is asked for.
+#[tokio::test]
+async fn gpo15_staff_replay_refuses_the_owner_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("staff-fresh").await
+}
+
 /// The world vector's delivery with a signed Agent result for a permanent ban.
 fn staff_vector(vectors: &Value) -> Value {
     let mut vector = vectors["704"].clone();
@@ -241,7 +247,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     let vectors: Value =
         serde_json::from_str(include_str!("../fixtures/replay/wire-704-705.json"))?;
     let fixture = match vector {
-        "staff" => staff_vector(&vectors),
+        "staff" | "staff-fresh" => staff_vector(&vectors),
         _ => vectors[vector].clone(),
     };
     let mut request = fixture["historical_request"].clone();
@@ -270,7 +276,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .await?
         .replace_nanosecond(0)?;
     let issued = now
-        - if vector != "705" {
+        - if !matches!(vector, "705" | "staff-fresh") {
             Duration::hours(2)
         } else {
             Duration::seconds(12)
@@ -290,6 +296,10 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .to_owned();
     let approval_id = Uuid::now_v7();
     request["actor"]["admin_id"] = json!(actor.account);
+    let owner = staff(pool, 44, true).await?;
+    if vector == "staff-fresh" {
+        request["target"]["account_ref"] = json!(owner.account);
+    }
     request["issued_at"] = json!(signing_time(issued)?);
     request["expires_at"] = json!(signing_time(expiry)?);
     let approvals = if world.is_some() {
@@ -505,6 +515,14 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         }
     };
     confirm_history(&hash).await?;
+    if vector == "staff-fresh" {
+        assert!(matches!(
+            issue(pool, make(owner, &hash), signing, &keys, &phase2, None).await,
+            Err(Error::Forbidden)
+        ));
+        issue(pool, make(reader, &hash), signing, &keys, &phase2, None).await?;
+        return Ok(());
+    }
     if world.is_some() {
         let keys = std::sync::Arc::new(key_registry(now, false)?);
         let console = |phase2| {

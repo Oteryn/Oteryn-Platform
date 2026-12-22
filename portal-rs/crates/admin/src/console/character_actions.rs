@@ -257,12 +257,19 @@ fn disabled(
     }
 }
 
+#[derive(Deserialize)]
+struct View {
+    /// Show bans older than this command in the lift form.
+    bans_before: Option<Uuid>,
+}
+
 async fn page(
     State(state): State<Commands>,
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     enforcement: Option<Extension<super::enforcement::BrowserEnabled>>,
     Path(path): Path<CharacterPath>,
+    Query(view): Query<View>,
 ) -> Result<Response, StatusCode> {
     let (lang, target) = target(path)?;
     let auth = state.authorizer();
@@ -302,7 +309,15 @@ async fn page(
             },
         });
     }
-    let staff = staff_forms::forms(&state, actor, lang, owner.as_ref(), (world, character)).await?;
+    let staff = staff_forms::forms(
+        &state,
+        actor,
+        lang,
+        owner.as_ref(),
+        (world, character),
+        view.bans_before,
+    )
+    .await?;
     let query =
         serde_urlencoded::to_string([("lang", lang), ("world", world), ("character", character)])
             .map_err(|_| StatusCode::BAD_REQUEST)?;

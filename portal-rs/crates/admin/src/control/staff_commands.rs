@@ -5,7 +5,7 @@
 //! account, sanction identity, revision and expiry; the browser never does.
 use super::*;
 
-const ADMITTED: &str = "console.command.staff_admitted";
+pub(super) const ADMITTED: &str = "console.command.staff_admitted";
 const NUMBERED: &str = "console.command.staff_numbered";
 const DISPATCHED: &str = "console.command.staff_dispatched";
 const REFUSED: &str = "console.command.staff_refused";
@@ -14,6 +14,12 @@ const ACTOR_LIMIT: i64 = 10;
 const ENVIRONMENT_LIMIT: i64 = 100;
 /// Ten years: longer bans must be permanent, which needs R4 controls.
 pub(crate) const MAX_MINUTES: u32 = 5_256_000;
+/// A temporary ban waits for a second person, so a shorter one could end first.
+pub(crate) const MIN_BAN_MINUTES: u32 = 30;
+/// The requested duration, stored until the confirmation turns it into `expires_at`.
+const DURATION: &str = "expires_in_minutes";
+/// Bans on one page of the lift form.
+const BAN_PAGE: usize = 50;
 const MAX_EVIDENCE_REF: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +37,13 @@ pub(crate) struct StaffInput {
     pub evidence_refs: Vec<String>,
 }
 
+pub(crate) fn min_minutes(op: catalog::StaffOperation) -> u32 {
+    match op {
+        catalog::StaffOperation::Ban => MIN_BAN_MINUTES,
+        _ => 1,
+    }
+}
+
 impl StaffInput {
     /// Input no operation accepts, so a malformed form is refused and audited.
     pub(crate) fn refused() -> Self {
@@ -43,7 +56,7 @@ impl StaffInput {
     fn valid(&self, op: catalog::StaffOperation) -> bool {
         use catalog::StaffOperation::*;
         let expiry = match self.expiry {
-            Some(Expiry::Minutes(minutes)) => (1..=MAX_MINUTES).contains(&minutes),
+            Some(Expiry::Minutes(minutes)) => (min_minutes(op)..=MAX_MINUTES).contains(&minutes),
             _ => true,
         };
         expiry
@@ -68,20 +81,57 @@ pub(crate) fn targets(op: &catalog::GameOperation, target: &Target, account: Uui
     is_staff(op) && target.account_ref.as_deref() == Some(&account.to_string())
 }
 
-/// An unconfirmed staff command has no revision yet; every other rule holds.
+/// An unconfirmed staff command has no revision and no end yet; every other rule holds.
 pub(super) fn parse_intent(op: &catalog::GameOperation, intent: &Intent) -> Result<(), Error> {
     let mut params = intent.params.clone();
     if is_staff(op) && intent.reason.is_none() {
         params["sanction_revision"] = 1.into();
+        set_expiry(&mut params, OffsetDateTime::now_utc())?;
     }
     parse_params(op, &params.to_string()).map(drop)
+}
+
+/// Turn a stored duration into the instant Game needs, counted from `now`.
+fn set_expiry(params: &mut Value, now: OffsetDateTime) -> Result<(), Error> {
+    if let Some(params) = params.as_object_mut()
+        && let Some(minutes) = params.remove(DURATION)
+    {
+        let minutes = minutes.as_i64().ok_or(Error::InvalidInput)?;
+        let expires_at = stamp(now + Duration::minutes(minutes))?;
+        params.insert("expires_at".into(), expires_at.into());
+    }
+    Ok(())
+}
+
+/// What a confirmation is bound to. The confirmation itself sets the revision and
+/// the end of a temporary sanction, so a repeated one must not depend on them. The
+/// duration cannot change: no path updates the params of an unconfirmed intent.
+pub(super) fn requested_params(params: &Value) -> Value {
+    let mut params = params.clone();
+    if let Some(params) = params.as_object_mut() {
+        params.remove("sanction_revision");
+        let ends = params.remove(DURATION).is_some()
+            || params.get("expires_at").is_some_and(Value::is_string);
+        if ends {
+            params.insert("expires_at".into(), "temporary".into());
+        }
+    }
+    params
 }
 
 /// A dispatched character ban that is not known to be refused, expired or lifted.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct Liftable {
+    pub id: Uuid,
     pub sanction_id: String,
     pub expires_at: Option<String>,
+}
+
+/// One page of bans, newest first, and where the next page starts.
+#[derive(Debug, Default)]
+pub(crate) struct Bans {
+    pub shown: Vec<Liftable>,
+    pub older: Option<Uuid>,
 }
 
 /// Hold restore, issuance and portfolio authority without waiting, so an account
@@ -152,16 +202,17 @@ async fn prove_owner(tx: &mut Tx<'_>, target: &Target) -> Result<(), CommandErro
     }
 }
 
+// The statement time is stable, so the index on `created_at` bounds the scan.
+pub(super) const RECENT: &str = "SELECT count(*) FILTER (WHERE actor=$2), count(*) FROM audit_log
+     WHERE action=$1 AND created_at>statement_timestamp()-interval '1 minute'";
+
 async fn within_limits(tx: &mut Tx<'_>, action: &str, actor: Uuid) -> Result<(), CommandError> {
     // The RBAC fence is held, so concurrent staff commands cannot both pass.
-    let (own, all): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE actor=$2), count(*) FROM audit_log
-         WHERE action=$1 AND created_at>clock_timestamp()-interval '1 minute'",
-    )
-    .bind(action)
-    .bind(actor)
-    .fetch_one(&mut **tx)
-    .await?;
+    let (own, all): (i64, i64) = sqlx::query_as(RECENT)
+        .bind(action)
+        .bind(actor)
+        .fetch_one(&mut **tx)
+        .await?;
     if own >= ACTOR_LIMIT || all >= ENVIRONMENT_LIMIT {
         return Err(CommandError::RateLimited);
     }
@@ -329,10 +380,10 @@ impl Commands {
         self.check_live_agent(&mut tx, op, &target).await?;
         let sanction = match input.sanction {
             Some(sanction) => {
-                if !liftable(&mut tx, world, character)
+                // Looked up by its ID: the displayed list is only one page.
+                if liftable(&mut tx, world, character, Some(sanction), None, 1)
                     .await?
-                    .iter()
-                    .any(|ban| ban.sanction_id == sanction.to_string())
+                    .is_empty()
                 {
                     return Err(Error::InvalidInput.into());
                 }
@@ -348,16 +399,13 @@ impl Commands {
         });
         match input.expiry {
             Some(Expiry::Permanent) => params["expires_at"] = Value::Null,
-            Some(Expiry::Minutes(minutes)) => {
-                let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-                    .fetch_one(&mut *tx)
-                    .await?;
-                params["expires_at"] = stamp(now + Duration::minutes(minutes.into()))?.into();
-            }
+            Some(Expiry::Minutes(minutes)) => params[DURATION] = minutes.into(),
             None => {}
         }
-        let mut params = parse_params(op, &params.to_string())?;
-        validate_target(op, &target, &params)?;
+        // Checked as it would be sent now; the confirmation sets the real end.
+        let mut wire = params.clone();
+        set_expiry(&mut wire, OffsetDateTime::now_utc())?;
+        validate_target(op, &target, &parse_params(op, &wire.to_string())?)?;
         if let Some(params) = params.as_object_mut() {
             params.remove("sanction_revision");
         }
@@ -375,6 +423,7 @@ impl Commands {
                 "operation": op.name, "risk": catalog::risk(op, &params),
                 "sanction_id": sanction,
                 "expires_at": params.get("expires_at"),
+                "expires_in_minutes": params.get(DURATION),
             }),
         )
         .await?;
@@ -383,7 +432,8 @@ impl Commands {
     }
 
     /// Recheck the facts a preview was built on before it can take effect. Only a
-    /// confirmation takes the next revision, in the transaction that signs for Game.
+    /// confirmation takes the next revision and starts the duration, in the
+    /// transaction that signs for Game.
     pub(super) async fn require_staff_intent(
         &self,
         tx: &mut Tx<'_>,
@@ -398,6 +448,9 @@ impl Commands {
         // A newer confirmed decision supersedes this one; Game would refuse it.
         if !confirming && intent.params["sanction_revision"].as_i64() != Some(current) {
             return Err(CommandError::Superseded);
+        }
+        if confirming {
+            set_expiry(&mut intent.params, now)?;
         }
         if let Some(raw) = intent.params["expires_at"].as_str()
             && OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| Error::InvalidInput)? <= now
@@ -422,6 +475,7 @@ impl Commands {
                 json!({"sanction_revision": current}),
                 json!({
                     "sanction_revision": revision,
+                    "expires_at": intent.params.get("expires_at"),
                     "params_digest": digest(&intent.params)?,
                 }),
             )
@@ -461,20 +515,30 @@ impl Commands {
         &self,
         world: Uuid,
         character: Uuid,
-    ) -> Result<Vec<Liftable>, CommandError> {
+        before: Option<Uuid>,
+    ) -> Result<Bans, CommandError> {
         let mut connection = self.pool.acquire().await?;
-        liftable(&mut connection, world, character).await
+        let limit = BAN_PAGE as i64 + 1;
+        let mut shown = liftable(&mut connection, world, character, None, before, limit).await?;
+        let more = shown.len() > BAN_PAGE;
+        shown.truncate(BAN_PAGE);
+        let older = shown.last().filter(|_| more).map(|ban| ban.id);
+        Ok(Bans { shown, older })
     }
 }
 
-/// Newest first. A lift counts only once Game confirmed it.
+/// Newest first, optionally one sanction or those before an earlier command. A lift
+/// counts only once Game confirmed it.
 async fn liftable(
     connection: &mut sqlx::PgConnection,
     world: Uuid,
     character: Uuid,
+    sanction: Option<Uuid>,
+    before: Option<Uuid>,
+    limit: i64,
 ) -> Result<Vec<Liftable>, CommandError> {
     Ok(sqlx::query_as(
-        "SELECT ban.params->>'sanction_id' AS sanction_id, ban.params->>'expires_at' AS expires_at
+        "SELECT ban.id, ban.params->>'sanction_id' AS sanction_id, ban.params->>'expires_at' AS expires_at
          FROM admin_control_command_intents ban
          JOIN admin_control_requests sent ON sent.request_id=ban.dispatched
          WHERE ban.operation='staff.ban'
@@ -482,15 +546,21 @@ async fn liftable(
            AND CASE WHEN ban.operation='staff.ban' AND ban.params->>'expires_at' IS NOT NULL
                THEN (ban.params->>'expires_at')::timestamptz>clock_timestamp() ELSE true END
            AND ban.target->>'world_id'=$1 AND ban.target->>'character_id'=$2
+           AND ($3::text IS NULL OR ban.params->>'sanction_id'=$3)
+           AND ($4::uuid IS NULL OR (ban.created_at,ban.id)<(
+             SELECT created_at,id FROM admin_control_command_intents WHERE id=$4))
            AND NOT EXISTS (
              SELECT 1 FROM admin_control_command_intents lift
              JOIN admin_control_requests r ON r.request_id=lift.dispatched AND r.status='succeeded'
              WHERE lift.operation='staff.unban' AND lift.target->>'character_id'=$2
                AND lift.params->>'sanction_id'=ban.params->>'sanction_id')
-         ORDER BY ban.created_at DESC, ban.id DESC LIMIT 50",
+         ORDER BY ban.created_at DESC, ban.id DESC LIMIT $5",
     )
     .bind(world.to_string())
     .bind(character.to_string())
+    .bind(sanction.map(|id| id.to_string()))
+    .bind(before)
+    .bind(limit)
     .fetch_all(connection)
     .await?)
 }

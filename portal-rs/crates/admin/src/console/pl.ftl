@@ -587,4 +587,6 @@ character-sanctions-permanent = Bezterminowa
 character-sanctions-minutes = Czas trwania w minutach
 character-sanctions-ban = Blokada do zdjęcia
 character-sanctions-until = do
+character-sanctions-older = Starsze blokady
+character-sanctions-newest = Najnowsze blokady
 character-sanctions-evidence = Odnośniki do dowodów, rozdzielone spacjami (opcjonalnie)
