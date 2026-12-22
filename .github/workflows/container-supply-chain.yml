@@ -80,9 +80,9 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # The Oracle host builds the live and staging images from these recipes. CI
-  # builds the same recipe on the same architecture; the host image is a
-  # separate build, see docs/security/CONTAINER_SUPPLY_CHAIN.md.
+  # Oracle Operations deploys the oracle-portal archive of a main run: the host
+  # accepts exactly image.tar with this one tag. The staging image is still
+  # built on the host, see docs/security/CONTAINER_SUPPLY_CHAIN.md.
   build-deployed:
     name: build-deployed (${{ matrix.image }})
     needs: mutable-base
@@ -109,18 +109,22 @@ jobs:
           persist-credentials: false
       - name: Build and export the deployed recipe
         run: |
-          docker buildx build --load --platform linux/arm64 --tag "$IMAGE:ci" \
+          tag="$IMAGE:ci"
+          if [ "$IMAGE" = oracle-portal ]; then tag="oteryn-portal:${GITHUB_SHA::8}-arm64"; fi
+          docker buildx build --load --platform linux/arm64 --tag "$tag" \
             ${TARGET:+--target "$TARGET"} \
             --build-arg "OTERYN_BUILD_COMMIT=$GITHUB_SHA" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --file "$RECIPE" portal-rs
-          test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:ci")" = arm64
-          docker run --rm --network none "$IMAGE:ci" check-image
-          docker image save --output "$RUNNER_TEMP/$IMAGE.tar" "$IMAGE:ci"
+          test "$(docker image inspect --format '{{.Architecture}}' "$tag")" = arm64
+          docker run --rm --network none "$tag" check-image
+          docker image save --output "$RUNNER_TEMP/image.tar" "$tag"
+          tar -xOf "$RUNNER_TEMP/image.tar" manifest.json | jq -e --arg tag "$tag" \
+            'length == 1 and .[0].RepoTags == [$tag]' >/dev/null
       - name: Generate SPDX SBOM
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          image: docker-archive:${{ runner.temp }}/${{ matrix.image }}.tar
+          image: docker-archive:${{ runner.temp }}/image.tar
           format: spdx-json
           output-file: ${{ matrix.image }}.spdx.json
           upload-artifact: false
@@ -135,8 +139,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.image }}-image
-          path: ${{ runner.temp }}/${{ matrix.image }}.tar
-          retention-days: 7
+          path: ${{ runner.temp }}/image.tar
+          # A deployment needs the archive of the current main commit.
+          retention-days: ${{ matrix.image == 'oracle-portal' && github.ref == 'refs/heads/main' && 30 || 7 }}
           if-no-files-found: error
           overwrite: true
 
@@ -156,9 +161,9 @@ jobs:
           - image: portal
             archive: portal-image.tar
           - image: oracle-portal
-            archive: oracle-portal.tar
+            archive: image.tar
           - image: oracle-staging
-            archive: oracle-staging.tar
+            archive: image.tar
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -262,7 +267,7 @@ jobs:
         with:
           subject-path: |
             ${{ runner.temp }}/portal-image/portal-image.tar
-            ${{ runner.temp }}/oracle-portal-image/oracle-portal.tar
-            ${{ runner.temp }}/oracle-staging-image/oracle-staging.tar
+            ${{ runner.temp }}/oracle-portal-image/image.tar
+            ${{ runner.temp }}/oracle-staging-image/image.tar
           push-to-registry: false
           create-storage-record: false

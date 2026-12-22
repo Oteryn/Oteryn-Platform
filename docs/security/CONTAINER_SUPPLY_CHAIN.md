@@ -11,12 +11,13 @@ to `main`, weekly on Mondays at 06:23 UTC, and on manual dispatch.
 | `oracle-portal` | `deploy/oracle/portal.Dockerfile` | arm64 | Recipe of the live Portal and gateway image |
 | `oracle-staging` | `deploy/oracle/staging.Dockerfile`, target `runtime` | arm64 | Recipe of the staging image |
 
-**The deployed images are separate builds.** The Oracle host builds the live
-and staging images itself. Live uses the recipe of the deployed commit, staging
-the recipe last installed on the host. The build is not reproducible and
-installs current distribution packages. The SBOM, scan and attestation here
-describe the CI build of the recipe, not the bytes the host runs. See
-[Deployed images](#deployed-images).
+**Live runs the attested build, staging does not.** `Oracle Operations` deploys
+the `oracle-portal` archive that this workflow built, scanned and attested for
+the deployed `main` commit. The Oracle host still builds the staging image
+itself with the recipe last installed there. That build is not reproducible and
+installs current distribution packages, so for staging the SBOM, scan and
+attestation here describe the CI build of the recipe, not the bytes the host
+runs. See [Deployed images](#deployed-images).
 
 ## Pins and updates
 
@@ -39,8 +40,8 @@ pin reaches a host only when the operator installs the updated file there.
 
 The live and staging runtime stages also install pending distribution updates
 and delete the base image's service manager, which no package owns and the
-portal never starts. A host with a cached layer reuses it until the recipe or
-the base pin changes.
+portal never starts. The live image gets the updates available when CI built it.
+The staging host reuses a cached layer until the recipe or the base pin changes.
 
 ## Scan and exceptions
 
@@ -73,12 +74,13 @@ Remove the entry when the finding is remediated or by its expiry. The workflow s
 ## Provenance
 
 After a successful scan of all three images, GitHub attests the SHA-256 of
-`portal-image.tar`, `oracle-portal.tar` and `oracle-staging.tar` on pushes to
+`portal-image.tar` and of the `image.tar` in each of `oracle-portal-image` and
+`oracle-staging-image` on pushes to
 `main` and manual dispatches of `main`. Each image carries the source commit in its OCI
-revision label. The archives are retained for seven days for job handoff and
-verification. Download for example `oracle-portal-image` from the run and
-verify it with
-`gh attestation verify oracle-portal.tar --repo Oteryn/Oteryn-Platform --signer-workflow Oteryn/Oteryn-Platform/.github/workflows/container-supply-chain.yml`.
+revision label. The `oracle-portal` archive of `main` is retained for 30 days,
+because a deployment needs it. Other archives are retained for seven days.
+Download for example `oracle-portal-image` from the run and verify it with
+`gh attestation verify image.tar --repo Oteryn/Oteryn-Platform --signer-workflow Oteryn/Oteryn-Platform/.github/workflows/container-supply-chain.yml`.
 For release decisions, also verify the expected source ref and commit.
 PR and scheduled runs produce scan and SBOM evidence without attestations.
 
@@ -90,10 +92,15 @@ workflow uses no deployment environments or host locks.
 
 ## Deployed images
 
-- Live Portal. `platform_deploy` in `deploy/oracle/actions-deploy.py` builds
-  the qualified `main` commit on the host. It checks architecture and revision
-  label, records the image ID in the journal and later requires the running
-  roles to use that ID. It does not consult the CI evidence.
+- Live Portal. The `verify_image` job of `Oracle Operations` verifies the
+  attestation of the CI archive for the exact `main` commit: signing workflow,
+  source ref and commit, and a GitHub-hosted runner. The runner then streams
+  the archive to `deploy/oracle/actions-deploy.py`. The host checks the artifact
+  digest, the producing run and its build, scan and provenance jobs, and the
+  result of `verify_image` through the GitHub API before it loads the image.
+  Any missing answer refuses the deployment. The host records the image ID in
+  the journal and later requires the running roles to use that ID. The host has
+  no signature verifier of its own.
 - Staging. `deploy/oracle/staging-deploy.py` builds a candidate branch with the
   installed recipe. The build labels the image with the source commit and the
   recipe SHA-256, both covered by the image ID, and writes
@@ -109,30 +116,13 @@ workflow uses no deployment environments or host locks.
   CI and transferred with a digest check. The runner image is built by an
   operator. This workflow builds none of these three.
 
-### Remaining step: deploy the attested image
+### Remaining gaps
 
-The gap closes when the host runs the archive that CI scanned and attested. The
-smallest design reuses the existing Game transfer in `actions-deploy.py`
-(`receive_artifact`, `unpack_image`) and needs no registry or host credential:
-
-1. The deploy names the supply-chain run and artifact for the qualified `main`
-   commit. The runner downloads the `oracle-portal-image` artifact and streams
-   it to the host over the existing SSH command.
-2. Before the maintenance window opens, the host checks the artifact digest, its
-   run, workflow path, commit and successful `scan` and `provenance` jobs
-   through the GitHub API it already uses, then loads the image. Any missing or
-   unreachable answer refuses the deploy.
-3. The existing revision, architecture, `check-image`, backup, migration and
-   rollback steps continue unchanged with the loaded image instead of the host
-   build.
-
-This changes the production flow, so it needs an owner decision on: replacing
-the host build, `actions: read` for the deploy job, archive retention longer
-than seven days, and installing the updated helper. Cryptographic verification
-of the attestation on the host, as the release policy below calls for,
-additionally needs a pinned verifier on the host and access to its trust root.
-Staging needs a separate decision, since candidate branches would first have to
-produce CI images.
+- Staging builds on its host. Using CI images there needs a separate decision,
+  since candidate branches would first have to produce them.
+- The host relies on GitHub for the signature check. Verifying the attestation
+  on the host, as the release policy below calls for, needs a pinned verifier
+  there and access to its trust root.
 
 ## Release policy targets
 
