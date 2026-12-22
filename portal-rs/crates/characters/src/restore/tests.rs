@@ -915,9 +915,11 @@ async fn fx_store_after_ack() {
     };
     let restore = Restore::new(pool.clone(), settings());
     let ack = restore.notice(NOTICE.as_bytes()).await.unwrap();
-    // Restore reads the three Store evidence tables before accepting a notice.
+    // Restore reads the four Store evidence tables before accepting a notice.
     sqlx::raw_sql(
-        "CREATE TABLE store_operations(operation_id uuid PRIMARY KEY, state text NOT NULL);
+        "CREATE TABLE store_operations(operation_id uuid PRIMARY KEY, state text NOT NULL,
+             entitlement_id uuid NOT NULL DEFAULT uuidv7());
+         CREATE TABLE store_fulfilment_units(entitlement_id uuid PRIMARY KEY, state text NOT NULL);
          CREATE TABLE store_receipts(operation_id uuid, receipt_id uuid, outcome text,
              recovery_generation numeric, superseded_by_restore_event_id uuid);
          CREATE TABLE store_reconcile_state(restore_event_id uuid, resolved_receipt_id uuid);
@@ -934,6 +936,24 @@ async fn fx_store_after_ack() {
         restore.notice(notice(4, 5).as_bytes()).await,
         Err(Error::Unavailable)
     ));
+    // A refunded service keeps its receipt and its reopened refund request, and needs no exchange.
+    sqlx::raw_sql(
+        "INSERT INTO store_operations SELECT uuidv7(), 'REOPENED', entitlement_id FROM store_operations;
+         INSERT INTO store_fulfilment_units SELECT DISTINCT entitlement_id, 'DELIVERED' FROM store_operations;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        restore.notice(notice(4, 5).as_bytes()).await,
+        Err(Error::Unavailable)
+    ));
+    sqlx::raw_sql("UPDATE store_fulfilment_units SET state='REFUNDED'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let accepted = restore.notice(notice(4, 5).as_bytes()).await.unwrap();
+    assert!(accepted.contains("ACKNOWLEDGED"));
     cleanup(pool, admin, schema).await;
 }
 

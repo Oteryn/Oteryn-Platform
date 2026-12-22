@@ -2,6 +2,7 @@ import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
+import { permits } from './actors.mjs';
 
 export const supportRoutes = [
   ['POST', '/{lang}/support/tickets'],
@@ -97,7 +98,7 @@ export async function exerciseSupport(request, locale, token, definition, routes
     const pattern = `/{lang}/admin/support/tickets/{id}${suffix}`;
     const route = routes.find(r => r.listener === 'public' && r.method === method && r.path === pattern);
     const { guard, source } = route.registrations[0];
-    const allowed = guard.all.every(permission => definition.permissions.includes(permission));
+    const allowed = permits(guard, definition.permissions);
     await test.step(`${method} ${pattern}`, async () => {
       const before = fields && !allowed ? await snapshot() : null;
       const response = await request.fetch(`${staffPath}${suffix}`, {
@@ -139,7 +140,7 @@ export async function exerciseSupport(request, locale, token, definition, routes
     for (const method of ['GET', 'POST']) {
       const { guard, source } = routes.find(r => r.listener === 'public' && r.method === method && r.path === pattern)
         .registrations[0];
-      const allowed = guard.all.every(permission => definition.permissions.includes(permission));
+      const allowed = permits(guard, definition.permissions);
       await test.step(`${method} ${pattern}`, async () => {
         const mutation = method === 'POST';
         const version = mutation ? await lockVersion() : null;

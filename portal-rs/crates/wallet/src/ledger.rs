@@ -603,44 +603,26 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         valid_id(account)?;
         positive(amount)?;
         Self::active_state(self.accounts.safe_return(tx, account).await)?;
-        lock(tx, account).await?;
-        let operation = Operation {
-            key,
-            kind: "adjustment",
-            account,
-            counterparty: None,
-            amount,
-            reference: Some(source),
-            reason: Some("allocation-refund"),
-        };
-        if claim(tx, &operation).await? {
-            return purchase_maturity_receipt_in(tx, key, account)
-                .await?
-                .ok_or_else(|| Refusal::TransferStateUnknown.into());
-        }
-        let refundable: Option<i64> = sqlx::query_scalar(
-            "SELECT abs(o.amount) - COALESCE((
-                 SELECT sum(r.amount)::bigint FROM wallet_operations r
-                 WHERE r.kind='adjustment' AND r.reason='allocation-refund'
-                   AND r.reference_id=o.id AND r.id<>$3
-             ),0) FROM wallet_operations o
-             WHERE o.id=$1 AND o.account_id=$2
-               AND o.kind IN ('store_purchase','pass_purchase','card_set_purchase','capture')",
+        refund_debit(
+            tx,
+            &Operation {
+                key,
+                kind: "adjustment",
+                account,
+                counterparty: None,
+                amount,
+                reference: Some(source),
+                reason: Some("allocation-refund"),
+            },
+            source,
+            &[
+                "store_purchase",
+                "pass_purchase",
+                "card_set_purchase",
+                "capture",
+            ],
         )
-        .bind(source)
-        .bind(account)
-        .bind(key)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if refundable.is_none_or(|left| left < amount) {
-            return Err(Refusal::InsufficientFunds.into());
-        }
-        let as_of = maturity::clock(tx).await?;
-        maturity::restore(tx, account, key, source, amount, 0, as_of).await?;
-        maturity::snapshot(tx, key, account, Some(as_of)).await?;
-        purchase_maturity_receipt_in(tx, key, account)
-            .await?
-            .ok_or_else(|| Refusal::TransferStateUnknown.into())
+        .await
     }
 
     /// The operation key is also the reservation ID.
@@ -2227,6 +2209,113 @@ pub async fn forfeit_reservation_to_house_in(
     }
     tx.commit().await?;
     Ok(held)
+}
+
+/// Return the full price of one refused Store service to the purchase debit it
+/// came from, using the capacity its purchase reserved. A closed account and a
+/// balance without room are refusals; the receipt owner records what is owed.
+pub async fn refund_store_service_in(
+    tx: &mut Transaction<'_, Postgres>,
+    entitlement: Uuid,
+    account: Uuid,
+    purchase: Uuid,
+    amount: i64,
+) -> Result<MaturityBalance, Error> {
+    valid_key(entitlement)?;
+    valid_key(purchase)?;
+    positive(amount)?;
+    if !crate::safe_return_in(tx, account).await? {
+        return Err(Refusal::AccountDenied.into());
+    }
+    release_store_service_in(tx, entitlement, account).await?;
+    refund_debit(
+        tx,
+        &Operation {
+            key: entitlement,
+            kind: "store_reversal",
+            account,
+            counterparty: None,
+            amount,
+            reference: Some(purchase),
+            reason: Some(&format!("store-service-refund:{entitlement}")),
+        },
+        purchase,
+        &["store_purchase"],
+    )
+    .await
+}
+
+/// Hold room for the full refund of an undecided Store service. The reservation
+/// also keeps the account from closing. `false` means the balance has no room.
+pub async fn reserve_store_service_in(
+    db: &mut PgConnection,
+    entitlement: Uuid,
+    account: Uuid,
+    amount: i64,
+) -> Result<bool, Error> {
+    lock(db, account).await?;
+    match reserve_incoming_in(db, entitlement, account, amount).await {
+        Ok(()) => Ok(true),
+        Err(Error::Refused(Refusal::Overflow)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Drop the room held for a Store service that is decided. A service that a
+/// restore reopened without room has none.
+pub async fn release_store_service_in(
+    db: &mut PgConnection,
+    entitlement: Uuid,
+    account: Uuid,
+) -> Result<(), Error> {
+    lock(db, account).await?;
+    sqlx::query("DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2")
+        .bind(entitlement)
+        .bind(account)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Return part or all of a debit to the lots it used. Every refund of the same
+/// debit counts against it, whichever operation kind recorded it.
+async fn refund_debit(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: &Operation<'_>,
+    source: Uuid,
+    sources: &[&str],
+) -> Result<MaturityBalance, Error> {
+    let (key, account, amount) = (operation.key, operation.account, operation.amount);
+    lock(tx, account).await?;
+    if claim(tx, operation).await? {
+        return purchase_maturity_receipt_in(tx, key, account)
+            .await?
+            .ok_or_else(|| Refusal::TransferStateUnknown.into());
+    }
+    let refundable: Option<i64> = sqlx::query_scalar(
+        "SELECT abs(o.amount) - COALESCE((
+             SELECT sum(r.amount)::bigint FROM wallet_operations r
+             WHERE ((r.kind='adjustment' AND r.reason='allocation-refund')
+                    OR r.kind='store_reversal')
+               AND r.reference_id=o.id AND r.id<>$3
+         ),0) FROM wallet_operations o
+         WHERE o.id=$1 AND o.account_id=$2 AND o.kind=ANY($4)",
+    )
+    .bind(source)
+    .bind(account)
+    .bind(key)
+    .bind(sources)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if refundable.is_none_or(|left| left < amount) {
+        return Err(Refusal::InsufficientFunds.into());
+    }
+    let as_of = maturity::clock(tx).await?;
+    maturity::restore(tx, account, key, source, amount, 0, as_of).await?;
+    maturity::snapshot(tx, key, account, Some(as_of)).await?;
+    purchase_maturity_receipt_in(tx, key, account)
+        .await?
+        .ok_or_else(|| Refusal::TransferStateUnknown.into())
 }
 
 /// Credit the original listing deposit and consume its incoming capacity in
