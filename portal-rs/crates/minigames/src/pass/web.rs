@@ -270,23 +270,30 @@ pub(super) fn locale(lang: &str) -> std::result::Result<(), StatusCode> {
         Err(StatusCode::NOT_FOUND)
     }
 }
-pub(super) fn refusal(lang: String, error: Error) -> Response {
+/// The status and message of a refusal. The message is missing when the cause is
+/// not for the reader.
+pub(super) fn refused(error: &Error) -> (StatusCode, Option<&'static str>) {
     let status = match error {
         Error::Disabled => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::Denied => StatusCode::FORBIDDEN,
+        Error::Denied | Error::PremiumPermission => StatusCode::FORBIDDEN,
         Error::Conflict | Error::RewardsUnavailable | Error::PremiumLimit => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
-    let mut page = Page::new(lang, String::new(), None);
     let message = match error {
         Error::Conflict => Some("conflict"),
         Error::Invalid => Some("invalid"),
         Error::Denied => Some("denied"),
         Error::RewardsUnavailable => Some("rewards-unavailable"),
         Error::PremiumLimit => Some("premium-limit"),
+        Error::PremiumPermission => Some("premium-permission"),
         Error::Disabled | Error::Unavailable | Error::Database(_) => None,
     };
+    (status, message)
+}
+pub(super) fn refusal(lang: String, error: Error) -> Response {
+    let (status, message) = refused(&error);
+    let mut page = Page::new(lang, String::new(), None);
     if let Some(message) = message {
         page.unavailable = page.t(message);
     }
@@ -526,6 +533,22 @@ mod tests {
             assert!(closed.contains(&text(lang, "rewards-unavailable")));
             let claimed = page(Some(view(true, reward(Some(claim), false)))).render()?;
             assert!(claimed.contains(&text(lang, "premium-added")));
+
+            // Only Premium outlives the season, so only Premium is said to be kept.
+            let kept = text(lang, "reward-kept");
+            for (kind, shown) in [
+                (RewardKind::PremiumTime, true),
+                (RewardKind::Cosmetic, false),
+            ] {
+                let mut earned = reward(None, false);
+                earned.definition.kind = kind;
+                earned.definition.premium_days = shown.then_some(9);
+                let mut overview = view(false, earned);
+                overview.progress = Progress { xp: 5, paid: true };
+                let html = page(Some(overview)).render()?;
+                assert!(html.contains(&text(lang, "reward-earned")));
+                assert_eq!(html.contains(&kept), shown);
+            }
 
             let season = Uuid::now_v7();
             let mut between = page(None);

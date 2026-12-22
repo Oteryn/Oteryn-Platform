@@ -279,11 +279,11 @@ outbox: id kind state attempts max_attempts run_after leased_until last_error cr
 outbox_schedule_success: kind completed_at
 page_legal_versions: page_id locale version content created_at
 pages: id slug created_at updated_at
-pass_challenge_progress: account_id season_id challenge_id amount
+pass_challenge_progress: account_id season_id challenge_id
 pass_challenges: id season_id source metric target xp
 pass_claims: id account_id season_id reward_id delivery_id created_at updated_at
 pass_events: account_id season_id challenge_id event_id amount occurred_at created_at
-pass_progress: account_id season_id xp paid created_at updated_at
+pass_progress: account_id season_id created_at updated_at
 pass_rewards: id season_id track xp grant_revision kind premium_days
 pass_seasons: id starts_at ends_at price created_at updated_at
 passkey_ceremonies: account_id purpose expires_at created_at updated_at

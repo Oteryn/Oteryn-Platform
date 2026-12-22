@@ -34,6 +34,8 @@ pub enum Error {
     RewardsUnavailable,
     #[error("the reward would exceed the account's Premium time limit")]
     PremiumLimit,
+    #[error("publishing Premium rewards needs the Premium permission")]
+    PremiumPermission,
     #[error("season pass dependency is unavailable")]
     Unavailable,
     #[error(transparent)]

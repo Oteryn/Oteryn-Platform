@@ -5,7 +5,7 @@ Status: owner decision 2026-12-22. Amends the [premium snapshot contract](OTERYN
 Issuance sources in v1: OPERATOR_GRANT, REFERRAL, STORE_PURCHASE and SEASON_PASS.
 
 1. **Grant.** Platform applies a SEASON_PASS grant in the transaction that records the player's claim of a `PREMIUM_TIME` pass reward. `duration_days` is the number of days published with the reward. Days merge as in §2.2.
-2. **Authority.** The stored progress is the authority: enough season points and, for a paid-track reward, a recorded purchase of the paid track. The browser names only the reward.
+2. **Authority.** The stored progress is the authority: enough season points and, for a paid-track reward, a recorded purchase of the paid track. The browser names only the reward. Publishing a season with a `PREMIUM_TIME` reward needs the §2.5 permission `products.premium.manage` and confirmed MFA, and the database keeps the published season unchanged.
 3. **Identity.** The request identity is a UUIDv8 from the first 16 bytes of SHA-256 over `season-pass:premium:v1`, the 16-byte account, season and reward ids, and the track (`free` or `paid`), in that order. A replay changes nothing.
 4. **Limits.** One reward gives 1 to 30 days. The rewards of one season give at most 56 days on both tracks together. A grant over the 3660-day cap refuses the claim, records nothing and leaves the reward claimable.
 5. **Time.** Points stop at the end of the season. An earned reward has no expiry.

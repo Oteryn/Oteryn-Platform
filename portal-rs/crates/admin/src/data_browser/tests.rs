@@ -144,6 +144,14 @@ fn unlisted_columns_are_masked_and_read_only() {
     assert!(!masked("accounts", "status"));
     assert!(masked("accounts", "added_by_a_later_migration"));
     assert!(masked("table_added_by_a_later_migration", "status"));
+    // Season points and the paid track are worth Premium days.
+    for (table, column) in [
+        ("pass_progress", "xp"),
+        ("pass_progress", "paid"),
+        ("pass_challenge_progress", "amount"),
+    ] {
+        assert!(masked(table, column), "{table}.{column}");
+    }
 
     let mut previous = None;
     for listed in catalog::listed_columns() {

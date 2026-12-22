@@ -85,7 +85,7 @@
       <p>{{ self.t("points-required") }}</p>
       {% else %}
       <p>{{ self.t("reward-earned") }}</p>
-      <p>{{ self.t("reward-kept") }}</p>
+      {% if reward.premium_days().is_some() %}<p>{{ self.t("reward-kept") }}</p>{% endif %}
       {% endif %}
       {% if reward.premium_days().is_none() %}
       <p>{{ self.t("game-delivery") }}: {{ self.t("data-unavailable") }}</p>

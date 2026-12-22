@@ -3068,13 +3068,22 @@ async fn postgres_staff_pass_publication_from_dashboard() -> TestResult {
     }
     if enabled {
         // Move the first season into its active window to exercise the player reader.
+        // A published season is immutable, so its guard is off in this transaction.
+        let mut tx = pool.begin().await?;
+        sqlx::query("ALTER TABLE pass_seasons DISABLE TRIGGER pass_seasons_immutable")
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "UPDATE pass_seasons SET starts_at=starts_at-interval '46 days',
                  ends_at=ends_at-interval '46 days' WHERE id=$1",
         )
         .bind(published[0])
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        sqlx::query("ALTER TABLE pass_seasons ENABLE TRIGGER pass_seasons_immutable")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         for lang in ["en", "pl"] {
             let response = app
                 .clone()

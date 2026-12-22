@@ -4,7 +4,7 @@ import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, password, pool } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
-import { paidTopup, uuid7 } from '../staff-commerce-helpers.mjs';
+import { paidTopup, seasonPassFixture, uuid7 } from '../staff-commerce-helpers.mjs';
 
 test('season pass spends sandbox coins once and gives its Premium days once', async ({ page }, info) => {
   const lang = info.project.metadata.locale;
@@ -30,12 +30,14 @@ test('season pass spends sandbox coins once and gives its Premium days once', as
     expect(seed.status, 'seed CLI creates the isolated player').toBe(0);
     const seeded = JSON.parse(seed.stdout);
     expect(seeded.status).toBe('active');
-    await db.query(`INSERT INTO pass_seasons(id,starts_at,ends_at,price)
-      VALUES ($1,statement_timestamp()-interval '1 day',statement_timestamp()+interval '41 days',100)`, [season]);
-    await db.query(`INSERT INTO pass_challenges(id,season_id,source,metric,target,xp)
-      VALUES ($1,$2,'journal','synthetic.challenge',1,1)`, [uuid7(), season]);
-    await db.query(`INSERT INTO pass_rewards(id,season_id,track,xp,kind,grant_key,grant_revision,premium_days)
-      VALUES ($1,$2,'paid',1,'PREMIUM_TIME','premium_time','1',$3)`, [reward, season, days]);
+    await seasonPassFixture(db, async client => {
+      await client.query(`INSERT INTO pass_seasons(id,starts_at,ends_at,price)
+        VALUES ($1,statement_timestamp()-interval '1 day',statement_timestamp()+interval '41 days',100)`, [season]);
+      await client.query(`INSERT INTO pass_challenges(id,season_id,source,metric,target,xp)
+        VALUES ($1,$2,'journal','synthetic.challenge',1,1)`, [uuid7(), season]);
+      await client.query(`INSERT INTO pass_rewards(id,season_id,track,xp,kind,grant_key,grant_revision,premium_days)
+        VALUES ($1,$2,'paid',1,'PREMIUM_TIME','premium_time','1',$3)`, [reward, season, days]);
+    });
 
     const anonymous = await page.request.get(pass, { maxRedirects: 0 });
     expect(anonymous.status()).toBe(303);
@@ -102,13 +104,13 @@ test('season pass spends sandbox coins once and gives its Premium days once', as
     csrf = await form.locator('[name=_csrf]').inputValue();
     // A season with a reward that cannot be delivered is not sold.
     const cosmetic = uuid7();
-    await db.query(`INSERT INTO pass_rewards(id,season_id,track,xp,grant_key,grant_revision)
-      VALUES ($1,$2,'free',1,'synthetic.frame','1')`, [cosmetic, season]);
+    await seasonPassFixture(db, client => client.query(`INSERT INTO pass_rewards(id,season_id,track,xp,grant_key,grant_revision)
+      VALUES ($1,$2,'free',1,'synthetic.frame','1')`, [cosmetic, season]));
     const refused = await post(buy, {});
     expect(refused.status()).toBe(409);
     expect(await refused.text()).toContain(labels['rewards-unavailable']);
     expect(await query('SELECT id FROM wallet_operations WHERE id=$1', [operation])).toEqual([]);
-    await db.query('DELETE FROM pass_rewards WHERE id=$1', [cosmetic]);
+    await seasonPassFixture(db, client => client.query('DELETE FROM pass_rewards WHERE id=$1', [cosmetic]));
     await expect(form).toHaveAttribute('method', 'post');
     const buyUrl = new URL(buy, page.url()).href;
     const [first] = await Promise.all([
@@ -165,9 +167,11 @@ test('season pass spends sandbox coins once and gives its Premium days once', as
   } finally {
     await db.query('DELETE FROM pass_claims WHERE season_id=$1', [season]);
     await db.query('DELETE FROM pass_progress WHERE season_id=$1', [season]);
-    await db.query('DELETE FROM pass_rewards WHERE season_id=$1', [season]);
-    await db.query('DELETE FROM pass_challenges WHERE season_id=$1', [season]);
-    await db.query('DELETE FROM pass_seasons WHERE id=$1', [season]);
+    await seasonPassFixture(db, async client => {
+      await client.query('DELETE FROM pass_rewards WHERE season_id=$1', [season]);
+      await client.query('DELETE FROM pass_challenges WHERE season_id=$1', [season]);
+      await client.query('DELETE FROM pass_seasons WHERE id=$1', [season]);
+    });
     await db.end();
   }
 });

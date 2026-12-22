@@ -18,6 +18,9 @@ use sqlx::{PgConnection, PgPool};
 
 const MAX_FORM_BYTES: usize = 256 * 1024;
 const ACCESS: [&str; 2] = ["admin.access", "events.publish"];
+/// Premium rewards give away paid time, so publishing them also needs the
+/// permission that guards every other staff Premium grant.
+const PREMIUM: &str = "products.premium.manage";
 
 #[derive(Clone)]
 pub(super) struct Operator {
@@ -98,7 +101,7 @@ impl Operator {
         .await?
         .flatten();
         let grant = grant.ok_or(Error::Denied)?;
-        if !permitted(tx, account).await?
+        if !permitted(tx, account, &ACCESS).await?
             || !self
                 .mfa
                 .satisfied_in_transaction(tx, account, &grant)
@@ -110,16 +113,16 @@ impl Operator {
     }
 }
 
-async fn permitted(db: &mut PgConnection, account: Uuid) -> Result<bool> {
+async fn permitted(db: &mut PgConnection, account: Uuid, needed: &[&str]) -> Result<bool> {
     let permissions: Vec<String> = sqlx::query_scalar(
         "SELECT p.permission FROM account_roles r JOIN role_permissions p ON p.role_id=r.role_id
          WHERE r.account_id=$1 AND p.permission=ANY($2) FOR SHARE OF r,p",
     )
     .bind(account)
-    .bind(&ACCESS[..])
+    .bind(needed)
     .fetch_all(db)
     .await?;
-    Ok(ACCESS
+    Ok(needed
         .iter()
         .all(|needed| permissions.iter().any(|p| p == needed)))
 }
@@ -161,10 +164,22 @@ struct StatusPage {
     paid: bool,
     rewards: bool,
     seasons: Vec<ScheduledSeason>,
-    draft: String,
-    notice: Option<&'static str>,
+    /// Whether this person may publish Premium rewards.
+    grants_premium: bool,
+    editor: Editor,
     max_reward_days: i32,
     max_season_days: i32,
+}
+/// What the editor shows again after a post. It is never stored.
+#[derive(Default)]
+struct Editor {
+    draft: String,
+    notice: Option<&'static str>,
+    // The reward typed but not added.
+    kind: String,
+    track: String,
+    points: String,
+    days: String,
 }
 impl StatusPage {
     fn t(&self, key: &str) -> String {
@@ -207,24 +222,24 @@ async fn status(
         return status.into_response();
     }
     operator
-        .page(lang, &session, StatusCode::OK, String::new(), None)
+        .page(lang, &session, StatusCode::OK, Editor::default())
         .await
 }
 
 impl Operator {
-    /// The schedule and the editor. A draft is only shown again, never stored.
+    /// The schedule and the editor.
     async fn page(
         &self,
         lang: String,
         session: &BrowserSession,
         status: StatusCode,
-        draft: String,
-        notice: Option<&'static str>,
+        editor: Editor,
     ) -> Response {
         let result = async {
             let pool = self.mfa.pool();
             let mut tx = crate::browser::begin(&pool).await?;
-            self.authorize(&mut tx, session).await?;
+            let account = self.authorize(&mut tx, session).await?;
+            let grants_premium = permitted(&mut tx, account, &[PREMIUM]).await?;
             let seasons = sqlx::query_as(
                 "SELECT id,starts_at,ends_at,starts_at<=statement_timestamp() AS active
              FROM pass_seasons WHERE ends_at>statement_timestamp()
@@ -239,8 +254,8 @@ impl Operator {
                 paid: self.flags.paid,
                 rewards: self.flags.rewards,
                 seasons,
-                draft,
-                notice,
+                grants_premium,
+                editor,
                 max_reward_days: PASS_REWARD_MAX_DAYS,
                 max_season_days: PASS_SEASON_MAX_DAYS,
             })
@@ -265,33 +280,42 @@ async fn publish(
     if let Err(status) = web::locale(&lang) {
         return status.into_response();
     }
-    let refused = StatusCode::UNPROCESSABLE_ENTITY;
-    if matches!(form.action, Action::AddReward) {
-        let (status, draft, notice) = match form.with_reward() {
-            Ok(draft) => (StatusCode::OK, draft, "reward-added"),
-            Err(Error::RewardsUnavailable) => (refused, form.definition, "rewards-unavailable"),
-            Err(_) => (refused, form.definition, "reward-invalid"),
-        };
-        return operator
-            .page(lang, &session, status, draft, Some(notice))
-            .await;
-    }
-    // Publication is permanent, so a reward typed but not added stops it.
-    if form.has_pending_reward() {
-        return operator
-            .page(
-                lang,
-                &session,
-                refused,
-                form.definition,
-                Some("reward-pending"),
-            )
-            .await;
-    }
-    match operator.publish(&session, &form.definition).await {
-        Ok(()) => Redirect::to(&publication_path(&lang)).into_response(),
-        Err(error) => web::refusal(lang, error),
-    }
+    let (status, editor) = if matches!(form.action, Action::AddReward) {
+        match form.with_reward() {
+            Ok(draft) => (
+                StatusCode::OK,
+                Editor {
+                    draft,
+                    notice: Some("reward-added"),
+                    ..Editor::default()
+                },
+            ),
+            Err(error) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                form.again(if matches!(error, Error::RewardsUnavailable) {
+                    "rewards-unavailable"
+                } else {
+                    "reward-invalid"
+                }),
+            ),
+        }
+    } else if form.has_pending_reward() {
+        // Publication is permanent, so a reward typed but not added stops it.
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            form.again("reward-pending"),
+        )
+    } else {
+        match operator.publish(&session, &form.definition).await {
+            Ok(()) => return Redirect::to(&publication_path(&lang)).into_response(),
+            // The page checks access again before it shows the draft.
+            Err(error) => match web::refused(&error) {
+                (status, Some(notice)) => (status, form.again(notice)),
+                (_, None) => return web::refusal(lang, error),
+            },
+        }
+    };
+    operator.page(lang, &session, status, editor).await
 }
 
 fn publication_path(lang: &str) -> String {
@@ -304,6 +328,14 @@ impl Operator {
         let mut tx = crate::browser::begin(&pool).await?;
         let actor = self.authorize(&mut tx, session).await?;
         let season = parse_definition(definition)?;
+        if season
+            .rewards
+            .iter()
+            .any(|r| r.kind == RewardKind::PremiumTime)
+            && !permitted(&mut tx, actor, &[PREMIUM]).await?
+        {
+            return Err(Error::PremiumPermission);
+        }
         if !self.flags.rewards || !season.rewards.iter().all(|r| r.kind.has_delivery()) {
             return Err(Error::RewardsUnavailable);
         }
@@ -334,6 +366,18 @@ impl Operator {
 }
 
 impl DefinitionForm {
+    /// The editor as it was posted, with the reason it was refused.
+    fn again(self, notice: &'static str) -> Editor {
+        Editor {
+            draft: self.definition,
+            notice: Some(notice),
+            kind: self.reward_kind,
+            track: self.reward_track,
+            points: self.reward_points,
+            days: self.reward_days,
+        }
+    }
+
     fn has_pending_reward(&self) -> bool {
         !self.reward_points.trim().is_empty() || !self.reward_days.trim().is_empty()
     }
@@ -637,23 +681,14 @@ mod tests {
         let post = |definition: &str| post_from(definition, "https://staff.example.invalid");
         let definition = definition.to_string();
         assert_eq!(post(&definition)?.await?.status(), StatusCode::FORBIDDEN);
-        let role: Uuid = sqlx::query_scalar(
-            "INSERT INTO roles (id,key) VALUES (uuidv7(),'pass_operator_test') RETURNING id",
+        let granted = sqlx::query(
+            "INSERT INTO account_roles (account_id,role_id)
+             SELECT $1,id FROM roles WHERE key='content_editor'",
         )
-        .fetch_one(&db.pool)
-        .await?;
-        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$2)")
-            .bind(account)
-            .bind(role)
-            .execute(&db.pool)
-            .await?;
-        sqlx::query(
-            "INSERT INTO role_permissions (role_id,permission) SELECT $1,unnest($2::text[])",
-        )
-        .bind(role)
-        .bind(&ACCESS[..])
+        .bind(account)
         .execute(&db.pool)
         .await?;
+        assert_eq!(granted.rows_affected(), 1);
         assert_eq!(
             post("{}")?.await?.status(),
             StatusCode::UNPROCESSABLE_ENTITY
@@ -665,28 +700,61 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         let staff = "https://staff.example.invalid";
+        // A content editor publishes seasons, but not ones that give Premium.
+        let explained = web::text("en", "premium-permission");
+        let refused = post(&definition)?.await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let html = String::from_utf8(to_bytes(refused.into_body(), 64000).await?.to_vec())?;
+        assert!(html.contains(&format!("<p role=\"alert\">{explained}</p>")));
+        assert!(html.contains(&season.to_string()), "the draft is kept");
+        assert!(!html.contains("name=\"reward_kind\""));
+        // A cosmetic season stops at its delivery, not at the permission.
+        let response = post(&cosmetic)?.await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 64000).await?.to_vec())?;
+        assert!(html.contains(&web::text("en", "rewards-unavailable")));
+        let role: Uuid = sqlx::query_scalar(
+            "INSERT INTO roles (id,key) VALUES (uuidv7(),'pass_premium_test') RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query("INSERT INTO role_permissions (role_id,permission) VALUES ($1,$2)")
+            .bind(role)
+            .bind(PREMIUM)
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("INSERT INTO account_roles (account_id,role_id) VALUES ($1,$2)")
+            .bind(account)
+            .bind(role)
+            .execute(&db.pool)
+            .await?;
         for (app, definition) in [(&rewards_off, &definition), (&app, &cosmetic)] {
             let response = post_to(app, definition, staff, "")?.await?;
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let html = String::from_utf8(to_bytes(response.into_body(), 64000).await?.to_vec())?;
             assert!(html.contains(&web::text("en", "rewards-unavailable")));
+            assert!(html.contains(&season.to_string()), "the draft is kept");
         }
-        // Adding a reward returns the longer draft and stores nothing.
-        for (editor, status, notice) in [
+        // Adding a reward returns the longer draft and stores nothing. A refused
+        // reward stays in the editor.
+        for (editor, status, notice, kept) in [
             (
                 "&action=add-reward&reward_kind=PREMIUM_TIME&reward_track=paid&reward_points=5&reward_days=9",
                 StatusCode::OK,
                 "reward-added",
+                None,
             ),
             (
                 "&action=add-reward&reward_kind=PREMIUM_TIME&reward_track=paid&reward_points=5&reward_days=31",
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "reward-invalid",
+                Some(("5", "31")),
             ),
             (
                 "&action=publish&reward_kind=PREMIUM_TIME&reward_track=paid&reward_points=&reward_days=9",
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "reward-pending",
+                Some(("", "9")),
             ),
         ] {
             let response = post_to(&app, &definition, staff, editor)?.await?;
@@ -694,6 +762,13 @@ mod tests {
             let html = String::from_utf8(to_bytes(response.into_body(), 64000).await?.to_vec())?;
             assert!(html.contains(&web::text("en", notice)));
             assert!(html.contains(&season.to_string()));
+            let (points, days) = kept.unwrap_or_default();
+            assert!(html.contains(&format!("step=\"1\" value=\"{points}\">")));
+            assert!(html.contains(&format!("step=\"1\" value=\"{days}\">")));
+            assert_eq!(
+                html.contains("<option value=\"paid\" selected>"),
+                kept.is_some()
+            );
             assert_eq!(
                 html.matches("PREMIUM_TIME").count(),
                 // The select option, the first reward and, when added, the second.
@@ -706,7 +781,10 @@ mod tests {
             .await?;
         assert_eq!(stored, 0);
         assert_eq!(post(&definition)?.await?.status(), StatusCode::SEE_OTHER);
-        assert_eq!(post(&definition)?.await?.status(), StatusCode::CONFLICT);
+        let replay = post(&definition)?.await?;
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(replay.into_body(), 64000).await?.to_vec())?;
+        assert!(html.contains(&web::text("en", "conflict")));
         let response = app
             .oneshot(
                 Request::get(path)

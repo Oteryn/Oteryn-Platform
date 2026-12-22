@@ -23448,7 +23448,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23465,7 +23465,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23483,13 +23483,16 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "guard": {
             "kind": "staff",
             "all": [
               "admin.access",
               "events.publish"
-            ]
+            ],
+            "actions": {
+              "publish-premium": "products.premium.manage"
+            }
           }
         }
       ]

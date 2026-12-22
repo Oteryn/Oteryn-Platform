@@ -7950,7 +7950,7 @@
       "route": "/{lang}/admin/pass/operator",
       "sources": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "handler": "publish"
         }
       ]

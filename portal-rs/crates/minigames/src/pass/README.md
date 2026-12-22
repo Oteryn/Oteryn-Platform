@@ -4,6 +4,9 @@ T89 implements immutable 6–8 week seasons, independently verified journal and
 portal challenges, one-time XP awards, free and paid reward tracks, transactional
 coin purchase through the public wallet API, and idempotent claims.
 All feature flags default to false. Published seasons cannot overlap.
+Database triggers refuse changes to a published season, its challenges and its
+rewards. They accept challenges and rewards only from the transaction that
+inserted the season, so publish without savepoints.
 
 `Authority` must hold the current account/custody/erasure/restore fence for the
 transaction and verify source facts. A browser cannot submit progress. Source
@@ -53,6 +56,8 @@ POST to `/{pl|en}/pass/{season}/progress`. Configured Wallet purchases still
 require `OTERYN_ENV=testing` and `OTERYN_SEASON_PASS_WALLET_ENABLED=true`.
 Premium rewards require `OTERYN_ENV=testing`, `OTERYN_PREMIUM_ENABLED=true` and
 `OTERYN_SEASON_PASS_REWARDS_ENABLED=true`.
+Publishing a season with Premium rewards needs `products.premium.manage` as well
+as `admin.access` and `events.publish`, checked in the publishing transaction.
 The [qualification and operator handbook](../../../../../docs/product/GAP-63_SEASON_PASS.md)
 describes staff publication and the outstanding Game and Store dependencies.
 All responses are private/no-store.
