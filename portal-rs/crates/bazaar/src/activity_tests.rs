@@ -292,6 +292,11 @@ async fn check_funding_activity(
             "Auction funding reversal recorded",
             "2020-01-06T00:00:00Z",
         ),
+        (
+            "reversal-active",
+            "Auction funding reversal recorded",
+            "2020-01-06T00:00:00Z",
+        ),
     ] {
         let (listing, reservation) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::query(
@@ -325,8 +330,8 @@ async fn check_funding_activity(
         .bind(buyer)
         .execute(pool)
         .await?;
-        // Failed funding clears the leader; every other step keeps it.
-        if scenario != "failure" {
+        // Losing the funding of an active auction clears the leader; every other step keeps it.
+        if !matches!(scenario, "failure" | "reversal-active") {
             sqlx::query(
                 "UPDATE bazaar_listings SET leader=$2,leader_max=100,reservation=$3 WHERE id=$1",
             )
@@ -436,6 +441,15 @@ async fn check_funding_activity(
                     .await?;
                 }
             }
+            "reversal-active" => {
+                sqlx::query(
+                    "INSERT INTO bazaar_funding_reversals(listing_id,order_id) VALUES ($1,$2)",
+                )
+                .bind(listing)
+                .bind(order)
+                .execute(pool)
+                .await?;
+            }
             _ => {}
         }
 
@@ -479,8 +493,8 @@ async fn check_funding_activity(
         }
         let (payer, others) = match scenario {
             "open" | "elapsed" => ("bid_settling", "bid_settling"),
-            "failure" | "annulment" => ("bid_closed", "bid_settling"),
-            _ => ("bid_won", "bid_lost"),
+            "failure" | "annulment" | "reversal-active" => ("bid_closed", "bid_settling"),
+            _ => ("bid_settling", "bid_lost"),
         };
         for (cookie, standing) in [(buyer_cookie, payer), (losing_cookie.as_str(), others)] {
             let response = app
@@ -515,7 +529,7 @@ type Standing = (
     &'static str,
     &'static str,
 );
-const STANDINGS: [Standing; 13] = [
+const STANDINGS: [Standing; 16] = [
     (
         "character",
         "coins",
@@ -625,6 +639,33 @@ const STANDINGS: [Standing; 13] = [
         "The auction is closed and being settled",
         "Licytacja zamknięta, trwa rozliczenie",
     ),
+    (
+        "character",
+        "coins",
+        "active",
+        "held",
+        Some(true),
+        "Suspended",
+        "Wstrzymana",
+    ),
+    (
+        "item",
+        "gold",
+        "active",
+        "held-ended",
+        Some(false),
+        "Suspended",
+        "Wstrzymana",
+    ),
+    (
+        "item",
+        "coins",
+        "active",
+        "restricted",
+        Some(true),
+        "Suspended",
+        "Wstrzymana",
+    ),
 ];
 
 async fn check_bid_standing(pool: &PgPool) -> TestResult {
@@ -648,7 +689,7 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
         .bind(currency)
         .bind(state)
         .bind(leader)
-        .bind(phase == "ended")
+        .bind(matches!(phase, "ended" | "held-ended"))
         .bind(LEADER_MAXIMUM)
         .execute(pool)
         .await?;
@@ -673,6 +714,28 @@ async fn check_bid_standing(pool: &PgPool) -> TestResult {
         .bind(bidder)
         .execute(pool)
         .await?;
+        // The fences refuse new bids, so they follow the bid.
+        if phase.starts_with("held") {
+            sqlx::query(
+                "INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason)
+                 VALUES ($1,1,$2,'standing test hold')",
+            )
+            .bind(listing)
+            .bind(rival)
+            .execute(pool)
+            .await?;
+        }
+        if phase == "restricted" {
+            // Any restriction fences an item listing without a verified receipt.
+            sqlx::query(
+                "INSERT INTO bazaar_item_restrictions
+                   (id,world_id,family,production_key,revision_ref,minimum_value,denied,actor,reason)
+                 VALUES (uuidv7(),uuidv7(),'item','fixture','fixture',1,true,$1,'standing test restriction')",
+            )
+            .bind(rival)
+            .execute(pool)
+            .await?;
+        }
         for (lang, expected) in [("en", en), ("pl", pl)] {
             for (cookie, own_bid) in [(&bidder_cookie, true), (&seller_cookie, false)] {
                 let response = app
