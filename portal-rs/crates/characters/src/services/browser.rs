@@ -90,6 +90,7 @@ pub(super) fn error(lang: &str, e: Error) -> Response {
                 lang,
                 match e {
                     Error::BadInput => "bad-input",
+                    Error::NameNotAllowed => "name-not-allowed",
                     Error::Denied | Error::Unauthorized => "denied",
                     Error::Conflict => "conflict",
                     _ => "unavailable",
