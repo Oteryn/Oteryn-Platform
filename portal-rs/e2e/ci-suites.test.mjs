@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { globSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { globSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { legs, notInCi, profiles } from './ci-suites.mjs';
@@ -55,6 +56,16 @@ test('CI starts every spec file or names the reason it does not', async () => {
   assert.deepEqual(specs.filter(spec => started.has(spec) && excluded(spec).length > 0), [], 'started and listed in notInCi');
   assert.deepEqual(reasons.filter(entry => !specs.some(spec => excluded(spec).includes(entry))), [], 'notInCi entries without a spec file');
   for (const reason of Object.values(notInCi)) assert.match(reason, /\S/);
+});
+
+// The authz suites sign in with each role of authz/routes.json and run nightly only. The Rust test
+// db_built_in_seeds_match_rust_catalog_and_state_still_denies_grants ties the same catalog to the migrations.
+test('authz/routes.json grants every built-in role the permissions of the RBAC catalog', () => {
+  const read = 'import json; from generate import role_catalog; print(json.dumps(role_catalog()[0]))';
+  const catalog = JSON.parse(execFileSync('python3', ['-B', '-c', read], { cwd: path.join(e2e, 'authz'), encoding: 'utf8' }));
+  const { roles } = JSON.parse(readFileSync(path.join(e2e, 'authz/routes.json'), 'utf8'));
+  assert.notEqual(Object.keys(catalog).length, 0);
+  assert.deepEqual(roles, catalog, 'run python3 authz/generate.py in portal-rs/e2e and commit its output');
 });
 
 test('every profile runs in exactly one leg', () => {
