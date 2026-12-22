@@ -69,7 +69,7 @@ export async function exerciseProtocol(request, token, routes, snapshot, verifyR
         expect(response.status(), refusal?.source ?? fixture.source).toBe(refusal?.status ?? fixture.status);
         if (method === 'GET') await mirrorHead(request, path, path.replace('{request_id}', id), response);
         if (fixture.bearerChallenge) expect(response.headers()['www-authenticate']).toBe('Bearer');
-        if (before) await verifyRefusal(before);
+        if (before) await verifyRefusal(before, [], response.status());
       } finally {
         await response.dispose();
       }

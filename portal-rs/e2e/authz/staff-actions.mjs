@@ -3,7 +3,8 @@ import { mirrorHead } from './head.mjs';
 import { randomBytes } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
-import { seedBrowserAccount } from './actors.mjs';
+import { withEmailChangeWorker } from './email-change-worker.mjs';
+import { permits, seedBrowserAccount } from './actors.mjs';
 import { closedOrder } from './native-checkout.mjs';
 
 export const staffActionRoutes = [
@@ -24,14 +25,21 @@ export async function exercisePublication(request, locale, token, definition, ro
   const [version] = await query(`
     INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id
   `);
-  const [previous] = await query('SELECT version_id,previous_version_id FROM world_active_version WHERE singleton');
+  const [previous] = await query(`
+    SELECT version_id, previous_version_id, uuidv7() AS publication,
+           (extract(epoch FROM updated_at) * 1000000)::bigint::text AS revision
+    FROM world_active_version WHERE singleton
+  `);
   for (const [method, path] of publicationRoutes) {
     const { guard, source } = routes.find(r => r.listener === 'public' && r.method === method && r.path === path)
       .registrations[0];
     const world = path === '/admin/world';
     const allowed = guard.all.every(permission => definition.permissions.includes(permission))
       && (!world || definition.permissions.includes(guard.actions.publish));
-    const form = world ? { action: 'publish', version: version.id } : {
+    const form = world ? {
+      action: 'publish', version: version.id, publication_id: previous.publication,
+      expected_active: previous.version_id ?? '', expected_revision: previous.revision,
+    } : {
       action: 'fees', id: fee, coin_bps: '1000', gold_bps: '250', listing_fee: '0',
       promotion_price: '1', reason: 'Disposable authorization fixture',
     };
@@ -71,6 +79,7 @@ export async function exercisePublication(request, locale, token, definition, ro
 
 async function playerCommands({ request, token, definition, path, guard, source, origin, snapshot, verifyRefusal }) {
   const { accountId: target } = seedBrowserAccount('en');
+  const { accountId: edited } = seedBrowserAccount('en');
   const { accountId: requester } = seedBrowserAccount('en');
   await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'", [requester]);
   const [{ id: ticket }] = await query(`
@@ -96,28 +105,44 @@ async function playerCommands({ request, token, definition, path, guard, source,
   `, [targetSession, target, randomBytes(32).toString('hex')]);
   const generation = async () => (await query(
     'SELECT native_security_generation::int AS generation FROM accounts WHERE id=$1', [target]))[0].generation;
+  const [{ kick, submission }] = await query('SELECT uuidv7() AS kick, uuidv7() AS submission');
+  const newEmail = `matrix-staff-${submission}@example.invalid`;
+  const security = { reason: 'support_case' };
+  const field = (value, column) => [{ value }, 'players.account.edited', edited, [column, value]];
   const cases = {
     note: [{ body: reason }, 'players.note.added'],
     logout: [{}, 'players.logout_all'],
-    kick: [{}, 'players.kick'],
+    kick: [{ request: kick }, 'players.kick'],
     'release-coin-hold': [{ hold }, 'players.coin_hold.released'],
     'verify-identity': [{ ticket }, 'players.mfa_reset.identity_verified'],
     'request-reset': [{ evidence }, 'players.mfa_reset.requested'],
     'approve-reset': [{ request: reset }, 'players.mfa_reset.completed'],
+    'review-flag': [{ ...security, body: 'yes' }, 'players.flags.changed'],
+    'account-email': [{ ...security, body: newEmail, submission }, 'players.email.change_requested'],
+    // A suspension needs a verified, active account, so it follows the other commands.
+    'account-status': [{ ...security, body: 'suspended' }, 'players.status.changed', target, ['status', 'suspended']],
+    'edit-display-name': field('Authorization matrix', 'display_name'),
+    'edit-locale': field('pl', 'locale'),
+    'edit-public-account-association': field('true', 'public_account_association'),
+    'edit-public-status-visible': field('true', 'public_status_visible'),
+    'edit-character-profiles-hidden': field('true', 'character_profiles_hidden'),
+    // A new address resets the verification, so it follows the other edits.
+    'edit-email': field(`matrix-edit-${submission}@example.invalid`, 'email'),
   };
   expect(Object.keys(cases).sort()).toEqual(Object.keys(guard.actions).sort());
-  for (const [action, [fields, audit]] of Object.entries(cases)) {
+  for (const [action, [fields, audit, subject = target, stored]] of Object.entries(cases)) {
     const permissions = [...guard.all, guard.actions[action], ...(guard.actionAll?.[action] ?? [])];
     const allowed = permissions.every(permission => definition.permissions.includes(permission));
     await test.step(`POST ${path} command ${action}`, async () => {
       const before = !allowed ? await snapshot() : null;
       const count = async () => (await query('SELECT count(*)::int AS n FROM audit_log WHERE action=$1 AND target=$2',
-        [audit, target]))[0].n;
+        [audit, subject]))[0].n;
       const previous = allowed ? await count() : null;
       const beforeKick = allowed && action === 'kick' ? await generation() : null;
-      const response = await request.post(path.replace('{id}', target), {
+      const send = () => request.post(path.replace('{id}', subject), {
         form: { action, reason, ...fields }, headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,
       });
+      const response = action === 'account-email' ? await withEmailChangeWorker(send) : await send();
       try {
         const anonymous = definition.key === 'anonymous';
         expect(response.status(), `${source} ${action}`).toBe(allowed || anonymous ? 303 : 403);
@@ -130,6 +155,18 @@ async function playerCommands({ request, token, definition, path, guard, source,
           if (action === 'note') {
             expect(await query('SELECT 1 FROM player_notes WHERE account_id=$1 AND body=$2',
               [target, reason])).toHaveLength(1);
+          }
+          if (stored) {
+            const [account] = await query('SELECT to_jsonb(a) AS row FROM accounts a WHERE id=$1', [subject]);
+            expect(String(account.row[stored[0]]), `${action} stored its value`).toBe(stored[1]);
+          }
+          if (action === 'review-flag') {
+            expect(await query('SELECT 1 FROM staff_account_flags WHERE account_id=$1 AND needs_review', [target]))
+              .toHaveLength(1);
+          }
+          if (action === 'account-email') {
+            expect(await query('SELECT 1 FROM account_email_changes WHERE account_id=$1 AND new_email=$2',
+              [target, newEmail])).toHaveLength(1);
           }
           if (action === 'kick') expect(await generation()).toBe(beforeKick + 1);
           if (action === 'approve-reset') {
@@ -171,7 +208,7 @@ export async function exerciseStaffActions(request, token, definition, routes, s
       continue;
     }
     const permitted = permission => definition.permissions.includes(permission);
-    const allowed = guard.all.every(permitted) && (!guard.any || guard.any.some(permitted));
+    const allowed = permits(guard, definition.permissions);
     const form = {
       action: 'sanction', category: 'warning', target, status: 'revoked',
       public_reason: 'Local authorization fixture', moderator_notes: '',
