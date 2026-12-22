@@ -82,6 +82,7 @@ public result verification key.
 | `OTERYN_COLLECTION_PVP_ENABLED` | `crates/minigames/src/collection_pvp/http.rs:21` |
 | `OTERYN_COLLECTION_SETS_ENABLED` | `crates/minigames/src/collection_pvp/http.rs:22` |
 | `OTERYN_DAILY_PUZZLES_ENABLED` | `crates/minigames/src/puzzles/http.rs:49` |
+| `OTERYN_DATABASE_MAX_CONNECTIONS` | `crates/core/src/lib.rs` |
 | `OTERYN_DATABASE_URL` | `crates/core/src/lib.rs:85` |
 | `OTERYN_DOWNLOADS_ENABLED` | `bin/oteryn-portal/src/main.rs:93` |
 | `OTERYN_ENV` | `bin/oteryn-portal/src/main.rs:103`, `crates/admin/src/commerce/effects.rs:134`, `crates/admin/src/players/projection.rs:32`, `crates/characters/src/overview/mod.rs:229`, `crates/characters/src/services/browser.rs:274`, `crates/core/src/lib.rs:78`, `crates/store/src/web_payments.rs:108`, `crates/store/src/purchase.rs:75` |

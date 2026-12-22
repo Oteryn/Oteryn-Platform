@@ -32,7 +32,15 @@ fn referral_activity_enabled() -> bool {
 /// Use the same deployment flag for session activity and referral callbacks
 /// reached through shared database connections.
 pub fn configured_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
-    let pool = oteryn_db::lazy_pool(database_url)?;
+    configured_pool_sized(database_url, oteryn_db::DEFAULT_MAX_CONNECTIONS)
+}
+
+/// [`configured_pool`] with the caller's connection limit.
+pub fn configured_pool_sized(
+    database_url: &str,
+    max_connections: u32,
+) -> Result<PgPool, sqlx::Error> {
+    let pool = oteryn_db::lazy_pool_sized(database_url, max_connections)?;
     let options = (*pool.connect_options()).clone().options([(
         "oteryn.referrals_enabled",
         if referral_activity_enabled() {

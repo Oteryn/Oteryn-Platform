@@ -284,7 +284,12 @@ async fn run_configured(
         );
     }
     let config = Config::from_env()?;
-    let db = oteryn_web::session::configured_pool(config.database_url())?;
+    let db = oteryn_web::session::configured_pool_sized(
+        config.database_url(),
+        config
+            .database_max_connections
+            .unwrap_or(oteryn_db::DEFAULT_MAX_CONNECTIONS),
+    )?;
     if matches!(role, Role::Worker) {
         return worker::run(db).await;
     }

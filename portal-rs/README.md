@@ -16,6 +16,15 @@ OTERYN_DATABASE_URL=postgres://... cargo run -p oteryn-portal -- serve
 OTERYN_DATABASE_URL=postgres://... cargo run -p oteryn-portal -- bootstrap-intent issue --actor <staff-uuidv7> --input request.json  # operator issuer, audited, see the producer contract
 ```
 
+`OTERYN_DATABASE_MAX_CONNECTIONS` (optional, a whole number from 1 to 256, default
+16) limits the main connection pool of one `serve`, `worker`, `migrate` or legal page
+process. Any other value stops the start. The limit is per process: PostgreSQL's
+`max_connections` must cover the sum over all processes on the same server, each
+`worker`'s 2 extra connections for job leases, the operator commands, and backup or
+psql sessions. During a deployment the old and the new processes run together, so
+count both. The other commands also refuse a bad value but keep their own small
+pools. The `gateway` role has no database pool.
+
 After migrating, use an existing active account with a verified email,
 confirmed TOTP MFA, and no pending closure. Run first-administrator bootstrap
 from the operator console with the portal's database configuration.
