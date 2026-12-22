@@ -76,8 +76,8 @@ before: 5), the channel list (4 for one channel, before: 9) and the handle's val
 
 `account()` (`crates/gameauth/src/tickets/mod.rs`) is one transaction: `BEGIN`, locate
 the bearer, account `FOR UPDATE`, OAuth client `FOR SHARE`, token and family
-`FOR UPDATE` (`crates/gameauth/src/oauth.rs:719`, `:234`,
-`crates/gameauth/src/devices_authority.rs:35`, `oauth.rs:734`), the access guard
+`FOR UPDATE` (`crates/gameauth/src/oauth.rs:723`, `:240`,
+`crates/gameauth/src/devices_authority.rs:35`, `oauth.rs:743`), the access guard
 (A:25, A:34), `COMMIT`. That is 8 round trips, before: 10 (the generations were read a
 second time and the guard had one statement more).
 

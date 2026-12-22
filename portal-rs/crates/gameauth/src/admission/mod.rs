@@ -53,4 +53,4 @@ mod protocol3_tests;
 mod tests;
 
 #[cfg(test)]
-mod audit05_tests;
+pub(crate) mod audit05_tests;

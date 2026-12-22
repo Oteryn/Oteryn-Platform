@@ -1708,3 +1708,205 @@ async fn postgres_browser_consent_rechecks_session_after_last_write_wait() -> Te
     }
     db.close().await
 }
+
+/// Runs `request` and returns its answer with the text of every statement it ran.
+async fn statements<T>(
+    request: impl Future<Output = T>,
+) -> Result<(T, Vec<String>), Box<dyn std::error::Error>> {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    let log = crate::admission::audit05_tests::StatementLog::default();
+    // A second live dispatcher keeps the statement events enabled for this one.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let answer = request
+        .with_subscriber(tracing_subscriber::registry().with(log.clone()))
+        .await;
+    let statements = log.0.lock().map_err(|_| "statement log")?.clone();
+    Ok((answer, statements))
+}
+fn assert_statements(step: &str, ran: &[String], expected: &[&str]) {
+    assert!(
+        ran.len() == expected.len()
+            && ran
+                .iter()
+                .zip(expected)
+                .all(|(sql, part)| sql.contains(part)),
+        "{step}: expected {expected:#?}, ran:\n{}",
+        ran.join("\n")
+    );
+}
+/// The account row is read once per transaction; the session is still checked last.
+#[tokio::test]
+async fn postgres_sign_in_reads_the_locked_account_once() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let app = browser_app(&db, account, "en", None).await?;
+    let fields = authorize_query();
+    let show = Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?;
+    let (response, ran) = statements(app.clone().oneshot(show)).await?;
+    assert_eq!(response?.status(), StatusCode::OK);
+    assert_statements(
+        "show",
+        &ran,
+        &[
+            "FROM accounts WHERE id=$1 FOR UPDATE",
+            "INSERT INTO oauth_security_events",
+            "FROM web_sessions WHERE id_hash=$1 FOR SHARE",
+            "COMMIT",
+        ],
+    );
+    let (response, ran) = statements(approve_post(&app, &fields)).await?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_statements(
+        "approve",
+        &ran,
+        &[
+            "FROM accounts WHERE id=$1 FOR UPDATE",
+            "FROM web_sessions s JOIN accounts a",
+            "INSERT INTO oauth_authorization_codes",
+            "INSERT INTO oauth_security_events",
+            "FROM web_sessions WHERE id_hash=$1 FOR SHARE",
+            "COMMIT",
+        ],
+    );
+    let location = url::Url::parse(response.headers()["location"].to_str()?)?;
+    let input = TokenRequest {
+        code: location
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .map(|(_, value)| value.into_owned())
+            .ok_or("code missing")?,
+        ..code_request()
+    };
+    let (tokens, ran) = statements(exchange(&db.pool, &config(), &input)).await?;
+    assert_statements(
+        "exchange",
+        &ran,
+        &[
+            "SELECT account_id FROM oauth_authorization_codes",
+            "FROM accounts WHERE id=$1 FOR UPDATE",
+            "FROM oauth_authorization_codes WHERE code_hash=$1 FOR UPDATE",
+            "FROM native_login_challenges WHERE code_hash=$1",
+            "UPDATE oauth_authorization_codes",
+            "INSERT INTO oauth_token_families",
+            "INSERT INTO oauth_tokens",
+            "INSERT INTO oauth_security_events",
+            "COMMIT",
+        ],
+    );
+    assert_eq!(
+        verify_access(&db.pool, &config(), &tokens?.access_token).await?,
+        account
+    );
+    db.close().await
+}
+
+/// A change that commits while the request waits for the account decides it.
+#[tokio::test]
+async fn postgres_sign_in_uses_the_account_as_it_is_after_the_lock_wait() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    for (change, allowed) in [
+        ("locale='pl'", true),
+        ("game_auth_generation=game_auth_generation+1", true),
+        (
+            "native_security_generation=native_security_generation+1",
+            false,
+        ),
+        ("password_hash='changed-while-waiting'", false),
+        ("status='suspended'", false),
+        ("login_mfa_required=true", false),
+    ] {
+        for step in ["show", "approve", "exchange"] {
+            let account = db.account().await?;
+            let proof = browser_proof(&db, account, None).await?;
+            let fields = authorize_query();
+            let (app, request) = if step == "exchange" {
+                (
+                    token_routes(db.pool.clone(), config()),
+                    grant_request(&code(&db, account).await?)?,
+                )
+            } else {
+                let app = browser_routes(db.pool.clone(), config())
+                    .layer(Extension(Browser {
+                        account: Some(account),
+                        csrf: "a".repeat(64),
+                        language: "en".into(),
+                        login_enabled: true,
+                    }))
+                    .layer(Extension(proof.clone()));
+                let request = if step == "show" {
+                    Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?
+                } else {
+                    Request::post("/oauth/authorize")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "{fields}&_csrf={}&decision=approve",
+                            "a".repeat(64)
+                        )))?
+                };
+                (app, request)
+            };
+            let mut blocker = db.pool.begin().await?;
+            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                .bind(account)
+                .execute(&mut *blocker)
+                .await?;
+            let (response, changed) = tokio::join!(app.oneshot(request), async {
+                expire_browser_while_blocked(&db.pool, &mut blocker, &proof.session_hash, false)
+                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE accounts SET {change} WHERE id=$1"
+                )))
+                .bind(account)
+                .execute(&mut *blocker)
+                .await?;
+                blocker.commit().await?;
+                TestResult::Ok(())
+            });
+            changed?;
+            let status = match (allowed, step) {
+                (false, _) => StatusCode::BAD_REQUEST,
+                (true, "approve") => StatusCode::FOUND,
+                (true, _) => StatusCode::OK,
+            };
+            assert_eq!(response?.status(), status, "{step}: {change}");
+            // What was issued carries the generations of the changed row.
+            let (approved, families): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM oauth_authorization_codes c
+                         WHERE c.account_id=a.id AND c.native_generation=a.native_security_generation),
+                        (SELECT count(*) FROM oauth_token_families f
+                         WHERE f.account_id=a.id AND f.game_generation=a.game_auth_generation
+                           AND f.native_generation=a.native_security_generation)
+                 FROM accounts a WHERE a.id=$1",
+            )
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+            let all_families: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM oauth_token_families WHERE account_id=$1",
+            )
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                (families, all_families),
+                if allowed && step == "exchange" {
+                    (1, 1)
+                } else {
+                    (0, 0)
+                },
+                "{step}: {change}"
+            );
+            if step != "exchange" {
+                let issued = i64::from(allowed && step == "approve");
+                assert_eq!(
+                    (approved, codes(&db, account).await?),
+                    (issued, issued),
+                    "{step}: {change}"
+                );
+            }
+        }
+    }
+    db.close().await
+}
