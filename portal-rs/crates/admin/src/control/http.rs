@@ -451,7 +451,14 @@ fn advertised(
     }
     let mut accepted = Vec::with_capacity(operations.len());
     for op in operations {
-        let kind = if catalog::phase2_operation(&op.operation).is_some() {
+        let kind = if catalog::StaffOperation::lookup(&op.operation).is_some() {
+            // An unknown version is an error; a known one registers only when allowlisted.
+            let kind = catalog::advertised_kind(&op.operation, op.version);
+            if kind.is_some() && phase2.operation(&op.operation, op.version).is_none() {
+                continue;
+            }
+            kind
+        } else if catalog::phase2_operation(&op.operation).is_some() {
             let Some(entry) = phase2.operation(&op.operation, op.version) else {
                 continue;
             };

@@ -1,6 +1,9 @@
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 
+#[path = "staff_commands_tests.rs"]
+mod staff_commands;
+
 #[tokio::test]
 async fn adm2_commands_default_empty_allowlist_disables_every_command() -> Result<(), sqlx::Error> {
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;

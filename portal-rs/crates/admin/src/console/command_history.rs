@@ -77,7 +77,7 @@ pub(super) async fn page(
     );
     let auth = commands.authorizer();
     let mut operations = Vec::new();
-    for op in crate::control::commands::definitions() {
+    for op in crate::control::commands::all_definitions() {
         if super::commands::can_access(&auth, context, op).await {
             operations.push(op.name);
         }
