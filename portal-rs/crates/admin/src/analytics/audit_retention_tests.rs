@@ -74,20 +74,26 @@ async fn expires_only_analytics_access_audit_in_bounded_batches()
         surviving.sort_unstable();
 
         migrator.run(&pool).await?;
-        // A statement touching a protected row fails atomically.
+        // A statement touching a protected row fails atomically. The server reports
+        // the error before it releases the row locks, and prune skips locked rows,
+        // so end each refused statement with a rollback that is awaited.
+        let mut refused = pool.begin().await?;
         assert_refused(
             sqlx::query("DELETE FROM audit_log WHERE id = ANY($1) OR id = ANY($2)")
                 .bind(&surviving)
                 .bind(&expired_ids[..1])
-                .execute(&pool)
+                .execute(&mut *refused)
                 .await,
         );
+        refused.rollback().await?;
+        let mut refused = pool.begin().await?;
         assert_refused(
             sqlx::query("DELETE FROM audit_log WHERE id = ANY($1)")
                 .bind(&expired_ids)
-                .execute(&pool)
+                .execute(&mut *refused)
                 .await,
         );
+        refused.rollback().await?;
 
         assert_eq!(super::audit_retention::prune(&pool).await?, 1000);
 

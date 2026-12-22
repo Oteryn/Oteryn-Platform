@@ -29,6 +29,7 @@
         <p>{{ self.text(&record.kind) }} · {{ self.text(&record.state) }}</p>
         <p>{{ self.text(section.amount) }} {{ record.amount }} {{ self.text(&record.currency) }}</p>
         <time datetime="{{ self.timestamp(&record.updated_at) }}">{{ self.timestamp(&record.updated_at) }}</time>
+        {% if let Some(standing) = &record.standing %}<p data-standing="{{ standing }}">{{ self.text(standing) }}</p>{% endif %}
       </li>
       {% endfor %}
     </ul>

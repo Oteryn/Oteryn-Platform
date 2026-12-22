@@ -45,21 +45,21 @@ fn configured_mode() -> Mode {
     Mode::parse(std::env::var(crate::web::DATA_BROWSER_FLAG).as_deref().ok())
 }
 
-struct BrowserState<A> {
-    pool: PgPool,
-    auth: Arc<Authorizer<A>>,
-}
-
 pub(crate) fn configured<I: StaffSession, A: AccountStateReader + 'static>(
     panel: &Panel<I, A>,
 ) -> Router<Arc<Panel<I, A>>> {
-    routes(configured_mode(), panel.pool.clone(), panel.auth.clone())
+    let mode = configured_mode();
+    let pool = panel.pool.clone();
+    let auth = panel.auth.clone();
+    // Tests supply their own list for fixture tables.
+    routes(mode, pool, auth, catalog::reviewed)
 }
 
 fn routes<S: Clone + Send + Sync + 'static, A: AccountStateReader + 'static>(
     mode: Mode,
     pool: PgPool,
     auth: Arc<Authorizer<A>>,
+    reviewed: catalog::Reviewed,
 ) -> Router<S> {
     if mode == Mode::Off {
         return Router::new();
@@ -76,7 +76,17 @@ fn routes<S: Clone + Send + Sync + 'static, A: AccountStateReader + 'static>(
             get(http::new_row::<A>).post(http::insert::<A>),
         )
         .layer(axum::Extension(mode))
-        .layer(axum::Extension(Arc::new(BrowserState { pool, auth })))
+        .layer(axum::Extension(Arc::new(BrowserState {
+            pool,
+            auth,
+            reviewed,
+        })))
+}
+
+struct BrowserState<A> {
+    pool: PgPool,
+    auth: Arc<Authorizer<A>>,
+    reviewed: catalog::Reviewed,
 }
 
 pub(crate) async fn navigation<A: AccountStateReader>(

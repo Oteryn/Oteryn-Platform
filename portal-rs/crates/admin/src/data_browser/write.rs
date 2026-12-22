@@ -24,6 +24,7 @@ pub(super) type Params = BTreeMap<String, String>;
 
 pub(super) struct Mutation<'a> {
     pub table: &'a str,
+    pub reviewed: catalog::Reviewed,
     pub query: &'a Params,
     pub form: &'a Params,
     pub action: Action,
@@ -131,7 +132,10 @@ pub(super) async fn mutate(
     let mut tx = pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     authorize(&mut tx, authority, context).await?;
-    let table = catalog::table(&mut tx, request.table).await?;
+    let table = catalog::table(&mut tx, request.table, request.reviewed).await?;
+    if !table.editable() {
+        return Err(Error::Denied);
+    }
     if credentials::sudo_account(&mut *tx, &proof.session_hash).await? != Some(context.account) {
         return Err(Error::ConfirmationRequired);
     }
