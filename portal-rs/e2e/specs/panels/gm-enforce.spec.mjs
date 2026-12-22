@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Secret, TOTP } from 'otpauth';
 import { expect, test as base } from '../../fixtures.mjs';
-import { loginWithRecoveryCode, query, sudoFields } from '../../staff-rbac-helpers.mjs';
+import { freshTotpCode, loginWithRecoveryCode, query, sudoFields } from '../../staff-rbac-helpers.mjs';
 import { pool } from '../../helpers.mjs';
 import { fixture } from '../../api/transport.mjs';
 import { gameJson, gamePeer, portalCommand, seededAccount, sourceTime } from '../../outbox-helpers.mjs';
@@ -663,7 +663,22 @@ test('An accepted appeal needs fresh step-up through the Game revoke audit write
   expect(await query('SELECT operation_id FROM support_enforcement_commands WHERE sanction_stream_id=$1',
     [stream])).toEqual([{ operation_id: fields.operation }]);
 
-  expect((await post(page, attempt.target, decision)).status()).toBe(303);
+  // Without a current proof the appeal page asks for a new code before the decision.
+  expect(await query(
+    "UPDATE web_sessions SET data=data-'admin_control_step_up' WHERE account_id=$1 RETURNING account_id",
+    [gm.account.id],
+  )).not.toEqual([]);
+  expect((await page.goto(appeal)).status()).toBe(200);
+  const stepUp = page.locator('form[action$="/step-up"]');
+  const challenge = await formPayload(stepUp);
+  expect((await post(page, challenge.target, { ...challenge.fields, code: 'abc' })).status()).toBe(422);
+  await browserSubmit(page, stepUp, { code: await freshTotpCode(gm.account) }, `${appeal}/step-up`);
+  await expect(stepUp).toHaveCount(0);
+  const confirmed = await formPayload(form);
+
+  expect((await post(page, confirmed.target, {
+    ...decision, _csrf: confirmed.fields._csrf,
+  })).status()).toBe(303);
   expect((await page.reload()).status()).toBe(200);
   await expect(page.locator('[data-enforcement-profile]')).toHaveText('MUTE');
   await expect(page.locator('[data-platform-decision]')).toHaveText(messages[lang].platformRevoked);

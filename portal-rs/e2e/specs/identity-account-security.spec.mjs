@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { mailLink, password, seedPasswordRange, submit } from '../helpers.mjs';
+import { csrfRejected, mailLink, password, seedPasswordRange, submit } from '../helpers.mjs';
 import {
   identityEmail, identityQuery, localized, localizedPage, postWithPageCsrf, seedBreachedPassword, seedPlayer, signIn,
 } from '../identity-helpers.mjs';
@@ -165,4 +165,51 @@ test('email change checks recovery proof, confirms a new address, reverts it and
     await expect(status).toHaveText(refused);
     expect(await state()).toBe(account.email);
   }
+});
+
+test('a pending email change is cancelled only with the current password and a fresh proof', async ({ page }, info) => {
+  test.setTimeout(240_000);
+  const locale = info.project.metadata.locale;
+  const t = (en, pl) => localized(locale, en, pl);
+  const account = await seedPlayer(locale);
+  const email = identityEmail();
+  const path = `/${locale}/account/security/email`;
+  const loginPath = `/${locale}/login`;
+  const manage = 'main form[action$="/account/security/email/manage"]';
+  const cancelled = async () => (await identityQuery(
+    'SELECT cancelled_at IS NOT NULL AS cancelled FROM account_email_changes WHERE account_id = $1', [account.id],
+  )).rows.map(row => row.cancelled);
+  const recoveryKey = async () => {
+    await page.goto(`/${locale}/account/recovery-key`);
+    await submit(page, 'main form', { current_password: account.password });
+    const key = (await page.locator('.op-code').innerText()).trim();
+    await submit(page, 'main form', { current_password: account.password, recovery_key: key });
+    return key;
+  };
+  await signIn(page, locale, account);
+  const first = await recoveryKey();
+  await page.goto(path);
+  // A request proved with a recovery key signs the player out.
+  await submit(page, 'main form', {
+    email, email_confirmation: email, current_password: account.password, proof: first, recovery: true,
+  });
+  await expect(page).toHaveURL(`/${locale}/email-change/recover`);
+  await signIn(page, locale, account);
+  const second = await recoveryKey();
+  await page.goto(path);
+  await localizedPage(page, locale, t('Email security', 'Bezpieczeństwo adresu e-mail'));
+  const target = await page.locator(`${manage} [name=target]`).inputValue();
+  // The address without a language prefix refuses a post without a CSRF token.
+  await csrfRejected(page, '/account/security/email/manage', { action: 'cancel', target });
+  const values = { current_password: account.password, proof: second, recovery: true };
+  await submit(page, manage, { ...values, current_password: password() });
+  await expect(page.locator('main [role=status]')).toHaveText(
+    t('Request refused or invalid input.', 'Odmowa lub nieprawidłowe dane.'));
+  expect(await cancelled()).toEqual([false]);
+  await submit(page, manage, values);
+  await expect(page).toHaveURL(loginPath);
+  expect(await cancelled()).toEqual([true]);
+  await signIn(page, locale, account);
+  await page.goto(path);
+  await expect(page.locator(manage)).toHaveCount(0);
 });
