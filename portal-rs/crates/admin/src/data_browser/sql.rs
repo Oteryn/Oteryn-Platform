@@ -191,9 +191,15 @@ fn pk_condition(query: &mut Sql, table: &Table, pk: &[String], session_hash: &[u
     }
 }
 
+/// Every committed write gives the row a new xmin, whichever column it changed, and
+/// the value is unrelated to the row contents, so it can be sent to the browser.
+const VERSION: &str = "t.xmin::text";
+
 pub(super) fn guard(query: &mut Sql, version: &str) {
     query
-        .push(" AND pg_catalog.md5((t.*)::text) = ")
+        .push(" AND ")
+        .push(VERSION)
+        .push(" = ")
         .push_bind(version);
 }
 
@@ -213,7 +219,9 @@ pub(super) async fn row(
     let mut query = Sql::new("SELECT ");
     values(&mut query, table, false);
     query
-        .push(" AS cells, pg_catalog.md5((t.*)::text) AS version FROM ")
+        .push(" AS cells, ")
+        .push(VERSION)
+        .push(" AS version FROM ")
         .push(table.source())
         .push(" AS t");
     pk_condition(&mut query, table, pk, session_hash);
