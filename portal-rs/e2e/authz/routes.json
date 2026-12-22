@@ -509,7 +509,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/runtime.rs:483",
+          "source": "crates/gameauth/src/runtime.rs:511",
           "guard": {
             "kind": "mtls"
           }
@@ -1431,7 +1431,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/runtime.rs:548",
+          "source": "crates/gameauth/src/runtime.rs:576",
           "guard": {
             "kind": "mtls"
           },
@@ -16510,7 +16510,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/observability.rs:206",
+          "source": "crates/web/src/observability.rs:220",
           "guard": {
             "kind": "bearer"
           },
@@ -16524,7 +16524,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/observability.rs:206",
+          "source": "crates/web/src/observability.rs:220",
           "guard": {
             "kind": "bearer"
           },

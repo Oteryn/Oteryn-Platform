@@ -203,7 +203,7 @@ async fn verify_recovery_key(stored: Option<String>, proof: &str) -> Result<bool
         .await
         .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))?;
     let raw = crate::recovery_key::normalize(proof);
-    tokio::task::spawn_blocking(move || {
+    password::run_blocking(move || {
         let _permit = permit;
         if let Some(hash) = stored {
             Ok(password::verify(&raw, &hash))
@@ -213,8 +213,7 @@ async fn verify_recovery_key(stored: Option<String>, proof: &str) -> Result<bool
                 .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))
         }
     })
-    .await
-    .map_err(|_| sqlx::Error::Protocol("proof verification unavailable".into()))?
+    .await?
 }
 
 /// Cancels every unapplied email change. Password reset and recovery call this
@@ -316,9 +315,7 @@ enum Requester {
 }
 
 async fn password_matches(password: String, hash: String) -> Result<bool, sqlx::Error> {
-    tokio::task::spawn_blocking(move || password::verify(&password, &hash))
-        .await
-        .map_err(|_| sqlx::Error::Protocol("password verifier unavailable".into()))
+    Ok(password::verify_blocking(password, hash).await?)
 }
 
 fn valid_email(email: &str) -> bool {

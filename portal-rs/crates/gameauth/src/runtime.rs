@@ -142,7 +142,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         (1..=60).contains(&self.freshness_seconds)
             && self.clock_uncertainty_seconds <= 5
             && self.clock_uncertainty_seconds < self.freshness_seconds
@@ -283,12 +283,11 @@ impl Report {
 
 /// T20 owns these tables and mutations. Missing schema/lock rows fail closed.
 /// All readers and writers use epoch -> assignment -> report lock order.
-/// Ingestion locks the assignment row exclusively; readers only share it.
+/// Ingestion locks the assignment row exclusively; readers (`read_in`) only share it.
 async fn assignment_matches(
     tx: &mut sqlx::PgConnection,
     peer: &str,
     report: &Report,
-    exclusive: bool,
 ) -> Result<bool, Failure> {
     let lock: Option<i16> =
         sqlx::query_scalar("SELECT id FROM native_assignment_epoch_locks WHERE id = 1 FOR SHARE")
@@ -299,28 +298,32 @@ async fn assignment_matches(
         return Err(unavailable());
     }
     let highest: Option<String> = sqlx::query_scalar("SELECT assignment_epoch::numeric::text FROM native_scope_assignments ORDER BY assignment_epoch::numeric DESC LIMIT 1").fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-    let query = if exclusive {
-        "SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR UPDATE"
-    } else {
-        "SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR SHARE"
-    };
-    let assignment: Option<(String, String, Option<String>)> = sqlx::query_as(query)
+    let assignment: Option<(String, String, Option<String>)> = sqlx::query_as("SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR UPDATE")
         .bind(report.world_id)
         .bind(report.channel_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| unavailable())?;
-    Ok(assignment.is_some_and(|(epoch, generation, identity)| {
-        highest.as_deref() == Some(epoch.as_str())
+    Ok(owned(assignment, highest.as_deref(), peer, report))
+}
+/// The report belongs to the channel's assignment, which is in the highest epoch.
+fn owned(
+    assignment: Option<(String, String, Option<String>)>,
+    highest: Option<&str>,
+    peer: &str,
+    report: &Report,
+) -> bool {
+    assignment.is_some_and(|(epoch, generation, identity)| {
+        highest == Some(epoch.as_str())
             && epoch == report.assignment_epoch.to_string()
             && generation == report.ownership_generation.to_string()
             && identity.as_deref() == Some(peer)
-    }))
+    })
 }
 
 pub async fn ingest(pool: &PgPool, peer: &str, report: &Report) -> Result<&'static str, Failure> {
     let mut tx = pool.begin().await.map_err(|_| unavailable())?;
-    if !assignment_matches(&mut tx, peer, report, true).await? {
+    if !assignment_matches(&mut tx, peer, report).await? {
         return Err(StatusCode::CONFLICT);
     }
     let row = sqlx::query("SELECT assignment_epoch::text AS epoch, scope_ownership_generation::text AS generation, source_revision::text AS revision, content_json, observed_at, invalid FROM native_runtime_status_reports WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
@@ -399,13 +402,12 @@ pub async fn read_in(
     channel: Uuid,
     at: i64,
 ) -> Result<Observation, Failure> {
-    let mut result = Observation {
-        state: EvidenceState::Unavailable,
-        content: None,
-        observed_at: None,
-    };
     if !settings.enabled || !settings.valid() {
-        return Ok(result);
+        return Ok(Observation {
+            state: EvidenceState::Unavailable,
+            content: None,
+            observed_at: None,
+        });
     }
     // Take the epoch fence before reading a report; retain it throughout the ownership check.
     let lock: Option<i16> =
@@ -418,8 +420,30 @@ pub async fn read_in(
     }
     sqlx::query("SELECT world_id FROM native_scope_assignments WHERE world_id=$1 AND channel_id=$2 FOR SHARE")
         .bind(world).bind(channel).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-    let row = sqlx::query("SELECT content_json, observed_at, invalid, node_identity FROM native_runtime_status_reports WHERE world_id=$1 AND channel_id=$2").bind(world).bind(channel).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-    let Some(row) = row else { return Ok(result) };
+    // Both locks above can wait for a writer, so they stay separate statements:
+    // this one starts after the waits and sees what the writer committed. The
+    // locks then keep the assignment and the highest epoch unchanged.
+    let row = sqlx::query("SELECT r.content_json, r.observed_at, r.invalid, r.node_identity, a.assignment_epoch::text AS owner_epoch, a.ownership_generation::text AS owner_generation, a.node_identity AS owner_identity, (SELECT assignment_epoch::numeric::text FROM native_scope_assignments ORDER BY assignment_epoch::numeric DESC LIMIT 1) AS highest_epoch, floor(extract(epoch FROM clock_timestamp()))::bigint AS clock FROM native_runtime_status_reports r LEFT JOIN native_scope_assignments a ON a.world_id=r.world_id AND a.channel_id=r.channel_id WHERE r.world_id=$1 AND r.channel_id=$2").bind(world).bind(channel).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
+    match row {
+        Some(row) => observe(settings, world, channel, at, &row),
+        None => Ok(Observation {
+            state: EvidenceState::Unavailable,
+            content: None,
+            observed_at: None,
+        }),
+    }
+}
+/// Judges one row with the report, its assignment, the highest epoch and the
+/// database clock, read by one statement while the caller's transaction holds
+/// the epoch and assignment locks. `read_in` and the issuer's recheck of a
+/// selected route (`admission::grant::revalidate`) share these rules.
+pub(crate) fn observe(
+    settings: &Settings,
+    world: Uuid,
+    channel: Uuid,
+    at: i64,
+    row: &sqlx::postgres::PgRow,
+) -> Result<Observation, Failure> {
     let content: String = row.try_get("content_json").map_err(|_| unavailable())?;
     let observed: i64 = row.try_get("observed_at").map_err(|_| unavailable())?;
     let mut value = canonical::decode(content.as_bytes(), 2048, 2).map_err(|_| unavailable())?;
@@ -435,20 +459,23 @@ pub async fn read_in(
         .peers
         .iter()
         .any(|p| p.name == identity && p.scopes.contains(&(world, channel)));
-    // Both assignment and ownership checks can wait for writers. Freshness is
-    // measured only after those waits, using the database's wall clock.
-    let matches = if invalid || !authorized {
-        false
-    } else {
-        assignment_matches(tx, &identity, &report, false).await?
-    };
-    let current: i64 =
-        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| unavailable())?;
+    let epoch: Option<String> = row.try_get("owner_epoch").map_err(|_| unavailable())?;
+    let generation: Option<String> = row.try_get("owner_generation").map_err(|_| unavailable())?;
+    let owner: Option<String> = row.try_get("owner_identity").map_err(|_| unavailable())?;
+    let highest: Option<String> = row.try_get("highest_epoch").map_err(|_| unavailable())?;
+    let matches = owned(
+        epoch
+            .zip(generation)
+            .map(|(epoch, generation)| (epoch, generation, owner)),
+        highest.as_deref(),
+        &identity,
+        &report,
+    );
+    // Freshness is measured only after the lock waits, using the database's
+    // wall clock.
+    let current: i64 = row.try_get("clock").map_err(|_| unavailable())?;
     let at = at.max(current);
-    result.state = if invalid
+    let state = if invalid
         || !authorized
         || !matches
         || observed > at.saturating_add(i64::from(settings.clock_uncertainty_seconds))
@@ -463,10 +490,11 @@ pub async fn read_in(
     } else {
         EvidenceState::Stale
     };
-    result.content =
-        Some(canonical::decode(content.as_bytes(), 2048, 2).map_err(|_| unavailable())?);
-    result.observed_at = Some(observed);
-    Ok(result)
+    Ok(Observation {
+        state,
+        content: Some(canonical::decode(content.as_bytes(), 2048, 2).map_err(|_| unavailable())?),
+        observed_at: Some(observed),
+    })
 }
 
 #[derive(Debug, Clone)]

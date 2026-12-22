@@ -284,7 +284,12 @@ async fn run_configured(
         );
     }
     let config = Config::from_env()?;
-    let db = oteryn_web::session::configured_pool(config.database_url())?;
+    let db = oteryn_web::session::configured_pool_sized(
+        config.database_url(),
+        config
+            .database_max_connections
+            .unwrap_or(oteryn_db::DEFAULT_MAX_CONNECTIONS),
+    )?;
     if matches!(role, Role::Worker) {
         return worker::run(db).await;
     }
@@ -319,6 +324,8 @@ async fn run_configured(
         }
         Role::Serve => {
             use oteryn_identity::abuse::turnstile::Verifier;
+            let password_hash_limit = oteryn_identity::password::configure()?;
+            tracing::info!(password_hash_limit, "password hashing bounded");
             #[cfg(not(test))]
             let turnstile = Verifier::from_env()?;
             #[cfg(test)]

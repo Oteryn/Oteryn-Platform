@@ -587,8 +587,7 @@ async fn verify_password(candidate: &str, hash: String) -> Result<()> {
     if candidate.is_empty() || candidate.len() > 1024 {
         return Err(Error::InvalidInput);
     }
-    let candidate = candidate.to_owned();
-    if !tokio::task::spawn_blocking(move || password::verify(&candidate, &hash))
+    if !password::verify_blocking(candidate.to_owned(), hash)
         .await
         .map_err(|_| Error::Unavailable)?
     {

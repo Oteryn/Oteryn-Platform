@@ -125,6 +125,11 @@ async fn authorize(
         .check(NamedPolicy::IdentitySecurityMutation, &[keys])
         .await
         .map_err(|error| error.status())?;
+    // Password hashing may queue, so it ends before any lock is taken.
+    let password = credentials::prove_password(&state.pool, &proof.session_hash, form.password)
+        .await
+        .map_err(Refusal::from)
+        .map_err(status)?;
     let mut tx = begin_staff(&state.pool).await.map_err(status)?;
     let target = lock_target(&mut tx, request_id).await.map_err(status)?;
     if form.dispatch_ref != target.delivery.dispatch_ref {
@@ -142,7 +147,7 @@ async fn authorize(
     require_target_access(&mut tx, &target, context.account)
         .await
         .map_err(status)?;
-    let rotation = confirm(&mut tx, context, proof, form, mfa)
+    let rotation = confirm(&mut tx, context, proof, (&password, form.totp), mfa)
         .await
         .map_err(status)?;
     let timestamp = db_now(&mut tx)
@@ -284,16 +289,16 @@ async fn confirm(
     tx: &mut Transaction<'_, Postgres>,
     context: rbac::CheckContext,
     proof: rbac::SessionProof,
-    form: FormFields,
+    (password, totp): (&credentials::PasswordProof, Option<String>),
     mfa: Option<Mfa>,
 ) -> Result<session::CommittedRotation, Refusal> {
     let (account, hash) = credentials::authenticated(tx, &proof.session_hash)
         .await?
         .ok_or(Refusal::Forbidden)?;
-    if account != context.account || !credentials::verify(form.password, hash).await? {
+    if account != context.account || !password.proves(&hash) {
         return Err(Refusal::Forbidden);
     }
-    let code = form.totp.ok_or(Refusal::Forbidden)?;
+    let code = totp.ok_or(Refusal::Forbidden)?;
     let mfa = mfa.ok_or_else(|| sqlx::Error::Protocol("staff MFA is unavailable".into()))?;
     if !mfa.verify_totp_in_connection(tx, account, &code).await? {
         return Err(Refusal::Forbidden);

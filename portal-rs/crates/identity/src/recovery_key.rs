@@ -595,6 +595,7 @@ pub(super) static ARGON2_SLOTS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(ARGON2_CONCURRENCY as usize);
 
 /// Bound the Argon2 work for a recovery request before it opens its transaction.
+/// The small bound keeps recovery from filling the queue shared with sign-in.
 pub(crate) struct Argon2Slot(Arc<tokio::sync::SemaphorePermit<'static>>);
 
 impl Argon2Slot {
@@ -611,8 +612,9 @@ impl Argon2Slot {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
         // Cancelling the caller must keep the slot reserved until blocking work ends.
+        // The work also queues for the process-wide bound; slot first, then gate.
         let permit = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
+        password::run_blocking(move || {
             let _permit = permit;
             work()
         })

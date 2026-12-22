@@ -24,12 +24,6 @@ pub struct NativeTickets {
     /// Grant issuance policy and signer; the default issues nothing.
     pub issuance: Issuance,
 }
-async fn seconds(db: &mut PgConnection) -> Result<i64, Error> {
-    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-        .fetch_one(db)
-        .await
-        .map_err(|_| Error::Unavailable)
-}
 
 pub(super) async fn require_live_feed(
     db: &mut PgConnection,
@@ -57,23 +51,21 @@ pub(crate) async fn listing(
     character: Uuid,
 ) -> Result<Option<(Uuid, String)>, Error> {
     require_live_feed(db, projection_authority).await?;
-    let valid: Option<bool> = sqlx::query_scalar("SELECT NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2 FROM account_character_snapshots s CROSS JOIN account_character_feed f WHERE s.account_id=$1 AND f.id=1")
-            .bind(account).bind(projection_authority)
-            .fetch_optional(&mut *db).await.map_err(|_| Error::Unavailable)?;
+    // The shared feed lock excludes a snapshot replacement until commit, so the
+    // snapshot and its entry come from one cut.
+    let row = sqlx::query("SELECT NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$2 AS valid, c.world_id, c.availability FROM account_character_snapshots s CROSS JOIN account_character_feed f LEFT JOIN account_characters c ON c.account_id=s.account_id AND c.character_id=$3 WHERE s.account_id=$1 AND f.id=1")
+            .bind(account).bind(projection_authority).bind(character)
+            .fetch_optional(&mut *db).await.map_err(|_| Error::Unavailable)?
+            .ok_or(Error::RouteUnavailable)?;
+    let valid: Option<bool> = row.try_get("valid").map_err(|_| Error::Unavailable)?;
     if valid != Some(true) {
         return Err(Error::RouteUnavailable);
     }
-    let row = sqlx::query("SELECT world_id, availability FROM account_characters WHERE account_id=$1 AND character_id=$2")
-            .bind(account).bind(character)
-            .fetch_optional(db).await.map_err(|_| Error::Unavailable)?;
-    row.map(|row| {
-        Ok((
-            row.try_get("world_id").map_err(|_| Error::Unavailable)?,
-            row.try_get("availability")
-                .map_err(|_| Error::Unavailable)?,
-        ))
-    })
-    .transpose()
+    let world: Option<Uuid> = row.try_get("world_id").map_err(|_| Error::Unavailable)?;
+    let availability: Option<String> = row
+        .try_get("availability")
+        .map_err(|_| Error::Unavailable)?;
+    Ok(world.zip(availability))
 }
 
 impl NativeTickets {
@@ -105,7 +97,9 @@ impl AdmissionAuthority for NativeTickets {
             .await
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::TicketRejected)?;
-            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            // The row stays locked until commit, so this read also serves the
+            // status and generation checks after the ticket's own checks.
+            let current = sqlx::query("SELECT status, game_auth_generation::text AS game, native_security_generation::text AS native FROM accounts WHERE id=$1 FOR UPDATE")
                 .bind(located)
                 .fetch_optional(&mut *db)
                 .await
@@ -126,9 +120,7 @@ impl AdmissionAuthority for NativeTickets {
             if account != located {
                 return Err(Error::TicketRejected);
             }
-            let current = sqlx::query("SELECT status, game_auth_generation::text AS game, native_security_generation::text AS native FROM accounts WHERE id=$1 FOR UPDATE")
-                .bind(account).fetch_optional(&mut *db).await.map_err(|_| Error::Unavailable)?
-                .ok_or(Error::SecurityDenied)?;
+            let current = current.ok_or(Error::SecurityDenied)?;
             let get = |name: &str| -> Result<String, Error> {
                 current.try_get(name).map_err(|_| Error::Unavailable)
             };
@@ -181,17 +173,18 @@ impl AdmissionAuthority for NativeTickets {
                 .await?;
             let signer = self.issuance.signer()?;
             grant::lock_world_routes(db, world).await?;
-            let at = seconds(db).await?;
             let runtime = &self.issuance.runtime;
+            // No caller time: the route reads measure freshness on the database
+            // clock, after their lock waits.
             let (route, report) = if request.protocol == 3 {
-                grant::select3(db, runtime, world, request.channel_id, at).await?
+                grant::select3(db, runtime, world, request.channel_id, 0).await?
             } else {
-                grant::select(db, runtime, world, request.channel_id, at).await?
+                grant::select(db, runtime, world, request.channel_id, 0).await?
             };
             // The trust self-check is refreshed before the issuer clock is read.
             signer.prepare_on(db).await?;
-            let iat = u64::try_from(seconds(db).await?).map_err(|_| Error::Unavailable)?;
-            grant::revalidate(db, runtime, world, &route, &report, iat as i64).await?;
+            let checked_at = grant::revalidate(db, runtime, world, &route, &report).await?;
+            let iat = u64::try_from(checked_at).map_err(|_| Error::Unavailable)?;
             if request.protocol == 3 {
                 grant::unshared(db, world, route.channel, &route.endpoint).await?;
             }
@@ -209,8 +202,7 @@ impl AdmissionAuthority for NativeTickets {
             let expires_at = iat + u64::from(ttl);
             require_live_feed(db, &self.projection_authority).await?;
             let token = signer.sign_async(&payload, expires_at, iat).await?;
-            let signed_at = seconds(db).await?;
-            grant::revalidate(db, runtime, world, &route, &report, signed_at).await?;
+            grant::revalidate(db, runtime, world, &route, &report).await?;
             if request.protocol == 3 {
                 grant::unshared(db, world, route.channel, &route.endpoint).await?;
             }

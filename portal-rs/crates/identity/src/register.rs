@@ -107,10 +107,9 @@ where
             _ => sqlx::Error::Protocol("registration protection refused".into()).into(),
         })?;
     // Hash on both paths, outside the asynchronous executor and before checking uniqueness.
-    let hash = tokio::task::spawn_blocking(move || password::hash(&input.password))
+    let hash = password::hash_blocking(input.password)
         .await
-        .map_err(|_| sqlx::Error::Protocol("password hashing unavailable".into()))
-        .and_then(|result| result.map_err(sqlx::Error::Protocol))
+        .map_err(sqlx::Error::from)
         .map_err(Error::from)?;
     let mut tx = pool.begin().await.map_err(Error::from)?;
     let open: bool = sqlx::query_scalar(

@@ -213,3 +213,31 @@ async fn operation_metrics_have_zero_baselines_and_count_only_classified_failure
     assert!(scrape().contains("portal_content_import_attempt_failed_last_hour 1\n"));
     Ok(())
 }
+
+#[tokio::test]
+async fn password_hashing_load_is_exported() -> TestResult {
+    let telemetry = Telemetry::new(oteryn_db::lazy_pool("postgres://localhost/unused")?, None);
+    let sample = |name: &str| -> Result<f64, Box<dyn std::error::Error>> {
+        let mut output = String::new();
+        telemetry.write_http_metrics(&mut output);
+        assert!(output.contains(&format!("# TYPE {name} ")), "{name}");
+        let value = output
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .ok_or_else(|| format!("missing {name}"))?;
+        Ok(value.parse()?)
+    };
+    assert!(sample("portal_password_hash_limit")? >= 1.0);
+    for gauge in [
+        "portal_password_hash_in_use",
+        "portal_password_hash_waiting",
+    ] {
+        assert!(sample(gauge)? >= 0.0);
+    }
+    let started = sample("portal_password_hashes_total")?;
+    let waited = sample("portal_password_hash_wait_seconds_total")?;
+    oteryn_identity::password::hash_blocking("metric password".into()).await?;
+    assert!(sample("portal_password_hashes_total")? >= started + 1.0);
+    assert!(sample("portal_password_hash_wait_seconds_total")? >= waited);
+    Ok(())
+}

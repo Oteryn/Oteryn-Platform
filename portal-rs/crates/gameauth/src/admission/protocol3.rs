@@ -150,15 +150,13 @@ pub(super) async fn issue(
             ..
         } => (i64::from(lifetime_seconds), require_device_binding),
     };
-    let now = seconds(db).await?;
-    let family: Option<Uuid> = sqlx::query_scalar(
-        "SELECT device_family_id FROM game_login_tickets WHERE ticket_hash = $1",
+    let (now, family): (i64, Option<Uuid>) = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint, (SELECT device_family_id FROM game_login_tickets WHERE ticket_hash = $1)",
     )
     .bind(binding.request.ticket_hash())
-    .fetch_optional(&mut *db)
+    .fetch_one(&mut *db)
     .await
-    .map_err(|_| Error::Unavailable)?
-    .flatten();
+    .map_err(|_| Error::Unavailable)?;
     let mut device = None;
     if let Some(family) = family {
         let row = sqlx::query("SELECT device_key_thumbprint, absolute_expires_at FROM device_sessions WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL AND absolute_expires_at > $3 AND idle_expires_at > $3 AND device_key_thumbprint IS NOT NULL FOR SHARE")
@@ -289,8 +287,8 @@ pub(super) async fn channels(
     settings: &Protocol3,
     world: Uuid,
 ) -> Result<Vec<wire::Channel>, Error> {
-    let now = seconds(db).await?;
-    Ok(grant::candidates(db, &settings.runtime, world, now)
+    // No caller time: each report's freshness is measured on the database clock.
+    Ok(grant::candidates(db, &settings.runtime, world, 0)
         .await?
         .into_iter()
         .take(wire::MAX_LISTED_CHANNELS)
