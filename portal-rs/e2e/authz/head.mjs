@@ -5,6 +5,9 @@ import { waitForWikiBudget } from '../helpers.mjs';
 const { routes } = JSON.parse(readFileSync(new URL('./routes.json', import.meta.url), 'utf8'));
 const heads = new Map(routes.filter(({ listener, method }) => listener === 'public' && method === 'HEAD')
   .map(route => [route.path, route.registrations[0].source]));
+// Every OAuth sign-in redirect names a new attempt.
+const stable = location => location?.replace(
+  /(\?native_login=)[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, '$1{attempt}');
 
 export async function mirrorHead(request, pattern, target, get, expected = get.status(), headers) {
   const source = heads.get(pattern);
@@ -15,7 +18,7 @@ export async function mirrorHead(request, pattern, target, get, expected = get.s
     try {
       expect(head.status(), `HEAD ${target} (${source})`).toBe(expected);
       expect((await head.body()).length).toBe(0);
-      if (expected === get.status()) expect(head.headers().location).toBe(get.headers().location);
+      if (expected === get.status()) expect(stable(head.headers().location)).toBe(stable(get.headers().location));
     } finally {
       await head.dispose();
     }
