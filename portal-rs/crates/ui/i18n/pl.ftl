@@ -656,6 +656,11 @@ bazaar-activity-settlement_cancelled = Rozliczenie anulowane
 bazaar-activity-suspended = Wstrzymana
 bazaar-activity-settlement_refused = Dostawa odrzucona
 bazaar-activity-settlement_payout_refused = Wypłata złota odrzucona
+bazaar-activity-bid_leading = Prowadzisz w licytacji
+bazaar-activity-bid_outbid = W licytacji prowadzi inny gracz
+bazaar-activity-bid_won = Wygrana licytacja
+bazaar-activity-bid_lost = Licytację wygrał inny gracz
+bazaar-activity-bid_closed = Licytacja zakończona bez sprzedaży
 
 commerce-orders = Zamówienia w sklepie
 commerce-no-orders = Nie masz zamówień w sklepie.

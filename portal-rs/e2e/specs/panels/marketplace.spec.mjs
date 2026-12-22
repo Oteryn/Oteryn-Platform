@@ -5,8 +5,8 @@ import {actor as gameActor, listing} from '../../game-sim-helpers.mjs';
 
 const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
 const labels = {
-  pl: {title: 'Aktywność na Bazarze', matched: 'Dopasowano', unavailable: /Operacje gry.*są niedostępne/},
-  en: {title: 'Bazaar activity', matched: 'Matched', unavailable: /Live Game custody.*unavailable/},
+  pl: {title: 'Aktywność na Bazarze', matched: 'Dopasowano', leading: 'Prowadzisz w licytacji', outbid: 'W licytacji prowadzi inny gracz', unavailable: /Operacje gry.*są niedostępne/},
+  en: {title: 'Bazaar activity', matched: 'Matched', leading: 'You are the highest bidder', outbid: 'Another player leads the auction', unavailable: /Live Game custody.*unavailable/},
 };
 
 async function actor(db, context, locale) {
@@ -99,6 +99,49 @@ test('players see only their Bazaar listing, bid and settlement records', async 
   expect((await page.request.get(`${route}?listing=${character}`)).status()).toBe(404);
   expect((await page.goto(route)).status()).toBe(200);
   await expect(page.locator('main [data-listing]')).toHaveCount(0);
+});
+
+test('a bidder sees their place in item and character auctions @i18n @layout', async ({page}, info) => {
+  const lang = info.project.metadata.locale;
+  const label = labels[lang];
+  const route = `/${lang}/account/bazaar/activity`;
+  const db = pool();
+  const [item, character] = [randomUUID(), randomUUID()];
+  try {
+    const seller = await actor(db, page.context(), lang);
+    const bidder = await actor(db, page.context(), lang);
+    const rival = await actor(db, page.context(), lang);
+    for (const [id, kind, currency, leader] of [
+      [item, 'item', 'gold', bidder.id], [character, 'character', 'coins', rival.id],
+    ]) {
+      await db.query(
+        `INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state,leader,leader_max,reservation)
+         VALUES ($1,$2,$3,'auction',$4,117,false,now()+interval '1 day','active',$5,913,$1)`,
+        [id, seller.id, kind, currency, leader],
+      );
+      await db.query(
+        `INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
+         VALUES ($1,$2,$3,347,'standing-fixture',$3,117,now())`,
+        [randomUUID(), id, bidder.id],
+      );
+    }
+    await bidder.signIn();
+    expect((await page.goto(route)).status()).toBe(200);
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    const bid = listing => page.locator(`[data-activity="bids"] [data-listing="${listing}"]`);
+    await expect(bid(item)).toContainText(label.leading);
+    await expect(bid(character)).toContainText(label.outbid);
+    await expect(page.locator('main')).not.toContainText('913');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(info.project.use.viewport.width);
+
+    await seller.signIn();
+    expect((await page.goto(route)).status()).toBe(200);
+    await expect(page.locator('[data-activity="listings"] li')).toHaveCount(2);
+    await expect(page.locator('main [data-standing]')).toHaveCount(0);
+  } finally {
+    await db.query("UPDATE bazaar_listings SET state='cancelled' WHERE id = ANY($1)", [[item, character]]);
+    await db.end();
+  }
 });
 
 test('activity reports recorded delivery refusal and the latest cancellation request', async ({page, browser}, info) => {

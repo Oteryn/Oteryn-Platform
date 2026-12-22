@@ -75,7 +75,10 @@ async fn activity_reads_only_session_owned_rows_and_rejects_invalid_requests() -
         })
         .connect(&database_url)
         .await?;
-    let result = check_activity(&pool).await;
+    let result = match check_activity(&pool).await {
+        Ok(()) => check_bid_standing(&pool).await,
+        failed => failed,
+    };
     pool.close().await;
     oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     root.close().await;
@@ -454,6 +457,148 @@ async fn check_funding_activity(
             let html = String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
             assert_eq!(html.contains("Bid recorded"), expected == StatusCode::OK);
             assert!(!html.contains(label), "{scenario}: private funding state");
+        }
+    }
+    Ok(())
+}
+
+/// Own bids, both listing kinds: (kind, currency, state, leader, English, Polish).
+type Standing = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<bool>,
+    &'static str,
+    &'static str,
+);
+const STANDINGS: [Standing; 9] = [
+    (
+        "character",
+        "coins",
+        "active",
+        Some(true),
+        "You are the highest bidder",
+        "Prowadzisz w licytacji",
+    ),
+    (
+        "item",
+        "gold",
+        "active",
+        Some(false),
+        "Another player leads the auction",
+        "W licytacji prowadzi inny gracz",
+    ),
+    (
+        "item",
+        "coins",
+        "awaiting_delivery",
+        Some(true),
+        "You won the auction",
+        "Wygrana licytacja",
+    ),
+    (
+        "character",
+        "gold",
+        "completed",
+        Some(true),
+        "You won the auction",
+        "Wygrana licytacja",
+    ),
+    (
+        "character",
+        "coins",
+        "completed",
+        Some(false),
+        "Another player won the auction",
+        "Licytację wygrał inny gracz",
+    ),
+    (
+        "item",
+        "coins",
+        "cancelled",
+        Some(true),
+        "The auction ended without a sale",
+        "Licytacja zakończona bez sprzedaży",
+    ),
+    (
+        "character",
+        "gold",
+        "expired",
+        None,
+        "The auction ended without a sale",
+        "Licytacja zakończona bez sprzedaży",
+    ),
+    (
+        "character",
+        "coins",
+        "annulled",
+        None,
+        "The auction ended without a sale",
+        "Licytacja zakończona bez sprzedaży",
+    ),
+    ("item", "gold", "active", None, "", ""),
+];
+
+async fn check_bid_standing(pool: &PgPool) -> TestResult {
+    let (seller, seller_cookie) = signed_in(pool).await?;
+    let (bidder, bidder_cookie) = signed_in(pool).await?;
+    let (rival, _) = signed_in(pool).await?;
+    let app = router(pool.clone(), true);
+    for (kind, currency, state, leads, en, pl) in STANDINGS {
+        let listing = Uuid::now_v7();
+        let leader = leads.map(|own| if own { bidder } else { rival });
+        sqlx::query(
+            "INSERT INTO bazaar_listings
+               (id,owner,kind,form,currency,price,accept_offers,ends_at,state,leader,leader_max,reservation)
+             VALUES ($1,$2,$3::text::bazaar_kind,'auction',$4::text::bazaar_currency,100,false,
+                     now()+interval '1 day',$5::text::bazaar_state,$6,
+                     CASE WHEN $6 IS NOT NULL THEN 913 END,CASE WHEN $6 IS NOT NULL THEN $1 END)",
+        )
+        .bind(listing)
+        .bind(seller)
+        .bind(kind)
+        .bind(currency)
+        .bind(state)
+        .bind(leader)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO bazaar_bids(id,listing_id,account,maximum,idempotency_key,leader,price,ends_at)
+             VALUES ($1,$2,$3,371,'standing-test',$3,100,now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(listing)
+        .bind(bidder)
+        .execute(pool)
+        .await?;
+        for (lang, expected) in [("en", en), ("pl", pl)] {
+            for (cookie, own_bid) in [(&bidder_cookie, true), (&seller_cookie, false)] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/{lang}/account/bazaar/activity?listing={listing}"))
+                            .header(header::COOKIE, cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 32768).await?.to_vec())?;
+                let shown = own_bid && !expected.is_empty();
+                assert_eq!(
+                    html.contains("data-standing"),
+                    shown,
+                    "{lang}: {kind} {state} {leads:?}"
+                );
+                assert_eq!(
+                    shown && html.contains(expected),
+                    shown,
+                    "{lang}: {kind} {state} {leads:?}"
+                );
+                // The rival's private maximum stays private.
+                assert!(!html.contains("913"));
+                assert!(!html.contains(&rival.to_string()));
+            }
         }
     }
     Ok(())
