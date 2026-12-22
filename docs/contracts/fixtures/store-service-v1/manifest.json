@@ -150,7 +150,13 @@
     "purchase-answer.accepted.json": {
       "schema": "purchase-answer.schema.json",
       "canonical_bytes": 480,
-      "sha256": "b59d11c9529216292845beba0f77207e6672914a2c8f31fa82504112f7cf83df"
+      "sha256": "e214ac56b079153c12d5ede4e27f91a65a352bed2bf7dc726dd0bb5ea2fb246f",
+      "request": "purchase-request.name-change.json"
+    },
+    "purchase-request.name-change.json": {
+      "schema": "../store-wire-v1/purchase-request.schema.json",
+      "canonical_bytes": 501,
+      "sha256": "235ac9170e04157f8201fd74314dd313c978986694e7cee91e5e9224846bf29f"
     }
   },
   "invalid_cases": [
@@ -285,7 +291,7 @@
       "body": {
         "contract_version": 1,
         "purchase_request_id": "0192b6a0-4c00-7000-8000-000000000422",
-        "request_digest": "6e01402822c3e0344dacd18eaf46161cd8bf9611f0627988367d375e057d971c",
+        "request_digest": "235ac9170e04157f8201fd74314dd313c978986694e7cee91e5e9224846bf29f",
         "result": "ACCEPTED",
         "order_id": "0192b6a0-4c00-7000-8000-000000000522",
         "currency": "COINS",
