@@ -109,8 +109,9 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
    const accepted=[];
    for(const [account,state] of portfolios) {
     if(faults.get(account)==='missing_lcfa'){complete=false;continue;}
-    const snapshot=await request(`${prefix}/native-account-characters`,state.raw,portfolio);
-    if(snapshot.status===200)accepted.push(state);
+    // An accepted revision is final. Repeating every roster would exhaust the rate limit.
+    if(!state.accepted)state.accepted=(await request(`${prefix}/native-account-characters`,state.raw,portfolio)).status===200;
+    if(state.accepted)accepted.push(state);
     else complete=false;
    }
    if(complete&&(accounts.size||portfolios.size)){

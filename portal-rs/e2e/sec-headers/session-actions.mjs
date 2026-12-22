@@ -1,7 +1,7 @@
 import { waitForLoginBudget } from '../helpers.mjs';
 import { postForm } from '../security/auth-fixtures.mjs';
 
-export const loginForm = 'main form[action$="/login"]';
+export const loginForm = 'main form:is([action$="/login"], [action*="/login?native_login="])';
 export const challengeForm = 'main form[action$="/mfa/challenge"]';
 export const logoutForm = 'form[action$="/logout"]';
 

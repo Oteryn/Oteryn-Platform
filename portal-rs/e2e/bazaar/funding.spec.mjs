@@ -18,6 +18,7 @@ const copy = {
     available: 'Available coins',
     reserved: 'Reserved coins',
     due: 'Amount due',
+    coins: 'Coins',
     deadline: 'Payment deadline (UTC)',
     awaiting: 'Awaiting payment',
     annulled: 'Annulled for nonpayment',
@@ -28,6 +29,7 @@ const copy = {
     available: 'Dostępne coiny',
     reserved: 'Zarezerwowane coiny',
     due: 'Kwota do zapłaty',
+    coins: 'Coiny',
     deadline: 'Termin płatności (UTC)',
     awaiting: 'Oczekuje na płatność',
     annulled: 'Unieważniona z powodu braku płatności',
@@ -103,13 +105,13 @@ async function wallet(actor, lang, available, reserved) {
   await expect(value(main, copy[lang].reserved)).toHaveText(String(reserved));
 }
 
-async function advanceClose(lot, hoursAgo = 0) {
+async function advanceClose(lot, secondsAgo = 1) {
   // Shift this fixture's auction close after the real bid. The worker still
   // creates the immutable payment window and runs all close/expiry mutations.
   const [row] = await query(
-    "UPDATE bazaar_listings SET ends_at=clock_timestamp()-interval '1 second'-$2::int*interval '1 hour' " +
+    "UPDATE bazaar_listings SET ends_at=clock_timestamp()-$2::int*interval '1 second' " +
     "WHERE id=$1 AND state='active' AND leader IS NOT NULL RETURNING ends_at",
-    [lot.id, hoursAgo],
+    [lot.id, secondsAgo],
   );
   expect(row?.ends_at).toBeInstanceOf(Date);
   return new Date(row.ends_at.getTime() + paymentWindowHours * 3_600_000);
@@ -197,7 +199,7 @@ fundingTest('an unfunded winner sees the remainder and deadline and pays from th
 
   const card = await listingState(buyer, lot, 'awaiting_payment');
   await expect(card.getByRole('status')).toHaveText(copy[lang].awaiting);
-  await expect(value(card, copy[lang].due)).toHaveText(`${startPrice - reserve} Coins`);
+  await expect(value(card, copy[lang].due)).toHaveText(`${startPrice - reserve} ${copy[lang].coins}`);
   const time = value(card, copy[lang].deadline).locator('time');
   await expect(time).toBeVisible();
   const rendered = await time.getAttribute('datetime');
@@ -232,7 +234,10 @@ fundingTest('nonpayment annuls the auction, forfeits the reserve and refunds the
   await credit(buyer, reserve);
   await bid(buyer, chargedLot);
   await wallet(buyer, lang, 0, reserve);
-  const deadline = await advanceClose(chargedLot, paymentWindowHours);
+  // Only a window that opened can expire with a forfeit, so leave enough time
+  // to observe it. A window past its deadline at the close takes the safe return.
+  const deadline = await advanceClose(chargedLot, paymentWindowHours * 3600 - 25);
+  await listingState(buyer, chargedLot, 'awaiting_payment');
   const card = await listingState(buyer, chargedLot, 'annulled');
   await expect(card.getByRole('status')).toHaveText(copy[lang].annulled);
   await expect(card.locator('button[value=pay]')).toHaveCount(0);
@@ -268,14 +273,20 @@ fundingTest('nonpayment annuls the auction, forfeits the reserve and refunds the
 fundingTest('a seller cannot cancel after the first accepted bid', async ({ auction }) => {
   const { buyer, seller, lot, lang } = auction;
   await credit(buyer, reserve);
-  await bid(buyer, lot);
   const { page } = seller;
+  // Open the cancel form before the bid. The page hides it afterwards, and the
+  // server must still refuse the form that the seller already has.
   expect((await page.goto(lot.url)).status()).toBe(200);
   const path = lot.url.replace('/bazaar/', '/account/bazaar/') + '/control';
+  await expect(page.locator(`main form[action="${path}"] button[value=cancel]`)).toBeVisible();
+  await bid(buyer, lot);
   const response = page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST');
   await action(page, `main form[action="${path}"]`, {}, 'cancel');
   expect((await response).status()).toBe(403);
   await expect(page.getByRole('status')).toHaveText(copy[lang].denied);
+  expect((await page.goto(lot.url)).status()).toBe(200);
+  await expect(page.locator(`[data-listing="${lot.id}"]`)).toHaveAttribute('data-state', 'active');
+  await expect(page.locator(`main form[action="${path}"]`)).toHaveCount(0);
   expect(await query(
     'SELECT l.state, l.leader, a.cancel_requested FROM bazaar_listings l ' +
     'JOIN bazaar_authority_assets a ON a.listing_id=l.id WHERE l.id=$1', [lot.id],
