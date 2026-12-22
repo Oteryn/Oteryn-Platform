@@ -150,7 +150,8 @@ export const builtInPermissions = {
   game_support: `admin.access ${viewer} ${gameSupport}`,
   game_master_senior: `admin.access ${viewer} ${gameSupport} game.player.manage game.player.value.write game.sanction.ban game.world.events
     game.economy.moderate game.sanction.enforce game.player.rename.staff game.player.outfit.correct
-    game.player.item.compensate game.player.item.confiscate`,
+    game.player.item.compensate game.player.item.confiscate game.player.deletion.status.read
+    game.player.transfer.placement`,
   game_operator: `admin.access ${viewer} ${operator}`,
   game_admin: `admin.access ${viewer} ${operator} game.world.admin game.node.admin game.db.admin game.staff.admin
     ops.playerdata_binding_conflict.read`,

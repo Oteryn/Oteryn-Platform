@@ -13,6 +13,8 @@ struct Fixture {
     owner: Uuid,
     world: Uuid,
     character: Uuid,
+    /// Whether the agent names the ledger entry of a placement.
+    ledger: std::sync::atomic::AtomicBool,
 }
 
 fn staff_reason() -> Action {
@@ -137,6 +139,7 @@ impl Fixture {
             owner,
             world,
             character,
+            ledger: true.into(),
         };
         fixture.refresh().await?;
         Ok(fixture)
@@ -231,10 +234,15 @@ impl Fixture {
         // Game worked inside the execution window, however late the receipt is.
         let completed =
             OffsetDateTime::now_utc().min(request.expires_at - Duration::milliseconds(1));
+        // Only a placement has to name the Game ledger.
+        let ledger = (request.operation == catalog::PLACEMENT && error.is_null())
+            .then(|| self.ledger.load(std::sync::atomic::Ordering::SeqCst))
+            .filter(|named| *named)
+            .map(|_| "ledger-1");
         let receipt = crate::control_http::tests::sign_envelope(json!({
             "request_id": id, "admin_operation_id": request.admin_operation_id,
             "status": status, "error": error, "result": result,
-            "dry_run_preview": preview, "game_ledger_id": null, "audit_event_ids": [],
+            "dry_run_preview": preview, "game_ledger_id": ledger, "audit_event_ids": [],
             "effective_revision": revision, "progress": null,
             "completed_at": stamp(completed)?,
             "agent_id": "agent-a", "agent_build": "phase2", "signature": "",

@@ -1,0 +1,36 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "succeeded",
+  "error": null,
+  "result": {
+    "events": [
+      {
+        "event_id": "019a5620-0000-7000-8000-000000000083",
+        "event_type": "case_linked_game_receipt",
+        "occurred_at": "2026-11-05T10:00:00.123456Z",
+        "redaction": "masked",
+        "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+        "source_revision": "1"
+      }
+    ],
+    "watermark": {
+      "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+      "source_revision": "2",
+      "covered_through": "2026-11-05T11:00:00Z"
+    },
+    "cut_state": "complete",
+    "next_cursor": "eyJhZnRlciI6IjEiLCJiaW5kaW5nIjoieTgtWkh2TDFvS255d0pKVGxBNEhoX00tcllUOUJfcENra3YxdUVlZHZIcyIsImN1dCI6IjIiLCJzaWduYXR1cmUiOiJLVmxHNGUxQXY2Mld3Qi1MUFo5YUs5NHo3WDRQY0pXaU5CckdhOG5kUlpzZWlVR2NzZnNnT3Y1MWpFZDZMak16SzRPTVNZMEpwWFhmU21CblhtelZEUSJ9"
+  },
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [
+    "019a5620-0000-7000-8000-000000000090"
+  ],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "1y9Etd4-SKqq9YJqB83Mp-mX4GIIhITmVE5rvwhUrwyCxkWCa5mF34_FWbcBQ5kS_ojnwg-AnQszJ51cGdklBg"
+}

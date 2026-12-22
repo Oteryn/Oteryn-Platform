@@ -46,16 +46,30 @@ impl ReplayDisclosure for Disclosure {
 
 #[tokio::test]
 async fn bridge_postgres_vector_706() -> Result<(), Box<dyn std::error::Error>> {
-    bridge_postgres_vector_706_with_settlement(false).await
+    bridge_postgres_vector_706_with_settlement(false, None).await
 }
 
 #[tokio::test]
 async fn bridge_postgres_flag_off_settles_and_links() -> Result<(), Box<dyn std::error::Error>> {
-    bridge_postgres_vector_706_with_settlement(true).await
+    bridge_postgres_vector_706_with_settlement(true, None).await
+}
+
+/// A replayed receipt that leaves the effect unknown settles nothing either.
+#[tokio::test]
+async fn bridge_postgres_unconfirmed_termination_settles_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    bridge_postgres_vector_706_with_settlement(false, Some("SESSION_TERMINATION_UNCONFIRMED")).await
+}
+
+#[tokio::test]
+async fn bridge_postgres_replayed_domain_refusal_settles() -> Result<(), Box<dyn std::error::Error>>
+{
+    bridge_postgres_vector_706_with_settlement(false, Some("CHAR_CMD_NAME_UNAVAILABLE")).await
 }
 
 async fn bridge_postgres_vector_706_with_settlement(
     settle_with_legacy: bool,
+    replayed_refusal: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::control::control_http::{
         AgentBinding, router_with_dispatch,
@@ -468,6 +482,11 @@ async fn bridge_postgres_vector_706_with_settlement(
         receipt["effective_revision"] = Value::Null;
         receipt["completed_at"] = json!("2026-11-05T12:00:10Z");
         receipt["result"] = node_fixture["result"].clone();
+        if let Some(code) = replayed_refusal {
+            receipt["status"] = json!("failed");
+            receipt["result"] = Value::Null;
+            receipt["error"] = json!({"code":code,"message":"Refused","retryable":false});
+        }
         receipt["signature"] = json!(URL_SAFE_NO_PAD.encode(result_key
             .sign(&signer::adm_x1_signing_bytes(&receipt)?).to_bytes()));
         let receipt = canonical::encode_wire(&receipt)?;
@@ -585,6 +604,19 @@ async fn bridge_postgres_vector_706_with_settlement(
             "status":"recorded","disposition_id":historical["disposition_id"],
             "dispatch_ref":reference.to_string(),"body_sha256":body_hash,
         }))?;
+        if replayed_refusal == Some("SESSION_TERMINATION_UNCONFIRMED") {
+            assert_eq!(publish().await?.status(), StatusCode::BAD_REQUEST);
+            let untouched: (String, Option<String>, i64, i64) = sqlx::query_as(
+                "SELECT r.status,d.outcome,
+                    (SELECT count(*) FROM admin_control_results WHERE request_id=r.request_id),
+                    (SELECT count(*) FROM admin_control_dispositions WHERE dispatch_ref=$2)
+                 FROM admin_control_requests r
+                 JOIN admin_control_deliveries d ON d.logical_request_id=r.request_id
+                 WHERE r.request_id=$1 AND d.dispatch_ref=$2",
+            ).bind(node_id).bind(reference).fetch_one(&db.pool).await?;
+            assert_eq!(untouched, ("delivered".into(), None, 0, 0));
+            return Ok(());
+        }
         for _ in 0..2 {
             let response = publish().await?;
             assert_eq!(response.status(), StatusCode::OK);
@@ -598,7 +630,8 @@ async fn bridge_postgres_vector_706_with_settlement(
              JOIN admin_control_dispositions s USING (environment, dispatch_ref)
              WHERE r.request_id=$1 AND d.dispatch_ref=$2",
         ).bind(node_id).bind(reference).fetch_one(&db.pool).await?;
-        assert_eq!(settled, ("succeeded".into(), "historical_replay".into(), 1, expected_ack));
+        let status = if replayed_refusal.is_some() { "failed" } else { "succeeded" };
+        assert_eq!(settled, (status.into(), "historical_replay".into(), 1, expected_ack));
         sqlx::query("DELETE FROM web_sessions WHERE session_id=$1").bind(session).execute(&db.pool).await?;
         assert_eq!(publish().await?.status(), StatusCode::FORBIDDEN);
         assert!(sqlx::query_scalar::<_, bool>(

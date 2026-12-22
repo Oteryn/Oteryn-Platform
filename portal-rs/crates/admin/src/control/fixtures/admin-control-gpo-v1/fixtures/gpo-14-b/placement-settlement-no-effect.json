@@ -1,0 +1,22 @@
+{
+  "evidence": {
+    "admin_operation_id": "019a0ea7-0000-7000-8000-000000000008",
+    "contract": "oteryn.character-placement-settlement.v1",
+    "current_agent_id": "game-agent-staging",
+    "current_owner_epoch": 5,
+    "intent_digest": "Maj8-m8GX3qQ971et992PWu8fqqzgPudORQh0uvK5NQ",
+    "issuer": "platform/staging",
+    "outcome": {
+      "receipt": {
+        "closed_at": "2026-11-28T00:05:01Z",
+        "ledger_id": "019a0ea7-0000-7000-8000-000000000012",
+        "reason": "ADM_EXPIRED"
+      },
+      "status": "no_effect"
+    },
+    "recovery_event_id": "019a0ea7-0000-7000-8000-000000000013",
+    "recovery_generation": "8",
+    "request_id": "019a0ea7-0000-7000-8000-00000000000e"
+  },
+  "signature": "gAmVy5cQuB29aUquRyOhueRvZkDTlcoUPc_I-pecxPev16AahNU-DmvKSXFww-D6g8hxf6snkYk1xxikOfuJBg"
+}

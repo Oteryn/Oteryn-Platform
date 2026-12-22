@@ -1,0 +1,25 @@
+{
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "agent_build": "test-build",
+  "agent_id": "test-agent",
+  "audit_event_ids": [],
+  "completed_at": "2026-11-05T12:00:00Z",
+  "dry_run_preview": null,
+  "effective_revision": null,
+  "error": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000002",
+  "progress": null,
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "result": {
+    "character_revision": "3",
+    "deletion_effective_at": "1793879999",
+    "finalized_at": "1793880000",
+    "lifecycle": "DELETED",
+    "projection_epoch": "1",
+    "projection_revision": "3",
+    "source_observed_at": "1793880000",
+    "tombstone_ref": "019a5620-0000-7000-8000-000000000014"
+  },
+  "signature": "Ti-P_sGOZBrtqK6SuWdHtgagkS-EK4FRZeJsi2Qz2zsS21B55NEXWRJjudKqvnNXinkF2SiZ6vimTsIyRzWRBw",
+  "status": "succeeded"
+}

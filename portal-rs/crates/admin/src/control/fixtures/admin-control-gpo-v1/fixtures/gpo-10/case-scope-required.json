@@ -1,0 +1,20 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "rejected",
+  "error": {
+    "code": "CASE_SCOPE_REQUIRED",
+    "message": "CaseScopeRequired",
+    "retryable": false
+  },
+  "result": null,
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "s06VMDOK4DKqXzTHAfIjNmD04XRAF5mDIt5eH8dhxl8-ZFYS9iPPJUq5IOYaaw_Ac4iCAy6RXINwkhZewFFLAw"
+}

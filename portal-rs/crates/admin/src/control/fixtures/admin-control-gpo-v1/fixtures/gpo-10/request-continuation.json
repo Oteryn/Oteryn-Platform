@@ -1,0 +1,49 @@
+{
+  "contract": "oteryn.admin-control.v1",
+  "request_id": "019a5620-0000-7000-8000-000000000002",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000002",
+  "operation": "incident.evidence.timeline.list",
+  "operation_version": 1,
+  "kind": "query",
+  "target": {
+    "world_id": "019a5620-0000-7000-8000-000000000011",
+    "node_id": null,
+    "character_id": null,
+    "account_ref": null
+  },
+  "params": {
+    "case_id": "019a5620-0000-7000-8000-000000000081",
+    "world_id": "019a5620-0000-7000-8000-000000000011",
+    "subject_type": "character",
+    "subject_id": "019a5620-0000-7000-8000-000000000031",
+    "event_families": [
+      "case_linked_game_receipt"
+    ],
+    "from": "2026-11-04T12:00:00Z",
+    "through": "2026-11-05T11:00:00Z",
+    "page_size": 1,
+    "cursor": "eyJhZnRlciI6IjEiLCJiaW5kaW5nIjoieTgtWkh2TDFvS255d0pKVGxBNEhoX00tcllUOUJfcENra3YxdUVlZHZIcyIsImN1dCI6IjIiLCJzaWduYXR1cmUiOiJLVmxHNGUxQXY2Mld3Qi1MUFo5YUs5NHo3WDRQY0pXaU5CckdhOG5kUlpzZWlVR2NzZnNnT3Y1MWpFZDZMak16SzRPTVNZMEpwWFhmU21CblhtelZEUSJ9",
+    "retention_scope_ref": "019a5620-0000-7000-8000-000000000082",
+    "include_restricted": false
+  },
+  "dry_run": false,
+  "actor": {
+    "admin_id": "a-17",
+    "roles": [
+      "game_investigator"
+    ],
+    "permission": "game.incident.evidence.read",
+    "mfa_at": "2026-11-05T11:59:00Z",
+    "step_up_at": null,
+    "ip_hash": "test-hash",
+    "session_ref": "test-session"
+  },
+  "reason": null,
+  "approvals": [],
+  "risk_class": "R1",
+  "issued_at": "2026-11-05T12:00:00Z",
+  "expires_at": "2026-11-05T12:01:00Z",
+  "nonce": "AgICAgICAgICAgICAgICAg",
+  "signer_key_id": "platform-admin-signer-1",
+  "signature": "U_7LSlk-JMyqXzm_BE6tAELHBzDRTTZyrMZSvKtUd0dTSSG2Cdsb5HrewPU-tXm6hC3RhRA-SV3Tv_Xje4-kBg"
+}

@@ -1,0 +1,13 @@
+{
+  "admin_operation_id": "019a0ea7-0000-7000-8000-000000000008",
+  "contract": "oteryn.admin-effect-ledger.v1",
+  "current_agent_id": "game-agent-staging",
+  "current_owner_epoch": 5,
+  "intent_digest": "Maj8-m8GX3qQ971et992PWu8fqqzgPudORQh0uvK5NQ",
+  "issuer": "platform/staging",
+  "original_agent_id": "game-agent-staging",
+  "original_owner_epoch": 5,
+  "receipt": null,
+  "request_id": "019a0ea7-0000-7000-8000-00000000000e",
+  "status": "issued_unknown"
+}
