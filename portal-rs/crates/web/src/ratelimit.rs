@@ -339,6 +339,10 @@ impl RateLimiter {
     /// even on success and cannot be reset with a known password.
     pub async fn accept_login_password(&self, charge: LoginCharge) -> Result<(), Denial> {
         let policy = NamedPolicy::IdentityLogin;
+        // A dead pooled connection must not leave a verified password counted.
+        let mut connection = oteryn_db::tested_connection(&self.pool)
+            .await
+            .map_err(|_| self.unavailable(policy))?;
         sqlx::query(
             "WITH slot AS MATERIALIZED (
                  SELECT limiter_name, key_hash, window_start, count
@@ -362,10 +366,19 @@ impl RateLimiter {
         .bind(charge.hash)
         .bind(charge.epoch)
         .bind(policy.window_seconds())
-        .execute(&self.pool)
+        .execute(&mut *connection)
         .await
         .map_err(|_| self.unavailable(policy))?;
         Ok(())
+    }
+
+    /// Return the email/IP slot of an attempt that a closed database connection
+    /// left unanswered. Every other failure stays counted.
+    pub async fn release_unanswered_login(&self, charge: LoginCharge, error: &sqlx::Error) {
+        if oteryn_db::connection_lost(error) {
+            // The request already fails as unavailable; a failure here is logged.
+            self.accept_login_password(charge).await.ok();
+        }
     }
 
     async fn check_pair(

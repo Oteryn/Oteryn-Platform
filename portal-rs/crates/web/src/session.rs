@@ -1794,9 +1794,9 @@ async fn with_session(
                             let native =
                                 match session.superseded_native_restart(request.uri()).await {
                                     Ok(native) => native,
-                                    Err(_) => {
+                                    Err(error) => {
                                         return (
-                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            failure_status(&error),
                                             [(header::CACHE_CONTROL, "private, no-store")],
                                         )
                                             .into_response();
@@ -1812,7 +1812,7 @@ async fn with_session(
                         Ok(true) if oauth_restart => None,
                         Ok(true) => Some(StatusCode::CONFLICT),
                         Ok(false) => None,
-                        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
+                        Err(error) => Some(failure_status(&error)),
                     }
                 } else {
                     None
@@ -1902,7 +1902,15 @@ async fn with_session(
         {
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => failure_status(&error).into_response(),
+    }
+}
+/// A request that met a closed database connection may be sent again.
+fn failure_status(error: &sqlx::Error) -> StatusCode {
+    if oteryn_db::connection_lost(error) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 fn refresh_timed_out(error: &sqlx::Error) -> bool {
@@ -2281,7 +2289,7 @@ pub async fn read_only_middleware(
         Err(sqlx::Error::Protocol(message)) if message == "invalid session cookie" => {
             StatusCode::BAD_REQUEST.into_response()
         }
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => failure_status(&error).into_response(),
     }
 }
 

@@ -86,6 +86,9 @@ enum Plan {
 /// Connection limit of a pool when the deployment names none.
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 16;
 
+/// A pooled connection that rested at least this long is tested before reuse.
+const CHECK_AFTER_IDLE: Duration = Duration::from_secs(5);
+
 /// Creates a lazily connecting pool, so the web process starts without a reachable database.
 pub fn lazy_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
     lazy_pool_sized(database_url, DEFAULT_MAX_CONNECTIONS)
@@ -98,11 +101,57 @@ pub fn lazy_pool_sized(database_url: &str, max_connections: u32) -> Result<PgPoo
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(24);
-    Ok(PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect_lazy_with(
+    Ok(
+        pool_options(max_connections, CHECK_AFTER_IDLE).connect_lazy_with(
             options.options([("oteryn.wallet_sensitive_hold_hours", hold_hours.to_string())]),
-        ))
+        ),
+    )
+}
+
+/// The pool already tests a connection when it is returned, so testing it again
+/// moments later only adds a round trip. After a database restart a recently used
+/// connection can therefore fail once; [`connection_lost`] recognizes that error.
+fn pool_options(max_connections: u32, check_after: Duration) -> PgPoolOptions {
+    use sqlx::Connection;
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .test_before_acquire(false)
+        .before_acquire(move |connection, usage| {
+            Box::pin(async move {
+                if usage.idle_for >= check_after {
+                    // An error discards the connection and the pool takes another.
+                    connection.ping().await?;
+                }
+                Ok(true)
+            })
+        })
+}
+
+/// A connection that answered just now, for work that must not be lost to one
+/// the server has already closed.
+pub async fn tested_connection(pool: &PgPool) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    use sqlx::Connection;
+    // Every pooled connection may be dead; the last round opens a new one.
+    for _ in 0..pool.options().get_max_connections() {
+        let mut connection = pool.acquire().await?;
+        if connection.ping().await.is_ok() {
+            return Ok(connection);
+        }
+        connection.close_on_drop();
+    }
+    pool.acquire().await
+}
+
+/// The server closed the connection or is restarting: the statement has no
+/// answer, and a new attempt on another connection can succeed.
+pub fn connection_lost(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(error) => error
+            .code()
+            .is_some_and(|code| code.starts_with("08") || code.starts_with("57P0")),
+        _ => false,
+    }
 }
 
 /// Run database work within one acquisition and execution deadline, then
@@ -506,6 +555,89 @@ mod tests {
         sorted.sort_unstable();
         assert!(!versions.is_empty());
         assert_eq!(versions, sorted);
+    }
+
+    /// One pooled connection, returned to the pool and then closed by the server.
+    async fn pool_with_closed_connection(
+        url: &str,
+        check_after: Duration,
+    ) -> Result<PgPool, Box<dyn std::error::Error>> {
+        let admin = PgPool::connect(url).await?;
+        let pool = pool_options(1, check_after).connect(url).await?;
+        let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pool.num_idle() != 1 {
+                tokio::task::yield_now().await;
+            }
+            sqlx::query("SELECT pg_terminate_backend($1)")
+                .bind(backend)
+                .execute(&admin)
+                .await?;
+            while sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)")
+                .bind(backend)
+                .fetch_one(&admin)
+                .await?
+            {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, sqlx::Error>(())
+        })
+        .await??;
+        admin.close().await;
+        Ok(pool)
+    }
+
+    #[tokio::test]
+    async fn postgres_recent_connection_is_reused_without_a_test()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let pool = pool_with_closed_connection(&url, Duration::from_secs(3600)).await?;
+        let lost = sqlx::query("SELECT 1").execute(&pool).await;
+        assert!(lost.is_err_and(|error| connection_lost(&error)));
+        // The failed connection is discarded; the next request gets a new one.
+        sqlx::query("SELECT 1").execute(&pool).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_rested_connection_is_tested_before_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let pool = pool_with_closed_connection(&url, Duration::ZERO).await?;
+        sqlx::query("SELECT 1").execute(&pool).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_tested_connection_replaces_a_closed_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let pool = pool_with_closed_connection(&url, Duration::from_secs(3600)).await?;
+        let mut connection = tested_connection(&pool).await?;
+        sqlx::query("SELECT 1").execute(&mut *connection).await?;
+        drop(connection);
+        pool.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_lost_connection_is_recognized() {
+        assert_eq!(CHECK_AFTER_IDLE, Duration::from_secs(5));
+        assert!(connection_lost(&sqlx::Error::Io(
+            std::io::ErrorKind::UnexpectedEof.into()
+        )));
+        assert!(!connection_lost(&sqlx::Error::PoolTimedOut));
+        assert!(!connection_lost(&sqlx::Error::RowNotFound));
     }
 }
 

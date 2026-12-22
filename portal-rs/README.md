@@ -31,6 +31,10 @@ up to 4 in the two lazy fence pools (2 each) of the public deaths and online pag
 long-lived sessions for the email-change presence (when email change is on) and the
 native Store catalogue pin (once a native Store request needs it).
 
+A pooled connection used within the last 5 seconds is not tested again before reuse.
+After a database restart the first requests can therefore answer 503 once per
+connection; a sign-in refused this way is not counted as an attempt.
+
 `OTERYN_NATIVE_TLS_MAX_CONNECTIONS` (optional, a whole number from 1 to 4096, default
 64) limits the open connections of the direct TLS listener for remembered devices. An
 empty value means the default; any other value stops `serve`. A connection over the limit
