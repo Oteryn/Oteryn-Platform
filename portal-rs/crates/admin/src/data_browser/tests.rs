@@ -59,7 +59,7 @@ fn validates_exact_catalog_identifiers() -> Result<(), Error> {
             pk_position: None,
             binary: false,
         }],
-        reviewed: |_, _| true,
+        reviewed: |_, _| catalog::Access::Editable,
     };
     assert_eq!(catalog::match_table(&table.name, "Rows")?, "Rows");
     let (_, column) = table.column("First\"Name")?;
@@ -109,7 +109,7 @@ fn masks_known_columns_that_embed_credentials() {
                 pk_position: None,
                 binary: false,
             }],
-            reviewed: |_, _| true,
+            reviewed: |_, _| catalog::Access::Editable,
         };
         assert!(table.masked(&table.columns[0]));
         assert!(!table.writable(&table.columns[0], false));
@@ -137,12 +137,15 @@ fn unlisted_columns_are_masked_and_read_only() {
         let column = &table.columns[0];
         let masked = table.masked(column);
         for insert in [false, true] {
-            assert_eq!(table.writable(column, insert), !masked);
+            assert_eq!(
+                table.writable(column, insert),
+                catalog::reviewed(&table.name, &column.name) == catalog::Access::Editable
+            );
         }
         masked
     };
-    assert!(!masked("tickets", "status"));
-    assert!(masked("tickets", "added_by_a_later_migration"));
+    assert!(!masked("accounts", "status"));
+    assert!(masked("accounts", "added_by_a_later_migration"));
     assert!(masked("table_added_by_a_later_migration", "status"));
     // The season pass takes no staff edit at all: a deleted row could be earned
     // or claimed again. Correct answers earn its points.
@@ -164,7 +167,7 @@ fn unlisted_columns_are_masked_and_read_only() {
             assert!(masked(table, column), "{table}.{column}");
         }
         assert!(
-            catalog::listed_columns().all(|(listed, _)| listed != table),
+            catalog::listed_columns().all(|(listed, ..)| listed != table),
             "{table} takes edits, inserts and deletes"
         );
     }
@@ -173,48 +176,55 @@ fn unlisted_columns_are_masked_and_read_only() {
     for listed in catalog::listed_columns() {
         assert!(!masked(listed.0, listed.1), "{listed:?} is never shown");
         assert!(
-            previous.is_none_or(|(table, _)| table <= listed.0),
+            previous.is_none_or(|(table, ..)| table <= listed.0),
             "keep columns.txt sorted by table: {listed:?}"
         );
         previous = Some(listed);
     }
 }
 
-/// Tables the browser never changes: each has its own checked process.
-/// A name ending in `*` covers every table that starts with it, also later ones.
-const CLOSED: &[&str] = &[
-    // Accounts: credentials, recovery, sessions, sign-in and login tickets.
+/// Credentials, sessions, recovery, tickets and usable links are never shown, and
+/// the season pass has no staff view. A name ending in `*` covers every table that
+/// starts with it, also later ones.
+const UNLISTED: &[&str] = &[
     "account_backup_emails",
     "account_email_change_mail",
     "account_email_changes",
     "account_email_tokens",
-    "account_mfa_tokens",
-    "account_mfa_totp",
+    "account_mfa_*",
     "account_passkeys",
     "account_password_resets",
     "account_recovery_*",
-    "accounts",
     "credential_security_events",
     "device_session*",
     "game_login_tickets",
     "game_ticket_budgets",
-    "identity_*",
     "native_admission*",
-    "native_assignment_epoch_locks",
     "native_evidence*",
-    "native_game_signing_*",
     "native_login_*",
-    "native_play_generations",
     "native_recover*",
-    "native_scope_assignments",
     "oauth_*",
+    "pass_*",
     "passkey_ceremonies",
     "player_mfa_reset_requests",
+    "puzzles_answers",
     "registration_password_ranges",
     "registration_work",
-    "security_events",
     "stats_watch_access",
+    "support_mfa_reset_evidence",
     "web_*",
+];
+
+/// Tables that staff may read but not change here: each has its own checked process.
+const READ_ONLY: &[&str] = &[
+    // Accounts and what decides who signs in.
+    "accounts",
+    "identity_*",
+    "native_assignment_epoch_locks",
+    "native_game_signing_*",
+    "native_play_generations",
+    "native_scope_assignments",
+    "security_events",
     // Staff rights, approvals and staff commands to the game.
     "account_roles",
     "admin_approvals",
@@ -296,8 +306,8 @@ const CLOSED: &[&str] = &[
     "status_publications",
 ];
 
-/// Reviewed tables inside a closed family: saved searches, reports and statistics.
-const OPEN: &[&str] = &[
+/// Editable tables inside a read-only family: saved searches, reports and statistics.
+const EDITABLE: &[&str] = &[
     "admin_control_health",
     "bazaar_character_sale_facts",
     "bazaar_character_valuation_cache",
@@ -311,25 +321,59 @@ const OPEN: &[&str] = &[
     "referral_email_refusals",
 ];
 
+fn matches(names: &[&str], table: &str) -> bool {
+    names.iter().any(|name| match name.strip_suffix('*') {
+        Some(family) => table.starts_with(family),
+        None => table == *name,
+    })
+}
+
 #[test]
-fn tables_with_a_checked_process_stay_closed() {
-    let closed = |table: &str| {
-        !OPEN.contains(&table)
-            && CLOSED.iter().any(|name| match name.strip_suffix('*') {
-                Some(family) => table.starts_with(family),
-                None => table == *name,
-            })
+fn tables_with_a_checked_process_are_not_writable() {
+    for (table, column, access) in catalog::listed_columns() {
+        assert!(!matches(UNLISTED, table), "{table}.{column} is shown");
+        let expected = if matches(READ_ONLY, table) && !EDITABLE.contains(&table) {
+            catalog::Access::ReadOnly
+        } else {
+            catalog::Access::Editable
+        };
+        assert_eq!(access, expected, "{table}.{column}");
+    }
+    for name in READ_ONLY.iter().chain(EDITABLE) {
+        assert!(
+            catalog::listed_columns().any(|(table, ..)| matches(&[*name], table)),
+            "{name} covers no listed table"
+        );
+    }
+    // These identifiers open an invitation. The rest of the row stays readable.
+    for (table, column) in [
+        ("referral_email_invitations", "id"),
+        ("referral_email_attempts", "invitation_id"),
+        ("referral_links", "code"),
+    ] {
+        assert_eq!(catalog::reviewed(table, column), catalog::Access::Masked);
+    }
+}
+
+#[test]
+fn read_only_tables_show_values_and_take_no_change() -> Result<(), Error> {
+    let table = catalog::Table {
+        name: "accounts".into(),
+        partitioned: false,
+        columns: vec![catalog::Column {
+            name: "status".into(),
+            cast: "text".into(),
+            nullable: true,
+            generated: false,
+            identity_always: false,
+            pk_position: None,
+            binary: false,
+        }],
+        reviewed: catalog::reviewed,
     };
-    for (table, column) in catalog::listed_columns() {
-        assert!(
-            !closed(table),
-            "{table}.{column} takes edits, inserts and deletes"
-        );
-    }
-    for table in OPEN {
-        assert!(
-            catalog::listed_columns().any(|(listed, _)| listed == *table),
-            "{table} is not listed, remove the exception"
-        );
-    }
+    let (_, column) = table.column("status")?;
+    assert!(!table.masked(column));
+    assert!(!table.editable());
+    assert!(!table.writable(column, false) && !table.writable(column, true));
+    Ok(())
 }
