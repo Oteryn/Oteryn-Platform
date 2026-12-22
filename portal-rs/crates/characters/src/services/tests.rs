@@ -6878,3 +6878,87 @@ async fn postgres_staff_view_needs_a_live_active_and_free_character() {
     assert!(matches!(view(idle, stale).await, Err(Error::Unavailable)));
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_sex_change_waits_for_a_paid_store_change() {
+    use crate::commands::{Error as CommandError, services as wire};
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let character = Uuid::now_v7();
+    let paid = Uuid::now_v7();
+    let mut tx = db.pool.begin().await.unwrap();
+    // Only the rows that the check reads: catalogue and wallet parents stay out.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for insert in [
+        "INSERT INTO store_orders(order_id,purchase_request_id,account_id,character_id,world_id,
+             wallet_operation_id,wallet_idempotency_key,currency,total_price)
+         VALUES ($1,$1,$1,$2,$1,$1,'paid','COINS',250)",
+        "INSERT INTO store_order_lines(line_id,order_id,catalog_revision,offer_key,quantity,unit_price)
+         SELECT $1,$1,'revision','offer',1,250 WHERE $2::uuid IS NOT NULL",
+        "INSERT INTO store_fulfilment_units(entitlement_id,line_id,unit_index,account_id,product_id,
+             product_version,unit_kind,grant_key,grant_revision,quantity)
+         SELECT $1,$1,0,$1,'service','1','SERVICE','store:character-name-change','1',1
+         WHERE $2::uuid IS NOT NULL",
+        "INSERT INTO store_operations(operation_id,issuer_authority,operation_kind,entitlement_id,
+             intent_bytes,binding_digest)
+         SELECT $1,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$1,'x',repeat('a',64)
+         WHERE $2::uuid IS NOT NULL",
+    ] {
+        sqlx::query(insert)
+            .bind(paid)
+            .bind(character)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SET LOCAL session_replication_role=origin")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    for (subject, state, free) in [
+        (character, "PENDING", false),
+        (character, "REOPENED", false),
+        (Uuid::now_v7(), "PENDING", true),
+        (character, "COMMITTED", true),
+    ] {
+        sqlx::query("UPDATE store_operations SET state=$1")
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let intent = wire::Intent {
+            character_id: subject,
+            account_id: Uuid::now_v7(),
+            expected_character_revision: 1,
+            action: wire::OptionalAction::SexChange {
+                requested_sex: crate::commands::Sex::Female,
+            },
+        };
+        let sent = wire::enqueue_optional_in(
+            &mut tx,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            expires,
+            &intent,
+            wire::OptionalCapabilities::from_configured(&[wire::SEX_CHANGE_CAPABILITY]),
+        )
+        .await;
+        if free {
+            sent.unwrap();
+        } else {
+            assert!(matches!(sent, Err(CommandError::Conflict)), "{state}");
+        }
+    }
+    tx.rollback().await.unwrap();
+    db.close().await;
+}

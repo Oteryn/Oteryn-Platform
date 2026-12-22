@@ -1,7 +1,9 @@
 use oteryn_wallet::{
     AccountState, AccountStateReader, AdjustmentAudit, AdjustmentKind, AuditHook, Error, Ledger,
-    PurchaseCapture, PurchaseLot, PurchasePolicy, Receipt, Refusal, TransferBlockCheck,
-    TransferPermission, WalletFlags, outstanding_debt, purchase_maturity_receipt_in,
+    MAX_BALANCE, PurchaseCapture, PurchaseLot, PurchasePolicy, Receipt, Refusal,
+    TransferBlockCheck, TransferPermission, WalletFlags, outstanding_debt,
+    purchase_maturity_receipt_in, refund_store_service_in, release_store_service_in,
+    reserve_store_service_in,
 };
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, postgres::PgPoolOptions};
 use time::{Duration, OffsetDateTime};
@@ -103,6 +105,18 @@ impl Fixture {
         self.pool.close().await;
         oteryn_db::test_support::drop_fixture_schema(&self.admin, &self.schema).await?;
         self.admin.close().await;
+        Ok(())
+    }
+
+    async fn account(&self) -> TestResult {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,created_at)
+             VALUES($1,$2,'x','active','en',now())",
+        )
+        .bind(self.payer)
+        .bind(format!("{}@example.test", self.payer))
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -455,6 +469,258 @@ async fn concurrent_own_use_transfer_and_reserve_at_maturity_conserve_lots() -> 
     assert_eq!(db.split(db.payer).await?, (0, 80, 0));
     assert_eq!(db.split(recipient).await?, (0, 40, 0));
     db.close().await
+}
+
+#[tokio::test]
+async fn store_service_refund_restores_its_lots_once_and_shares_the_refund_limit() -> TestResult {
+    let db = Fixture::open().await?;
+    db.account().await?;
+    let (short, long) = (Uuid::now_v7(), Uuid::now_v7());
+    db.credit(short, db.capture_time - Duration::days(1), 100, CARD, false)
+        .await?;
+    db.credit(long, db.capture_time, 60, BOLETO, false).await?;
+    let lots = "SELECT purchase_id,remaining,matures_at FROM wallet_purchase_lots
+                ORDER BY purchase_id";
+    let before: Vec<(Uuid, i64, OffsetDateTime)> = sqlx::query_as(lots).fetch_all(&db.pool).await?;
+    let store = db
+        .ledger
+        .clone()
+        .with_adjustment_kind(AdjustmentKind::StoreOwnUse);
+    let (purchase, other) = (Uuid::now_v7(), Uuid::now_v7());
+    for (key, amount) in [(purchase, 110), (other, 20)] {
+        let mut tx = db.pool.begin().await?;
+        store
+            .adjust_in(
+                &mut tx,
+                key,
+                db.payer,
+                -amount,
+                db.payer,
+                &format!("store-purchase:{key}"),
+            )
+            .await?;
+        tx.commit().await?;
+        if key == purchase {
+            assert_eq!(db.split(db.payer).await?.0, 50);
+        }
+    }
+
+    // An unknown account, more than the debit and a source that is no Store
+    // purchase move nothing.
+    for (account, source, amount, expected) in [
+        (Uuid::now_v7(), purchase, 110, Refusal::AccountDenied),
+        (db.payer, purchase, 111, Refusal::InsufficientFunds),
+        (db.payer, short, 10, Refusal::InsufficientFunds),
+    ] {
+        let mut tx = db.pool.begin().await?;
+        let refused = refund_store_service_in(&mut tx, Uuid::now_v7(), account, source, amount)
+            .await
+            .err();
+        assert!(matches!(refused, Some(Error::Refused(reason)) if reason == expected));
+        tx.rollback().await?;
+    }
+
+    let entitlement = Uuid::now_v7();
+    for _ in 0..2 {
+        let mut tx = db.pool.begin().await?;
+        refund_store_service_in(&mut tx, entitlement, db.payer, purchase, 110).await?;
+        tx.commit().await?;
+        assert_eq!(db.split(db.payer).await?, (140, 0, 0));
+    }
+    let operation: (String, i64, Uuid, String) =
+        sqlx::query_as("SELECT kind,amount,reference_id,reason FROM wallet_operations WHERE id=$1")
+            .bind(entitlement)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(
+        operation,
+        (
+            "store_reversal".into(),
+            110,
+            purchase,
+            format!("store-service-refund:{entitlement}")
+        )
+    );
+    // The same key with another amount is a conflict, and the ordinary refund
+    // of the same debit finds nothing left.
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        refund_store_service_in(&mut tx, entitlement, db.payer, purchase, 109).await,
+        Err(Error::Refused(Refusal::IdempotencyConflict))
+    ));
+    tx.rollback().await?;
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        db.ledger
+            .refund_in(&mut tx, Uuid::now_v7(), db.payer, purchase, 1)
+            .await,
+        Err(Error::Refused(Refusal::InsufficientFunds))
+    ));
+    tx.rollback().await?;
+
+    // Both debits returned: every lot has its coins and its own maturity back.
+    let mut tx = db.pool.begin().await?;
+    refund_store_service_in(&mut tx, Uuid::now_v7(), db.payer, other, 20).await?;
+    tx.commit().await?;
+    let after: Vec<(Uuid, i64, OffsetDateTime)> = sqlx::query_as(lots).fetch_all(&db.pool).await?;
+    assert_eq!(after, before);
+    db.close().await
+}
+
+#[tokio::test]
+async fn store_service_refund_uses_its_reserved_room_or_reports_a_full_balance() -> TestResult {
+    let db = Fixture::open().await?;
+    db.account().await?;
+    db.credit(Uuid::now_v7(), db.capture_time, 100, CARD, false)
+        .await?;
+    let (purchase, reserved, unreserved) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let mut tx = db.pool.begin().await?;
+    db.ledger
+        .clone()
+        .with_adjustment_kind(AdjustmentKind::StoreOwnUse)
+        .adjust_in(
+            &mut tx,
+            purchase,
+            db.payer,
+            -100,
+            db.payer,
+            &format!("store-purchase:{purchase}"),
+        )
+        .await?;
+    assert!(reserve_store_service_in(&mut tx, reserved, db.payer, 60).await?);
+    tx.commit().await?;
+    // Another credit cannot use the promised room.
+    let fill = MAX_BALANCE - 60;
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        db.ledger
+            .adjust_in(
+                &mut tx,
+                Uuid::now_v7(),
+                db.payer,
+                fill + 1,
+                db.payer,
+                "fill"
+            )
+            .await,
+        Err(Error::Refused(Refusal::Overflow))
+    ));
+    tx.rollback().await?;
+    let mut tx = db.pool.begin().await?;
+    db.ledger
+        .adjust_in(&mut tx, Uuid::now_v7(), db.payer, fill, db.payer, "fill")
+        .await?;
+    assert!(!reserve_store_service_in(&mut tx, unreserved, db.payer, 40).await?);
+    tx.commit().await?;
+
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        refund_store_service_in(&mut tx, unreserved, db.payer, purchase, 40).await,
+        Err(Error::Refused(Refusal::Overflow))
+    ));
+    tx.rollback().await?;
+    let mut tx = db.pool.begin().await?;
+    refund_store_service_in(&mut tx, reserved, db.payer, purchase, 60).await?;
+    tx.commit().await?;
+    let state: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1),
+                (SELECT count(*) FROM wallet_incoming_capacity)",
+    )
+    .bind(db.payer)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, (MAX_BALANCE, 0));
+
+    // An applied service gives its room back once, and only its own.
+    let mut tx = db.pool.begin().await?;
+    db.ledger
+        .adjust_in(&mut tx, Uuid::now_v7(), db.payer, -40, db.payer, "spend")
+        .await?;
+    assert!(reserve_store_service_in(&mut tx, unreserved, db.payer, 40).await?);
+    let mut room = Vec::new();
+    for entitlement in [reserved, unreserved, unreserved] {
+        release_store_service_in(&mut tx, entitlement, db.payer).await?;
+        room.push(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM wallet_incoming_capacity")
+                .fetch_one(&mut *tx)
+                .await?,
+        );
+    }
+    assert_eq!(room, [1, 0, 0]);
+    tx.commit().await?;
+
+    // A closed account takes no coins, whatever room it has.
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(db.payer)
+        .execute(&db.pool)
+        .await?;
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        refund_store_service_in(&mut tx, unreserved, db.payer, purchase, 40).await,
+        Err(Error::Refused(Refusal::AccountDenied))
+    ));
+    tx.rollback().await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn store_service_refund_repays_debt_and_never_revives_a_reversed_purchase() -> TestResult {
+    // The provider took the purchase back while the service was undecided. The
+    // reversal is recorded with the missing coins as debt, or not recorded yet.
+    for recorded in [true, false] {
+        let db = Fixture::open().await?;
+        db.account().await?;
+        let reversed = Uuid::now_v7();
+        let intent = db
+            .credit(reversed, db.capture_time, 100, CARD, false)
+            .await?;
+        let store = db
+            .ledger
+            .clone()
+            .with_adjustment_kind(AdjustmentKind::StoreOwnUse);
+        let purchase = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        let reason = format!("store-purchase:{purchase}");
+        store
+            .adjust_in(&mut tx, purchase, db.payer, -60, db.payer, &reason)
+            .await?;
+        tx.commit().await?;
+        sqlx::query("UPDATE payment_intents SET state='chargeback' WHERE id=$1")
+            .bind(intent)
+            .execute(&db.pool)
+            .await?;
+        if recorded {
+            let mut tx = db.pool.begin().await?;
+            sqlx::query("SET LOCAL session_replication_role=replica")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO coin_purchase_reversals
+                     (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome)
+                 VALUES (uuidv7(),$1,$2,'chargeback','test','lost',100,0,'held')",
+            )
+            .bind(reversed)
+            .bind(db.payer)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        let mut tx = db.pool.begin().await?;
+        refund_store_service_in(&mut tx, Uuid::now_v7(), db.payer, purchase, 60).await?;
+        let owed = outstanding_debt(&mut tx, db.payer).await?;
+        tx.commit().await?;
+        // Nothing becomes spendable. A recorded debt shrinks by the refund.
+        assert_eq!(db.split(db.payer).await?, (40, 0, 0), "{recorded}");
+        assert_eq!(owed, if recorded { 40 } else { 0 });
+        let lots = "SELECT remaining FROM wallet_purchase_lots WHERE purchase_id=$1";
+        let remaining: i64 = sqlx::query_scalar(lots)
+            .bind(reversed)
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(remaining, 40);
+        db.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]

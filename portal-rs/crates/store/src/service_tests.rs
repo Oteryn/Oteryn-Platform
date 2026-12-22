@@ -1,0 +1,1760 @@
+//! `SERVICE` units: `OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`.
+use super::*;
+use crate::delivery::{Delivery, ServiceReversal};
+use oteryn_characters::commands::services as commands;
+use oteryn_wallet::MAX_BALANCE;
+
+const CHARACTER: &str = "0192b6a0-4c00-7000-8000-000000000201";
+const WORLD: &str = "0192b6a0-4c00-7000-8000-000000000301";
+const BLESSING: &str = "store:blessing:twist_of_fate";
+const NAME: &str = "store:character-name-change";
+const SEX: &str = "store:character-sex-change";
+const HIRELING: &str = "store:hireling:1001";
+const WILDCARDS: &str = "store:prey-wildcards-20";
+const PRICE: i64 = 250;
+const FUNDS: i64 = 10_000;
+
+fn contract(name: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docs/contracts/fixtures/store-service-v1")
+        .join(name);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+fn manifest(section: &str) -> Value {
+    contract("manifest.json").get(section).unwrap().clone()
+}
+/// The canonical bytes of a contract fixture, checked against its manifest.
+fn golden(name: &str) -> Vec<u8> {
+    let bytes = canonical::encode(&contract(name)).unwrap();
+    let valid = manifest("valid");
+    let entry = valid.get(name).unwrap();
+    let length = number(u64::try_from(bytes.len()).unwrap());
+    assert_eq!(entry.get("canonical_bytes"), Some(&length), "{name}");
+    assert_eq!(
+        string(entry, "sha256"),
+        hex::encode(Sha256::digest(&bytes)),
+        "{name}"
+    );
+    bytes
+}
+/// The bodies that the contract refuses for one message.
+fn invalid(message: &str) -> Vec<(String, Vec<u8>)> {
+    let cases: Vec<_> = array(&contract("manifest.json"), "invalid_cases")
+        .iter()
+        .filter(|case| string(case, "message") == message)
+        .map(|case| {
+            let body = canonical::encode(case.get("body").unwrap()).unwrap();
+            (string(case, "case").to_owned(), body)
+        })
+        .collect();
+    assert!(!cases.is_empty());
+    cases
+}
+fn offer(key: &str, grant: &str, kind: &str, product: &str) -> String {
+    format!(
+        r#"{{"offer_key":"{key}","currency":"COINS","unit_price":"{PRICE}","max_quantity":1,"purchasable":true,"units":[{{"product_id":"{product}","product_version":"1","unit_kind":"{kind}","grant_key":"{grant}","grant_revision":"1","quantity":1}}]}}"#
+    )
+}
+fn service_offer(key: &str, grant: &str) -> String {
+    offer(key, grant, "SERVICE", "oteryn.store.character_service")
+}
+fn price_list(offers: &[String]) -> Vec<u8> {
+    let offers = offers.join(",");
+    format!(r#"{{"contract_version":1,"offers":[{offers}]}}"#).into_bytes()
+}
+fn catalogue() -> Vec<u8> {
+    price_list(&[
+        service_offer(BLESSING, "store-blessing:oteryn:blessing.twist_of_fate"),
+        service_offer(NAME, NAME),
+        service_offer(SEX, SEX),
+        service_offer(HIRELING, HIRELING),
+        service_offer(WILDCARDS, WILDCARDS),
+        service_offer("store:prey-list", "prey-list-expansion"),
+        offer("item", "item:potion", "ITEM", "oteryn.store.item_grant"),
+        offer(
+            "outfit",
+            "oteryn:outfit.citizen",
+            "COSMETIC",
+            "oteryn.store.outfit_unlock",
+        ),
+        offer(
+            "mount",
+            "oteryn:mount.war_bear",
+            "COSMETIC",
+            "oteryn.store.mount_unlock",
+        ),
+    ])
+}
+fn kinds(names: &[&str]) -> Settings {
+    Settings {
+        enabled_unit_kinds: names.iter().map(|&name| name.into()).collect(),
+        ..settings()
+    }
+}
+fn services() -> Settings {
+    kinds(&["ITEM", "SERVICE"])
+}
+
+struct Shop {
+    db: Database,
+    revision: String,
+    service: TestPurchases,
+    delivery: Delivery,
+}
+#[derive(Debug, PartialEq, Eq)]
+struct Unit {
+    state: String,
+    owed: Option<i64>,
+    available: i64,
+    room: i64,
+    credits: i64,
+}
+fn unit(state: &str, owed: Option<i64>, available: i64, room: i64, credits: i64) -> Unit {
+    Unit {
+        state: state.into(),
+        owed,
+        available,
+        room,
+        credits,
+    }
+}
+impl Shop {
+    async fn open(settings: Settings) -> Option<Self> {
+        let db = Database::new().await?;
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,created_at)
+             VALUES($1,'service@example.test','x','active','en',now())",
+        )
+        .bind(uuid(ACCOUNT).unwrap())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.fund(ACCOUNT, FUNDS).await;
+        let service = db.service(settings.clone());
+        let delivery = Delivery::new(db.pool.clone(), settings);
+        let mut shop = Self {
+            db,
+            revision: String::new(),
+            service,
+            delivery,
+        };
+        shop.sell(&catalogue()).await;
+        Some(shop)
+    }
+    async fn sell(&mut self, list: &[u8]) {
+        let store = CatalogStore::new(self.db.pool.clone(), CatalogFlags { enabled: true });
+        let actor = uuid(ACCOUNT).unwrap();
+        self.revision = store.import(list, actor, &TestAccounts).await.unwrap();
+        store
+            .activate(&self.revision, actor, &TestAccounts)
+            .await
+            .unwrap();
+    }
+    fn request(&self, offer: &str) -> Vec<u8> {
+        let request = golden("purchase-request.name-change.json");
+        let request = change(&request, "catalog_revision", text(&self.revision));
+        unique(&change(&request, "offer_key", text(offer)))
+    }
+    async fn result(&self, raw: &[u8]) -> String {
+        string(&value(&self.service.purchase(raw).await.unwrap()), "result").into()
+    }
+    /// Buy one unit and return its DELIVER operation.
+    async fn buy(&self, offer: &str) -> Uuid {
+        let answer = value(&self.service.purchase(&self.request(offer)).await.unwrap());
+        assert_eq!(string(&answer, "result"), "ACCEPTED");
+        uuid(string(&array(&answer, "units")[0], "delivery_operation_id")).unwrap()
+    }
+    async fn intent(&self, operation: Uuid) -> Vec<u8> {
+        sqlx::query_scalar("SELECT intent_bytes FROM store_operations WHERE operation_id=$1")
+            .bind(operation)
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
+    }
+    async fn entitlement(&self, operation: Uuid) -> Uuid {
+        uuid(string(
+            &value(&self.intent(operation).await),
+            "entitlement_id",
+        ))
+        .unwrap()
+    }
+    /// A contract receipt for the operation of this shop.
+    async fn receipt(&self, name: &str, operation: Uuid) -> Vec<u8> {
+        let intent = self.intent(operation).await;
+        let mut receipt = value(&golden(name));
+        for field in ["operation_id", "account_id", "entitlement_id"] {
+            set(
+                &mut receipt,
+                field,
+                value(&intent).get(field).unwrap().clone(),
+            );
+        }
+        set(
+            &mut receipt,
+            "binding_digest",
+            text(hex::encode(Sha256::digest(&intent))),
+        );
+        canonical::encode(&receipt).unwrap()
+    }
+    async fn unit(&self, operation: Uuid) -> Unit {
+        let account = uuid(ACCOUNT).unwrap();
+        let (state, owed, room, credits) = sqlx::query_as(
+            "SELECT u.state,u.refund_owed,
+                    (SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity
+                     WHERE id=u.entitlement_id),
+                    (SELECT COALESCE(sum(amount),0)::bigint FROM wallet_operations
+                     WHERE kind='store_reversal' AND id=u.entitlement_id)
+             FROM store_fulfilment_units u JOIN store_operations o USING(entitlement_id)
+             WHERE o.operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&self.db.pool)
+        .await
+        .unwrap();
+        let available = self.db.wallet().balance(account).await.unwrap().available;
+        Unit {
+            state,
+            owed,
+            available,
+            room,
+            credits,
+        }
+    }
+    async fn read(&self, kind: &str, operation: Uuid) -> Result<Vec<u8>, Error> {
+        self.delivery
+            .read(
+                &encode(
+                    &object([
+                        ("contract_version", number(1)),
+                        ("operation", text("ReadStoreOperationIntentV1")),
+                        ("source_authority", text(SOURCE)),
+                        ("issuer_authority", text("OTERYN_PLATFORM_STORE_AUTHORITY")),
+                        ("operation_kind", text(kind)),
+                        ("operation_id", text(operation)),
+                    ]),
+                    512,
+                )
+                .unwrap(),
+            )
+            .await
+    }
+    async fn pending(&self) -> Vec<Uuid> {
+        let request = object([
+            ("contract_version", number(1)),
+            ("operation", text("ListPendingStoreOperationsV1")),
+            ("source_authority", text(SOURCE)),
+            ("after_source_revision", text(0)),
+            ("after_operation_id", text(Uuid::nil())),
+            ("max_entries", number(32)),
+        ]);
+        let page = self.delivery.pending(&encode(&request, 512).unwrap()).await;
+        array(&value(&page.unwrap()), "pending")
+            .iter()
+            .map(|entry| uuid(string(entry, "operation_id")).unwrap())
+            .collect()
+    }
+    async fn restore(&self, restored: u64, generation: u64) -> u64 {
+        let mut tx = self.db.pool.begin().await.unwrap();
+        let reopened = self
+            .delivery
+            .reopen_in(&mut tx, Uuid::now_v7(), restored, generation)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        reopened
+    }
+    async fn unresolved(&self) -> i64 {
+        self.db
+            .count("store_reconcile_state WHERE resolved_receipt_id IS NULL")
+            .await
+    }
+    /// Every intent kind that exists for services.
+    async fn issued(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT o.operation_kind FROM store_operations o
+             JOIN store_fulfilment_units u USING(entitlement_id)
+             WHERE u.unit_kind='SERVICE' ORDER BY 1",
+        )
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap()
+    }
+}
+fn generation(raw: &[u8], number: u64) -> Vec<u8> {
+    change(raw, "recovery_generation", text(number))
+}
+/// Wait until `count` sessions queue behind the given backend.
+async fn blocked_by(pool: &PgPool, holder: i32, count: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting >= count {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+async fn backend(connection: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(connection)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn price_list_follows_the_service_fixtures() {
+    let list = golden("price-list.valid.json");
+    let catalog = Catalog::parse(&list).unwrap();
+    assert_eq!(catalog.canonical_bytes(), list);
+    assert_eq!(catalog.revision(), hex::encode(Sha256::digest(&list)));
+    for (case, body) in invalid("price-list") {
+        assert!(Catalog::parse(&body).is_err(), "{case}");
+    }
+    // Every fixed member of a service, and a second unit next to it. Items keep
+    // their own values.
+    let second = r#""quantity":1},{"product_id":"oteryn.store.mount_unlock","product_version":"1","unit_kind":"COSMETIC","grant_key":"oteryn:mount.war_bear","grant_revision":"1","quantity":1}"#;
+    for (valid, accepted) in [
+        (service_offer(NAME, NAME), false),
+        (
+            offer("item", "item:potion", "ITEM", "oteryn.store.item_grant"),
+            true,
+        ),
+    ] {
+        assert!(Catalog::parse(&price_list(std::slice::from_ref(&valid))).is_ok());
+        for (member, other) in [
+            (r#""max_quantity":1"#, r#""max_quantity":2"#),
+            (r#""product_version":"1""#, r#""product_version":"2""#),
+            (r#""grant_revision":"1""#, r#""grant_revision":"2""#),
+            (r#""quantity":1}"#, r#""quantity":20}"#),
+            (r#""quantity":1}"#, second),
+        ] {
+            let changed = valid.replace(member, other);
+            assert_ne!(changed, valid);
+            let parsed = Catalog::parse(&price_list(&[changed]));
+            assert_eq!(parsed.is_ok(), accepted, "{other}");
+        }
+    }
+    let product = service_offer(NAME, NAME).replace("character_service", "item_grant");
+    assert!(Catalog::parse(&price_list(&[product])).is_err());
+}
+
+#[test]
+fn receipts_and_settings_know_the_kind() {
+    assert!(services().valid());
+    assert!(Settings::default().prey_v2_worlds.is_empty());
+    let lookup = |value: &'static str| {
+        Settings::from_lookup(move |name| {
+            (name == "PRODUCTS_ENTITLEMENTS_STORE_PREY_V2_WORLDS").then(|| value.into())
+        })
+    };
+    let limit = |value: Option<&'static str>| {
+        Settings::from_lookup(move |name| {
+            value
+                .filter(|_| name == "PRODUCTS_ENTITLEMENTS_STORE_MAX_PENDING_SERVICES")
+                .map(Into::into)
+        })
+        .max_pending_services
+    };
+    assert_eq!(
+        [limit(None), limit(Some("7")), limit(Some("many"))],
+        [10_000, 7, 0]
+    );
+    assert!(!Settings::from_lookup(|_| None).sells_prey_v2(WORLD));
+    assert!(!lookup("[]").sells_prey_v2(WORLD));
+    let listed = lookup(r#"["0192b6a0-4c00-7000-8000-000000000301"]"#);
+    assert!(listed.sells_prey_v2(WORLD) && !listed.sells_prey_v2(CHARACTER));
+    // An unreadable list counts for every world.
+    for broken in ["", "true", WORLD, r#"["world"]"#] {
+        assert!(lookup(broken).sells_prey_v2(WORLD), "{broken}");
+    }
+}
+
+#[tokio::test]
+async fn purchase_and_intents_match_the_contract_bytes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    // The answer binds the exact bytes of its request.
+    let contract_request = golden("purchase-request.name-change.json");
+    PurchaseRequest::decode(&contract_request).unwrap();
+    assert_eq!(
+        string(&contract("purchase-answer.accepted.json"), "request_digest"),
+        hex::encode(Sha256::digest(&contract_request))
+    );
+    // The purchase answer of the contract, with the generated identities.
+    let raw = shop.request(NAME);
+    let bytes = shop.service.purchase(&raw).await.unwrap();
+    let answer = value(&bytes);
+    let mut expected = value(&golden("purchase-answer.accepted.json"));
+    set(
+        &mut expected,
+        "purchase_request_id",
+        text(string(&value(&raw), "purchase_request_id")),
+    );
+    set(
+        &mut expected,
+        "request_digest",
+        text(hex::encode(Sha256::digest(&raw))),
+    );
+    set(&mut expected, "available_after", text(FUNDS - PRICE));
+    for key in ["order_id", "decided_at"] {
+        set(&mut expected, key, answer.get(key).unwrap().clone());
+    }
+    let sold = &array(&answer, "units")[0];
+    let mut units = array(&expected, "units").to_vec();
+    for key in ["entitlement_id", "delivery_operation_id"] {
+        set(&mut units[0], key, sold.get(key).unwrap().clone());
+    }
+    set(&mut expected, "units", Value::Array(units));
+    assert_eq!(bytes, canonical::encode(&expected).unwrap());
+    assert_eq!(shop.service.purchase(&raw).await.unwrap(), bytes);
+
+    for (name, offer) in [
+        ("intent.deliver-blessing.json", BLESSING),
+        ("intent.deliver-name-change.json", NAME),
+        ("intent.deliver-prey-wildcards.json", WILDCARDS),
+        ("intent.deliver-hireling.json", HIRELING),
+    ] {
+        let raw = shop.request(offer);
+        let answer = value(&shop.service.purchase(&raw).await.unwrap());
+        let operation = uuid(string(&array(&answer, "units")[0], "delivery_operation_id")).unwrap();
+        let stored = shop.intent(operation).await;
+        let mut expected = value(&golden(name));
+        set(
+            &mut expected,
+            "purchase_request_id",
+            value(&raw).get("purchase_request_id").unwrap().clone(),
+        );
+        set(&mut expected, "catalog_revision", text(&shop.revision));
+        for key in [
+            "source_revision",
+            "operation_id",
+            "order_id",
+            "entitlement_id",
+            "issued_at_source",
+        ] {
+            set(&mut expected, key, value(&stored).get(key).unwrap().clone());
+        }
+        assert_eq!(stored, canonical::encode(&expected).unwrap(), "{name}");
+        assert_eq!(shop.read("DELIVER", operation).await.unwrap(), stored);
+    }
+    // The other kinds keep the members of the base contract.
+    let item = shop.buy("item").await;
+    let Value::Object(members) = value(&shop.intent(item).await) else {
+        panic!("object")
+    };
+    let Value::Object(base) = value(&fixture("intent.deliver-item.json")) else {
+        panic!("object")
+    };
+    let names = |members: &[(String, Value)]| -> Vec<String> {
+        members.iter().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&members), names(&base));
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn disabled_services_and_cosmetics_are_refused_without_a_debit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(kinds(&["ITEM", "COSMETIC"])).await else {
+        return;
+    };
+    for offer in [BLESSING, NAME, HIRELING, WILDCARDS, "outfit", "mount"] {
+        assert_eq!(
+            shop.result(&shop.request(offer)).await,
+            "PURCHASE_DISABLED",
+            "{offer}"
+        );
+    }
+    let enabled = shop.db.service(kinds(&["ITEM", "COSMETIC", "SERVICE"]));
+    let quantity = change(&shop.request(BLESSING), "quantity", number(2));
+    let answer = value(&enabled.purchase(&quantity).await.unwrap());
+    assert_eq!(string(&answer, "result"), "OFFER_UNAVAILABLE");
+    for offer in ["outfit", "mount"] {
+        let answer = value(&enabled.purchase(&shop.request(offer)).await.unwrap());
+        assert_eq!(string(&answer, "result"), "PURCHASE_DISABLED", "{offer}");
+    }
+    assert_eq!(shop.db.count("store_orders").await, 0);
+    assert_eq!(shop.db.count("wallet_operations").await, 1);
+    // The portal checkout sells the item, never the service.
+    let browser = shop.db.service(services()).with_browser_item_offers();
+    let target = crate::web::TestTarget {
+        character: uuid(CHARACTER).unwrap(),
+        world: uuid(WORLD).unwrap(),
+    };
+    for (offer, expected) in [("item", "ACCEPTED"), (BLESSING, "PURCHASE_DISABLED")] {
+        let answer = browser
+            .purchase_browser(&shop.request(offer), &target, None)
+            .await
+            .unwrap();
+        assert_eq!(string(&value(&answer), "result"), expected, "{offer}");
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refused_service_is_refunded_once_and_a_conflict_moves_nothing() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let mut entries = 0;
+    for (offer, name) in [
+        (HIRELING, "receipt.hireling.rejected-already-owned.json"),
+        (NAME, "receipt.name-change.rejected-name-unavailable.json"),
+        (NAME, "receipt.name-change.rejected-target-ineligible.json"),
+        (
+            WILDCARDS,
+            "receipt.prey-wildcards.rejected-limit-reached.json",
+        ),
+        (HIRELING, "receipt.hireling.rejected-revoked.json"),
+    ] {
+        let operation = shop.buy(offer).await;
+        assert_eq!(
+            shop.unit(operation).await,
+            unit("DELIVERY_PENDING", None, FUNDS - PRICE, PRICE, 0)
+        );
+        let raw = shop.receipt(name, operation).await;
+        let (first, second) =
+            tokio::join!(shop.delivery.receipt(&raw), shop.delivery.receipt(&raw));
+        assert_eq!(first, second, "{name}");
+        first.unwrap();
+        shop.delivery.receipt(&raw).await.unwrap();
+        assert_eq!(
+            shop.unit(operation).await,
+            unit("REFUNDED", None, FUNDS, 0, PRICE),
+            "{name}"
+        );
+        entries += 1;
+        let reason: String = sqlx::query_scalar("SELECT reason FROM wallet_operations WHERE id=$1")
+            .bind(shop.entitlement(operation).await)
+            .fetch_one(&shop.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            reason,
+            format!("store-service-refund:{}", shop.entitlement(operation).await)
+        );
+    }
+    // The base codes refund too: the manifest lists every one of them.
+    for code in array(&manifest("deliver_settlement"), "REFUNDED") {
+        let Value::String(code) = code else {
+            panic!("code")
+        };
+        let operation = shop.buy(BLESSING).await;
+        let raw = shop
+            .receipt("receipt.hireling.rejected-revoked.json", operation)
+            .await;
+        let raw = change(&raw, "result_code", text(code));
+        shop.delivery.receipt(&raw).await.unwrap();
+        assert_eq!(
+            shop.unit(operation).await,
+            unit("REFUNDED", None, FUNDS, 0, PRICE),
+            "{code}"
+        );
+        entries += 1;
+    }
+    let credits = shop
+        .db
+        .count("wallet_operations WHERE kind='store_reversal'")
+        .await;
+    assert_eq!(credits, entries);
+
+    // Nothing proves that a conflicting operation was not applied.
+    let operation = shop.buy(HIRELING).await;
+    let raw = shop
+        .receipt("receipt.hireling.rejected-revoked.json", operation)
+        .await;
+    let conflict = change(&raw, "result_code", text("STORE_OPERATION_CONFLICT"));
+    shop.delivery.receipt(&conflict).await.unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("MANUAL_REVIEW", None, FUNDS - PRICE, PRICE, 0)
+    );
+    assert_eq!(shop.issued().await, ["DELIVER"]);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn service_codes_are_refused_for_other_units_and_wrong_outcomes() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let item = shop.buy("item").await;
+    for (name, product) in [
+        (
+            "receipt.hireling.rejected-already-owned.json",
+            "oteryn.store.item_grant",
+        ),
+        (
+            "receipt.hireling.rejected-revoked.json",
+            "oteryn.store.item_grant",
+        ),
+    ] {
+        let raw = change(&shop.receipt(name, item).await, "product_id", text(product));
+        assert_eq!(
+            shop.delivery.receipt(&raw).await,
+            Err(Error::Invalid),
+            "{name}"
+        );
+    }
+    // They answer a DELIVER, never the refund request of a service.
+    let request = shop
+        .receipt(
+            "receipt.revoke-hireling.rejected-already-applied.json",
+            item,
+        )
+        .await;
+    assert_ne!(shop.delivery.receipt(&request).await, Err(Error::Invalid));
+    for name in [
+        "receipt.name-change.rejected-name-unavailable.json",
+        "receipt.hireling.rejected-already-owned.json",
+        "receipt.prey-wildcards.rejected-limit-reached.json",
+        "receipt.name-change.rejected-target-ineligible.json",
+    ] {
+        let code = string(&value(&golden(name)), "result_code").to_owned();
+        let raw = change(&request, "result_code", text(&code));
+        assert_eq!(
+            shop.delivery.receipt(&raw).await,
+            Err(Error::Invalid),
+            "{code}"
+        );
+    }
+    for (case, raw) in invalid("receipt") {
+        assert_eq!(
+            shop.delivery.receipt(&raw).await,
+            Err(Error::Invalid),
+            "{case}"
+        );
+    }
+    assert_eq!(shop.unit(item).await.state, "DELIVERY_PENDING");
+    assert_eq!(shop.db.count("store_receipts").await, 0);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn failed_credit_keeps_the_receipt_out_until_a_retry() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let operation = shop.buy(HIRELING).await;
+    let raw = shop
+        .receipt("receipt.hireling.rejected-already-owned.json", operation)
+        .await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_credit() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'storage'; END $$;
+         CREATE TRIGGER refuse_credit BEFORE INSERT ON wallet_entries
+         FOR EACH ROW EXECUTE FUNCTION refuse_credit();",
+    )
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(shop.delivery.receipt(&raw).await, Err(Error::Unavailable));
+    assert_eq!(shop.db.count("store_receipts").await, 0);
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("DELIVERY_PENDING", None, FUNDS - PRICE, PRICE, 0)
+    );
+    sqlx::raw_sql("DROP TRIGGER refuse_credit ON wallet_entries")
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+    shop.delivery.receipt(&raw).await.unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("REFUNDED", None, FUNDS, 0, PRICE)
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refund_request_issues_the_contract_intent_and_never_credits() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    // Both receipt orders end in one credit.
+    for revoke_first in [true, false] {
+        let operation = shop.buy(HIRELING).await;
+        let entitlement = shop.entitlement(operation).await;
+        let revoke = shop
+            .delivery
+            .request_service_refund(entitlement, ServiceReversal::Refund)
+            .await
+            .unwrap();
+        assert_eq!(
+            shop.delivery
+                .request_service_refund(entitlement, ServiceReversal::Refund)
+                .await
+                .unwrap(),
+            revoke
+        );
+        let stored = shop.intent(revoke).await;
+        let mut expected = value(&golden("intent.revoke-hireling.json"));
+        for key in ["source_revision", "operation_id", "issued_at_source"] {
+            set(&mut expected, key, value(&stored).get(key).unwrap().clone());
+        }
+        set(&mut expected, "delivery_operation_id", text(operation));
+        set(&mut expected, "entitlement_id", text(entitlement));
+        assert_eq!(stored, canonical::encode(&expected).unwrap());
+        assert_eq!(shop.read("REVOKE_UNCLAIMED", revoke).await.unwrap(), stored);
+
+        let revoked = shop
+            .receipt("receipt.revoke-hireling.committed.json", revoke)
+            .await;
+        let refused = shop
+            .receipt("receipt.hireling.rejected-revoked.json", operation)
+            .await;
+        if revoke_first {
+            shop.delivery.receipt(&revoked).await.unwrap();
+            assert_eq!(
+                shop.unit(operation).await,
+                unit("DELIVERY_PENDING", None, FUNDS - PRICE, PRICE, 0)
+            );
+            shop.delivery.receipt(&refused).await.unwrap();
+        } else {
+            shop.delivery.receipt(&refused).await.unwrap();
+            shop.delivery.receipt(&revoked).await.unwrap();
+        }
+        assert_eq!(
+            shop.unit(operation).await,
+            unit("REFUNDED", None, FUNDS, 0, PRICE)
+        );
+        assert_eq!(
+            shop.delivery
+                .request_service_refund(entitlement, ServiceReversal::Refund)
+                .await,
+            Err(Error::Conflict)
+        );
+    }
+
+    // The service was applied first: it stays delivered and nothing is held against
+    // the account.
+    let operation = shop.buy(HIRELING).await;
+    let entitlement = shop.entitlement(operation).await;
+    let revoke = shop
+        .delivery
+        .request_service_refund(entitlement, ServiceReversal::Refund)
+        .await
+        .unwrap();
+    let lost = shop
+        .receipt(
+            "receipt.revoke-hireling.rejected-already-applied.json",
+            revoke,
+        )
+        .await;
+    shop.delivery.receipt(&lost).await.unwrap();
+    assert_eq!(shop.unit(operation).await.state, "DELIVERY_PENDING");
+    let applied = shop
+        .receipt("receipt.blessing.committed.json", operation)
+        .await;
+    shop.delivery.receipt(&applied).await.unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("DELIVERED", None, FUNDS - PRICE, 0, 0)
+    );
+    assert_eq!(
+        shop.delivery
+            .request_service_refund(entitlement, ServiceReversal::Refund)
+            .await,
+        Err(Error::Conflict)
+    );
+    let next = shop.buy(BLESSING).await;
+
+    // A conflict stays in review whatever the request says, and blocks no purchase.
+    let revoke = shop
+        .delivery
+        .request_service_refund(shop.entitlement(next).await, ServiceReversal::Refund)
+        .await
+        .unwrap();
+    for (name, operation) in [
+        ("receipt.hireling.rejected-revoked.json", next),
+        (
+            "receipt.revoke-hireling.rejected-already-applied.json",
+            revoke,
+        ),
+    ] {
+        let raw = shop.receipt(name, operation).await;
+        let raw = change(&raw, "result_code", text("STORE_OPERATION_CONFLICT"));
+        shop.delivery.receipt(&raw).await.unwrap();
+    }
+    assert_eq!(shop.unit(next).await.state, "MANUAL_REVIEW");
+    assert_eq!(shop.unit(next).await.credits, 0);
+    let item = shop.buy("item").await;
+
+    // Only an open service has this request.
+    for unknown in [shop.entitlement(item).await, Uuid::now_v7()] {
+        assert!(
+            shop.delivery
+                .request_service_refund(unknown, ServiceReversal::Refund)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(shop.issued().await, ["DELIVER", "REVOKE_UNCLAIMED"]);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refund_request_races_the_receipt_in_both_orders() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    for request_first in [true, false] {
+        for name in [
+            "receipt.blessing.committed.json",
+            "receipt.hireling.rejected-already-owned.json",
+        ] {
+            let before = shop.unit(shop.buy(BLESSING).await).await.available;
+            let operation = shop.buy(HIRELING).await;
+            let entitlement = shop.entitlement(operation).await;
+            let raw = shop.receipt(name, operation).await;
+            let mut gate = shop.db.pool.begin().await.unwrap();
+            let holder = backend(&mut gate).await;
+            sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+            let request = || {
+                let delivery = shop.delivery.clone();
+                tokio::spawn(async move {
+                    delivery
+                        .request_service_refund(entitlement, ServiceReversal::Refund)
+                        .await
+                })
+            };
+            let receipt = || {
+                let (delivery, raw) = (shop.delivery.clone(), raw.clone());
+                tokio::spawn(async move { delivery.receipt(&raw).await })
+            };
+            let (requested, received);
+            if request_first {
+                requested = request();
+                blocked_by(&shop.db.pool, holder, 1).await;
+                received = receipt();
+            } else {
+                received = receipt();
+                blocked_by(&shop.db.pool, holder, 1).await;
+                requested = request();
+            }
+            blocked_by(&shop.db.pool, holder, 2).await;
+            gate.commit().await.unwrap();
+            received.await.unwrap().unwrap();
+            let requested = requested.await.unwrap();
+            assert_eq!(requested.is_ok(), request_first);
+            if !request_first {
+                assert_eq!(requested, Err(Error::Conflict));
+            }
+            let expected = if name.contains("committed") {
+                unit("DELIVERED", None, before - PRICE, 0, 0)
+            } else {
+                unit("REFUNDED", None, before, 0, PRICE)
+            };
+            assert_eq!(shop.unit(operation).await, expected);
+        }
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refunded_service_is_never_reopened_or_delivered() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let operation = shop.buy(HIRELING).await;
+    let entitlement = shop.entitlement(operation).await;
+    let revoke = shop
+        .delivery
+        .request_service_refund(entitlement, ServiceReversal::Refund)
+        .await
+        .unwrap();
+    let refused = shop
+        .receipt("receipt.hireling.rejected-revoked.json", operation)
+        .await;
+    let revoked = shop
+        .receipt("receipt.revoke-hireling.committed.json", revoke)
+        .await;
+    shop.delivery.receipt(&refused).await.unwrap();
+    shop.delivery.receipt(&revoked).await.unwrap();
+    let refunded = unit("REFUNDED", None, FUNDS, 0, PRICE);
+    assert_eq!(shop.unit(operation).await, refunded);
+
+    // The restored Game lost both receipts.
+    assert_eq!(shop.restore(3, 8).await, 0);
+    assert_eq!(shop.unresolved().await, 0);
+    assert_eq!(shop.unit(operation).await, refunded);
+    for (kind, id) in [("DELIVER", operation), ("REVOKE_UNCLAIMED", revoke)] {
+        assert_eq!(shop.read(kind, id).await, Err(Error::Conflict), "{kind}");
+        assert_eq!(
+            shop.read(kind, Uuid::now_v7()).await,
+            Err(Error::UnknownAccount)
+        );
+    }
+    // An effect from an abandoned timeline changes nothing.
+    let applied = shop
+        .receipt("receipt.blessing.committed.json", operation)
+        .await;
+    for raw in [&applied, &generation(&applied, 8)] {
+        assert_eq!(shop.delivery.receipt(raw).await, Err(Error::Conflict));
+    }
+    assert_eq!(shop.unit(operation).await, refunded);
+    shop.delivery.receipt(&refused).await.unwrap();
+    assert_eq!(shop.unit(operation).await, refunded);
+
+    // A pending, a delivered and a reviewed service stay readable.
+    let pending = shop.buy(BLESSING).await;
+    shop.read("DELIVER", pending).await.unwrap();
+    let applied = generation(
+        &shop
+            .receipt("receipt.blessing.committed.json", pending)
+            .await,
+        8,
+    );
+    shop.delivery.receipt(&applied).await.unwrap();
+    shop.read("DELIVER", pending).await.unwrap();
+    let item = shop.buy("item").await;
+    shop.read("DELIVER", item).await.unwrap();
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn lost_delivery_is_reopened_with_room_and_decided_once_more() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let (first, second) = (shop.buy(HIRELING).await, shop.buy(BLESSING).await);
+    let paid = FUNDS - 2 * PRICE;
+    for operation in [first, second] {
+        let raw = shop
+            .receipt("receipt.blessing.committed.json", operation)
+            .await;
+        shop.delivery.receipt(&raw).await.unwrap();
+        assert_eq!(
+            shop.unit(operation).await,
+            unit("DELIVERED", None, paid, 0, 0)
+        );
+    }
+    assert_eq!(shop.restore(7, 8).await, 2);
+    assert_eq!(shop.unresolved().await, 2);
+    for operation in [first, second] {
+        assert_eq!(
+            shop.unit(operation).await,
+            unit("DELIVERY_PENDING", None, paid, PRICE, 0)
+        );
+        shop.read("DELIVER", operation).await.unwrap();
+    }
+    let applied = shop.receipt("receipt.blessing.committed.json", first).await;
+    shop.delivery
+        .receipt(&generation(&applied, 8))
+        .await
+        .unwrap();
+    assert_eq!(shop.unit(first).await, unit("DELIVERED", None, paid, 0, 0));
+    let refused = shop
+        .receipt("receipt.hireling.rejected-already-owned.json", second)
+        .await;
+    shop.delivery
+        .receipt(&generation(&refused, 8))
+        .await
+        .unwrap();
+    assert_eq!(
+        shop.unit(second).await,
+        unit("REFUNDED", None, paid + PRICE, 0, PRICE)
+    );
+    assert_eq!(shop.unresolved().await, 0);
+    // The next restore reopens the applied one alone.
+    assert_eq!(shop.restore(7, 9).await, 1);
+    assert_eq!(shop.unit(second).await.state, "REFUNDED");
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn credit_that_no_retry_can_fix_is_recorded_as_owed() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    // The restore finds a full balance: the notice succeeds without room.
+    let operation = shop.buy(HIRELING).await;
+    let applied = shop
+        .receipt("receipt.blessing.committed.json", operation)
+        .await;
+    shop.delivery.receipt(&applied).await.unwrap();
+    shop.db.fund(ACCOUNT, MAX_BALANCE - (FUNDS - PRICE)).await;
+    assert_eq!(shop.restore(7, 8).await, 1);
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("DELIVERY_PENDING", None, MAX_BALANCE, 0, 0)
+    );
+    let refused = generation(
+        &shop
+            .receipt("receipt.hireling.rejected-already-owned.json", operation)
+            .await,
+        8,
+    );
+    shop.delivery.receipt(&refused).await.unwrap();
+    let owed = unit("REFUNDED", Some(PRICE), MAX_BALANCE, 0, 0);
+    assert_eq!(shop.unit(operation).await, owed);
+    assert_eq!(shop.unresolved().await, 0);
+    shop.delivery.receipt(&refused).await.unwrap();
+    assert_eq!(shop.unit(operation).await, owed);
+
+    // A purchase that would leave no room for its refund is refused before a debit.
+    let account = uuid(ACCOUNT).unwrap();
+    sqlx::query("INSERT INTO wallet_incoming_capacity(id,account_id,amount) VALUES($1,$2,1)")
+        .bind(account)
+        .bind(account)
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        shop.result(&shop.request(BLESSING)).await,
+        "OFFER_UNAVAILABLE"
+    );
+    assert_eq!(shop.unit(operation).await.available, MAX_BALANCE);
+    assert_eq!(shop.db.count("store_orders").await, 1);
+    sqlx::query("DELETE FROM wallet_incoming_capacity WHERE id=$1")
+        .bind(account)
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+
+    // A closed account.
+    let operation = shop.buy(BLESSING).await;
+    sqlx::query("UPDATE accounts SET status='closed' WHERE id=$1")
+        .bind(account)
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+    let refused = generation(
+        &shop
+            .receipt("receipt.hireling.rejected-already-owned.json", operation)
+            .await,
+        8,
+    );
+    shop.delivery.receipt(&refused).await.unwrap();
+    let owed = unit("REFUNDED", Some(PRICE), MAX_BALANCE - PRICE, 0, 0);
+    assert_eq!(shop.unit(operation).await, owed);
+    // Every REFUNDED rule applies to it.
+    assert_eq!(shop.restore(8, 9).await, 0);
+    assert_eq!(shop.read("DELIVER", operation).await, Err(Error::Conflict));
+    assert_eq!(shop.unit(operation).await, owed);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn open_service_keeps_the_account_open() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let clear = async || {
+        let mut tx = shop.db.pool.begin().await.unwrap();
+        oteryn_identity::termination::game_closure::runtime::financial_obligations_clear(
+            &mut tx,
+            uuid(ACCOUNT).unwrap(),
+        )
+        .await
+        .unwrap()
+    };
+    assert!(clear().await);
+    for name in [
+        "receipt.blessing.committed.json",
+        "receipt.hireling.rejected-already-owned.json",
+    ] {
+        let operation = shop.buy(BLESSING).await;
+        assert!(!clear().await);
+        let raw = shop.receipt(name, operation).await;
+        shop.delivery.receipt(&raw).await.unwrap();
+        assert!(clear().await, "{name}");
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn services_have_their_own_limit_per_account() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    // One pending item fills the shared capacity.
+    let limits = Settings {
+        max_pending_operations: 1,
+        ..services()
+    };
+    let Some(shop) = Shop::open(limits).await else {
+        return;
+    };
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        open.push(shop.buy(BLESSING).await);
+    }
+    shop.buy("item").await;
+    assert_eq!(
+        shop.service.purchase(&shop.request("item")).await,
+        Err(Error::Unavailable)
+    );
+    let paid = shop.unit(open[0]).await.available;
+    assert_eq!(
+        shop.result(&shop.request(BLESSING)).await,
+        "OFFER_UNAVAILABLE"
+    );
+    assert_eq!(shop.unit(open[0]).await.available, paid);
+    // Another account goes on.
+    let other = Uuid::now_v7().to_string();
+    shop.db.account(&other, "active").await;
+    shop.db.fund(&other, PRICE).await;
+    let raw = change(&shop.request(BLESSING), "account_id", text(&other));
+    assert_eq!(shop.result(&raw).await, "ACCEPTED");
+    // One decision makes room for one more.
+    let raw = shop
+        .receipt("receipt.blessing.committed.json", open[0])
+        .await;
+    shop.delivery.receipt(&raw).await.unwrap();
+    shop.buy(BLESSING).await;
+    assert_eq!(
+        shop.result(&shop.request(BLESSING)).await,
+        "OFFER_UNAVAILABLE"
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn services_share_one_limit_over_all_accounts() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let limits = Settings {
+        max_pending_services: 2,
+        ..services()
+    };
+    let Some(shop) = Shop::open(limits).await else {
+        return;
+    };
+    let open = shop.buy(BLESSING).await;
+    let other = Uuid::now_v7().to_string();
+    shop.db.account(&other, "active").await;
+    shop.db.fund(&other, FUNDS).await;
+    let raw = |offer| change(&shop.request(offer), "account_id", text(&other));
+    assert_eq!(shop.result(&raw(BLESSING)).await, "ACCEPTED");
+    let debits = "wallet_operations WHERE kind='store_purchase'";
+    let paid = shop.db.count(debits).await;
+    for refused in [shop.request(BLESSING), raw(HIRELING)] {
+        assert_eq!(shop.result(&refused).await, "OFFER_UNAVAILABLE");
+    }
+    assert_eq!(shop.db.count(debits).await, paid);
+    assert_eq!(shop.result(&raw("item")).await, "ACCEPTED");
+    // One decision, whatever it is, makes room for one more of any account.
+    let refused = shop
+        .receipt("receipt.hireling.rejected-already-owned.json", open)
+        .await;
+    shop.delivery.receipt(&refused).await.unwrap();
+    assert_eq!(shop.result(&raw(HIRELING)).await, "ACCEPTED");
+    assert_eq!(
+        shop.result(&shop.request(BLESSING)).await,
+        "OFFER_UNAVAILABLE"
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn prey_v2_and_service_prey_offers_stop_purchases_of_that_world() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut shop) = Shop::open(services()).await else {
+        return;
+    };
+    let selling = |worlds: &[&str], base: Settings| Settings {
+        prey_v2_worlds: worlds.iter().map(|&world| world.into()).collect(),
+        ..base
+    };
+    let raw = shop.request(BLESSING);
+    let accepted = shop.service.purchase(&raw).await.unwrap();
+    let both = shop.db.service(selling(&[WORLD], services()));
+    for raw in [
+        &raw,
+        &shop.request(BLESSING),
+        &shop.request("item"),
+        &shop.request(WILDCARDS),
+    ] {
+        assert_eq!(both.purchase(raw).await, Err(Error::Unavailable));
+    }
+    assert_eq!(shop.db.count("store_orders").await, 1);
+    // Another world, no service kind, or no such offer on sale.
+    for allowed in [
+        selling(&[CHARACTER], services()),
+        selling(&[WORLD], kinds(&["ITEM"])),
+    ] {
+        let service = shop.db.service(allowed);
+        let answer = service.purchase(&shop.request("item")).await.unwrap();
+        assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    }
+    for grant in ["permanent-prey-slot", "store:prey-wildcards-5"] {
+        let offer = service_offer("renamed", grant);
+        shop.sell(&price_list(&[
+            service_offer(BLESSING, BLESSING),
+            offer.clone(),
+        ]))
+        .await;
+        assert_eq!(
+            both.purchase(&shop.request(BLESSING)).await,
+            Err(Error::Unavailable)
+        );
+        let offer = offer.replace(r#""purchasable":true"#, r#""purchasable":false"#);
+        shop.sell(&price_list(&[service_offer(BLESSING, BLESSING), offer]))
+            .await;
+        let answer = both.purchase(&shop.request(BLESSING)).await.unwrap();
+        assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    }
+    // The list size is another product.
+    shop.sell(&price_list(&[service_offer(
+        "store:prey-list",
+        "prey-list-expansion",
+    )]))
+    .await;
+    let answer = both
+        .purchase(&shop.request("store:prey-list"))
+        .await
+        .unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(both.purchase(&raw).await.unwrap(), accepted);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn orders_and_intents_keep_the_kind_they_were_sold_under() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut shop) = Shop::open(services()).await else {
+        return;
+    };
+    let item = |key: &str, grant: &str| offer(key, grant, "ITEM", "oteryn.store.item_grant");
+    let outdated = [
+        item("store:charm", "charm-expansion"),
+        item("store:slots", "prey-list-expansion"),
+        item("store:slot", "permanent-prey-slot"),
+        item(HIRELING, HIRELING),
+        item("store:hireling:25438", "store:hireling:25438"),
+        offer(
+            BLESSING,
+            "blessing",
+            "COSMETIC",
+            "oteryn.store.outfit_unlock",
+        ),
+    ];
+    let mut list = outdated.to_vec();
+    list.push(item("store:hireling:25440", "oteryn:item.tibia.i29432"));
+    shop.sell(&price_list(&list)).await;
+    let before = shop.db.service(kinds(&["ITEM"]));
+    let (sold, cosmetic) = (shop.request("store:charm"), shop.request(BLESSING));
+    let accepted = before.purchase(&sold).await.unwrap();
+    let refused = before.purchase(&cosmetic).await.unwrap();
+    assert_eq!(string(&value(&refused), "result"), "PURCHASE_DISABLED");
+    let operation = uuid(string(
+        &array(&value(&accepted), "units")[0],
+        "delivery_operation_id",
+    ))
+    .unwrap();
+    let intent = shop.intent(operation).await;
+
+    // With services on sale the old kind of the same offers is gone.
+    let paid = shop.unit(operation).await.available;
+    for offer in &outdated {
+        let key = string(&serde_json::from_str::<Value>(offer).unwrap(), "offer_key").to_owned();
+        assert_eq!(
+            shop.result(&shop.request(&key)).await,
+            "OFFER_UNAVAILABLE",
+            "{key}"
+        );
+    }
+    assert_eq!(shop.unit(operation).await.available, paid);
+    shop.buy("store:hireling:25440").await;
+    let paid = paid - PRICE;
+    let fresh = shop.request(BLESSING);
+
+    shop.sell(&price_list(&[
+        service_offer("store:charm", "charm-expansion"),
+        service_offer(BLESSING, "blessing"),
+    ]))
+    .await;
+    assert_eq!(shop.service.purchase(&sold).await.unwrap(), accepted);
+    assert_eq!(shop.service.purchase(&cosmetic).await.unwrap(), refused);
+    // A quote of the replaced catalogue is stale and costs nothing.
+    assert_eq!(shop.result(&fresh).await, "STALE_QUOTE");
+    assert_eq!(shop.unit(operation).await.available, paid);
+    assert_eq!(shop.read("DELIVER", operation).await.unwrap(), intent);
+    assert_eq!(string(&value(&intent), "unit_kind"), "ITEM");
+    // The old unit is settled by the rules of its own kind.
+    let raw = change(
+        &shop
+            .receipt("receipt.hireling.rejected-revoked.json", operation)
+            .await,
+        "product_id",
+        text("oteryn.store.item_grant"),
+    );
+    let raw = change(&raw, "result_code", text("STORE_GRANT_UNKNOWN"));
+    shop.delivery.receipt(&raw).await.unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("MANUAL_REVIEW", None, paid, 0, 0)
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn coin_maturity_refuses_services_for_good() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let service = Purchases::new_with_maturity(
+        shop.db.pool.clone(),
+        services(),
+        shop.db.wallet(),
+        TestAccounts,
+        shop.db.premium(true),
+        true,
+    );
+    let raw = shop.request(BLESSING);
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "PURCHASE_DISABLED");
+    // The answer is stored, and other kinds keep their own rule for this route.
+    assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(shop.service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(
+        service.purchase(&shop.request("item")).await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(shop.db.count("store_orders").await, 0);
+    assert_eq!(shop.db.count("wallet_operations").await, 1);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn coin_authorization_refuses_services_for_good() {
+    if !oteryn_wallet::op_auth::enabled() {
+        let name = concat!(
+            module_path!(),
+            "::coin_authorization_refuses_services_for_good"
+        );
+        let (_, name) = name.split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return;
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let raw = shop.request(BLESSING);
+    let answer = shop.service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "PURCHASE_DISABLED");
+    assert_eq!(shop.service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(shop.db.count("store_orders").await, 0);
+    assert_eq!(shop.db.count("wallet_operations").await, 1);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn service_is_not_a_paid_purchase_for_referrals() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(mut shop) = Shop::open(services()).await else {
+        return;
+    };
+    // The campaign counts purchases only on connections that carry the deployment flag.
+    let options = sqlx::postgres::PgConnectOptions::clone(&shop.db.pool.connect_options());
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options.options([
+            ("search_path", shop.db.schema.as_str()),
+            ("oteryn.referrals_enabled", "true"),
+        ]))
+        .await
+        .unwrap();
+    std::mem::replace(&mut shop.db.pool, pool).close().await;
+    shop.service = shop.db.service(services());
+    let (buyer, inviter) = (uuid(ACCOUNT).unwrap(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'inviter@example.test',now(),'x','active','en')",
+    )
+    .bind(inviter)
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "UPDATE accounts SET email_verified_at=now();
+         UPDATE referral_campaign_settings SET enabled=true",
+    )
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind) VALUES($1,$2,'new')",
+    )
+    .bind(inviter)
+    .bind(buyer)
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    for (offer, counted) in [(BLESSING, false), ("item", true)] {
+        shop.buy(offer).await;
+        let paid: bool = sqlx::query_scalar(
+            "SELECT first_paid_at IS NOT NULL FROM referral_campaign_invitations WHERE invitee_id=$1",
+        )
+        .bind(buyer)
+        .fetch_one(&shop.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(paid, counted, "{offer}");
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refunded_service_closes_its_open_refund_request() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let rejected = "receipt.hireling.rejected-revoked.json";
+    let committed = "receipt.revoke-hireling.committed.json";
+    let refunded = unit("REFUNDED", None, FUNDS, 0, PRICE);
+    let mut restores = 7;
+    for restored in [false, true] {
+        for revoke_first in [false, true] {
+            let operation = shop.buy(HIRELING).await;
+            let entitlement = shop.entitlement(operation).await;
+            let revoke = shop
+                .delivery
+                .request_service_refund(entitlement, ServiceReversal::Chargeback)
+                .await
+                .unwrap();
+            let stored = value(&shop.intent(revoke).await);
+            assert_eq!(string(&stored, "reversal_reason"), "CHARGEBACK");
+            assert_eq!(shop.pending().await, [operation, revoke]);
+            if restored {
+                // The lost race is reopened with its delivery.
+                let lost = shop
+                    .receipt(
+                        "receipt.revoke-hireling.rejected-already-applied.json",
+                        revoke,
+                    )
+                    .await;
+                let applied = shop
+                    .receipt("receipt.blessing.committed.json", operation)
+                    .await;
+                for raw in [lost, applied] {
+                    shop.delivery
+                        .receipt(&generation(&raw, restores))
+                        .await
+                        .unwrap();
+                }
+                assert!(shop.pending().await.is_empty());
+                assert_eq!(shop.restore(restores, restores + 1).await, 2);
+                restores += 1;
+                assert_eq!(shop.pending().await, [operation, revoke]);
+                assert_eq!(shop.unresolved().await, 2);
+            }
+            let deliver = generation(&shop.receipt(rejected, operation).await, restores);
+            let revoked = generation(&shop.receipt(committed, revoke).await, restores);
+            if revoke_first {
+                shop.delivery.receipt(&revoked).await.unwrap();
+                assert_eq!(shop.pending().await, [operation]);
+            }
+            shop.delivery.receipt(&deliver).await.unwrap();
+            assert_eq!(shop.unit(operation).await, refunded);
+            assert!(shop.pending().await.is_empty());
+            assert_eq!(shop.unresolved().await, 0);
+            // A restore leaves the closed request closed, and a receipt that Game
+            // already had for it is still accepted.
+            assert_eq!(shop.restore(restores, restores + 1).await, 0);
+            restores += 1;
+            assert!(shop.pending().await.is_empty());
+            assert_eq!(shop.unresolved().await, 0);
+            if !revoke_first {
+                shop.delivery
+                    .receipt(&generation(&revoked, restores))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(shop.unit(operation).await, refunded);
+            assert_eq!(
+                shop.read("REVOKE_UNCLAIMED", revoke).await,
+                Err(Error::Conflict)
+            );
+        }
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn history_shows_the_refund_with_its_order() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let operation = shop.buy(HIRELING).await;
+    let raw = shop
+        .receipt("receipt.hireling.rejected-already-owned.json", operation)
+        .await;
+    shop.delivery.receipt(&raw).await.unwrap();
+    let page = shop
+        .service
+        .read(&read_request(true, ACCOUNT, "0", 32), true)
+        .await
+        .unwrap();
+    let page = value(&page);
+    let entries = array(&page, "entries");
+    let intent = value(&shop.intent(operation).await);
+    assert_eq!(string(&entries[0], "kind"), "STORE_REVERSAL");
+    assert_eq!(string(&entries[0], "available_delta"), PRICE.to_string());
+    assert_eq!(string(&entries[1], "kind"), "STORE_PURCHASE");
+    for entry in &entries[..2] {
+        assert_eq!(entry.get("order_id"), intent.get("order_id"));
+        assert_eq!(string(entry, "offer_key"), HIRELING);
+        assert_eq!(entry.get("quantity"), Some(&number(1)));
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn order_page_explains_a_refused_service() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let account = uuid(ACCOUNT).unwrap();
+    let token = Uuid::now_v7().simple().to_string().repeat(2);
+    sqlx::query("UPDATE accounts SET email_verified_at=now() WHERE id=$1")
+        .bind(account)
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,csrf_token,account_id,user_agent_summary,
+             idle_expires_at,absolute_expires_at,authorization_generation)
+         VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 day',
+             (SELECT native_security_generation FROM accounts WHERE id=$3))",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(&token)
+    .bind(account)
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    let page = async |lang: &str, order: &str| {
+        let path = format!("/{lang}/account/store-orders/{order}");
+        let chrome =
+            oteryn_ui::Registry::default().chrome(lang, &path, oteryn_ui::Account::Anonymous);
+        let request = Request::get(&path)
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::web_orders::routes(shop.db.pool.clone())
+            .layer(axum::Extension(chrome))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    let mut reasons = std::collections::BTreeSet::new();
+    for code in array(&manifest("deliver_settlement"), "REFUNDED") {
+        let Value::String(code) = code else {
+            panic!("code")
+        };
+        let operation = shop.buy(NAME).await;
+        let entitlement = shop.entitlement(operation).await;
+        shop.delivery
+            .request_service_refund(entitlement, ServiceReversal::Refund)
+            .await
+            .unwrap();
+        let raw = shop
+            .receipt(
+                "receipt.name-change.rejected-target-ineligible.json",
+                operation,
+            )
+            .await;
+        let raw = change(&raw, "result_code", text(code));
+        shop.delivery.receipt(&raw).await.unwrap();
+        // The closed refund request does not show, not even one from a restore.
+        sqlx::query("UPDATE store_operations SET state='REOPENED' WHERE operation_kind='REVOKE_UNCLAIMED' AND entitlement_id=$1")
+            .bind(entitlement)
+            .execute(&shop.db.pool)
+            .await
+            .unwrap();
+        let key = match code.as_str() {
+            "STORE_SERVICE_NAME_UNAVAILABLE" => "commerce-refused-name",
+            "STORE_SERVICE_ALREADY_OWNED" => "commerce-refused-owned",
+            "STORE_SERVICE_LIMIT_REACHED" => "commerce-refused-limit",
+            "STORE_SERVICE_TARGET_INELIGIBLE" => "commerce-refused-target",
+            "STORE_LINE_REVOKED" => "commerce-refused-revoked",
+            _ => "commerce-refused-other",
+        };
+        let intent = value(&shop.intent(operation).await);
+        let order = string(&intent, "order_id");
+        for lang in ["en", "pl"] {
+            let html = page(lang, order).await;
+            for key in ["commerce-state-refunded", key, "commerce-refund-returned"] {
+                assert!(html.contains(&oteryn_ui::text(lang, key)), "{lang} {key}");
+            }
+            assert!(!html.contains(&oteryn_ui::text(lang, "commerce-receipt-rejected")));
+        }
+        reasons.insert(oteryn_ui::text("pl", key));
+        sqlx::query("UPDATE store_fulfilment_units SET refund_owed=1 WHERE entitlement_id=$1")
+            .bind(entitlement)
+            .execute(&shop.db.pool)
+            .await
+            .unwrap();
+        for lang in ["en", "pl"] {
+            let html = page(lang, order).await;
+            assert!(html.contains(&oteryn_ui::text(lang, "commerce-refund-owed")));
+            assert!(!html.contains(&oteryn_ui::text(lang, "commerce-refund-returned")));
+        }
+    }
+    assert_eq!(reasons.len(), 6);
+    shop.db.finish().await;
+}
+
+fn rename(character: Uuid) -> commands::Intent {
+    commands::Intent {
+        character_id: character,
+        account_id: uuid(ACCOUNT).unwrap(),
+        expected_character_revision: 1,
+        action: commands::Action::Rename {
+            requested_name: "Store Race".into(),
+        },
+    }
+}
+async fn issue(pool: &PgPool, character: Uuid) -> Result<(), oteryn_characters::commands::Error> {
+    let mut tx = pool.begin().await.unwrap();
+    let key = format!("service-test:{}", Uuid::now_v7());
+    commands::enqueue_in(&mut tx, Uuid::now_v7(), &key, &rename(character)).await?;
+    tx.commit().await.unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn portal_command_and_store_change_exclude_each_other() {
+    use oteryn_characters::commands::Error as CommandError;
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let character = uuid(CHARACTER).unwrap();
+    for offer in [NAME, SEX] {
+        let operation = shop.buy(offer).await;
+        assert!(matches!(
+            issue(&shop.db.pool, character).await,
+            Err(CommandError::Conflict)
+        ));
+        // Another character is free, and so is this one after the decision.
+        issue(&shop.db.pool, Uuid::now_v7()).await.unwrap();
+        let raw = shop
+            .receipt("receipt.blessing.committed.json", operation)
+            .await;
+        shop.delivery.receipt(&raw).await.unwrap();
+    }
+    shop.buy(BLESSING).await;
+    issue(&shop.db.pool, character).await.unwrap();
+    let paid = shop.unit(shop.buy(BLESSING).await).await.available;
+    let refused = async |shop: &Shop| {
+        for offer in [NAME, SEX] {
+            assert_eq!(shop.result(&shop.request(offer)).await, "OFFER_UNAVAILABLE");
+        }
+    };
+    refused(&shop).await;
+    let other = change(&shop.request(NAME), "character_id", text(Uuid::now_v7()));
+    assert_eq!(shop.result(&other).await, "ACCEPTED");
+    let settle = "UPDATE character_commands SET state='TERMINAL',receipt_json='{}'
+                  WHERE state='PENDING'";
+    // The portal sex change counts like the rename.
+    sqlx::query("UPDATE character_commands SET command='ChangeCharacterSex' WHERE state='PENDING'")
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+    refused(&shop).await;
+    sqlx::raw_sql("ALTER TABLE character_commands DISABLE TRIGGER USER")
+        .execute(&shop.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(settle).execute(&shop.db.pool).await.unwrap();
+    assert_eq!(
+        shop.unit(shop.buy(SEX).await).await.available,
+        paid - 2 * PRICE
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn portal_command_and_store_change_race_to_one_winner() {
+    use oteryn_characters::commands::Error as CommandError;
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    for store_first in [true, false] {
+        let character = Uuid::now_v7();
+        let raw = change(&shop.request(NAME), "character_id", text(character));
+        let orders = shop.db.count("store_orders").await;
+        let mut gate = shop.db.pool.begin().await.unwrap();
+        let holder = backend(&mut gate).await;
+        sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let buy = || {
+            let (service, raw) = (shop.db.service(services()), raw.clone());
+            tokio::spawn(async move { service.purchase(&raw).await })
+        };
+        let command = || {
+            let pool = shop.db.pool.clone();
+            tokio::spawn(async move { issue(&pool, character).await })
+        };
+        let (bought, issued);
+        if store_first {
+            bought = buy();
+            blocked_by(&shop.db.pool, holder, 1).await;
+            issued = command();
+        } else {
+            issued = command();
+            blocked_by(&shop.db.pool, holder, 1).await;
+            bought = buy();
+        }
+        blocked_by(&shop.db.pool, holder, 2).await;
+        gate.commit().await.unwrap();
+        let answer = value(&bought.await.unwrap().unwrap());
+        let issued = issued.await.unwrap();
+        if store_first {
+            assert_eq!(string(&answer, "result"), "ACCEPTED");
+            assert!(matches!(issued, Err(CommandError::Conflict)));
+        } else {
+            assert_eq!(string(&answer, "result"), "OFFER_UNAVAILABLE");
+            issued.unwrap();
+        }
+        let sold = shop.db.count("store_orders").await - orders;
+        assert_eq!(sold, i64::from(store_first));
+    }
+    shop.db.finish().await;
+}

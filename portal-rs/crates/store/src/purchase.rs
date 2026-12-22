@@ -64,10 +64,16 @@ pub struct Settings {
     pub peer_identity: String,
     pub enabled_unit_kinds: Vec<String>,
     pub v2_capability: Option<V2Capability>,
+    /// Worlds that sell Prey through `oteryn.store.prey.v2`. `SERVICE` offers for
+    /// the same Prey unlocks must not be on sale there.
+    pub prey_v2_worlds: Vec<String>,
     pub requests_per_minute: u32,
     pub purchases_per_account_per_minute: u32,
     pub reads_per_account_per_minute: u32,
     pub max_pending_operations: u32,
+    /// Undecided services of all accounts together. They can wait for a player,
+    /// so `max_pending_operations` does not count them.
+    pub max_pending_services: u32,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -81,10 +87,12 @@ impl Default for Settings {
             peer_identity: String::new(),
             enabled_unit_kinds: Vec::new(),
             v2_capability: None,
+            prey_v2_worlds: Vec::new(),
             requests_per_minute: 600,
             purchases_per_account_per_minute: 10,
             reads_per_account_per_minute: 60,
             max_pending_operations: 1000,
+            max_pending_services: 10_000,
         }
     }
 }
@@ -108,6 +116,9 @@ impl Settings {
                 .unwrap_or_default(),
             v2_capability: get("PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY")
                 .and_then(|value| serde_json::from_str(&value).ok()),
+            prey_v2_worlds: get("PRODUCTS_ENTITLEMENTS_STORE_PREY_V2_WORLDS")
+                .map(|value| serde_json::from_str(&value).unwrap_or_else(|_| vec![String::new()]))
+                .unwrap_or_default(),
             ..Self::default()
         };
         for (suffix, bound) in [
@@ -124,6 +135,7 @@ impl Settings {
                 "MAX_PENDING_OPERATIONS",
                 &mut settings.max_pending_operations,
             ),
+            ("MAX_PENDING_SERVICES", &mut settings.max_pending_services),
         ] {
             if let Some(value) = get(&format!("PRODUCTS_ENTITLEMENTS_STORE_{suffix}")) {
                 *bound = decimal(&value, false)
@@ -142,6 +154,12 @@ impl Settings {
                 && hex64(&capability.catalog_revision)
         })
     }
+    /// An unreadable world list counts for every world.
+    pub(crate) fn sells_prey_v2(&self, world: &str) -> bool {
+        self.prey_v2_worlds
+            .iter()
+            .any(|listed| listed == world || uuid(listed).is_err())
+    }
     pub fn valid(&self) -> bool {
         self.purchase_enabled
             && self.delivery_enabled
@@ -152,9 +170,12 @@ impl Settings {
             && (1..=60).contains(&self.purchases_per_account_per_minute)
             && (1..=600).contains(&self.reads_per_account_per_minute)
             && (1..=100000).contains(&self.max_pending_operations)
+            && (1..=100000).contains(&self.max_pending_services)
             && self.enabled_unit_kinds.iter().enumerate().all(|(i, kind)| {
-                matches!(kind.as_str(), "PREMIUM_TIME" | "COSMETIC" | "ITEM")
-                    && !self.enabled_unit_kinds[..i].contains(kind)
+                matches!(
+                    kind.as_str(),
+                    "PREMIUM_TIME" | "COSMETIC" | "ITEM" | "SERVICE"
+                ) && !self.enabled_unit_kinds[..i].contains(kind)
             })
     }
 }

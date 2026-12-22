@@ -131,7 +131,7 @@ impl Item {
 
 fn unlock_unit(key: String) -> Result<Unit, Error> {
     let (product, kind) = match key.as_str() {
-        "prey-list-expansion" | "charm-expansion" => ("oteryn.store.item_grant", "ITEM"),
+        "prey-list-expansion" | "charm-expansion" => (super::SERVICE_PRODUCT, "SERVICE"),
         // The Platform contract gives cosmetic entitlements their own rollout
         // gate. The Game dispatch currently requests ITEM for these offers too.
         key if key.starts_with("oteryn:outfit.") => ("oteryn.store.outfit_unlock", "COSMETIC"),
@@ -157,7 +157,7 @@ impl Hireling {
             ("unlock", 1001..=1004 | 2001..=2009, None)
             | ("rename", 25438, None)
             | ("sex_change", 25437, None) => {
-                Ok(unit("oteryn.store.item_grant", "ITEM", key.into(), "1"))
+                Ok(unit(super::SERVICE_PRODUCT, "SERVICE", key.into(), "1"))
             }
             _ => Err(Error::InvalidDocument),
         }

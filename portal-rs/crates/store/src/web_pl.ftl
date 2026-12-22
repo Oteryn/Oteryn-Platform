@@ -62,6 +62,7 @@ offer-results = { $count ->
    *[other] { $count } pasujących ofert.
 }
 history-store-purchase = Zakup w sklepie
+history-store-reversal = Zwrot ze sklepu
 history-transfer = Przelew coinów
 history-reserve = Rezerwacja coinów
 history-settlement = Rozliczenie coinów na rynku
@@ -73,6 +74,7 @@ delivery-reopened = Oczekuje na ponowne uzgodnienie po odtworzeniu gry
 delivery-delivered = Potwierdzono dostawę w grze
 delivery-claimed = Potwierdzono odbiór w grze
 delivery-revoked = Wycofano dostawę
+delivery-refunded = Odrzucone przez grę, zakup anulowano
 delivery-reclaimed = Odzyskano przyznane przedmioty
 delivery-review = Dostawa wymaga weryfikacji przez zespół wsparcia
 delivery-partial = Częściowo cofnięto dostawę
