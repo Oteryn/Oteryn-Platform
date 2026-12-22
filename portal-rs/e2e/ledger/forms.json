@@ -2044,6 +2044,40 @@
     ]
   },
   {
+    "template": "templates/admin/character_corrections.html",
+    "line": 10,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "{{ field.name }}"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/character_rename.html",
+    "line": 9,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "evidence_ref",
+      "expected_revision",
+      "namelock_revision",
+      "namelock_stream",
+      "requested_name"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/character_sanctions.html",
     "line": 11,
     "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",

@@ -471,6 +471,36 @@
       ]
     },
     {
+      "source": "templates/admin/character_corrections.html:10",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ correction.op }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "{{ field.name }}"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/character_rename.html:9",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.rename.staff",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "expected_revision",
+        "requested_name",
+        "evidence_ref",
+        "namelock_stream",
+        "namelock_revision"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/character_sanctions.html:11",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ choice.op }}",
@@ -7796,7 +7826,7 @@
       "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:28",
+          "source": "crates/admin/src/console/character_actions.rs:34",
           "handler": "preview"
         }
       ]
