@@ -61,7 +61,7 @@ held until its end.
 | Clock for the response | S:307 | 1 | S:305 | 1 | |
 | Play generation, older handles | P:116, P:118 | 2 | P:116, P:118 | 2 | generation row, handle rows |
 | Store the attempt | S:351 | 1 | S:349 | 1 | |
-| Clock for the final expiry check | S:307 | 1 | S:103 | 1 | |
+| Clock for the final expiry check | S:467 | 1 | S:465 | 1 | |
 | Commit | S:406 | 1 | S:404 | 1 | |
 | Total | | 65 | | 36 | |
 
