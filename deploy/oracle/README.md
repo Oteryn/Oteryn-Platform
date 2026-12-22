@@ -688,6 +688,10 @@ refuses every login above 600. The automatic rollback of a deploy restores the
 older image and keeps the setting, so raise the setting only after the deploy
 has finished.
 
+The Gateway remembers every login attempt for 12 hours, up to 100,000 of them,
+and then refuses new ones. A steady 2000 logins a minute fill that table in about
+50 minutes, so use a high value for short peaks only.
+
 ### Portal image artifact (deploy-image)
 
 The host runs the image that CI built, scanned and attested. It never builds the

@@ -366,7 +366,7 @@ Initial values, to be tuned from measurement (U10). Exhaustion changes no state.
 | `native-scope-assignments` ingestion | ownership-authority identity | 120 / minute |
 | `native-account-characters` ingestion | client identity | 600 / minute |
 
-All players share the Gateway identity limit of the issuer. `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` sets it (default 600, range 1–2000). With any other value the issuer answers every request with `NATIVE_LOGIN_UNAVAILABLE`. The default was 120 and the highest value 600 until the owner decisions of 2026-12-22: 200 players who log in together have to be admitted without a refusal, and a deployment can allow for more. The limits per source, bearer and `AccountId` did not change.
+All players share the Gateway identity limit of the issuer. `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE` sets it (default 600, range 1–2000). With any other value the issuer answers every request with `NATIVE_LOGIN_UNAVAILABLE`. The default was 120 until the owner decision of 2026-12-22: 200 players who log in together have to be admitted without a refusal. The highest value was 600; it is 2000 so that a deployment can allow for more players. The limits per source, bearer and `AccountId` did not change.
 
 Order for a value above 600: install the new binary first, then raise the setting; lower the setting before going back to an older binary, because an older one refuses every login above 600.
 
