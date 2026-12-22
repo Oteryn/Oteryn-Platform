@@ -1,0 +1,42 @@
+<section class="op-stack" aria-labelledby="staff-placement">
+  <h2 id="staff-placement">{{ self.label("character-placement-title") }}</h2>
+  <p>{{ self.label("character-placement-scope") }}</p>
+  {% match placement %}
+  {% when PlacementForm::Disabled with (reason) %}
+  <p>{{ self.label(reason) }}</p>
+  {% when PlacementForm::Open with (subject, moves) %}
+  <p>{{ self.label("character-placement-current") }}: <strong>{{ subject.name }}</strong> · <code>{{ subject.world_id }}</code></p>
+  <p id="staff-placement-hint">{{ self.label("character-placement-operation-hint") }}</p>
+  {% for item in moves %}
+  <section class="op-panel op-stack">
+    <h3>{{ self.label(&format!("character-placement-{}", item.kind)) }}</h3>
+    <form method="post" action="/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.transfer.placement" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="kind" value="{{ item.kind }}">
+      <input type="hidden" name="expected_revision" value="{{ subject.character_revision }}">
+      <label class="op-field">{{ self.label("character-placement-operation") }}
+        <input class="op-input" name="transfer_operation_id" value="{{ item.operation }}" minlength="36" maxlength="36" pattern="[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" autocomplete="off" aria-describedby="staff-placement-hint" required>
+      </label>
+      {% if item.kind == "channel" %}
+      <label class="op-field">{{ self.label("character-placement-from-channel") }}
+        <input class="op-input" name="from_channel_id" minlength="36" maxlength="36" pattern="[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" autocomplete="off" required>
+      </label>
+      {% endif %}
+      <label class="op-field">{% if item.kind == "channel" %}{{ self.label("character-placement-target-channel") }}{% else %}{{ self.label("character-placement-target-world") }}{% endif %}
+        <input class="op-input" name="target_id" minlength="36" maxlength="36" pattern="[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" autocomplete="off" required>
+      </label>
+      <label class="op-field">{{ self.label("character-placement-permit") }}
+        <input class="op-input" name="capacity_reservation_ref" minlength="36" maxlength="36" pattern="[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" autocomplete="off" required>
+      </label>
+      <label class="op-field">{{ self.label("character-placement-policy") }}
+        <input class="op-input" name="transfer_policy_revision" inputmode="numeric" maxlength="20" pattern="[1-9][0-9]*" autocomplete="off" required>
+      </label>
+      <label class="op-field">{{ self.label("character-placement-decision") }}
+        <input class="op-input" name="repair_decision_ref" minlength="36" maxlength="36" pattern="[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" autocomplete="off" required>
+      </label>
+      <button class="op-button" type="submit">{{ self.label("commands-preview") }}</button>
+    </form>
+  </section>
+  {% endfor %}
+  {% endmatch %}
+</section>

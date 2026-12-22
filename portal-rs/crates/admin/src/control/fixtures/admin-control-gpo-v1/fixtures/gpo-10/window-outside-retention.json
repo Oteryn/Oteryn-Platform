@@ -1,0 +1,20 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "rejected",
+  "error": {
+    "code": "WINDOW_OUTSIDE_RETENTION",
+    "message": "WindowOutsideRetention",
+    "retryable": false
+  },
+  "result": null,
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "Y-cfNv2qgK3gBy5Z0FLmiUety6U62klOQ-Wn1MaSGPhh08XRu2E78WMo5NiPkHvFjrUtHOBr_-oLVijH0VaiCw"
+}

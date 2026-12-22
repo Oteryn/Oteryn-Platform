@@ -65,6 +65,12 @@ pub enum CommerceAudit {
         intent: Uuid,
         amount: Amount,
     },
+    ServiceRefundRequest {
+        id: Uuid,
+        unit: Uuid,
+        command: &'static str,
+        coins: i64,
+    },
     ValueDecision {
         id: Uuid,
         target: Uuid,
@@ -95,6 +101,17 @@ pub enum ValueDecision {
     PremiumCancelled {
         days: u16,
     },
+    /// Game was asked to give the service up; no coins moved.
+    ServiceRefundRequested {
+        operation: Uuid,
+    },
+    ServiceRefundPaid {
+        coins: i64,
+        ledger: Uuid,
+    },
+    ServiceRefundCancelled {
+        command: &'static str,
+    },
 }
 
 impl From<CommerceAudit> for AuditChange {
@@ -113,6 +130,7 @@ impl CommerceAudit {
             | Self::RefundApproval { id, .. }
             | Self::RefundCancellation { id, .. }
             | Self::RefundRequest { id, .. }
+            | Self::ServiceRefundRequest { id, .. }
             | Self::ValueDecision { id, .. } => *id,
             _ => Uuid::now_v7(),
         }
@@ -226,6 +244,17 @@ impl CommerceAudit {
                 json!({"pending": true, "operation": id, "command": "refund",
                        "amount": amount.minor_units, "currency": amount.currency}),
             ),
+            Self::ServiceRefundRequest {
+                id,
+                unit,
+                command,
+                coins,
+            } => (
+                "commerce.requested",
+                unit,
+                json!({"pending": false}),
+                json!({"pending": true, "operation": id, "command": command, "coins": coins}),
+            ),
             Self::ValueDecision {
                 id,
                 target,
@@ -269,6 +298,21 @@ impl CommerceAudit {
                         "commerce.cancelled",
                         "grant",
                         json!({"days": days, "status": "cancelled"}),
+                    ),
+                    ValueDecision::ServiceRefundRequested { operation } => (
+                        "commerce.approved",
+                        "request_service_refund",
+                        json!({"operation": operation}),
+                    ),
+                    ValueDecision::ServiceRefundPaid { coins, ledger } => (
+                        "commerce.approved",
+                        "pay_service_refund",
+                        json!({"coins": coins, "operation": ledger}),
+                    ),
+                    ValueDecision::ServiceRefundCancelled { command } => (
+                        "commerce.cancelled",
+                        command,
+                        json!({"status": "cancelled"}),
                     ),
                 };
                 (

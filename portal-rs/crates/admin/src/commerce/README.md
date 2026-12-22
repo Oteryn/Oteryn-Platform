@@ -28,6 +28,14 @@ directly. The approval queue presents the immutable target and requested amount
 or days. Approval never trusts submitted
 amounts or actor identifiers.
 
+A Store service has two refund steps on `/admin/commerce/operation-status`, found
+by the unit or its delivery operation. `service-refund` asks Game to give up a
+service it has not decided; it moves no coins, and the receipt of Game decides the
+result. `service-refund-payout` pays a refund that Platform recorded as owed: the
+recorded amount, once, while the account is open and has room for it. Both need
+`payments.reconcile`, a second staff member, the payments and wallet flags and the
+Store delivery exchange. They work after the sale of services has ended.
+
 `PaymentActions` is the narrow T31 integration seam. The included
 `TestPaymentAdapter` is exclusively for deterministic non-production use with
 T31's `TestProvider`. Reconciliation records

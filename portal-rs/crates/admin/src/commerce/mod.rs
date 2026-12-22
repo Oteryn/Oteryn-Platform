@@ -61,6 +61,10 @@ pub enum Command {
     RefundCoins {
         coins: i64,
     },
+    /// Ask Game to give up one undecided Store service. Moves no coins.
+    RequestServiceRefund,
+    /// Pay a refund that Platform recorded as owed for one Store service.
+    PayServiceRefund,
 }
 impl Command {
     pub fn permission(&self) -> rbac::Permission {
@@ -71,10 +75,15 @@ impl Command {
             | Self::UnfreezeOutgoing
             | Self::LiftRecoveryHold
             | Self::ReverseTransfer => rbac::Permission::ManageMarketplace,
-            Self::Reconcile | Self::Refund | Self::RefundCoins { .. } => {
-                rbac::Permission::ReconcilePayments
-            }
+            Self::Reconcile
+            | Self::Refund
+            | Self::RefundCoins { .. }
+            | Self::RequestServiceRefund
+            | Self::PayServiceRefund => rbac::Permission::ReconcilePayments,
         }
+    }
+    fn service_refund(&self) -> bool {
+        matches!(self, Self::RequestServiceRefund | Self::PayServiceRefund)
     }
     fn approval(&self) -> bool {
         // No approved threshold exists yet: every correction and every staff
@@ -86,6 +95,8 @@ impl Command {
                 | Self::ReverseTransfer
                 | Self::Refund
                 | Self::RefundCoins { .. }
+                | Self::RequestServiceRefund
+                | Self::PayServiceRefund
         )
     }
     fn validate(&self, flags: Flags) -> Result<(), Error> {
@@ -110,6 +121,8 @@ impl Command {
             Self::Reconcile => flags.payments,
             Self::RefundCoins { coins } if *coins <= 0 => return Err(Error::Invalid),
             Self::Refund | Self::RefundCoins { .. } => flags.payments && flags.refunds,
+            // The refunds flag is about payment providers; these only return coins.
+            Self::RequestServiceRefund | Self::PayServiceRefund => flags.payments && flags.wallet,
         };
         if flags.enabled && enabled {
             Ok(())
@@ -122,7 +135,7 @@ impl Command {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub request_id: Uuid,
-    /// Immutable account, payment intent, or wallet transfer ID.
+    /// Immutable account, payment intent, wallet transfer, or Store unit ID.
     pub target: Uuid,
     pub reason: String,
     pub command: Command,
@@ -149,10 +162,27 @@ pub enum Error {
     Cancelled,
     #[error(transparent)]
     RefundPolicy(#[from] oteryn_payments::refund_policy::Refusal),
+    #[error("store service refund refused")]
+    ServiceRefund(oteryn_store::delivery::ServiceRefundRefusal),
     #[error("commerce dependency unavailable")]
     Unavailable,
     #[error("commerce storage unavailable")]
     Storage(#[from] sqlx::Error),
+}
+impl From<oteryn_store::delivery::ServiceRefundError> for Error {
+    fn from(error: oteryn_store::delivery::ServiceRefundError) -> Self {
+        use oteryn_store::delivery::{
+            Error as StoreError, ServiceRefundError, ServiceRefundRefusal,
+        };
+        match error {
+            ServiceRefundError::Refused(refusal) => Self::ServiceRefund(refusal),
+            ServiceRefundError::Store(StoreError::Conflict) => {
+                Self::ServiceRefund(ServiceRefundRefusal::NotOpen)
+            }
+            ServiceRefundError::Store(StoreError::Invalid) => Self::Invalid,
+            ServiceRefundError::Store(_) => Self::Unavailable,
+        }
+    }
 }
 impl From<rbac::Error> for Error {
     fn from(error: rbac::Error) -> Self {
@@ -172,6 +202,11 @@ pub trait Effects: Send + Sync {
 
     /// Whether the installed adapter can execute the per-intent review command.
     fn supports_payment_intent_review(&self) -> bool {
+        false
+    }
+
+    /// Whether the installed adapter can refund a Store service.
+    fn supports_service_refunds(&self) -> bool {
         false
     }
 
@@ -209,6 +244,9 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
     fn validate_submission(&self, command: &Command) -> Result<(), Error> {
         command.validate(self.flags)?;
         if matches!(command, Command::Reconcile) && !self.effects.supports_payment_intent_review() {
+            return Err(Error::Disabled);
+        }
+        if command.service_refund() && !self.effects.supports_service_refunds() {
             return Err(Error::Disabled);
         }
         Ok(())
@@ -642,6 +680,14 @@ async fn payment_owner(
                 .await?
                 .ok_or(Error::Invalid)?,
         )
+    } else if command.service_refund() {
+        Ok(sqlx::query_scalar(
+            "SELECT account_id FROM store_fulfilment_units WHERE entitlement_id=$1",
+        )
+        .bind(target)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(Error::Invalid)?)
     } else {
         Ok(target)
     }

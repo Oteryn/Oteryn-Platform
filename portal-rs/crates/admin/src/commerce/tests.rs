@@ -216,6 +216,10 @@ impl Harness {
                 oteryn_payments::TestProvider::new(&[7; 32]).unwrap(),
                 oteryn_payments::PaymentFlags { enabled: true },
             ),
+            store: oteryn_store::delivery::Delivery::new(
+                self.pool.clone(),
+                service_refund::settings(),
+            ),
         }
     }
     fn service(&self) -> Service {
@@ -9405,6 +9409,7 @@ async fn postgres_expired_refund_console_checks_reconciliation_permission() {
 }
 
 mod payment_review;
+mod service_refund;
 
 #[tokio::test]
 async fn postgres_approved_native_test_refund_dispatches_after_maturity_is_disabled()

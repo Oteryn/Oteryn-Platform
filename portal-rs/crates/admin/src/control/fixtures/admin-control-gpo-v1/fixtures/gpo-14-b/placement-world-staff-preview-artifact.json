@@ -1,0 +1,31 @@
+{
+  "contract": "oteryn.admin-effect-preview.v1",
+  "impact": {
+    "character_lease_generation": "9",
+    "destination_fence": "dRmtFqiKRXV9ZHMKJWYevEYS7lSrdIgPTbGT9qZfnZQ",
+    "kind": "character_transfer_placement",
+    "result": {
+      "account_id": "019a0ea7-0000-7000-8000-000000000021",
+      "character_id": "019a0ea7-0000-7000-8000-000000000022",
+      "character_revision": "5",
+      "placement": {
+        "command": "TransferCharacterWorld",
+        "from_world_id": "019a0ea7-0000-7000-8000-000000000023",
+        "world_id": "019a0ea7-0000-7000-8000-000000000026"
+      },
+      "projection_epoch": "7",
+      "projection_revision": "11",
+      "recovery_generation": "7"
+    },
+    "source_ownership_generation": "1"
+  },
+  "intent_digest": "XGWHRJvmE94h9xoahAy8ZSCe2tYSa6TvNzV0vjStIzM",
+  "operation": "character.transfer.placement",
+  "operation_version": 1,
+  "target": {
+    "account_ref": "019a0ea7-0000-7000-8000-000000000021",
+    "character_id": "019a0ea7-0000-7000-8000-000000000022",
+    "node_id": null,
+    "world_id": "019a0ea7-0000-7000-8000-000000000023"
+  }
+}

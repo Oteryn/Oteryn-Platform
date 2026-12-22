@@ -343,3 +343,67 @@ fn phase3_operations_are_pinned_known_and_not_advertised() {
     }
     assert!(phase3_operation("unknown.operation").is_none());
 }
+
+/// Every pinned schema of the later contracts is either in the catalog or
+/// named here as not offered.
+#[test]
+fn gpo_operations_match_their_pinned_contract() -> Result<(), Box<dyn std::error::Error>> {
+    const NOT_OFFERED: &[&str] = &["incident.evidence.timeline.list"];
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/control/fixtures/admin-control-gpo-v1");
+    let mut pinned = BTreeSet::new();
+    for entry in std::fs::read_dir(directory)? {
+        let name = entry?.file_name().into_string().map_err(|_| "file name")?;
+        if let Some(name) = name.strip_suffix(".params.schema.json") {
+            pinned.insert(name.to_owned());
+        }
+    }
+    let known: BTreeSet<String> = GPO_OPERATIONS
+        .iter()
+        .map(|op| op.name)
+        .chain(NOT_OFFERED.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pinned, known);
+    for fixture in [
+        include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-14-b/placement-world-staff-request.json"
+        ),
+        include_str!(
+            "fixtures/admin-control-gpo-v1/fixtures/gpo-14-b/placement-channel-owner-request.json"
+        ),
+    ] {
+        let request: Value = serde_json::from_str(fixture)?;
+        let op = correction_operation(PLACEMENT).ok_or("placement")?;
+        assert_eq!(request["operation"], op.name);
+        assert_eq!(request["actor"]["permission"], op.permission);
+        assert_eq!(request["risk_class"], json!(op.minimum));
+        assert_eq!(request["kind"], json!(op.kind));
+        assert_eq!(request["operation_version"], json!(PHASE2_VERSION));
+    }
+    let request: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-gpo-v1/fixtures/gpo-6/request.json"
+    ))?;
+    let op = phase2_operation(DELETION_STATUS).ok_or("deletion status")?;
+    assert_eq!(request["operation"], op.name);
+    assert_eq!(request["actor"]["permission"], op.permission);
+    assert_eq!(request["risk_class"], json!(op.minimum));
+    assert_eq!(request["kind"], json!(op.kind));
+    let target: crate::control::Target = serde_json::from_value(request["target"].clone())?;
+    assert!(valid_read_target(DELETION_STATUS, &target));
+    for field in ["world_id", "character_id", "account_ref"] {
+        let mut target = request["target"].clone();
+        target[field] = Value::Null;
+        assert!(
+            !valid_read_target(DELETION_STATUS, &serde_json::from_value(target)?),
+            "{field}"
+        );
+    }
+    let mut node = request["target"].clone();
+    node["node_id"] = json!("node-a");
+    assert!(!valid_read_target(
+        DELETION_STATUS,
+        &serde_json::from_value(node)?
+    ));
+    Ok(())
+}

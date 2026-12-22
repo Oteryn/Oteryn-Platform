@@ -1,6 +1,6 @@
 //! `SERVICE` units: `OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md`.
 use super::*;
-use crate::delivery::{Delivery, ServiceReversal};
+use crate::delivery::{Delivery, ServiceRefundError, ServiceRefundRefusal, ServiceReversal};
 use oteryn_characters::commands::services as commands;
 use oteryn_wallet::MAX_BALANCE;
 
@@ -262,6 +262,25 @@ impl Shop {
             .unwrap();
         tx.commit().await.unwrap();
         reopened
+    }
+    async fn status(&self, status: &str) {
+        sqlx::query("UPDATE accounts SET status=$2 WHERE id=$1")
+            .bind(uuid(ACCOUNT).unwrap())
+            .bind(status)
+            .execute(&self.db.pool)
+            .await
+            .unwrap();
+    }
+    /// Buy a service that Game refuses while the account is closed.
+    async fn owe(&self) -> (Uuid, Uuid, Vec<u8>) {
+        let operation = self.buy(HIRELING).await;
+        let refused = self
+            .receipt("receipt.hireling.rejected-already-owned.json", operation)
+            .await;
+        self.status("closed").await;
+        self.delivery.receipt(&refused).await.unwrap();
+        assert_eq!(self.unit(operation).await.owed, Some(PRICE));
+        (operation, self.entitlement(operation).await, refused)
     }
     async fn unresolved(&self) -> i64 {
         self.db
@@ -1054,6 +1073,191 @@ async fn credit_that_no_retry_can_fix_is_recorded_as_owed() {
     assert_eq!(shop.restore(8, 9).await, 0);
     assert_eq!(shop.read("DELIVER", operation).await, Err(Error::Conflict));
     assert_eq!(shop.unit(operation).await, owed);
+    shop.db.finish().await;
+}
+
+async fn pay(
+    pool: &PgPool,
+    delivery: &Delivery,
+    entitlement: Uuid,
+) -> Result<i64, ServiceRefundError> {
+    let mut tx = pool.begin().await.unwrap();
+    let paid = delivery
+        .pay_owed_service_refund_in(&mut tx, entitlement)
+        .await;
+    if paid.is_ok() {
+        tx.commit().await.unwrap();
+    } else {
+        tx.rollback().await.unwrap();
+    }
+    paid
+}
+fn refused<T>(refusal: ServiceRefundRefusal) -> Result<T, ServiceRefundError> {
+    Err(ServiceRefundError::Refused(refusal))
+}
+
+#[tokio::test]
+async fn owed_refund_waits_for_the_account_and_is_paid_once() {
+    use ServiceRefundRefusal::{AccountClosed, BalanceFull, NothingOwed};
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    // Paid units outlive the sale of services.
+    let delivery = Delivery::new(shop.db.pool.clone(), kinds(&["ITEM"]));
+    let pool = &shop.db.pool;
+    let (operation, entitlement, receipt) = shop.owe().await;
+    let owed = |available| unit("REFUNDED", Some(PRICE), available, 0, 0);
+
+    let mut db = pool.acquire().await.unwrap();
+    assert_eq!(
+        delivery.owed_service_refund_in(&mut db, entitlement).await,
+        refused(AccountClosed)
+    );
+    assert_eq!(
+        pay(pool, &delivery, entitlement).await,
+        refused(AccountClosed)
+    );
+    assert_eq!(shop.unit(operation).await, owed(FUNDS - PRICE));
+
+    shop.status("active").await;
+    shop.db.fund(ACCOUNT, MAX_BALANCE - (FUNDS - PRICE)).await;
+    assert_eq!(
+        delivery.owed_service_refund_in(&mut db, entitlement).await,
+        Ok(PRICE)
+    );
+    assert_eq!(
+        pay(pool, &delivery, entitlement).await,
+        refused(BalanceFull)
+    );
+    assert_eq!(shop.unit(operation).await, owed(MAX_BALANCE));
+
+    // Without the exchange or outside its environments nothing is paid.
+    for settings in [
+        Settings {
+            delivery_enabled: false,
+            ..services()
+        },
+        Settings {
+            environment: "production".into(),
+            ..services()
+        },
+    ] {
+        assert_eq!(
+            pay(pool, &Delivery::new(pool.clone(), settings), entitlement).await,
+            Err(ServiceRefundError::Store(Error::Unavailable))
+        );
+    }
+
+    shop.db.fund(ACCOUNT, -PRICE).await;
+    assert_eq!(pay(pool, &delivery, entitlement).await, Ok(PRICE));
+    let paid = unit("REFUNDED", None, MAX_BALANCE, 0, PRICE);
+    assert_eq!(shop.unit(operation).await, paid);
+    let reason: String = sqlx::query_scalar("SELECT reason FROM wallet_operations WHERE id=$1")
+        .bind(entitlement)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(reason, format!("store-service-refund:{entitlement}"));
+
+    // Neither a second payout, nor the receipt again, nor a restore moves more.
+    assert_eq!(
+        pay(pool, &delivery, entitlement).await,
+        refused(NothingOwed)
+    );
+    assert_eq!(
+        delivery.owed_service_refund_in(&mut db, entitlement).await,
+        refused(NothingOwed)
+    );
+    shop.delivery.receipt(&receipt).await.unwrap();
+    assert_eq!(shop.restore(3, 8).await, 0);
+    assert_eq!(shop.unit(operation).await, paid);
+    assert_eq!(
+        pay(pool, &delivery, Uuid::now_v7()).await,
+        Err(ServiceRefundError::Store(Error::Invalid))
+    );
+    drop(db);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_payouts_and_a_repeated_receipt_credit_once() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let (operation, entitlement, receipt) = shop.owe().await;
+    shop.status("active").await;
+    let mut gate = shop.db.pool.begin().await.unwrap();
+    let holder = backend(&mut gate).await;
+    sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let payout = || {
+        let (pool, delivery) = (shop.db.pool.clone(), shop.delivery.clone());
+        tokio::spawn(async move { pay(&pool, &delivery, entitlement).await })
+    };
+    let (first, second) = (payout(), payout());
+    let repeated = {
+        let delivery = shop.delivery.clone();
+        tokio::spawn(async move { delivery.receipt(&receipt).await })
+    };
+    blocked_by(&shop.db.pool, holder, 3).await;
+    gate.commit().await.unwrap();
+    let mut results = [first.await.unwrap(), second.await.unwrap()];
+    results.sort_by_key(Result::is_err);
+    assert_eq!(
+        results,
+        [Ok(PRICE), refused(ServiceRefundRefusal::NothingOwed)]
+    );
+    repeated.await.unwrap().unwrap();
+    assert_eq!(
+        shop.unit(operation).await,
+        unit("REFUNDED", None, FUNDS, 0, PRICE)
+    );
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn refund_is_requested_after_the_sale_of_services_ended() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let delivery = Delivery::new(shop.db.pool.clone(), kinds(&["ITEM"]));
+    let operation = shop.buy(HIRELING).await;
+    let entitlement = shop.entitlement(operation).await;
+    let mut db = shop.db.pool.acquire().await.unwrap();
+    assert_eq!(
+        delivery.open_service_price_in(&mut db, entitlement).await,
+        Ok(PRICE)
+    );
+    // The caller's rollback leaves no intent behind.
+    let mut tx = shop.db.pool.begin().await.unwrap();
+    delivery
+        .request_service_refund_in(&mut tx, entitlement, ServiceReversal::Refund)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(shop.issued().await, ["DELIVER"]);
+    delivery
+        .request_service_refund(entitlement, ServiceReversal::Refund)
+        .await
+        .unwrap();
+    assert_eq!(shop.issued().await, ["DELIVER", "REVOKE_UNCLAIMED"]);
+    let applied = shop
+        .receipt("receipt.blessing.committed.json", operation)
+        .await;
+    shop.delivery.receipt(&applied).await.unwrap();
+    let item = shop.buy("item").await;
+    for decided in [entitlement, shop.entitlement(item).await] {
+        assert_eq!(
+            delivery.open_service_price_in(&mut db, decided).await,
+            refused(ServiceRefundRefusal::NotOpen)
+        );
+    }
+    drop(db);
     shop.db.finish().await;
 }
 

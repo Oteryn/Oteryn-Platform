@@ -58,6 +58,8 @@ pub enum Error {
     StepUp,
     Invalid,
     Conflict,
+    /// A named state of the target refuses the action; holds its message key.
+    Refused(&'static str),
     Unavailable,
 }
 
@@ -66,7 +68,7 @@ impl Error {
         let status = match self {
             Self::Forbidden | Self::StepUp => StatusCode::FORBIDDEN,
             Self::Reason | Self::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Conflict => StatusCode::CONFLICT,
+            Self::Conflict | Self::Refused(_) => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         };
         if matches!(self, Self::Reason) {
@@ -81,6 +83,8 @@ impl Error {
                 status,
                 &chrome.text("staff-action-step-up-required"),
             )
+        } else if let Self::Refused(key) = self {
+            oteryn_ui::error_with_message(chrome, status, &chrome.text(key))
         } else {
             oteryn_ui::error(chrome, status)
         }

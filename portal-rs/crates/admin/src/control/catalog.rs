@@ -184,7 +184,7 @@ pub struct GameOperation {
 }
 
 macro_rules! game_operations {
-    ($($name:literal, $phase:literal, $kind:ident, $minimum:ident, $permission:literal;)+) => {
+    ($directory:literal; $($name:literal, $phase:literal, $kind:ident, $minimum:ident, $permission:literal;)+) => {
         &[
             $(GameOperation {
                 name: $name,
@@ -192,8 +192,8 @@ macro_rules! game_operations {
                 kind: signer::Kind::$kind,
                 minimum: signer::RiskClass::$minimum,
                 permission: $permission,
-                params_schema: include_str!(concat!("fixtures/admin-control-v1/", $name, ".params.schema.json")),
-                result_schema: include_str!(concat!("fixtures/admin-control-v1/", $name, ".result.schema.json")),
+                params_schema: include_str!(concat!("fixtures/", $directory, "/", $name, ".params.schema.json")),
+                result_schema: include_str!(concat!("fixtures/", $directory, "/", $name, ".result.schema.json")),
             },)+
         ]
     };
@@ -205,6 +205,7 @@ macro_rules! game_operations {
 /// phase-3 rows. Rows Game added in phases 1, 2 and 4 are not mirrored
 /// (`fixtures/admin-control-v1/SOURCE.md`).
 pub const GAME_OPERATIONS: &[GameOperation] = game_operations! {
+    "admin-control-v1";
     "ops.overview.get", 1, Query, R0, "game.ops.read";
     "world.list", 1, Query, R0, "game.world.read";
     "world.get", 1, Query, R0, "game.world.read";
@@ -330,7 +331,9 @@ pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
     GAME_OPERATIONS
         .iter()
         .chain(STAFF_OPERATIONS)
-        .find(|op| op.phase == 2 && op.name == name)
+        .filter(|op| op.phase == 2)
+        .chain(GPO_OPERATIONS)
+        .find(|op| op.name == name)
 }
 
 /// The pinned phase-3 schemas carry no `.vN` suffix: wire version 1.
@@ -347,16 +350,17 @@ pub(super) fn phase3_operation(name: &str) -> Option<&'static GameOperation> {
 
 /// Accepted staff corrections of one character that the panel dispatches
 /// (`docs/contracts/PANEL_PROPOSED_GAME_OPERATIONS.md`).
-pub(crate) const CORRECTIONS: [&str; 4] = [RENAME, OUTFIT, COMPENSATE, CONFISCATE];
+pub(crate) const CORRECTIONS: [&str; 5] = [RENAME, OUTFIT, COMPENSATE, CONFISCATE, PLACEMENT];
 pub(crate) const RENAME: &str = "character.rename.staff";
 pub(crate) const OUTFIT: &str = "character.outfit.correct";
 pub(crate) const COMPENSATE: &str = "character.item.compensate";
 pub(crate) const CONFISCATE: &str = "character.item.confiscate";
+pub(crate) const PLACEMENT: &str = "character.transfer.placement";
 
 pub(crate) fn correction_operation(name: &str) -> Option<&'static GameOperation> {
     CORRECTIONS
         .contains(&name)
-        .then(|| phase3_operation(name))
+        .then(|| phase3_operation(name).or_else(|| phase2_operation(name)))
         .flatten()
 }
 
@@ -364,6 +368,18 @@ pub(crate) fn correction_operation(name: &str) -> Option<&'static GameOperation>
 pub(super) fn dispatched_operation(name: &str) -> Option<&'static GameOperation> {
     phase2_operation(name).or_else(|| correction_operation(name))
 }
+
+/// Operations of the later accepted Game contracts, each with its own pin
+/// (`fixtures/admin-control-gpo-v1/SOURCE.md`). Hello and the operation
+/// allowlist know them as they know the phase-2 rows: off until allowlisted.
+pub const GPO_OPERATIONS: &[GameOperation] = game_operations! {
+    "admin-control-gpo-v1";
+    "character.deletion.status.get", 1, Query, R1, "game.player.deletion.status.read";
+    "character.transfer.placement", 2, Command, R4, "game.player.transfer.placement";
+};
+
+/// Reads the schedule or the tombstone of one deleted character.
+pub(crate) const DELETION_STATUS: &str = "character.deletion.status.get";
 
 /// Named forms of `analytics.query` from the pinned Game `phase2.rs`.
 pub const ECONOMY_QUERIES: &[EconomyQuery] = economy_queries! {
@@ -472,6 +488,7 @@ pub(crate) fn valid_read_target(operation: &str, target: &super::Target) -> bool
         "player.character.get" | "player.inventory.get" => world && character && !node,
         "player.search" => !node,
         "sanction.list" => (character || account) && !node,
+        DELETION_STATUS => world && character && account && !node,
         _ => true,
     }
 }

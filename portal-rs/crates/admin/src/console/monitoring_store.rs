@@ -95,8 +95,9 @@ impl StoredChannel {
         };
         if selector.is_some_and(|(id, _)| {
             id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
-        }) || target.account_ref.is_some()
-            || target.character_id.is_some()
+        }) || (target.account_ref.is_some() || target.character_id.is_some())
+            && !(operation == control::catalog::DELETION_STATUS
+                && control::catalog::valid_read_target(operation, target))
         {
             return Err(Error::Invalid);
         }
@@ -182,6 +183,52 @@ impl StoredChannel {
             },
         )
         .await
+    }
+
+    /// The verified code of a query that Game refused.
+    pub(in crate::console) async fn phase2_refusal(
+        &self,
+        actor: Uuid,
+        operation: &str,
+        request_id: Uuid,
+    ) -> Result<Option<String>, Error> {
+        if !self.phase2_enabled(operation) {
+            return Ok(None);
+        }
+        let Some(request) = self
+            .store
+            .get(request_id)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .filter(|row| {
+                row.actor == actor
+                    && row.operation == operation
+                    && matches!(
+                        row.status,
+                        control::Status::Rejected | control::Status::Failed
+                    )
+            })
+        else {
+            return Ok(None);
+        };
+        let owner = self.phase2_owner(operation, &request.target.0).await?;
+        let request = self
+            .authorized_request(
+                actor,
+                &owner,
+                operation,
+                &request.target.0,
+                Some(&request.params),
+                Some(request_id),
+            )
+            .await?;
+        match self.verified_result(&owner, request.as_ref()).await {
+            Ok(receipt) => Ok(receipt
+                .and_then(|receipt| receipt.error)
+                .map(|error| error.code)),
+            Err(Error::Read(GameReadError::InvalidTarget)) => Ok(Some("ADM_INVALID_PARAMS".into())),
+            Err(error) => Err(error),
+        }
     }
 
     pub(in crate::console) async fn phase2_result(

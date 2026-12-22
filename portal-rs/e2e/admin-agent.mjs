@@ -18,6 +18,11 @@ import { staffDatabaseURL } from './local-database.mjs';
 
 export const agentId = 'staff-console-e2e';
 export const worldId = '019b0760-0000-7000-8000-000000000001';
+/** A placement dry run states one effect and names the Game ledger. */
+const placementEffect = ({ params }) => ({
+  aggregate: 'character_placement', id: params.character_id,
+  before_revision: params.expected_character_revision, after_revision: String(Number(params.expected_character_revision) + 1),
+});
 export const dailyWorldId = '01934f10-7c02-7001-805b-3b1122334401';
 export const dailyAuthority = 'oteryn:game:primary';
 export const nodeId = 'e2e-console-node';
@@ -523,6 +528,7 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
       assert(['success', 'refusal', 'timeout'].includes(outcome));
       if (outcome === 'timeout') return; // A delivered request expires without an agent result.
       const success = outcome === 'success';
+      const placing = success && request.operation === 'character.transfer.placement';
       const clock = new Date().toISOString();
       const completed = Date.parse(clock) > Date.parse(request.issued_at) ? clock : request.issued_at;
       const entry = {
@@ -540,8 +546,9 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
             ? answers[request.operation](request, ledger)
             : answers[request.operation](request, accountRef, sanctionCharacter)
         ) : null,
-        dry_run_preview: success && request.dry_run ? { digest: 'e2e-restart-preview', effects: [] } : null,
-        game_ledger_id: request.dry_run ? null : entry.ledger_id, audit_event_ids: [],
+        dry_run_preview: success && request.dry_run
+          ? { digest: 'e2e-restart-preview', effects: placing ? [placementEffect(request)] : [] } : null,
+        game_ledger_id: request.dry_run && !placing ? null : entry.ledger_id, audit_event_ids: [],
         effective_revision: success ? resultRevision : null, progress: null,
         completed_at: completed, agent_id: agentId, agent_build: build,
       };

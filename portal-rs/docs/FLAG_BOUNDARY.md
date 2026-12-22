@@ -62,7 +62,7 @@ Browser and API 503 entries cover explicitly unavailable feature surfaces.
 | `OTERYN_ADMIN_ANALYTICS_INGEST` | `P503@internal:/internal/v1/admin-analytics/page` `P503@internal:/internal/v1/admin-analytics/commit` `P503@internal:/internal/v1/admin-analytics/watermark` | — | admin_analytics.* (staging, snapshots, watermark and budgets) |
 | `OTERYN_ADMIN_ANALYTICS_PRESENT` | `G:/admin/analytics` `G:/admin/analytics/data` `G:/admin/analytics/{analytics}` `G:/admin/analytics/{analytics}/data` | — | audit_log, web_rate_limits |
 | `OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED` | — | — | Read-only. Enables the extended datasets on the existing staff charts and exports. |
-| `OTERYN_ADMIN_COMMERCE`, `OTERYN_PREMIUM_ENABLED`, `OTERYN_REFUNDS_ENABLED`, `OTERYN_PAYMENTS_ENABLED`, `OTERYN_WALLET_ENABLED` | `G:/admin/commerce` `G:/admin/commerce/wallet` `G:/admin/commerce/reconciliation` `GP:/admin/commerce/reconcile` `P:/admin/commerce/{commerce_action}` `P:/admin/commerce/approvals/{id}` `P:/admin/commerce/cancellations/{id}` `P:/admin/commerce/reconciliation/{id}/resolve` `P:/admin/commerce/reconciliation/{id}/retry-top-up` | commerce.refund requires admin commerce, refunds and configured payments. Payment reconciliation routes require admin commerce and payments. Top-up retries also require wallet. wallet.top_up requires payments and wallet. referrals.process applies premium only when premium is on. | commerce_operations, commerce_refunds, admin_approvals, audit_log, outbox, premium_ledger, premium_audit, premium_authority, wallet_accounts, wallet_adjustments, wallet_entries, wallet_operations, payment_intents, payment_events, payment_reconciliation_runs, payment_reconciliation_discrepancies |
+| `OTERYN_ADMIN_COMMERCE`, `OTERYN_PREMIUM_ENABLED`, `OTERYN_REFUNDS_ENABLED`, `OTERYN_PAYMENTS_ENABLED`, `OTERYN_WALLET_ENABLED` | `G:/admin/commerce` `G:/admin/commerce/wallet` `G:/admin/commerce/reconciliation` `GP:/admin/commerce/reconcile` `P:/admin/commerce/{commerce_action}` `P:/admin/commerce/approvals/{id}` `P:/admin/commerce/cancellations/{id}` `P:/admin/commerce/reconciliation/{id}/resolve` `P:/admin/commerce/reconciliation/{id}/retry-top-up` | commerce.refund requires admin commerce, refunds and configured payments. Store service refunds require admin commerce, payments, wallet and the Store delivery exchange. Payment reconciliation routes require admin commerce and payments. Top-up retries also require wallet. wallet.top_up requires payments and wallet. referrals.process applies premium only when premium is on. | commerce_operations, commerce_refunds, admin_approvals, audit_log, outbox, premium_ledger, premium_audit, premium_authority, wallet_accounts, wallet_adjustments, wallet_entries, wallet_operations, store_operations, store_fulfilment_units, payment_intents, payment_events, payment_reconciliation_runs, payment_reconciliation_discrepancies |
 | `OTERYN_ADMIN_CONSOLE` | `G:/console` `GP:/console/dashboard` `GP:/console/worlds` `GP:/console/nodes` `GP:/console/database` `GP:/admin/console/players` `P:/admin/console/players/retry` `G:/admin/console/audit` `G:/admin/console/access` `G:/admin/console/approvals` | Approvals require the R4 control store or enabled commands with a configured signer. | admin_approvals, audit_log, admin_control_* |
 | `OTERYN_ADMIN_PANEL`, `OTERYN_ADMIN_CONSOLE` | `GP:/admin/console/sanctions/confirm` | — | Staff-host password confirmation for sanction reviews, including session rotation and credential security events. |
 | `OTERYN_ADMIN_CONSOLE`, `PORTAL_ADMIN_CONTROL_ENABLED` | `GP:/console/commands` `G:/console/commands/history` `GP:/console/commands/typed` `GP:/console/commands/step-up` `GP:/console/commands/{id}` `P:/console/commands/{id}/sudo` `GP:/console/integrity/commands` `GP:/{lang}/admin/console/characters/world-a/42` | Scheduled command dispatch requires a configured signer. | admin_control_scheduled_commands, admin_control_command_intents, admin_control_requests, admin_control_results, admin_control_step_up_attempts, audit_log |
@@ -253,6 +253,38 @@ sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
 
 The localized character actions route (`GP:/{lang}/admin/console/characters/{world_id}/{character_id}`) requires both `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED`. Kick, message and teleport also require their exact entry in `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`, a current world agent advertising the pinned operation, and staff authorization.
+
+### Staff placement and deletion status
+
+`character.deletion.status.get` and `character.transfer.placement` appear on
+the same character page once `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` names
+them. The list is empty by default. Production use of either operation needs
+its own owner decision.
+
+A placement moves one character to another World or Channel as a staff repair.
+It needs a Game dry run and a second staff approver. Known limits:
+
+- Only the `staff_repair` authorization is offered. `owner_consent` is not
+  offered: Platform keeps no record of a player's consent to a move.
+- The repair decision is an identifier that the operator types, with a
+  mandatory ticket. The approver checks it. Platform cannot look it up.
+- The deletion status form takes the case reference as typed text. Platform
+  does not verify that the case exists.
+- The move is sent once, under the transfer ID shown on the form. Until a
+  signed success arrives, a queued, refused, failed or timed-out move blocks
+  further staff placements of that character, and the page says so. It does not
+  block the player's own transfer. No agreed route delivers Game's settlement
+  or no-effect evidence yet, so nothing in Platform releases such a character.
+- A placement that expired before any agent claimed it was never sent and does
+  not block another one.
+- A placement is refused while another staff correction of the character is
+  open, and until the published character revision has reached the revision in
+  every succeeded correction receipt. If Game is restored to a lower revision,
+  placements stay refused until the published revision passes those receipts.
+  Other corrections are refused while a placement is open. A correction that
+  Game accepted and never finished stays open.
+- Platform checks the form of the recovery generation in a result. It cannot
+  compare it with the current one in Game.
 
 ### ADM2 command approvals and scheduling
 

@@ -2240,7 +2240,15 @@ mod flag_boundary {
                     ),
                     (
                         "{commerce_action}",
-                        &["grant", "revoke", "adjust", "reconcile", "refund"],
+                        &[
+                            "grant",
+                            "revoke",
+                            "adjust",
+                            "reconcile",
+                            "refund",
+                            "service-refund",
+                            "service-refund-payout",
+                        ],
                     ),
                     (
                         "{agent_op}",

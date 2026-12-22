@@ -530,6 +530,11 @@ panel-identity-last-browser-login = Last browser login (UTC)
 staff-action-role-assignment = Role assignment
 staff-action-step-up = Confirm password for role grants
 staff-action-step-up-required = Confirm your password from the roles page before granting a role.
+staff-service-refund-not-open = This refund cannot be requested. Game has already decided the unit, or the unit is not a service.
+staff-service-refund-nothing-owed = Nothing is owed for this unit. No coins were moved.
+staff-service-refund-account-closed = The player's account cannot take the coins because it is closed. The refund stays owed.
+staff-service-refund-balance-full = The player's balance has no room for the coins. The refund stays owed.
+staff-service-refund-wallet-refused = The payout does not match the original purchase. The refund stays owed and needs manual review.
 
 panel-characters = Characters
 panel-characters-outfit = View outfit

@@ -38,6 +38,40 @@
     ]
   },
   {
+    "template": "crates/admin/src/commerce/operation_status.html",
+    "line": 50,
+    "action": "/admin/commerce/service-refund",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/commerce/operation_status.html",
+    "line": 50,
+    "action": "/admin/commerce/service-refund-payout",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "crates/admin/src/commerce/page.html",
     "line": 8,
     "action": "/admin/commerce/wallet",
@@ -2059,6 +2093,44 @@
     ]
   },
   {
+    "template": "templates/admin/character_deletion.html",
+    "line": 21,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "case_ref",
+      "schedule_operation_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/character_placement.html",
+    "line": 13,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "capacity_reservation_ref",
+      "expected_revision",
+      "from_channel_id",
+      "kind",
+      "repair_decision_ref",
+      "target_id",
+      "transfer_operation_id",
+      "transfer_policy_revision"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/character_rename.html",
     "line": 9,
     "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
@@ -2153,7 +2225,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 50,
+    "line": 51,
     "action": "/console/commands/{id}/sudo",
     "method": "POST",
     "route_pattern": "/console/commands/{id}/sudo",
@@ -2169,7 +2241,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 57,
+    "line": 58,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",
@@ -2192,7 +2264,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 78,
+    "line": 79,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",
@@ -2222,7 +2294,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 98,
+    "line": 99,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",
@@ -2242,7 +2314,7 @@
   },
   {
     "template": "templates/admin/command_receipt.html",
-    "line": 113,
+    "line": 114,
     "action": "/console/commands/{id}",
     "method": "POST",
     "route_pattern": "/console/commands/{id}",

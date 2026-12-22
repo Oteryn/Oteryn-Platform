@@ -2,7 +2,10 @@ use super::*;
 use oteryn_payments::{
     AccountReader, IntentState, PaymentFlags, PaymentProvider, Payments, TestProvider,
 };
-use oteryn_store::premium;
+use oteryn_store::{
+    delivery::{ServiceRefundError, ServiceReversal},
+    premium,
+};
 use oteryn_wallet as wallet;
 
 /// Composition point for the public T26 and T27 transaction APIs. Account and
@@ -12,6 +15,7 @@ pub struct LedgerEffects<W, B, H, P> {
     pub wallet: wallet::Ledger<W, B, H>,
     pub premium: premium::repository::Ledger,
     pub payments: P,
+    pub store: oteryn_store::delivery::Delivery,
 }
 /// Which refund routes have a configured provider, for staff forms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,10 @@ impl<
         self.payments.supports_payment_intent_review()
     }
 
+    fn supports_service_refunds(&self) -> bool {
+        self.store.enabled()
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -100,6 +108,20 @@ impl<
             }
             Command::Refund | Command::RefundCoins { .. } | Command::Reconcile => {
                 self.payments.inspect(connection, request).await
+            }
+            Command::RequestServiceRefund => {
+                let coins = self
+                    .store
+                    .open_service_price_in(connection, request.target)
+                    .await?;
+                Ok(json!({"coins":coins}))
+            }
+            Command::PayServiceRefund => {
+                let coins = self
+                    .store
+                    .owed_service_refund_in(connection, request.target)
+                    .await?;
+                Ok(json!({"coins":coins}))
             }
             _ => Ok(json!(null)),
         }
@@ -242,6 +264,22 @@ impl<
             }
             Command::Reconcile | Command::Refund | Command::RefundCoins { .. } => {
                 self.payments.apply(tx, request).await
+            }
+            Command::RequestServiceRefund => {
+                let operation = self
+                    .store
+                    .request_service_refund_in(tx, request.target, ServiceReversal::Refund)
+                    .await
+                    .map_err(ServiceRefundError::from)?;
+                Ok(json!({"operation":operation}))
+            }
+            Command::PayServiceRefund => {
+                let coins = self
+                    .store
+                    .pay_owed_service_refund_in(tx, request.target)
+                    .await?;
+                // The Wallet credit carries the unit's own ID.
+                Ok(json!({"operation":request.target,"coins":coins}))
             }
         }
     }

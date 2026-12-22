@@ -484,6 +484,44 @@
       ]
     },
     {
+      "source": "templates/admin/character_deletion.html:21",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.deletion.status.get",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "schedule_operation_id",
+        "case_ref"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/character_placement.html:13",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.transfer.placement",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind",
+        "expected_revision",
+        "transfer_operation_id",
+        "from_channel_id",
+        "target_id",
+        "capacity_reservation_ref",
+        "transfer_policy_revision",
+        "repair_decision_ref"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "{{ item.kind }}"
+        },
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/character_rename.html:9",
       "ordinal": 1,
       "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.rename.staff",
@@ -521,7 +559,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:50",
+      "source": "templates/admin/command_receipt.html:51",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}/sudo?lang={{ lang }}",
       "actionVariants": [],
@@ -535,7 +573,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:57",
+      "source": "templates/admin/command_receipt.html:58",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -560,7 +598,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:78",
+      "source": "templates/admin/command_receipt.html:79",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -588,7 +626,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:98",
+      "source": "templates/admin/command_receipt.html:99",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -610,7 +648,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:113",
+      "source": "templates/admin/command_receipt.html:114",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -3848,6 +3886,24 @@
       ]
     },
     {
+      "source": "crates/admin/src/commerce/operation_status.html:50",
+      "ordinal": 1,
+      "action": "/admin/commerce/{% if refund.payout %}service-refund-payout{% else %}service-refund{% endif %}",
+      "actionVariants": [
+        "/admin/commerce/service-refund-payout",
+        "/admin/commerce/service-refund"
+      ],
+      "fields": [
+        "_csrf",
+        "target",
+        "request_id",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "crates/admin/src/commerce/page.html:38",
       "ordinal": 1,
       "action": "/admin/commerce/{{action.key}}",
@@ -5961,7 +6017,7 @@
       "route": "/admin/commerce/approvals/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/http.rs:109",
+          "source": "crates/admin/src/commerce/http.rs:110",
           "handler": "approve::"
         }
       ]
@@ -5971,7 +6027,7 @@
       "route": "/admin/commerce/cancellations/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/http.rs:110",
+          "source": "crates/admin/src/commerce/http.rs:111",
           "handler": "cancel::"
         }
       ]
@@ -5981,7 +6037,7 @@
       "route": "/admin/commerce/reconcile",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/http.rs:71",
+          "source": "crates/admin/src/commerce/http.rs:72",
           "handler": "panels::payments::record_review"
         }
       ]
@@ -5991,7 +6047,7 @@
       "route": "/admin/commerce/reconciliation/{id}/resolve",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/http.rs:90",
+          "source": "crates/admin/src/commerce/http.rs:91",
           "handler": "payment_reconciliation::resolve::"
         }
       ]
@@ -6001,7 +6057,7 @@
       "route": "/admin/commerce/reconciliation/{id}/retry-top-up",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/http.rs:96",
+          "source": "crates/admin/src/commerce/http.rs:97",
           "handler": "topup_recovery::requeue::"
         }
       ]
@@ -6011,7 +6067,7 @@
       "route": "/admin/commerce/{action}",
       "sources": [
         {
-          "source": "crates/admin/src/commerce/http.rs:103",
+          "source": "crates/admin/src/commerce/http.rs:104",
           "handler": "submit::"
         }
       ]
@@ -6888,7 +6944,7 @@
       "route": "/console/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "handler": "preview"
         }
       ]
@@ -6918,7 +6974,7 @@
       "route": "/console/commands/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "handler": "advance"
         }
       ]
@@ -6928,7 +6984,7 @@
       "route": "/console/commands/{id}/sudo",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:34",
+          "source": "crates/admin/src/console/commands.rs:35",
           "handler": "sudo"
         }
       ]
@@ -7008,7 +7064,7 @@
       "route": "/console/integrity/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "handler": "typed_preview"
         }
       ]
@@ -7878,7 +7934,7 @@
       "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:34",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "handler": "preview"
         }
       ]

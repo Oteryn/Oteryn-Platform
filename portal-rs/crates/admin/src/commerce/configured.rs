@@ -353,7 +353,11 @@ pub fn domain_effects(
             Arc::new(DomainAuthority),
             flags.premium,
         ),
-        payments: ConfiguredPayments::new(pool, payments, |key| std::env::var(key).ok()),
+        payments: ConfiguredPayments::new(pool.clone(), payments, |key| std::env::var(key).ok()),
+        store: oteryn_store::delivery::Delivery::new(
+            pool,
+            oteryn_store::purchase::Settings::from_lookup(|key| std::env::var(key).ok()),
+        ),
     }
 }
 
