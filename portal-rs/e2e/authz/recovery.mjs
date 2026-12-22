@@ -74,7 +74,7 @@ export async function exerciseRecovery(actor, prefix, locale, snapshot, verifyRe
         headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,
       }));
       try {
-        expect(response.status(), 'crates/identity/src/email_change_http.rs:314').toBe(302);
+        expect(response.status(), 'crates/identity/src/email_change_http.rs:316').toBe(302);
         const destination = account ? /^\/(pl|en)\/email-change\/recover$/ : /^\/(pl|en)\/login$/;
         expect(response.headers().location).toMatch(destination);
         if (before) await verifyRefusal(before);
