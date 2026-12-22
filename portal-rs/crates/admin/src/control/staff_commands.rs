@@ -6,6 +6,7 @@
 use super::*;
 
 const ADMITTED: &str = "console.command.staff_admitted";
+const NUMBERED: &str = "console.command.staff_numbered";
 const DISPATCHED: &str = "console.command.staff_dispatched";
 const REFUSED: &str = "console.command.staff_refused";
 /// Accepted profile limits: 10 a minute for one actor, 100 for the environment.
@@ -62,7 +63,21 @@ pub(crate) fn is_staff(op: &catalog::GameOperation) -> bool {
     catalog::StaffOperation::lookup(op.name).is_some()
 }
 
-/// A dispatched character ban that no confirmed unban has lifted.
+/// Nobody decides on a sanction of a character they own, as in Support.
+pub(crate) fn targets(op: &catalog::GameOperation, target: &Target, account: Uuid) -> bool {
+    is_staff(op) && target.account_ref.as_deref() == Some(&account.to_string())
+}
+
+/// An unconfirmed staff command has no revision yet; every other rule holds.
+pub(super) fn parse_intent(op: &catalog::GameOperation, intent: &Intent) -> Result<(), Error> {
+    let mut params = intent.params.clone();
+    if is_staff(op) && intent.reason.is_none() {
+        params["sanction_revision"] = 1.into();
+    }
+    parse_params(op, &params.to_string()).map(drop)
+}
+
+/// A dispatched character ban that is not known to be refused, expired or lifted.
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct Liftable {
     pub sanction_id: String,
@@ -288,7 +303,7 @@ impl Commands {
         rbac::mutation_budget(&mut tx).await?;
         let owners: Vec<Uuid> = sqlx::query_scalar(
             "SELECT c.account_id FROM account_characters c
-             JOIN accounts a ON a.id=c.account_id AND a.status='active'
+             JOIN accounts a ON a.id=c.account_id AND a.status IN ('active','suspended')
              WHERE c.character_id=$1 ORDER BY c.account_id LIMIT 2",
         )
         .bind(character)
@@ -300,6 +315,9 @@ impl Commands {
             _ => return Err(OWNER_UNAVAILABLE),
         };
         authorize(self, &mut tx, context, &[account], &permissions).await?;
+        if account == context.account {
+            return Err(CommandError::Denied);
+        }
         let target = Target {
             world_id: Some(world.to_string()),
             character_id: Some(character.to_string()),
@@ -322,17 +340,10 @@ impl Commands {
             }
             None => Uuid::now_v7(),
         };
-        let current = lock_revision(&mut tx, account).await?;
-        let revision = current + 1;
-        // The column bounds the counter; an exhausted one refuses the command.
-        sqlx::query("UPDATE support_sanction_counters SET revision=$2 WHERE account_id=$1")
-            .bind(account)
-            .bind(revision)
-            .execute(&mut *tx)
-            .await?;
+        // The schema needs a revision; the real one is allocated on confirmation.
         let mut params = json!({
             "sanction_id": sanction,
-            "sanction_revision": revision,
+            "sanction_revision": 1,
             "evidence_refs": input.evidence_refs,
         });
         match input.expiry {
@@ -345,8 +356,11 @@ impl Commands {
             }
             None => {}
         }
-        let params = parse_params(op, &params.to_string())?;
+        let mut params = parse_params(op, &params.to_string())?;
         validate_target(op, &target, &params)?;
+        if let Some(params) = params.as_object_mut() {
+            params.remove("sanction_revision");
+        }
         let id = self
             .insert_preview(&mut tx, context, op, &target, &params, None)
             .await?;
@@ -356,10 +370,10 @@ impl Commands {
             context.account,
             ADMITTED,
             &format!("{world}/{character}"),
-            json!({"sanction_revision": current}),
+            Value::Null,
             json!({
                 "operation": op.name, "risk": catalog::risk(op, &params),
-                "sanction_id": sanction, "sanction_revision": revision,
+                "sanction_id": sanction,
                 "expires_at": params.get("expires_at"),
             }),
         )
@@ -368,24 +382,50 @@ impl Commands {
         Ok(id)
     }
 
-    /// Recheck the facts a preview was built on before it can take effect.
+    /// Recheck the facts a preview was built on before it can take effect. Only a
+    /// confirmation takes the next revision, in the transaction that signs for Game.
     pub(super) async fn require_staff_intent(
         &self,
         tx: &mut Tx<'_>,
-        intent: &Intent,
+        intent: &mut Intent,
         now: OffsetDateTime,
+        confirming: bool,
     ) -> Result<(), CommandError> {
         let target = &intent.target.0;
         prove_owner(tx, target).await?;
-        let current = lock_revision(tx, target_account(target)?).await?;
-        // A newer sanction decision supersedes this one; Game would refuse it.
-        if intent.params["sanction_revision"].as_i64() != Some(current) {
+        let account = target_account(target)?;
+        let current = lock_revision(tx, account).await?;
+        // A newer confirmed decision supersedes this one; Game would refuse it.
+        if !confirming && intent.params["sanction_revision"].as_i64() != Some(current) {
             return Err(CommandError::Superseded);
         }
         if let Some(raw) = intent.params["expires_at"].as_str()
             && OffsetDateTime::parse(raw, &Rfc3339).map_err(|_| Error::InvalidInput)? <= now
         {
             return Err(CommandError::Expired);
+        }
+        if confirming {
+            let revision = current + 1;
+            // The column bounds the counter; an exhausted one refuses the command.
+            sqlx::query("UPDATE support_sanction_counters SET revision=$2 WHERE account_id=$1")
+                .bind(account)
+                .bind(revision)
+                .execute(&mut **tx)
+                .await?;
+            intent.params["sanction_revision"] = revision.into();
+            staff_audit(
+                tx,
+                intent.id,
+                intent.requester,
+                NUMBERED,
+                &intent.id.to_string(),
+                json!({"sanction_revision": current}),
+                json!({
+                    "sanction_revision": revision,
+                    "params_digest": digest(&intent.params)?,
+                }),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -436,7 +476,11 @@ async fn liftable(
     Ok(sqlx::query_as(
         "SELECT ban.params->>'sanction_id' AS sanction_id, ban.params->>'expires_at' AS expires_at
          FROM admin_control_command_intents ban
-         WHERE ban.operation='staff.ban' AND ban.dispatched IS NOT NULL
+         JOIN admin_control_requests sent ON sent.request_id=ban.dispatched
+         WHERE ban.operation='staff.ban'
+           AND sent.status NOT IN ('failed','rejected','cancelled')
+           AND CASE WHEN ban.operation='staff.ban' AND ban.params->>'expires_at' IS NOT NULL
+               THEN (ban.params->>'expires_at')::timestamptz>clock_timestamp() ELSE true END
            AND ban.target->>'world_id'=$1 AND ban.target->>'character_id'=$2
            AND NOT EXISTS (
              SELECT 1 FROM admin_control_command_intents lift

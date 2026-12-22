@@ -263,6 +263,51 @@ impl Fixture {
         Ok(())
     }
 
+    async fn revision(&self) -> Result<i64, sqlx::Error> {
+        Ok(
+            sqlx::query_scalar(
+                "SELECT revision FROM support_sanction_counters WHERE account_id=$1",
+            )
+            .bind(self.owner)
+            .fetch_optional(&self.db.pool)
+            .await?
+            .unwrap_or(0),
+        )
+    }
+
+    async fn owner_status(&self, status: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE accounts SET status=$2 WHERE id=$1")
+            .bind(self.owner)
+            .bind(status)
+            .execute(&self.db.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The staff account itself owns the character.
+    async fn give_character(&self, account: Uuid) -> Result<(), sqlx::Error> {
+        for table in [
+            "account_character_snapshots",
+            "account_characters",
+            "pd_ownership_baselines",
+        ] {
+            let sql = if table == "account_character_snapshots" {
+                "INSERT INTO account_character_snapshots
+                 (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+                 SELECT $2,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest
+                 FROM account_character_snapshots WHERE account_id=$1".to_owned()
+            } else {
+                format!("UPDATE {table} SET account_id=$2 WHERE account_id=$1")
+            };
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(self.owner)
+                .bind(account)
+                .execute(&self.db.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn status(&self, id: Uuid) -> Result<Status, Error> {
         Ok(self.store.get(id).await?.ok_or(Error::NotFound)?.status)
     }
@@ -305,9 +350,15 @@ async fn postgres_staff_commands_reach_a_signed_game_receipt() -> TestResult {
         let admitted = f.audits("console.command.staff_admitted", Some(id)).await?;
         assert_eq!(admitted.len(), 1);
         assert_eq!(admitted[0].1["risk"], risk);
+        let numbered = f.audits("console.command.staff_numbered", Some(id)).await?;
+        assert_eq!(numbered.len(), 1);
         assert_eq!(
-            admitted[0].0["sanction_revision"].as_i64().map(|v| v + 1),
-            admitted[0].1["sanction_revision"].as_i64()
+            numbered[0].0["sanction_revision"].as_i64().map(|v| v + 1),
+            numbered[0].1["sanction_revision"].as_i64()
+        );
+        assert_eq!(
+            request.params["sanction_revision"],
+            numbered[0].1["sanction_revision"]
         );
         assert_eq!(
             f.audits("console.command.staff_dispatched", Some(id))
@@ -503,8 +554,10 @@ async fn postgres_staff_commands_refuse_and_audit() -> TestResult {
         ))
     ));
 
-    // A ticket is mandatory; a newer decision supersedes an older preview.
-    let first = f.preview(requester, "staff.warning", &warning).await?;
+    // A ticket is mandatory; a newer confirmed decision supersedes a waiting one.
+    let first = f
+        .preview(requester, "staff.ban", &ban(Expiry::Permanent))
+        .await?;
     let without_ticket = Action::Confirm(signer::Reason {
         code: "RULE_BREAK".into(),
         text: "Verified report".into(),
@@ -515,19 +568,30 @@ async fn postgres_staff_commands_refuse_and_audit() -> TestResult {
         Err(CommandError::Store(Error::InvalidInput))
     ));
     let second = f.preview(requester, "staff.warning", &warning).await?;
+    advance_test(&f.service, requester, first, staff_reason()).await?;
+    let dry_run = f
+        .service
+        .initial_preview_id(first, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    f.claim(dry_run).await?;
+    let digest = json!({"digest": "preview-digest", "effects": []});
+    assert_eq!(f.post(dry_run, Value::Null, digest).await?, 200);
+    advance_test(&f.service, requester, second, staff_reason()).await?;
+    let approver = f.staff(65).await?;
+    f.refresh().await?;
     assert!(matches!(
-        advance_test(&f.service, requester, first, staff_reason()).await,
+        advance_test(&f.service, approver, first, Action::Approve).await,
         Err(CommandError::Superseded)
     ));
     assert!(f.store.get(first).await?.is_none());
-    advance_test(&f.service, requester, second, staff_reason()).await?;
     let refused = f
         .audits("console.command.staff_refused", Some(first))
         .await?;
     assert_eq!(refused.len(), 2);
     assert_eq!(
         refused[1].1,
-        json!({"operation":"staff.warning","stage":"confirm","reason":"superseded"})
+        json!({"operation":"staff.ban","stage":"approve","reason":"superseded"})
     );
 
     // Ten admissions a minute for one actor; another actor is unaffected.
@@ -553,6 +617,174 @@ async fn postgres_staff_commands_refuse_and_audit() -> TestResult {
         Err(CommandError::Authorization(rbac::Error::Denied))
     ));
     f.preview(other, "staff.warning", &warning).await?;
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_revisions_advance_only_on_confirmation() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let requester = f.staff(66).await?;
+    let warning = StaffInput::default();
+    assert_eq!(f.revision().await?, 0);
+    f.preview(requester, "staff.warning", &warning).await?;
+    let older = f.preview(requester, "staff.warning", &warning).await?;
+    let newer = f.preview(requester, "staff.warning", &warning).await?;
+    assert_eq!(f.revision().await?, 0, "a preview takes no revision");
+    let intent = f.service.intent(older).await?;
+    assert_eq!(intent.params.get("sanction_revision"), None);
+
+    // The reviewed page binds the confirmation, and its replay stays idempotent.
+    let review = || -> Result<Review, Error> {
+        Ok(Review {
+            binding: Some(intent.decision_token("confirm", None)?),
+            ..Review::default()
+        })
+    };
+    for _ in 0..2 {
+        f.service
+            .advance(requester, older, staff_reason(), review()?)
+            .await?;
+    }
+    advance_test(&f.service, requester, newer, staff_reason()).await?;
+    assert_eq!(f.revision().await?, 2);
+    for (id, revision) in [(older, 1), (newer, 2)] {
+        let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+        assert_eq!(request.params["sanction_revision"], revision);
+        let stored = f.service.intent(id).await?;
+        assert_eq!(stored.params, request.params);
+    }
+
+    // Before confirmation the reviewers' tokens cannot equal those of the final intent.
+    let second = f
+        .preview(requester, "staff.ban", &ban(Expiry::Permanent))
+        .await?;
+    let before = f
+        .service
+        .intent(second)
+        .await?
+        .decision_token("approve", None)?;
+    advance_test(&f.service, requester, second, staff_reason()).await?;
+    let confirmed = f.service.intent(second).await?;
+    assert_eq!(confirmed.params["sanction_revision"], 3);
+    assert_ne!(before, confirmed.decision_token("approve", None)?);
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_commands_refuse_the_character_owner() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let (requester, owner) = (f.staff(67).await?, f.staff(68).await?);
+    f.give_character(owner.account).await?;
+    for (operation, input) in [
+        ("staff.warning", StaffInput::default()),
+        ("staff.ban", ban(Expiry::Permanent)),
+    ] {
+        assert!(matches!(
+            f.preview(owner, operation, &input).await,
+            Err(CommandError::Denied)
+        ));
+    }
+    let id = f
+        .preview(requester, "staff.ban", &ban(Expiry::Permanent))
+        .await?;
+    f.refresh().await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    let dry_run = f
+        .service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    f.claim(dry_run).await?;
+    let digest = json!({"digest": "preview-digest", "effects": []});
+    assert_eq!(f.post(dry_run, Value::Null, digest).await?, 200);
+    f.refresh().await?;
+    let op = f.service.operation("staff.ban")?;
+    let intent = f.service.intent(id).await?;
+    assert!(!f.service.reviewable(&intent, op, owner.account).await?);
+    for action in [Action::Approve, Action::Reject] {
+        assert!(matches!(
+            advance_test(&f.service, owner, id, action).await,
+            Err(CommandError::Denied)
+        ));
+    }
+    assert!(f.store.get(id).await?.is_none());
+    let refused = f.audits("console.command.staff_refused", None).await?;
+    assert_eq!(refused.len(), 4);
+    assert!(refused.iter().all(|(_, after)| after["reason"] == "denied"));
+
+    // Another reviewer still can decide.
+    let approver = f.staff(69).await?;
+    assert!(f.service.reviewable(&intent, op, approver.account).await?);
+    advance_test(&f.service, approver, id, Action::Approve).await?;
+    assert!(f.store.get(id).await?.is_some());
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_staff_commands_reach_suspended_owners() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let requester = f.staff(70).await?;
+    let warning = StaffInput::default();
+    f.owner_status("suspended").await?;
+    let id = f.preview(requester, "staff.warning", &warning).await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    f.answer(id).await?;
+    assert_eq!(f.status(id).await?, Status::Succeeded);
+    f.owner_status("closed").await?;
+    assert!(matches!(
+        f.preview(requester, "staff.warning", &warning).await,
+        Err(CommandError::Store(Error::NotFound))
+    ));
+    f.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_unban_offers_only_bans_that_can_still_hold() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let (requester, approver) = (f.staff(71).await?, f.staff(72).await?);
+    let id = f
+        .preview(requester, "staff.ban", &ban(Expiry::Minutes(60)))
+        .await?;
+    f.approve(requester, approver, id).await?;
+    for (status, offered) in [
+        ("queued", 1),
+        ("delivered", 1),
+        ("in_progress", 1),
+        ("expired", 1),
+        ("failed", 0),
+        ("rejected", 0),
+        ("cancelled", 0),
+        ("succeeded", 1),
+    ] {
+        sqlx::query("UPDATE admin_control_requests SET status=$2 WHERE request_id=$1")
+            .bind(id)
+            .bind(status)
+            .execute(&f.db.pool)
+            .await?;
+        let bans = f.service.liftable_bans(f.world, f.character).await?;
+        assert_eq!(bans.len(), offered, "{status}");
+    }
+    sqlx::query(
+        "UPDATE admin_control_command_intents
+         SET params=jsonb_set(params,'{expires_at}','\"2026-01-01T00:00:00Z\"') WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&f.db.pool)
+    .await?;
+    assert!(
+        f.service
+            .liftable_bans(f.world, f.character)
+            .await?
+            .is_empty()
+    );
     f.db.close().await;
     Ok(())
 }
