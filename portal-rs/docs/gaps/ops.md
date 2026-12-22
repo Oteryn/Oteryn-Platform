@@ -108,7 +108,7 @@ The migration fold resolved this fresh database failure. [Current folded migrati
 
 ### OPS-10
 
-**Database pool budgets are not planned per role and replica.** Each application process has a limit of 16 connections unless `OTERYN_DATABASE_MAX_CONNECTIONS` (1 to 256) sets another one for that process. Worker lease renewal allocates an additional pool and the deployed readiness gate applies no replica/connection budget. Own `portal-rs/crates/db/`, the runtime role config and `deploy/oracle/`. Set validated per-role limits and acquire/statement budgets, reuse a dedicated lease pool across batches, reserve migration/incident capacity and qualify at the supported replica count. Cover invalid ranges, database saturation, slow acquisition and progress despite exhausted handler capacity.
+**Database pool budgets are not planned per role and replica.** Each application process has a limit of 16 connections unless `OTERYN_DATABASE_MAX_CONNECTIONS` (2 to 256) sets another one for that process. Worker lease renewal allocates an additional pool and the deployed readiness gate applies no replica/connection budget. Own `portal-rs/crates/db/`, the runtime role config and `deploy/oracle/`. Set validated per-role limits and acquire/statement budgets, reuse a dedicated lease pool across batches, reserve migration/incident capacity and qualify at the supported replica count. Cover invalid ranges, database saturation, slow acquisition and progress despite exhausted handler capacity.
 
 ### OPS-11
 

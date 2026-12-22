@@ -1935,6 +1935,9 @@ async fn admission_keeps_its_statement_sequence() -> TestResult {
     f.signer = Arc::new(WarmSigner(f.signer.clone()));
     f.authority.issuance.signer = Some(f.signer.clone());
     let log = StatementLog::default();
+    // With one dispatcher alive, a test in another thread can decide for the whole
+    // process that nobody reads the statement events. A second one prevents that.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let result = store::admit(
         &f.db.pool,
         &f.request,

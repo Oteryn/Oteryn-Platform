@@ -106,7 +106,7 @@ impl Config {
             .map(|raw| {
                 raw.parse::<u32>()
                     .ok()
-                    .filter(|n| raw == n.to_string() && (1..=256).contains(n))
+                    .filter(|n| raw == n.to_string() && (2..=256).contains(n))
                     .ok_or(ConfigError::Invalid {
                         key: "OTERYN_DATABASE_MAX_CONNECTIONS",
                         value: raw,
@@ -187,12 +187,13 @@ mod tests {
             })
         };
         assert_eq!(read(None)?.database_max_connections, None);
-        for (raw, expected) in [("1", 1), ("16", 16), ("256", 256)] {
+        for (raw, expected) in [("2", 2), ("16", 16), ("256", 256)] {
             assert_eq!(read(Some(raw))?.database_max_connections, Some(expected));
         }
         for raw in [
             "",
             "0",
+            "1",
             "257",
             "-1",
             "+16",

@@ -288,7 +288,6 @@ async fn assignment_matches(
     tx: &mut sqlx::PgConnection,
     peer: &str,
     report: &Report,
-    exclusive: bool,
 ) -> Result<bool, Failure> {
     let lock: Option<i16> =
         sqlx::query_scalar("SELECT id FROM native_assignment_epoch_locks WHERE id = 1 FOR SHARE")
@@ -299,12 +298,7 @@ async fn assignment_matches(
         return Err(unavailable());
     }
     let highest: Option<String> = sqlx::query_scalar("SELECT assignment_epoch::numeric::text FROM native_scope_assignments ORDER BY assignment_epoch::numeric DESC LIMIT 1").fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
-    let query = if exclusive {
-        "SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR UPDATE"
-    } else {
-        "SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR SHARE"
-    };
-    let assignment: Option<(String, String, Option<String>)> = sqlx::query_as(query)
+    let assignment: Option<(String, String, Option<String>)> = sqlx::query_as("SELECT assignment_epoch::text, ownership_generation::text, node_identity FROM native_scope_assignments WHERE world_id = $1 AND channel_id = $2 FOR UPDATE")
         .bind(report.world_id)
         .bind(report.channel_id)
         .fetch_optional(&mut *tx)
@@ -329,7 +323,7 @@ fn owned(
 
 pub async fn ingest(pool: &PgPool, peer: &str, report: &Report) -> Result<&'static str, Failure> {
     let mut tx = pool.begin().await.map_err(|_| unavailable())?;
-    if !assignment_matches(&mut tx, peer, report, true).await? {
+    if !assignment_matches(&mut tx, peer, report).await? {
         return Err(StatusCode::CONFLICT);
     }
     let row = sqlx::query("SELECT assignment_epoch::text AS epoch, scope_ownership_generation::text AS generation, source_revision::text AS revision, content_json, observed_at, invalid FROM native_runtime_status_reports WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
