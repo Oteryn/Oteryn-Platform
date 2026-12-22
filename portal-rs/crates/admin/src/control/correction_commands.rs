@@ -80,6 +80,14 @@ fn before(op: &catalog::GameOperation, view: &StaffView, params: &Value) -> Valu
     if op.name == catalog::RENAME {
         return json!({"name": view.name, "character_revision": view.character_revision.to_string()});
     }
+    if op.name == catalog::PLACEMENT {
+        return json!({
+            "world_id": view.world_id,
+            // Platform holds no Channel: this is the one the operator named.
+            "channel_id": params["placement"]["expected_from_channel_id"],
+            "character_revision": view.character_revision.to_string(),
+        });
+    }
     params
         .as_object()
         .into_iter()
@@ -128,7 +136,8 @@ impl Commands {
         Ok(view)
     }
 
-    /// Prove the owner, a free character and, for a rename, the exact revision it names.
+    /// Prove the owner, a free character and, for a rename or a placement, the
+    /// exact revision it names.
     pub(super) async fn require_correction(
         &self,
         tx: &mut Tx<'_>,
@@ -136,14 +145,22 @@ impl Commands {
         target: &Target,
         params: &Value,
     ) -> Result<StaffView, CommandError> {
+        let placing = op.name == catalog::PLACEMENT;
+        if placing && !placement::moves_target(target, params) {
+            return Err(Error::InvalidInput.into());
+        }
         staff::prove_owner(tx, target).await?;
         let view = self.character_state(tx, target).await?;
-        if op.name == catalog::RENAME
+        if (placing || op.name == catalog::RENAME)
             && params["expected_character_revision"].as_str()
                 != Some(&view.character_revision.to_string())
         {
             return Err(Error::Conflict.into());
         }
+        if placing {
+            placement::require_unused(tx, target, params).await?;
+        }
+        placement::require_settled(tx, target, placing, view.character_revision).await?;
         Ok(view)
     }
 
@@ -219,13 +236,19 @@ impl Commands {
         for permission in &permissions {
             self.authorizer().check(context, *permission).await?;
         }
-        let params = parse_params(op, &params.ok_or(Error::InvalidInput)?.to_string())?;
-        if !valid_text(op, &params) {
-            return Err(Error::InvalidInput.into());
-        }
+        let mut params = params.ok_or(Error::InvalidInput)?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let account = staff::owner_of(&mut tx, character).await?;
+        if op.name == catalog::PLACEMENT
+            && let Some(fields) = params.as_object_mut()
+        {
+            fields.insert("account_id".into(), json!(account));
+        }
+        let params = parse_params(op, &params.to_string())?;
+        if !valid_text(op, &params) {
+            return Err(Error::InvalidInput.into());
+        }
         staff::authorize(self, &mut tx, context, &[account], &permissions).await?;
         if account == context.account {
             return Err(CommandError::Denied);
@@ -270,6 +293,7 @@ impl Commands {
         op: &catalog::GameOperation,
         approver: Option<Uuid>,
     ) -> Result<(), CommandError> {
+        placement::serialize(tx, &intent.target.0).await?;
         let mut record = json!({
             "operation": op.name, "risk": catalog::risk(op, &intent.params),
             "params": intent.params,

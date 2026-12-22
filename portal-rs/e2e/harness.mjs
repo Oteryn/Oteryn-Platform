@@ -70,7 +70,9 @@ if (crawl && (outbox || gameData || fixtureOwned || argv.includes('--puzzle-brow
 if (gatewayLogin && (crawl || outbox || gameData || gameCommerce || argv.includes('--serve-only'))) {
   throw new Error('--gateway-login requires its own harness');
 }
-const roles = gatewayLogin ? ['serve', 'gateway']
+const withWorker = argv.includes('--with-worker');
+if (withWorker && !gatewayLogin) throw new Error('--with-worker belongs to --gateway-login');
+const roles = gatewayLogin ? ['serve', ...withWorker ? ['worker'] : [], 'gateway']
   : argv.includes('--serve-only') ? ['serve'] : ['serve', 'worker', 'gateway'];
 
 const gmEnforcement = argv.includes('--gm-enforce') || process.env.PORTAL_E2E_GM_ENFORCE === '1';

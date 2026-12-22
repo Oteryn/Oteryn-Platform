@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CharacterDeletionStatus",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "character_revision": {
+          "type": "string"
+        },
+        "deletion_effective_at": {
+          "type": "string"
+        },
+        "lifecycle": {
+          "type": "string",
+          "const": "DELETION_PENDING"
+        },
+        "projection_epoch": {
+          "type": "string"
+        },
+        "projection_revision": {
+          "type": "string"
+        },
+        "source_observed_at": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "lifecycle",
+        "deletion_effective_at",
+        "character_revision",
+        "projection_epoch",
+        "projection_revision",
+        "source_observed_at"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "character_revision": {
+          "type": "string"
+        },
+        "deletion_effective_at": {
+          "type": "string"
+        },
+        "finalized_at": {
+          "type": "string"
+        },
+        "lifecycle": {
+          "type": "string",
+          "const": "DELETED"
+        },
+        "projection_epoch": {
+          "type": "string"
+        },
+        "projection_revision": {
+          "type": "string"
+        },
+        "source_observed_at": {
+          "type": "string"
+        },
+        "tombstone_ref": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "lifecycle",
+        "deletion_effective_at",
+        "character_revision",
+        "projection_epoch",
+        "projection_revision",
+        "source_observed_at",
+        "tombstone_ref",
+        "finalized_at"
+      ]
+    }
+  ]
+}

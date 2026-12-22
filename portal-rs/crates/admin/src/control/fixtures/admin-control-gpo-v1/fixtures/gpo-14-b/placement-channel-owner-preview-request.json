@@ -1,0 +1,60 @@
+{
+  "actor": {
+    "admin_id": "senior-gm",
+    "ip_hash": "COxUaBa32idkIvxW5beD9namgRq15KLOx4OrWnJJblA",
+    "mfa_at": "2026-11-28T00:00:00Z",
+    "permission": "game.player.transfer.placement",
+    "roles": [
+      "senior-gm"
+    ],
+    "session_ref": "019a0ea7-0000-7000-8000-00000000000b",
+    "step_up_at": "2026-11-28T00:00:00Z"
+  },
+  "admin_operation_id": "019a0ea7-0000-7000-8000-00000000000d",
+  "approvals": [],
+  "contract": "oteryn.admin-control.v1",
+  "dry_run": true,
+  "expires_at": "2026-11-28T00:05:00Z",
+  "issued_at": "2026-11-28T00:00:00Z",
+  "kind": "command",
+  "nonce": "AQEBAQEBAQEBAQEBAQEBAQ",
+  "operation": "character.transfer.placement",
+  "operation_version": 1,
+  "params": {
+    "account_id": "019a0ea7-0000-7000-8000-000000000001",
+    "authorization": {
+      "consent_expires_at_ms": 1795825200000,
+      "consent_ref": "019a0ea7-0000-7000-8000-000000000009",
+      "consented_at_ms": 1795823970000,
+      "owner_authenticated_at_ms": 1795823940000,
+      "profile": "owner_consent"
+    },
+    "capacity_reservation_ref": "019a0ea7-0000-7000-8000-00000000000a",
+    "character_id": "019a0ea7-0000-7000-8000-000000000002",
+    "expected_character_revision": "4",
+    "expected_lifecycle_revision": "4",
+    "placement": {
+      "command": "TransferCharacterChannel",
+      "expected_from_channel_id": "019a0ea7-0000-7000-8000-000000000004",
+      "target_channel_id": "019a0ea7-0000-7000-8000-000000000005",
+      "world_id": "019a0ea7-0000-7000-8000-000000000003"
+    },
+    "transfer_operation_id": "019a0ea7-0000-7000-8000-000000000008",
+    "transfer_policy_revision": "2"
+  },
+  "reason": {
+    "code": "OWNER_REQUEST",
+    "text": "Approved placement transfer",
+    "ticket_ref": "CASE-123"
+  },
+  "request_id": "019a0ea7-0000-7000-8000-00000000000c",
+  "risk_class": "R4",
+  "signature": "vkcj5wUo4StwACKKuxxwCs-nNq0ORuUhDtywqIeAeZCoqzgPjmAuNDHNVJYmw7FPyxp9P2LFtVZuuvb84S8HCw",
+  "signer_key_id": "placement-fixture",
+  "target": {
+    "account_ref": "019a0ea7-0000-7000-8000-000000000001",
+    "character_id": "019a0ea7-0000-7000-8000-000000000002",
+    "node_id": null,
+    "world_id": "019a0ea7-0000-7000-8000-000000000003"
+  }
+}

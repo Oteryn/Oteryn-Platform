@@ -1,0 +1,27 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "succeeded",
+  "error": null,
+  "result": {
+    "events": [],
+    "watermark": {
+      "evidence_epoch": "019a5620-0000-7000-8000-000000000084",
+      "source_revision": "1",
+      "covered_through": "2026-11-05T11:00:00Z"
+    },
+    "cut_state": "complete",
+    "next_cursor": null
+  },
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000090",
+  "audit_event_ids": [
+    "019a5620-0000-7000-8000-000000000090"
+  ],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "1lp8tic99pKMiHL7xZkEQq-PYirtoly-YxZ8cs4cqgwYt0HNFWZBDcHBKeh5dqJiBZ4jBEYefv1ITg46UKYsAw"
+}

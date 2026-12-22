@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IncidentTimelinePage",
+  "type": "object",
+  "properties": {
+    "cut_state": {
+      "$ref": "#/$defs/IncidentCutState"
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IncidentEvidenceEvent"
+      }
+    },
+    "next_cursor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "watermark": {
+      "$ref": "#/$defs/IncidentWatermark"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "events",
+    "watermark",
+    "cut_state"
+  ],
+  "$defs": {
+    "IncidentCutState": {
+      "type": "string",
+      "enum": [
+        "complete"
+      ]
+    },
+    "IncidentEventFamily": {
+      "type": "string",
+      "enum": [
+        "case_linked_game_receipt",
+        "sanction_transition",
+        "session_transition"
+      ]
+    },
+    "IncidentEvidenceEvent": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string"
+        },
+        "event_type": {
+          "$ref": "#/$defs/IncidentEventFamily"
+        },
+        "evidence_epoch": {
+          "type": "string"
+        },
+        "occurred_at": {
+          "type": "string"
+        },
+        "redaction": {
+          "$ref": "#/$defs/IncidentRedaction"
+        },
+        "restricted": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IncidentRestrictedRefs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_revision": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "event_id",
+        "event_type",
+        "occurred_at",
+        "redaction",
+        "evidence_epoch",
+        "source_revision"
+      ]
+    },
+    "IncidentRedaction": {
+      "type": "string",
+      "enum": [
+        "masked",
+        "revealed"
+      ]
+    },
+    "IncidentRestrictedRefs": {
+      "type": "object",
+      "properties": {
+        "evidence_ref": {
+          "type": "string"
+        },
+        "source_event_ref": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source_event_ref",
+        "evidence_ref"
+      ]
+    },
+    "IncidentWatermark": {
+      "type": "object",
+      "properties": {
+        "covered_through": {
+          "type": "string"
+        },
+        "evidence_epoch": {
+          "type": "string"
+        },
+        "source_revision": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "evidence_epoch",
+        "source_revision",
+        "covered_through"
+      ]
+    }
+  }
+}

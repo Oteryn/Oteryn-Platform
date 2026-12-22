@@ -239,6 +239,14 @@ pub async fn start_admission_listener(
     .await
 }
 
+/// Zero for an unreadable value: the issuer refuses every request with it.
+fn admission_requests_per_minute(value: Option<String>) -> u32 {
+    value.map_or(
+        admission::AdmissionConfig::DEFAULT_REQUESTS_PER_MINUTE,
+        |v| v.parse().unwrap_or(0),
+    )
+}
+
 async fn start_admission_listener_with(
     pool: PgPool,
     projection: lcfa::Settings,
@@ -259,8 +267,9 @@ async fn start_admission_listener_with(
         let config = admission::AdmissionConfig {
             enabled,
             tokens: admission::ServiceTokens::configured(&lookup)?,
-            requests_per_minute: text("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
-                .map_or(120, |v| v.parse().unwrap_or(0)),
+            requests_per_minute: admission_requests_per_minute(text(
+                "PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE",
+            )),
             signer: issuance.signer.clone(),
             protocol3,
             recovery,

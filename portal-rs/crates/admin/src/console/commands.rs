@@ -19,8 +19,9 @@ pub(super) fn routes(enabled: bool, channel: &StoredChannel) -> Router {
         return Router::new();
     }
     let state = channel.commands(enabled);
-    let character_actions =
-        super::character_actions::routes(&state).merge(control::recovery::routes(state.clone()));
+    let character_actions = super::character_actions::routes(&state)
+        .layer(Extension(channel.clone()))
+        .merge(control::recovery::routes(state.clone()));
     character_actions.merge(
         Router::new()
             .merge(typed::routes())
@@ -160,6 +161,8 @@ struct Detail {
     announcement: Option<&'static str>,
     acknowledgement: Option<String>,
     ticket_required: bool,
+    /// What became of an executed placement that has no proven outcome.
+    placement: Option<&'static str>,
 }
 
 impl Detail {
@@ -647,6 +650,7 @@ async fn render_detail(
         enabled && approval_digest.is_some() && intent.ready_to_execute(context.account, now);
     let mut result = None;
     let mut timed_out = false;
+    let mut placement = None;
     let status_label = if schedule
         .as_ref()
         .is_some_and(|s| s.state == "needs-reconfirmation")
@@ -659,6 +663,8 @@ async fn render_detail(
             .await
             .map_err(|e| status(&e.into()))?
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        placement = control::commands::placement::notice(&request);
+        let unsent = control::commands::placement::unsent(&request);
         let invalid_receipt: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
             AND action='console.command.result_refused')
@@ -727,6 +733,7 @@ async fn render_detail(
             }
         }
         timed_out = !refused
+            && !unsent
             && (request.status == control::Status::Expired && result.is_none()
                 || matches!(
                     request.status,
@@ -739,6 +746,8 @@ async fn render_detail(
             "commands-result-refused".into()
         } else if message_not_delivered {
             "commands-message-not-delivered".into()
+        } else if unsent {
+            "commands-status-expired".into()
         } else if result_status == Some(control::Status::Expired) {
             receipt_status(request.status, true)
         } else if outcome_unknown {
@@ -873,6 +882,7 @@ async fn render_detail(
         effect: text(lang, &op.name.replace('.', "-")),
         risk: format!("{:?}", control::catalog::risk(op, &intent.params)),
         ticket_required: control::commands::owner_bound(op),
+        placement,
         target: pretty(&intent.target.0)?,
         confirm_target: target_confirmation(op, &intent).map(str::to_owned),
         params: pretty(&intent.params)?,
@@ -1621,6 +1631,7 @@ mod tests {
             risk: "R3".into(),
             target: "world-a".into(),
             ticket_required: false,
+            placement: None,
             params: "{}".into(),
             reason: None,
             can_confirm: false,
@@ -1662,6 +1673,27 @@ mod tests {
         assert!(html.contains("name=\"action\" value=\"approve\""));
         assert!(html.contains("name=\"action\" value=\"reject\""));
         assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
+        Ok(())
+    }
+
+    #[test]
+    fn placement_receipt_says_what_became_of_the_move() -> Result<(), askama::Error> {
+        let keys = [
+            "character-placement-queued",
+            "character-placement-held",
+            "character-placement-unsent",
+        ];
+        for lang in ["en", "pl"] {
+            for key in keys {
+                let mut receipt = restart_receipt();
+                receipt.lang = lang;
+                receipt.placement = Some(key);
+                let html = receipt.render()?;
+                for other in keys {
+                    assert_eq!(html.contains(&text(lang, other)), other == key, "{lang}");
+                }
+            }
+        }
         Ok(())
     }
 

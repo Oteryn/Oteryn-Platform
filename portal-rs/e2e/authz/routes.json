@@ -205,6 +205,8 @@
       "game.player.outfit.correct",
       "game.player.item.compensate",
       "game.player.item.confiscate",
+      "game.player.deletion.status.read",
+      "game.player.transfer.placement",
       "game.sanction.ban",
       "game.world.events",
       "game.economy.moderate"
@@ -11029,7 +11031,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "guard": {
             "kind": "unresolved"
           }
@@ -11042,7 +11044,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "guard": {
             "kind": "unresolved"
           },
@@ -11056,6 +11058,19 @@
       "method": "POST",
       "registrations": [
         {
+          "source": "crates/admin/src/console/commands.rs:29",
+          "guard": {
+            "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/commands/history",
+      "method": "GET",
+      "registrations": [
+        {
           "source": "crates/admin/src/console/commands.rs:28",
           "guard": {
             "kind": "unresolved"
@@ -11066,23 +11081,10 @@
     {
       "listener": "public",
       "path": "/console/commands/history",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/admin/src/console/commands.rs:27",
-          "guard": {
-            "kind": "unresolved"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/console/commands/history",
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:27",
+          "source": "crates/admin/src/console/commands.rs:28",
           "guard": {
             "kind": "unresolved"
           },
@@ -11185,7 +11187,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "guard": {
             "kind": "unresolved"
           }
@@ -11198,7 +11200,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "guard": {
             "kind": "unresolved"
           },
@@ -11212,7 +11214,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "guard": {
             "kind": "unresolved"
           }
@@ -11225,7 +11227,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:34",
+          "source": "crates/admin/src/console/commands.rs:35",
           "guard": {
             "kind": "unresolved"
           }
@@ -11515,7 +11517,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "guard": {
             "kind": "unresolved"
           }
@@ -11528,7 +11530,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "guard": {
             "kind": "unresolved"
           },
@@ -11542,7 +11544,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "guard": {
             "kind": "unresolved"
           }
@@ -23315,7 +23317,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:34",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
           }
@@ -23328,7 +23330,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:34",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
           },
@@ -23342,7 +23344,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:34",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
           }

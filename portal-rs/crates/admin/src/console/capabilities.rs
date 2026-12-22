@@ -84,13 +84,13 @@ fn rows(commands: &control::commands::Commands, agents: &[control::Agent], now: 
         .iter()
         .chain(catalog::STAFF_OPERATIONS)
         .filter(|op| matches!(op.phase, 2 | 3))
+        .chain(catalog::GPO_OPERATIONS)
         .map(|op| {
-            let correction = catalog::correction_operation(op.name).is_some();
-            let supported = op.phase == 2 || correction;
-            let version = if op.phase == 2 {
-                catalog::PHASE2_VERSION
-            } else {
+            let supported = op.phase != 3 || catalog::correction_operation(op.name).is_some();
+            let version = if op.phase == 3 {
                 catalog::PHASE3_VERSION
+            } else {
+                catalog::PHASE2_VERSION
             };
             let registered = agents
                 .iter()
