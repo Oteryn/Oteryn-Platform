@@ -73,7 +73,8 @@ for(const kind of ['character','item'])test(`${kind}: listing, funded bid, Game 
    if(kind==='character')await expect.poll(async()=> (await (await sellerPage.request.get(`/__bazaar_game/state?asset=${asset}`)).json()).asset?.locked,{timeout:30000,intervals:[1000]}).toBe(false);
    expect(Number((await db.query("SELECT count(*) FROM wallet_operations WHERE reference_id=$1 AND kind='capture'",[sale.id])).rows[0].count)).toBe(1);
   }finally{await db.end();}
-  await buyerPage.reload();await expect(buyerPage.locator('main')).toContainText(lang==='pl'?'Sprzedaż zakończona':'Sale completed');await expect(buyerPage.locator('html')).toHaveAttribute('lang',lang);
+  // Game unlocks the character before the portal records that confirmation, so the page is re-read until it shows it.
+  await expect.poll(async()=>{await buyerPage.reload();return await buyerPage.locator('main').innerText();},{timeout:30000,intervals:[1000]}).toContain(lang==='pl'?'Sprzedaż zakończona':'Sale completed');await expect(buyerPage.locator('html')).toHaveAttribute('lang',lang);
  }finally{await sellerPage.close();await buyerPage.close();}
 });
 test('Game refusal stays closed: no listing activation, transfer or credit',async({},info)=>{
