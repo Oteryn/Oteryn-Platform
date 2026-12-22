@@ -36,6 +36,23 @@ function listen(server, port) {
 
 const close = server => new Promise(resolve => server.close(resolve));
 
+// The portal refuses an email change, and a sweep leaves the mail alone, until a
+// worker of the same origin holds its presence lock (email_change_readiness.rs).
+async function startPresent(jobs, smtp) {
+  const worker = jobs.start(smtp);
+  await worker.ready;
+  await expect.poll(async () => (await query(
+    `SELECT EXISTS (
+       SELECT FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+       WHERE a.datname=current_database() AND a.application_name=$1 AND l.locktype='advisory'
+         AND l.mode='ShareLock' AND l.granted AND l.objsubid=1
+         AND ((l.classid::bigint << 32) | l.objid::bigint)
+           = hashtextextended(current_schema() || '/oteryn.email-change/worker/' || $2, 0)
+     ) AS present`, [worker.name, jobs.env.OTERYN_PUBLIC_ORIGIN],
+  ))[0].present).toBe(true);
+  return worker;
+}
+
 test('email change mail backs off, quarantines poison and drains a concurrent SMTP send', async ({ page, jobs }, info) => {
   const lang = info.project.metadata.locale;
   const account = await seededPlayer(page, lang);
@@ -50,6 +67,15 @@ test('email change mail backs off, quarantines poison and drains a concurrent SM
     proof: recoveryKey, recovery: true,
   };
   const mismatchedEmail = account.email.replace('outbox-', 'mismatched-');
+
+  // Bind a genuine STARTTLS endpoint and shut it down before dispatch.
+  const down = catcher(jobs.env, (_message, callback) => callback(new Error('Unexpected delivery')));
+  const port = await listen(down, 0);
+  await close(down);
+  const smtp = { OTERYN_SMTP_PORT: String(port) };
+  await jobs.parkRecurring('identity.email-change', 60);
+  const failed = await startPresent(jobs, smtp);
+
   const viewport = page.viewportSize();
   await page.setViewportSize({ width: 390, height: 900 });
   expect((await page.goto(emailPath)).status()).toBe(200);
@@ -83,15 +109,7 @@ test('email change mail backs off, quarantines poison and drains a concurrent SM
     [poison.id],
   );
 
-  // Bind a genuine STARTTLS endpoint and shut it down before dispatch.
-  const down = catcher(jobs.env, (_message, callback) => callback(new Error('Unexpected delivery')));
-  const port = await listen(down, 0);
-  await close(down);
-  const smtp = { OTERYN_SMTP_PORT: String(port) };
-  await jobs.parkRecurring('identity.email-change', 60);
   const id = await enqueue('identity.email-change');
-  const failed = jobs.start(smtp);
-  await failed.ready;
   await waitForJob(id, 'done', 1); // SMTP retries are per message, not per sweep.
   failed.child.kill('SIGTERM');
   expect(await failed.exited).toEqual([0, null]);
@@ -133,9 +151,8 @@ test('email change mail backs off, quarantines poison and drains a concurrent SM
   await listen(up, port);
   try {
     // With SMTP available, the sweep must finish before either retry is due.
+    const earlyWorker = await startPresent(jobs, smtp);
     const earlySweep = await enqueue('identity.email-change');
-    const earlyWorker = jobs.start(smtp);
-    await earlyWorker.ready;
     await waitForJob(earlySweep, 'done', 1);
     expect(earlyWorker.child.kill('SIGTERM')).toBe(true);
     expect(await earlyWorker.exited).toEqual([0, null]);
@@ -156,9 +173,8 @@ test('email change mail backs off, quarantines poison and drains a concurrent SM
       [change.id],
     ))[0].due, { timeout: 40_000 }).toBe(2);
     holdNext = true;
+    const first = await startPresent(jobs, smtp);
     const retry = await enqueue('identity.email-change');
-    const first = jobs.start(smtp);
-    await first.ready;
     await expect.poll(() => Boolean(releaseMail)).toBe(true);
     expect(heldMail.to).toHaveLength(1);
     const [heldRecipient] = heldMail.to;
@@ -209,6 +225,7 @@ test('email change mail backs off, quarantines poison and drains a concurrent SM
     const link = raw.match(/https:\/\/localhost:\d+\/email-change\/confirm\/[a-f0-9]{64}/)?.[0];
     expect(Boolean(link)).toBe(true);
     expect(new URL(link).origin).toBe(jobs.env.OTERYN_PUBLIC_ORIGIN);
+    await startPresent(jobs, smtp);
     // The confirmation link is a capability. Keep it out of assertion output.
     const response = await page.goto(link).catch(() => null);
     expect(response?.status()).toBe(200);

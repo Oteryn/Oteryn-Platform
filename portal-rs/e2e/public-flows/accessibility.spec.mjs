@@ -23,6 +23,13 @@ test('every local public header and footer destination renders without serious a
   }, lang);
   expect(links).toEqual(expect.arrayContaining([`/${lang}/start`, `/${lang}/legal/terms`, `/${lang}/status`]));
 
+  const league = `/${lang}/league`;
+  expect(links).toContain(league);
+  await expect.poll(async () => (await page.request.get(league)).status(), {
+    message: 'League has received its initial publication',
+    timeout: 45_000,
+  }).toBe(200);
+
   for (const path of links) {
     await test.step(path, async () => {
       const suffix = new URL(path, page.url()).pathname.slice(lang.length + 1);

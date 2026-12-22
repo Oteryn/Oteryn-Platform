@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { trustHarnessCa } from '../trust.mjs';
 
 const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 15) || typeof process.execve !== 'function') {
@@ -35,6 +36,7 @@ const stopped = once(harness, 'close');
 const lines = createInterface({ input: harness.stdout });
 let tests;
 let passed = false;
+let releaseCa;
 
 async function waitForWorkerControl(workerEnv) {
   if (existsSync(workerEnv)) return;
@@ -117,6 +119,7 @@ try {
   await drainInitialWorker();
 
   const env = JSON.parse(readFileSync(workerEnv, 'utf8'));
+  releaseCa = trustHarnessCa(env.SSL_CERT_FILE);
   const logPath = path.join(scratch, 'playwright.log');
   const log = openSync(logPath, 'wx', 0o600);
   tests = spawn(process.execPath, [
@@ -126,6 +129,7 @@ try {
     cwd: here,
     env: {
       ...process.env,
+      NODE_EXTRA_CA_CERTS: env.SSL_CERT_FILE,
       PORTAL_E2E_ORIGIN: env.OTERYN_PUBLIC_ORIGIN,
       PORTAL_E2E_DATABASE_URL: env.OTERYN_DATABASE_URL,
       PORTAL_WORKER_JOBS_ENV: workerEnv,
@@ -159,6 +163,7 @@ try {
     }
   }
 } finally {
+  releaseCa?.();
   lines.close();
   harness.kill('SIGTERM');
   const [code] = await stopped;

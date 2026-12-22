@@ -24,7 +24,8 @@ export const actionForm = action => `main form:has(input[name=action][value=${ac
 export async function sandboxOrder(page, lang, account) {
   const pl = lang === 'pl';
   await page.goto(`/${lang}/panel/payments`);
-  await page.getByRole('link', { name: pl ? 'Testowy zakup coinów' : 'Sandbox coin checkout' }).click();
+  // The player panel links the same page from its own navigation.
+  await page.locator('main').getByRole('link', { name: pl ? 'Testowy zakup coinów' : 'Sandbox coin checkout' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(
     pl ? 'Testowy zakup coinów' : 'Sandbox coin checkout',
   );

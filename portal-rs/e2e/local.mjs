@@ -378,7 +378,9 @@ async function start() {
    const stopped=new Promise(resolve=>child.once('close',resolve));
    const stoppedEarly=()=>failed(new Error(`Local ${log} stopped. See its private log.`));
    child.once('error',stoppedEarly);
-   child.once('exit',stoppedEarly);
+   // The authorization suite stops serve and worker with SIGINT and keeps this launcher.
+   child.once('exit',code=>{if(!started||code!==0)stoppedEarly();});
+   if(child.pid!==undefined)fs.writeFileSync(path.join(scratch,`${log}.pid`),String(child.pid));
    cleanup.push(async()=>{
     if(child.exitCode===null&&child.signalCode===null&&child.pid!==undefined)child.kill('SIGINT');
     await stopped;

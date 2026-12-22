@@ -2,14 +2,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test, expect } from '@playwright/test';
-import { mailLink, seedPasswordRange } from '../helpers.mjs';
+import { isolatedClientSourceHeaders, mailLink, seedPasswordRange } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
-import { cookie, expectSession, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
-import { atlas, checkCookieField, checkHeaders, checkIssued, deviceCookie, matchesPortalCsp, matchesPrivateCache, sameOrigin, sessionCookie, shellPolicy, stylesForm, surface } from './policy.mjs';
+import { cookie, expectSession, hash, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
+import { atlas, checkCookieField, checkHeaders, checkIssued, deviceCookie, leaguePolicy, matchesPortalCsp, matchesPrivateCache, sameOrigin, sessionCookie, shellPolicy, stylesForm, surface } from './policy.mjs';
 import { withAtlasFixture } from './atlas-fixture.mjs';
 import { challengeForm, getFromPortal, loginForm, logoutForm, signIn, submitForm } from './session-actions.mjs';
 
-test.use({ trace: 'off', screenshot: 'off', video: 'off' });
+test.use({
+  trace: 'off', screenshot: 'off', video: 'off',
+  // The rate budgets per source address would otherwise add up over the projects.
+  extraHTTPHeaders: async ({}, use) => use(isolatedClientSourceHeaders()),
+});
 
 async function checkRedirect(response, status, location, policy) {
   expect(response.status(), 'redirect status').toBe(status);
@@ -286,8 +290,9 @@ test('League HEAD keeps the GET content length and security headers', async ({ r
   expect(head.headers()['content-length']).toBe(get.headers()['content-length']);
   expect(head.headers()['content-type']).toBe(get.headers()['content-type']);
   expect((await head.body()).length).toBe(0);
-  await checkHeaders(get, 'League GET');
-  await checkHeaders(head, 'League HEAD');
+  const policy = leaguePolicy(body.toString());
+  await checkHeaders(get, 'League GET', policy);
+  await checkHeaders(head, 'League HEAD', policy);
 });
 
 test('unacceptable reset GET preserves the one-time confirmation', async ({ page }, info) => {
@@ -326,7 +331,7 @@ test('League applies its same-origin stylesheet under CSP', async ({ page }, inf
     stylesheet, page.goto('/' + info.project.metadata.locale + '/league'),
   ]);
   expect(document.status()).toBe(200);
-  await checkHeaders(document, 'League document');
+  await checkHeaders(document, 'League document', leaguePolicy(await document.text()));
   expect(response.status()).toBe(200);
   expect(response.headers()['content-type']).toMatch(/^text\/css\b/);
   await checkHeaders(response, 'League stylesheet', { ...webPolicy, cache: 'public, max-age=300, must-revalidate' });
@@ -346,8 +351,15 @@ test('unacceptable OAuth GET preserves the pending login destination', async ({ 
   });
   const accepted = '/oauth/authorize?' + params;
   const html = { accept: 'text/html', 'accept-language': locale };
-  await checkRedirect(await getFromPortal(page.request, accepted, { headers: html, maxRedirects: 0 }),
-    303, '/' + locale + '/login', { csp: stylesForm, referrer: 'no-referrer' });
+  const pending = await getFromPortal(page.request, accepted, { headers: html, maxRedirects: 0 });
+  const login = pending.headers().location;
+  const attempts = async () => query(`SELECT attempt->>'id' AS id
+    FROM web_sessions, jsonb_array_elements(data->'native_login_attempts') AS attempt WHERE id_hash=$1`,
+  [hash(await cookie(page.context()))]);
+  expect(login).toMatch(new RegExp('^/' + locale + '/login\\?native_login=[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$'));
+  await checkRedirect(pending, 303, login, { csp: stylesForm, referrer: 'no-referrer' });
+  const first = [{ id: new URL(login, baseURL).searchParams.get('native_login') }];
+  expect(await attempts(), 'the session holds the first OAuth request').toEqual(first);
 
   params.set('state', 'security-headers-oauth-unacceptable');
   const refused = await getFromPortal(page.request, '/oauth/authorize?' + params, {
@@ -356,8 +368,9 @@ test('unacceptable OAuth GET preserves the pending login destination', async ({ 
   expect(refused.status()).toBe(406);
   expect(refused.headers()['content-language']).toBe(locale);
   await checkHeaders(refused, 'OAuth media refusal', { csp: shellPolicy(stylesForm), referrer: 'strict-origin' });
+  expect(await attempts(), 'the refused request added no pending login').toEqual(first);
 
-  expect((await page.goto('/' + locale + '/login')).status()).toBe(200);
+  expect((await page.goto(login)).status()).toBe(200);
   const signedIn = await signIn(page, account);
   expect(signedIn.status()).toBe(302);
   expect(signedIn.headers().location === accepted, 'login retained the first OAuth request').toBe(true);
@@ -408,20 +421,22 @@ test('unacceptable character creation GET preserves the validation and submitted
 test('Atlas applies its nonce-bound script on the published viewer', async ({ page, baseURL }, info) => {
   const locale = info.project.metadata.locale;
   await withAtlasFixture(async version => {
-    const tile = new URL('/atlas/tiles/' + version + '/7/0/0/0.webp', baseURL).href;
+    const [{ id: publication }] = await query('SELECT id FROM world_versions WHERE source_commit=$1', [version]);
+    const tile = new URL('/atlas/tiles/' + version + '/7/0/0/0.webp?publication=' + publication, baseURL).href;
     const [document, response] = await Promise.all([
       page.goto('/' + locale + '/atlas?x=100&y=200&z=7&zoom=0'),
       page.waitForResponse(response => response.url() === tile),
     ]);
     expect(document.status()).toBe(200);
     await checkHeaders(document, 'Atlas viewer', { csp: shellPolicy(atlas) });
-    const nonce = await page.locator('script[src="/static/atlas/viewer.js"]').evaluate(script => script.nonce);
+    const nonce = await page.locator('script[src^="/static/atlas/viewer.js?v="]').evaluate(script => script.nonce);
     expect(/^[a-f0-9]{64}$/.test(nonce) && document.headers()['content-security-policy'].includes("'nonce-" + nonce + "'"),
       'Atlas script carries the response CSP nonce').toBe(true);
     await expect(page.locator('select#floor')).toHaveValue('7');
     expect(response.status()).toBe(200);
     expect(response.headers()['content-type']).toBe('image/webp');
     await checkHeaders(response, 'Atlas tile');
-    await expect(page.locator('p#status')).toHaveText('100, 200, 7');
+    await expect(page.locator('p#status')).toHaveText(locale === 'pl'
+      ? 'X: 100, Y: 200, piętro: 7, przybliżenie: 0' : 'X: 100, Y: 200, floor: 7, zoom: 0');
   });
 });

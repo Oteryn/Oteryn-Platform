@@ -4,7 +4,7 @@
 
 `ACCEPTED FOR IMPLEMENTATION — DEFAULT-OFF`
 
-Both sides agreed on 2026-12-22 to revision 2, the text and fixtures of Platform commit `7506c28a1cb541522c749b3fc9884458cdb100df`. The review of that commit led to a few more "(r2)" rules, which **await the agreement of Oteryn-Game**. Revision 1 was agreed at `8dc4d874afaf8d76611c5d4969f07c46ca97804c`; revision 2 changes none of its intent or receipt bytes, and its rules are marked "(r2)".
+Both sides agreed on 2026-12-22 to revision 2, the text and fixtures of Platform commit `5bfd7c4219e59565b06e0832779d2799301d1915`. Added since then, on the Platform side only: the limit `max_pending_services` in §2. Revision 1 was agreed at `8dc4d874afaf8d76611c5d4969f07c46ca97804c`; revision 2 changes none of its intent or receipt bytes, and its rules are marked "(r2)".
 
 Amends the [Store wire contract](OTERYN_V2_STORE_WIRE_CONTRACT.md) §2.2, §5.3, §5.5, §5.6, §6, §7 and §11, the S-5 price list, and the [Store purchase delivery contract](OTERYN_V2_STORE_PURCHASE_DELIVERY_CONTRACT.md) §3 and §8.2, for one new unit kind. Everything not named here stays as it is, byte for byte.
 

@@ -1,8 +1,9 @@
-// The shared guard preserves safe staff read destinations. Unsafe methods
-// and localized paths return through the staff landing page.
+// The shared guard returns a read to any safe staff destination. Unsafe methods
+// return through the staff landing page.
+const staffPath = /^(?:\/(?:en|pl))?\/(?:admin|console)(?:\/|$)/;
+
 export function staffLogin(method, target) {
   const read = method === 'GET' || method === 'HEAD';
-  const path = target.split('?', 1)[0];
-  const next = read && (path === '/admin' || path.startsWith('/admin/')) ? target : '/admin';
+  const next = read && staffPath.test(target.split('?', 1)[0]) ? target : '/admin';
   return '/login?' + new URLSearchParams({ next });
 }
