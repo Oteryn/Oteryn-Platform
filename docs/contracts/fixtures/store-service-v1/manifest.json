@@ -1,0 +1,316 @@
+{
+  "fixture_set": "store-service-v1",
+  "contract": "docs/contracts/OTERYN_V2_STORE_SERVICE_KIND_AMENDMENT_2026-12-22.md",
+  "base_fixture_set": "store-wire-v1",
+  "status": "REVISION 2 ACCEPTED",
+  "canonical_encoding": "compact re-encoding in file member order, as in store-wire-v1",
+  "bounds": {
+    "intent": 4096,
+    "receipt": 1024
+  },
+  "member_order": {
+    "intent.deliver": [
+      "contract_version",
+      "operation_kind",
+      "issuer_authority",
+      "source_revision",
+      "operation_id",
+      "order_id",
+      "purchase_request_id",
+      "entitlement_id",
+      "account_id",
+      "character_id",
+      "world_id",
+      "product_id",
+      "product_version",
+      "unit_kind",
+      "catalog_revision",
+      "offer_key",
+      "grant_key",
+      "grant_revision",
+      "quantity",
+      "issued_at_source",
+      "audience"
+    ],
+    "intent.revoke_unclaimed": [
+      "contract_version",
+      "operation_kind",
+      "issuer_authority",
+      "source_revision",
+      "operation_id",
+      "delivery_operation_id",
+      "entitlement_id",
+      "account_id",
+      "product_id",
+      "product_version",
+      "unit_kind",
+      "reversal_reason",
+      "issued_at_source",
+      "audience"
+    ]
+  },
+  "deliver_settlement": {
+    "APPLIED": [
+      "STORE_OK"
+    ],
+    "REFUNDED": [
+      "STORE_SERVICE_NAME_UNAVAILABLE",
+      "STORE_SERVICE_ALREADY_OWNED",
+      "STORE_SERVICE_LIMIT_REACHED",
+      "STORE_SERVICE_TARGET_INELIGIBLE",
+      "STORE_LINE_REVOKED",
+      "STORE_ACCOUNT_NOT_FOUND",
+      "STORE_GRANT_UNKNOWN",
+      "STORE_INTENT_INVALID",
+      "STORE_UNSUPPORTED"
+    ],
+    "MANUAL_REVIEW": [
+      "STORE_OPERATION_CONFLICT"
+    ]
+  },
+  "valid": {
+    "intent.deliver-blessing.json": {
+      "schema": "intent.schema.json",
+      "canonical_bytes": 878,
+      "sha256": "eb06b010a34e87ead6ef7840d2f607a732b506de0da7e71997cf6b6722dfdcae"
+    },
+    "intent.deliver-name-change.json": {
+      "schema": "intent.schema.json",
+      "canonical_bytes": 860,
+      "sha256": "dc4d8fb969668828203677f94e6bb10347fab1b863cc69d238879802544c75b2"
+    },
+    "intent.deliver-prey-wildcards.json": {
+      "schema": "intent.schema.json",
+      "canonical_bytes": 852,
+      "sha256": "cea38132417ad2d356a3bcf76b0ac894c1ef14b6f723657823a1ecc035969495"
+    },
+    "intent.deliver-hireling.json": {
+      "schema": "intent.schema.json",
+      "canonical_bytes": 844,
+      "sha256": "5515beeb841b5f5866fabfbb8be0b00edd7402676aedbd6eb252e6265b6ab144"
+    },
+    "intent.revoke-hireling.json": {
+      "schema": "intent.schema.json",
+      "canonical_bytes": 540,
+      "sha256": "c1de13ea3a7cead7ebef91296779f025cd911b5e6746b61a25c0512c4a64da9e"
+    },
+    "receipt.blessing.committed.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 630,
+      "sha256": "91c2fe95efc70daee6b64e1cf785a0c14ec76060f109778d51f419ba5e5500d0",
+      "intent": "intent.deliver-blessing.json"
+    },
+    "receipt.hireling.rejected-already-owned.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 625,
+      "sha256": "92d70066c9e9ce88aabc134d501d5db8106c9c6205ef6e0538dd1a903d0ea5d1",
+      "intent": "intent.deliver-hireling.json"
+    },
+    "receipt.name-change.rejected-name-unavailable.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 628,
+      "sha256": "1dd419e3782fb24a75750dd29fd64e053d930d27c21539540c66b438c6f53652",
+      "intent": "intent.deliver-name-change.json"
+    },
+    "receipt.name-change.rejected-target-ineligible.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 629,
+      "sha256": "d661fd9cec12f23ba3bb68097fb69c56246ffeb7690f756f63353946fa170e2f",
+      "intent": "intent.deliver-name-change.json"
+    },
+    "receipt.prey-wildcards.rejected-limit-reached.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 625,
+      "sha256": "e150177dcd5f20b10530b2717ad4b2de92c6778b8f48f26c17654521305ed257",
+      "intent": "intent.deliver-prey-wildcards.json"
+    },
+    "receipt.hireling.rejected-revoked.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 616,
+      "sha256": "70b86cf37f3c0d9b534c318695db5e899a370a1c82f98e812938c2bea185a4c8",
+      "intent": "intent.deliver-hireling.json"
+    },
+    "receipt.revoke-hireling.committed.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 637,
+      "sha256": "d1a819e5ee1df237732d64c4ed487e9f44ff712a169c009bc7388eebc0f5f513",
+      "intent": "intent.revoke-hireling.json"
+    },
+    "receipt.revoke-hireling.rejected-already-applied.json": {
+      "schema": "receipt.schema.json",
+      "canonical_bytes": 633,
+      "sha256": "0ee246e5f9d0805d90da1ebac0ab250dbe591db4cb3694c59b6194fba7572838",
+      "intent": "intent.revoke-hireling.json"
+    },
+    "price-list.valid.json": {
+      "schema": "price-list.schema.json",
+      "canonical_bytes": 913,
+      "sha256": "79bffe54f681066f4962a8c7bc86287dc7a2e59b090d154bd3e1fc22f3c3479d"
+    },
+    "purchase-answer.accepted.json": {
+      "schema": "purchase-answer.schema.json",
+      "canonical_bytes": 480,
+      "sha256": "e214ac56b079153c12d5ede4e27f91a65a352bed2bf7dc726dd0bb5ea2fb246f",
+      "request": "purchase-request.name-change.json"
+    },
+    "purchase-request.name-change.json": {
+      "schema": "../store-wire-v1/purchase-request.schema.json",
+      "canonical_bytes": 501,
+      "sha256": "235ac9170e04157f8201fd74314dd313c978986694e7cee91e5e9224846bf29f"
+    }
+  },
+  "invalid_cases": [
+    {
+      "message": "intent",
+      "case": "SERVICE DELIVER without character_id",
+      "body": {
+        "contract_version": 1,
+        "operation_kind": "DELIVER",
+        "issuer_authority": "OTERYN_PLATFORM_STORE_AUTHORITY",
+        "source_revision": "201",
+        "operation_id": "0192b6a0-4c00-7000-8000-000000000721",
+        "order_id": "0192b6a0-4c00-7000-8000-000000000521",
+        "purchase_request_id": "0192b6a0-4c00-7000-8000-000000000421",
+        "entitlement_id": "0192b6a0-4c00-7000-8000-000000000621",
+        "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+        "world_id": "0192b6a0-4c00-7000-8000-000000000301",
+        "product_id": "oteryn.store.character_service",
+        "product_version": "1",
+        "unit_kind": "SERVICE",
+        "catalog_revision": "1f6ee35b3b46aa4e5e1a36d7eb0e0b76ce08fa78907a91e3aac5ad22bb11050d",
+        "offer_key": "store:blessing:twist_of_fate",
+        "grant_key": "store-blessing:oteryn:blessing.twist_of_fate",
+        "grant_revision": "1",
+        "quantity": 1,
+        "issued_at_source": "1792756810",
+        "audience": "OTERYN_GAME_STORE"
+      }
+    },
+    {
+      "message": "intent",
+      "case": "SERVICE with quantity above 1",
+      "body": {
+        "contract_version": 1,
+        "operation_kind": "DELIVER",
+        "issuer_authority": "OTERYN_PLATFORM_STORE_AUTHORITY",
+        "source_revision": "203",
+        "operation_id": "0192b6a0-4c00-7000-8000-000000000723",
+        "order_id": "0192b6a0-4c00-7000-8000-000000000523",
+        "purchase_request_id": "0192b6a0-4c00-7000-8000-000000000423",
+        "entitlement_id": "0192b6a0-4c00-7000-8000-000000000623",
+        "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+        "character_id": "0192b6a0-4c00-7000-8000-000000000201",
+        "world_id": "0192b6a0-4c00-7000-8000-000000000301",
+        "product_id": "oteryn.store.character_service",
+        "product_version": "1",
+        "unit_kind": "SERVICE",
+        "catalog_revision": "1f6ee35b3b46aa4e5e1a36d7eb0e0b76ce08fa78907a91e3aac5ad22bb11050d",
+        "offer_key": "store:prey-wildcards-20",
+        "grant_key": "store:prey-wildcards-20",
+        "grant_revision": "1",
+        "quantity": 20,
+        "issued_at_source": "1792756810",
+        "audience": "OTERYN_GAME_STORE"
+      }
+    },
+    {
+      "message": "receipt",
+      "case": "service code on a COMMITTED outcome",
+      "expected_status": 400,
+      "body": {
+        "contract_version": 1,
+        "operation": "PublishStoreDeliveryReceiptV1",
+        "source_authority": "oteryn-game/store-consumer",
+        "issuer_authority": "OTERYN_PLATFORM_STORE_AUTHORITY",
+        "operation_kind": "DELIVER",
+        "operation_id": "0192b6a0-4c00-7000-8000-000000000721",
+        "binding_digest": "eb06b010a34e87ead6ef7840d2f607a732b506de0da7e71997cf6b6722dfdcae",
+        "outcome": "COMMITTED",
+        "result_code": "STORE_SERVICE_LIMIT_REACHED",
+        "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+        "entitlement_id": "0192b6a0-4c00-7000-8000-000000000621",
+        "product_id": "oteryn.store.character_service",
+        "product_version": "1",
+        "delivered_quantity": 1,
+        "recovery_generation": "7",
+        "decided_at": "1792756812"
+      }
+    },
+    {
+      "message": "receipt",
+      "case": "delivered_quantity on a REJECTED outcome",
+      "expected_status": 400,
+      "body": {
+        "contract_version": 1,
+        "operation": "PublishStoreDeliveryReceiptV1",
+        "source_authority": "oteryn-game/store-consumer",
+        "issuer_authority": "OTERYN_PLATFORM_STORE_AUTHORITY",
+        "operation_kind": "DELIVER",
+        "operation_id": "0192b6a0-4c00-7000-8000-000000000721",
+        "binding_digest": "eb06b010a34e87ead6ef7840d2f607a732b506de0da7e71997cf6b6722dfdcae",
+        "outcome": "REJECTED",
+        "result_code": "STORE_SERVICE_ALREADY_OWNED",
+        "account_id": "0192b6a0-4c00-7000-8000-000000000101",
+        "entitlement_id": "0192b6a0-4c00-7000-8000-000000000621",
+        "product_id": "oteryn.store.character_service",
+        "product_version": "1",
+        "delivered_quantity": 1,
+        "recovery_generation": "7",
+        "decided_at": "1792756812"
+      }
+    },
+    {
+      "message": "price-list",
+      "case": "SERVICE offer with max_quantity above 1",
+      "body": {
+        "contract_version": 1,
+        "offers": [
+          {
+            "offer_key": "store:blessing:twist_of_fate",
+            "currency": "COINS",
+            "unit_price": "8",
+            "max_quantity": 2,
+            "purchasable": true,
+            "units": [
+              {
+                "product_id": "oteryn.store.character_service",
+                "product_version": "1",
+                "unit_kind": "SERVICE",
+                "grant_key": "store-blessing:oteryn:blessing.twist_of_fate",
+                "grant_revision": "1",
+                "quantity": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "message": "purchase-answer",
+      "case": "SERVICE next to another unit",
+      "body": {
+        "contract_version": 1,
+        "purchase_request_id": "0192b6a0-4c00-7000-8000-000000000422",
+        "request_digest": "235ac9170e04157f8201fd74314dd313c978986694e7cee91e5e9224846bf29f",
+        "result": "ACCEPTED",
+        "order_id": "0192b6a0-4c00-7000-8000-000000000522",
+        "currency": "COINS",
+        "total_price": "250",
+        "available_after": "1000",
+        "units": [
+          {
+            "unit_kind": "SERVICE",
+            "entitlement_id": "0192b6a0-4c00-7000-8000-000000000622",
+            "delivery_operation_id": "0192b6a0-4c00-7000-8000-000000000722"
+          },
+          {
+            "unit_kind": "ITEM",
+            "entitlement_id": "0192b6a0-4c00-7000-8000-000000000699",
+            "delivery_operation_id": "0192b6a0-4c00-7000-8000-000000000799"
+          }
+        ],
+        "decided_at": "1792756800"
+      }
+    }
+  ]
+}
