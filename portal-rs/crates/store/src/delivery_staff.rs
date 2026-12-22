@@ -20,7 +20,7 @@ pub enum ServiceRefundRefusal {
 pub struct ServiceRefundPaid {
     pub owed: i64,
     /// What the Wallet credited, before it settled any coin debt. Coins from a
-    /// purchase whose payment was reversed stay out.
+    /// purchase whose payment was reversed stay out until its recovery is recorded.
     pub credited: i64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

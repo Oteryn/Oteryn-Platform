@@ -106,7 +106,7 @@ pub enum ValueDecision {
         operation: Uuid,
     },
     /// `credited` is lower than `owed` when a purchase that paid for the service
-    /// was itself reversed.
+    /// was itself reversed and its recovery is not recorded.
     ServiceRefundPaid {
         owed: i64,
         credited: i64,

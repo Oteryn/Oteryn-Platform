@@ -2246,8 +2246,8 @@ pub async fn refund_store_service_in(
 }
 
 /// The coins that a Store service refund credited. The operation records the full
-/// price; coins from a reversed purchase have no entry. Debt that the credit
-/// settled has its own operation.
+/// price; coins from a reversed purchase without a recorded recovery have no
+/// entry. Debt that the credit settled has its own operation.
 pub async fn store_service_credited_in(
     db: &mut PgConnection,
     entitlement: Uuid,
