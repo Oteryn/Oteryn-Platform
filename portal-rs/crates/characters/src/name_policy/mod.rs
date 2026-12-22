@@ -40,41 +40,38 @@ static POLICY: LazyLock<Option<Policy>> =
 // The retired product prefix is represented as bytes to respect source policy.
 const RETIRED: [u8; 6] = [99, 97, 110, 97, 114, 121];
 
-/// Shorten every run of one letter to at most `longest`.
-fn cap_runs(text: &str, longest: usize) -> String {
-    let (mut out, mut last, mut run) = (String::with_capacity(text.len()), '\0', 0);
-    for letter in text.chars() {
-        run = if letter == last { run + 1 } else { 1 };
-        last = letter;
-        if run <= longest {
-            out.push(letter);
+/// One letter and how often it repeats in a row.
+type Run = (u8, usize);
+
+fn runs(text: &str) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::with_capacity(text.len());
+    for letter in text.bytes() {
+        match out.last_mut() {
+            Some((last, count)) if *last == letter => *count += 1,
+            _ => out.push((letter, 1)),
         }
     }
     out
 }
 
-/// A name part with repeated letters shortened, so `Fuuuck` reads as the listed word.
-struct Part {
-    single: String,
-    double: String,
+/// Every run of the entry is there, as long or longer: `Fuuck`, `Niggeer`.
+/// `Nigeria` keeps its single `g`, so an entry with a double does not match it.
+fn stretched(name: &[Run], entry: &[Run]) -> bool {
+    name.len() == entry.len()
+        && name
+            .iter()
+            .zip(entry)
+            .all(|(have, want)| have.0 == want.0 && have.1 >= want.1)
 }
 
-impl Part {
-    fn new(text: &str) -> Self {
-        Self {
-            single: cap_runs(text, 1),
-            double: cap_runs(text, 2),
-        }
-    }
-
-    /// An entry with a double letter keeps doubles, so `nigger` does not catch `Nigeria`.
-    fn for_entry(&self, entry: &str) -> &str {
-        if cap_runs(entry, 1) == entry {
-            &self.single
-        } else {
-            &self.double
-        }
-    }
+/// For short words a double letter is ordinary spelling (`Rapper`), so only
+/// three or more in a row count as stretching.
+fn same_word(name: &[Run], entry: &[Run]) -> bool {
+    stretched(name, entry)
+        && name
+            .iter()
+            .zip(entry)
+            .all(|(have, want)| have.1 == want.1 || have.1 >= 3)
 }
 
 /// `name` already satisfies the caller's grammar. Offensive wins over reserved.
@@ -82,29 +79,33 @@ impl Part {
 pub fn check(name: &str) -> Result<(), Refusal> {
     let policy = POLICY.as_ref().ok_or(Refusal::Reserved)?;
     let lower = name.to_ascii_lowercase();
-    let joined = lower.replace(' ', "");
-    let raw: Vec<&str> = lower
-        .split(' ')
-        .filter(|word| !word.is_empty())
-        .chain([joined.as_str()])
+    let words: Vec<&str> = lower.split(' ').filter(|word| !word.is_empty()).collect();
+    // Each word and each group of neighbouring words, so `Ku Rwa` reads as one word.
+    let groups: Vec<String> = (0..words.len())
+        .flat_map(|from| (from + 1..=words.len()).map(move |to| (from, to)))
+        .filter_map(|(from, to)| words.get(from..to).map(<[&str]>::concat))
         .collect();
-    let whole = Part::new(&joined);
-    let parts: Vec<Part> = raw.iter().copied().map(Part::new).collect();
-    if policy
-        .blocked
-        .anywhere
-        .iter()
-        .any(|entry| whole.for_entry(entry).contains(entry.as_str()))
-        || policy
-            .blocked
-            .words
-            .iter()
-            .any(|entry| parts.iter().any(|part| part.for_entry(entry) == entry))
-    {
+    let word_runs: Vec<Vec<Run>> = words.iter().map(|word| runs(word)).collect();
+    let group_runs: Vec<Vec<Run>> = groups.iter().map(|group| runs(group)).collect();
+    let anywhere = policy.blocked.anywhere.iter().any(|entry| {
+        let entry = runs(entry);
+        // Inside one word, or exactly a group: never across a part of a word.
+        !entry.is_empty()
+            && (word_runs.iter().any(|word| {
+                word.windows(entry.len())
+                    .any(|part| stretched(part, &entry))
+            }) || group_runs.iter().any(|group| stretched(group, &entry)))
+    });
+    let word = policy.blocked.words.iter().any(|entry| {
+        let entry = runs(entry);
+        group_runs.iter().any(|group| same_word(group, &entry))
+    });
+    if anywhere || word {
         return Err(Refusal::Blocked);
     }
-    if raw.iter().any(|word| {
-        word.as_bytes() == RETIRED || policy.reserved.words.iter().any(|entry| entry == word)
+    let joined = words.concat();
+    if groups.iter().any(|group| {
+        group.as_bytes() == RETIRED || policy.reserved.words.iter().any(|entry| entry == group)
     }) || joined.as_bytes().starts_with(&RETIRED)
         || policy
             .reserved

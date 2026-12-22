@@ -131,6 +131,42 @@
       "result": "allowed"
     },
     {
+      "name": "Rapper",
+      "result": "allowed"
+    },
+    {
+      "name": "Poornima",
+      "result": "allowed"
+    },
+    {
+      "name": "Fagg",
+      "result": "allowed"
+    },
+    {
+      "name": "Hobbit Champion",
+      "result": "allowed"
+    },
+    {
+      "name": "Rabbit Chaser",
+      "result": "allowed"
+    },
+    {
+      "name": "Aspen Isle",
+      "result": "allowed"
+    },
+    {
+      "name": "Vapor Nova",
+      "result": "allowed"
+    },
+    {
+      "name": "Who Rex",
+      "result": "allowed"
+    },
+    {
+      "name": "Pass Under",
+      "result": "allowed"
+    },
+    {
       "name": "Kurwa",
       "result": "blocked"
     },
@@ -235,7 +271,35 @@
       "result": "blocked"
     },
     {
-      "name": "Cuum",
+      "name": "Cuuum",
+      "result": "blocked"
+    },
+    {
+      "name": "Niggeer",
+      "result": "blocked"
+    },
+    {
+      "name": "Faaggot",
+      "result": "blocked"
+    },
+    {
+      "name": "Asshoole",
+      "result": "blocked"
+    },
+    {
+      "name": "Pussyy",
+      "result": "blocked"
+    },
+    {
+      "name": "Shittty",
+      "result": "blocked"
+    },
+    {
+      "name": "Raaape",
+      "result": "blocked"
+    },
+    {
+      "name": "Stara Ku Rwa",
       "result": "blocked"
     },
     {
@@ -296,6 +360,10 @@
     },
     {
       "name": "Game Master",
+      "result": "reserved"
+    },
+    {
+      "name": "Aldric Game Master",
       "result": "reserved"
     },
     {

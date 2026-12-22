@@ -25,17 +25,22 @@ affect new names: an existing name stays until staff changes it.
 
 The name already satisfies the revision 1 grammar.
 
-1. Lower the ASCII letters. `words` are its parts split at spaces and `joined`
-   is the name without spaces.
-2. For a blocked entry, shorten every run of one letter in the name: to one
-   letter when the entry has no double letter, to at most two when it has one.
-3. The name is `blocked` when the shortened `joined` contains an entry of
-   `blocked.anywhere`, or when a shortened word or the shortened `joined` equals
-   an entry of `blocked.words`.
-4. Otherwise it is `reserved` when a word or `joined`, not shortened, equals an
+1. Lower the ASCII letters. `words` are its parts split at spaces. A `group` is
+   one word, or two or more neighbouring words written together. `joined` is the
+   whole name without spaces.
+2. Read a text as runs: a letter and how often it repeats in a row. A text
+   *stretches* an entry when both have the same letters run by run and every run
+   of the text is at least as long as the entry's run.
+3. The name is `blocked` when, for an entry of `blocked.anywhere`, consecutive
+   runs inside one word stretch it, or a whole group stretches it. A match never
+   covers only a part of a word on either side of a space.
+4. The name is also `blocked` when a whole group stretches an entry of
+   `blocked.words` and every run that is longer than the entry's has at least
+   three letters. A double letter in a short word is ordinary spelling.
+5. Otherwise it is `reserved` when a group, compared letter by letter, equals an
    entry of `reserved.words`, or when `joined` starts with an entry of
    `reserved.prefixes`.
-5. Otherwise it is `allowed`.
+6. Otherwise it is `allowed`.
 
 `blocked.words` holds short words that also occur inside ordinary names, for
 example in `Peacock` or `Principal`. Platform reserves one more retired product

@@ -8,7 +8,23 @@ pub enum NameError {
     Blocked,
 }
 
+/// The grammar and the word check, for a new name.
 pub fn canonicalize(raw: &str) -> Result<String, NameError> {
+    let name = normalize(raw)?;
+    allowed(&name)?;
+    Ok(name)
+}
+
+/// The word check alone. A replay of an accepted request skips it.
+pub fn allowed(name: &str) -> Result<(), NameError> {
+    name_policy::check(name).map_err(|refusal| match refusal {
+        Refusal::Reserved => NameError::Reserved,
+        Refusal::Blocked => NameError::Blocked,
+    })
+}
+
+/// The grammar alone: one spelling for equal names.
+pub fn normalize(raw: &str) -> Result<String, NameError> {
     if raw.is_empty()
         || raw.len() > 255
         || !raw.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
@@ -23,10 +39,6 @@ pub fn canonicalize(raw: &str) -> Result<String, NameError> {
     if !(3..=29).contains(&lower.len()) {
         return Err(NameError::Invalid);
     }
-    name_policy::check(&lower).map_err(|refusal| match refusal {
-        Refusal::Reserved => NameError::Reserved,
-        Refusal::Blocked => NameError::Blocked,
-    })?;
     Ok(words
         .iter()
         .map(|w| {

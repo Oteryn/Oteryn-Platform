@@ -478,6 +478,41 @@ async fn db_caller_transaction_controls_pending_account_creation_and_replay() ->
     db.close().await
 }
 #[tokio::test]
+async fn db_replay_of_an_accepted_name_skips_the_word_check() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let service = Creation::new(db.pool.clone(), settings());
+    let mut accepted = input(db.world().await?);
+    let hash = session_hash(account);
+    let operation = service.submit(account, &hash, accepted.clone()).await?;
+    // The stored command stands for one accepted before the word was listed.
+    let changed = sqlx::query(
+        "UPDATE character_commands SET
+             binding_json=replace(binding_json,'Aldric Stone','Stara Kurwa'),
+             intent_json=replace(intent_json,'Aldric Stone','Stara Kurwa')
+         WHERE id=$1",
+    )
+    .bind(operation)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    accepted.name = "Stara Kurwa".into();
+    assert_eq!(
+        service.submit(account, &hash, accepted.clone()).await?,
+        operation
+    );
+    accepted.id = Uuid::now_v7();
+    assert!(matches!(
+        service.submit(account, &hash, accepted).await,
+        Err(Error::Blocked)
+    ));
+    db.close().await
+}
+
+#[tokio::test]
 async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let started = std::time::Instant::now();

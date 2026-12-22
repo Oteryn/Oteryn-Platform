@@ -57,6 +57,15 @@ pub enum Error {
     #[error("rate limit reached")]
     Limited,
 }
+impl From<names::NameError> for Error {
+    fn from(error: names::NameError) -> Self {
+        match error {
+            names::NameError::Invalid => Self::Invalid,
+            names::NameError::Reserved => Self::Reserved,
+            names::NameError::Blocked => Self::Blocked,
+        }
+    }
+}
 impl From<sqlx::Error> for Error {
     fn from(_: sqlx::Error) -> Self {
         Self::Unavailable
@@ -314,11 +323,7 @@ impl Creation {
     }
 
     fn prepare(&self, mut input: Submission) -> Result<Submission, Error> {
-        input.name = names::canonicalize(&input.name).map_err(|e| match e {
-            names::NameError::Invalid => Error::Invalid,
-            names::NameError::Reserved => Error::Reserved,
-            names::NameError::Blocked => Error::Blocked,
-        })?;
+        input.name = names::normalize(&input.name)?;
         if input.id.get_version_num() != 7 || input.world.get_version_num() != 7 {
             return Err(Error::Invalid);
         }
@@ -363,6 +368,8 @@ impl Creation {
         if roster.is_none() && current.status != "pending_verification" {
             return Err(Error::Denied);
         }
+        // After the replay lookup, so a request accepted earlier still answers.
+        names::allowed(&name)?;
         self.limit_in(tx, account, "create").await?;
         // Issuance may fail, but an admitted attempt must remain charged. A
         // savepoint keeps admission durable without acquiring a nested connection.
