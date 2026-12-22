@@ -1,0 +1,156 @@
+// The suites that Portal RS E2E runs beside the main corpus, nightly and on manual dispatch.
+// ci-suites-run.mjs starts them; ci-suites.test.mjs checks that every spec file is in the main
+// corpus, selected by a profile here, or listed in notInCi.
+import { randomBytes } from 'node:crypto';
+
+const coinPackage = (id, coins, seconds) => JSON.stringify([{
+  id, title: 'CI sandbox coins', coins,
+  price: { minor_units: 250, currency: 'PLN', exponent: 2 }, valid_for_seconds: seconds,
+}]);
+const sandboxCoins = coinPackage('019a0000-0000-7000-8000-000000003001', 1234, 120);
+const webhookSecret = randomBytes(32).toString('hex');
+const oauthCallback = ['https://localhost:18443/__oauth/callback'];
+
+// A profile runs one Playwright config. Without `command` the runner starts `launch`
+// (local.mjs by default), waits for it, and passes its env.json to run.mjs. A `command`
+// starts its own stack and Playwright. `args` selects the tests; a command already
+// selects them itself, so there they only describe the selection for the listing.
+// `listEnv` holds what a config needs to be listed without a stack. `privateOutput` leaves
+// the evidence in the private scratch that the command chose, out of the uploaded artifact.
+export const profiles = [
+  { name: 'abuse', config: 'abuse/playwright.config.mjs', command: ['abuse/run.mjs'] },
+  {
+    name: 'account-flows', config: 'account-flows/playwright.config.mjs',
+    launch: ['account-flows/start.sh', '$PORTAL_E2E_BINARY'],
+    env: { PORTAL_E2E_ACCOUNT_TURNSTILE: 'off' },
+  },
+  {
+    name: 'admin-wallet', config: 'admin-wallet/playwright.config.mjs',
+    env: {
+      PORTAL_COIN_PACKAGES: sandboxCoins,
+      PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET: webhookSecret,
+      OTERYN_COIN_MATURITY_ENABLED: 'true',
+      OTERYN_WALLET_SENSITIVE_HOLD_HOURS: '24',
+    },
+  },
+  { name: 'api', config: 'api/playwright.config.mjs', command: ['api/run.mjs'] },
+  { name: 'authz', config: 'authz/all.config.mjs', command: ['authz/run.mjs', 'all'] },
+  { name: 'authz unavailable', config: 'authz/checkout-unavailable.config.mjs', command: ['authz/run.mjs', 'unavailable'] },
+  { name: 'authz bazaar', config: 'authz/bazaar.config.mjs', command: ['authz/run.mjs', 'bazaar'] },
+  { name: 'authz gateway', config: 'authz/gateway-credentials.config.mjs', command: ['authz/run.mjs', 'gateway'] },
+  {
+    name: 'bazaar funding', config: 'bazaar/funding.config.mjs',
+    env: { OTERYN_BAZAAR_TIBIA_FUNDING: 'true' },
+  },
+  {
+    name: 'bazaar-flows auctions', config: 'bazaar-flows/playwright.config.mjs',
+    args: ['character-auctions.spec.mjs', 'scoped-bid.spec.mjs'],
+    env: { OTERYN_COIN_OP_AUTH_ENABLED: 'true', OTERYN_BAZAAR_TIBIA_FUNDING: 'true' },
+  },
+  {
+    name: 'bazaar-flows maturity', config: 'bazaar-flows/playwright.config.mjs',
+    args: ['maturity.spec.mjs'],
+    env: {
+      PORTAL_COIN_PACKAGES: sandboxCoins,
+      PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET: webhookSecret,
+      OTERYN_COIN_MATURITY_ENABLED: 'true',
+      OTERYN_COIN_OP_AUTH_ENABLED: 'true',
+    },
+  },
+  {
+    name: 'collection', config: 'collection/playwright.config.mjs',
+    command: ['collection/run.mjs'], args: ['--grep', '@read-enabled'],
+  },
+  {
+    name: 'collection read-disabled', config: 'collection/playwright.config.mjs',
+    command: ['collection/run.mjs', '--read-disabled'], args: ['--grep', '@read-disabled'],
+  },
+  {
+    name: 'crawl', config: 'crawl/playwright.config.mjs', command: ['crawl/run.mjs'], privateOutput: true,
+    listEnv: {
+      PORTAL_E2E_ORIGIN: 'https://localhost:18443',
+      PORTAL_E2E_CRAWL_PROXY: 'http://127.0.0.1:9',
+      PORTAL_E2E_CRAWL_OUTPUT: 'test-results/crawl',
+    },
+  },
+  { name: 'double-submit', config: 'double-submit/playwright.config.mjs' },
+  { name: 'expiry', config: 'expiry/playwright.config.mjs', launch: ['expiry/launch.mjs'] },
+  {
+    name: 'game-reads', config: 'game-reads.playwright.config.mjs',
+    command: ['node_modules/@playwright/test/cli.js', 'test', '--config', 'game-reads.playwright.config.mjs'],
+  },
+  {
+    name: 'money', config: 'money/playwright.config.mjs',
+    env: {
+      PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY: 'store.money.e2e.oteryn.test',
+      PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY: 'oteryn-game/store-consumer',
+      PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS: '["ITEM"]',
+      PRODUCTS_ENTITLEMENTS_STORE_PURCHASES_PER_ACCOUNT_PER_MINUTE: '60',
+    },
+  },
+  {
+    name: 'ownership', config: 'ownership/playwright.config.mjs',
+    env: {
+      OTERYN_CHARACTER_SERVICES_COMMAND_AUTHORITY: 'ownership-e2e',
+      OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY: 'ownership-e2e',
+      OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '1',
+      OTERYN_CHARACTER_RENAME_PRODUCT_ID: 'character.rename',
+      OTERYN_CHARACTER_RENAME_PRODUCT_VERSION: '1',
+      OTERYN_CHARACTER_RENAME_PRICE: '70',
+      PORTAL_OAUTH_CONFIG: JSON.stringify({ enabled: true, clients: [
+        { client_id: 'e2e-local', redirect_uris: oauthCallback },
+        { client_id: '019a0000-0000-7000-8000-0000000c11e7', redirect_uris: oauthCallback },
+      ] }),
+      PORTAL_COIN_PACKAGES: coinPackage('019a0000-0000-7000-8000-0000000c0100', 735, 120),
+    },
+  },
+  { name: 'public-flows', config: 'public-flows/playwright.config.mjs' },
+  {
+    name: 'sec-headers with-mfa', config: 'sec-headers/playwright.config.mjs',
+    launch: ['sec-headers/launch.sh', 'with-mfa'],
+  },
+  {
+    name: 'sec-headers without-mfa', config: 'sec-headers/playwright.config.mjs',
+    launch: ['sec-headers/launch.sh', 'without-mfa'],
+    listEnv: { PORTAL_E2E_SEC_HEADERS_MODE: 'without-mfa' },
+  },
+  {
+    name: 'staff-host', config: 'staff-host/playwright.config.mjs',
+    launch: ['harness.mjs'],
+    env: {
+      PORTAL_E2E_BROWSER_HTTPS_PORT: '18443',
+      OTERYN_PUBLIC_ORIGIN: 'https://localhost:18443', OTERYN_ADMIN_HOST: '127.0.0.1:18443',
+      OTERYN_ACCOUNT_LOGIN: 'true', OTERYN_ACCOUNT_MFA: 'true', OTERYN_ACCOUNT_PASSKEYS: 'true',
+      OTERYN_ADMIN_PANEL: 'true', OTERYN_ADMIN_CONSOLE: 'true', OTERYN_REPORTS_ENABLED: 'true',
+      OTERYN_ADMIN_ANALYTICS_PRESENT: 'true', OTERYN_ADMIN_ANALYTICS_AUTHORITY: 'e2e-local',
+      OTERYN_ADMIN_ANALYTICS_PRIVACY: 'e2e-local',
+    },
+  },
+  {
+    name: 'wallet-flows', config: 'wallet-flows/playwright.config.mjs',
+    env: {
+      PORTAL_COIN_PACKAGES: sandboxCoins,
+      PORTAL_PAYMENTS_PROVIDER_WEBHOOK_SECRET: webhookSecret,
+      OTERYN_COIN_MATURITY_ENABLED: 'true',
+      OTERYN_COIN_OP_AUTH_ENABLED: 'true',
+      OTERYN_WALLET_SENSITIVE_HOLD_HOURS: '24',
+      PORTAL_GAME_RESTORE_NOTICE_ENABLED: 'false',
+      PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY: 'oteryn-platform-e2e',
+      PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY: 'store.wallet.e2e.oteryn.test',
+      PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS: '["PREMIUM_TIME"]',
+    },
+    // The spec reads this file when it is imported; any JSON object will do for the listing.
+    listEnv: { PORTAL_E2E_OUTBOX_ENV: 'package.json' },
+  },
+  { name: 'worker-jobs', config: 'worker-jobs/playwright.config.mjs', command: ['worker-jobs/run.mjs'], privateOutput: true },
+];
+
+// Spec files that this workflow leaves out on purpose, by path or directory, each with its reason.
+export const notInCi = {
+  'live/': 'Reads the public production site.',
+  'prod/monitor.spec.mjs': 'Checks the production site; prod-synthetic-monitor.yml runs it.',
+  'prod/privacy.seeded.spec.mjs': 'Needs an account seeded by hand on a running portal (prod/README.md).',
+  'staging/': 'Needs the staging deployment and its test accounts.',
+};
+
+export const legs = Object.fromEntries(profiles.map(({ name }) => [name, [name]]));
