@@ -25,23 +25,28 @@ fn rename(name: &str, revision: u64) -> RenameInput {
 }
 
 /// The character and the Game projection revision published for it.
-struct Renames {
+struct Published {
     f: Fixture,
+    owner: Uuid,
     published: std::sync::atomic::AtomicU64,
 }
 
-impl Renames {
+impl Published {
     async fn open() -> Result<Self, Box<dyn std::error::Error>> {
-        let mut f = Fixture::open_with(vec![catalog::RENAME.into()]).await?;
+        let operations = catalog::CORRECTIONS.iter().chain(&["staff.warning"]);
+        let mut f = Fixture::open_with(operations.map(|name| (*name).to_owned()).collect()).await?;
         f.service = f.service.with_character_services(settings());
         sqlx::query(
             "INSERT INTO role_permissions(role_id,permission)
-             SELECT id,'game.player.rename.staff' FROM roles
+             SELECT id,p FROM roles, unnest(ARRAY['game.player.rename.staff',
+                'game.player.outfit.correct','game.player.item.compensate',
+                'game.player.item.confiscate']) p
              WHERE key='game_operator' ON CONFLICT DO NOTHING",
         )
         .execute(&f.db.pool)
         .await?;
         Ok(Self {
+            owner: f.owner,
             f,
             published: 0.into(),
         })
@@ -49,20 +54,28 @@ impl Renames {
 
     /// Game publishes the character and a complete watermark, live for 30 seconds.
     async fn publish(&self, name: &str, character_revision: u64) -> TestResult {
-        self.publish_for(self.f.owner, name, character_revision)
-            .await
+        self.publish_state(name, character_revision, "ACTIVE").await
     }
 
-    async fn publish_for(&self, owner: Uuid, name: &str, character_revision: u64) -> TestResult {
+    async fn publish_state(&self, name: &str, character_revision: u64, state: &str) -> TestResult {
+        let owner = self.owner;
         self.f.refresh().await?;
         let revision = 1 + self
             .published
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let at = OffsetDateTime::now_utc().unix_timestamp().to_string();
         let services = Services::new(self.f.db.pool.clone(), settings());
+        let deletion = if state == "ACTIVE" {
+            "\"deletion_operation_id\":null,\"deletion_scheduled_at\":null,\"deletion_effective_at\":null".into()
+        } else {
+            format!(
+                "\"deletion_operation_id\":\"{}\",\"deletion_scheduled_at\":\"{at}\",\"deletion_effective_at\":\"{at}0\"",
+                Uuid::now_v7(),
+            )
+        };
         // The wire is strict about member order.
         let snapshot = format!(
-            "{{\"contract_version\":2,\"operation\":\"PublishCharacterServiceStateV2\",\"source_authority\":\"{AUTHORITY}\",\"account_id\":\"{}\",\"character_id\":\"{}\",\"projection_epoch\":\"1\",\"projection_revision\":\"{revision}\",\"source_observed_at\":\"{at}\",\"character_revision\":\"{character_revision}\",\"world_id\":\"{}\",\"name\":\"{name}\",\"sex\":null,\"lifecycle\":\"ACTIVE\",\"deletion_operation_id\":null,\"deletion_scheduled_at\":null,\"deletion_effective_at\":null}}",
+            "{{\"contract_version\":2,\"operation\":\"PublishCharacterServiceStateV2\",\"source_authority\":\"{AUTHORITY}\",\"account_id\":\"{}\",\"character_id\":\"{}\",\"projection_epoch\":\"1\",\"projection_revision\":\"{revision}\",\"source_observed_at\":\"{at}\",\"character_revision\":\"{character_revision}\",\"world_id\":\"{}\",\"name\":\"{name}\",\"sex\":null,\"lifecycle\":\"{state}\",{deletion}}}",
             owner, self.f.character, self.f.world,
         );
         services.ingest(snapshot.as_bytes(), false).await?;
@@ -117,7 +130,7 @@ impl Renames {
 #[tokio::test]
 async fn postgres_staff_rename_reaches_a_signed_game_receipt() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let r = Renames::open().await?;
+    let r = Published::open().await?;
     let f = &r.f;
     let (requester, approver) = (f.staff(71).await?, f.staff(72).await?);
     r.publish("Test Character", 8).await?;
@@ -199,7 +212,7 @@ async fn postgres_staff_rename_reaches_a_signed_game_receipt() -> TestResult {
 #[tokio::test]
 async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let r = Renames::open().await?;
+    let r = Published::open().await?;
     let f = &r.f;
     let (requester, approver) = (f.staff(73).await?, f.staff(74).await?);
 
@@ -322,11 +335,16 @@ async fn postgres_staff_rename_refuses_and_audits() -> TestResult {
 #[tokio::test]
 async fn postgres_staff_rename_refuses_the_character_owner() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let r = Renames::open().await?;
+    let mut r = Published::open().await?;
+    let (requester, owner, approver) = (
+        r.f.staff(78).await?,
+        r.f.staff(79).await?,
+        r.f.staff(80).await?,
+    );
+    r.f.give_character(owner.account).await?;
+    r.owner = owner.account;
     let f = &r.f;
-    let (requester, owner, approver) = (f.staff(78).await?, f.staff(79).await?, f.staff(80).await?);
-    f.give_character(owner.account).await?;
-    r.publish_for(owner.account, "Test Character", 8).await?;
+    r.publish("Test Character", 8).await?;
     assert!(matches!(
         r.preview(owner, &rename("Aldric", 8)).await,
         Err(CommandError::Denied)
@@ -334,7 +352,7 @@ async fn postgres_staff_rename_refuses_the_character_owner() -> TestResult {
     let id = r.preview(requester, &rename("Aldric", 8)).await?;
     advance_test(&f.service, requester, id, staff_reason()).await?;
     r.game_preview(id).await?;
-    r.publish_for(owner.account, "Test Character", 8).await?;
+    r.publish("Test Character", 8).await?;
     let op = f.service.command(catalog::RENAME)?;
     let intent = f.service.intent(id).await?;
     assert!(!f.service.reviewable(&intent, op, owner.account).await?);
@@ -390,32 +408,26 @@ fn confiscation() -> Value {
     })
 }
 
-async fn corrections() -> Result<Fixture, Box<dyn std::error::Error>> {
-    let f = Fixture::open_with(
-        catalog::CORRECTIONS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect(),
-    )
-    .await?;
-    sqlx::query(
-        "INSERT INTO role_permissions(role_id,permission)
-         SELECT id,p FROM roles, unnest(ARRAY['game.player.outfit.correct',
-            'game.player.item.compensate','game.player.item.confiscate']) p
-         WHERE key='game_operator' ON CONFLICT DO NOTHING",
-    )
-    .execute(&f.db.pool)
-    .await?;
-    Ok(f)
-}
-
 async fn correct(
-    f: &Fixture,
+    r: &Published,
     actor: CheckContext,
     operation: &str,
     params: Option<Value>,
 ) -> Result<Uuid, CommandError> {
-    f.refresh().await?;
+    r.publish("Test Character", 8)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    prepare(r, actor, operation, params).await
+}
+
+/// The operator submits the form against whatever is published now.
+async fn prepare(
+    r: &Published,
+    actor: CheckContext,
+    operation: &str,
+    params: Option<Value>,
+) -> Result<Uuid, CommandError> {
+    let f = &r.f;
     f.service
         .preview_correction(
             actor,
@@ -447,11 +459,12 @@ fn with(value: &Value, key: &str, change: Value) -> Value {
 #[tokio::test]
 async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let f = corrections().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
     let (requester, approver) = (f.staff(75).await?, f.staff(76).await?);
 
     // R2: the requester's confirmation is enough.
-    let id = correct(&f, requester, catalog::OUTFIT, Some(outfit())).await?;
+    let id = correct(&r, requester, catalog::OUTFIT, Some(outfit())).await?;
     assert!(f.store.get(id).await?.is_none(), "preview only");
     advance_test(&f.service, requester, id, staff_reason()).await?;
     let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
@@ -463,7 +476,7 @@ async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> T
         "projection_revision": "10",
     });
     let other = with(&result, "display_look", with(&look, "addons", json!(0)));
-    settles_only_with(&f, id, &[other], result).await?;
+    settles_only_with(f, id, &[other], result).await?;
     let audits = f
         .audits("console.command.correction_dispatched", Some(id))
         .await?;
@@ -475,7 +488,7 @@ async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> T
     assert_eq!(audits[0].1["risk"], "R2");
 
     // R3: a second person and the Game preview.
-    let id = correct(&f, requester, catalog::COMPENSATE, Some(compensation())).await?;
+    let id = correct(&r, requester, catalog::COMPENSATE, Some(compensation())).await?;
     f.approve(requester, approver, id).await?;
     let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
     assert_eq!(
@@ -493,7 +506,7 @@ async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> T
         "preview": {"digest": "preview-digest", "effects": []},
     });
     settles_only_with(
-        &f,
+        f,
         id,
         &[with(&result, "quantity", json!(1)), preview_body],
         result,
@@ -501,7 +514,7 @@ async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> T
     .await?;
 
     // R4: the same path, executed only with the approved preview.
-    let id = correct(&f, requester, catalog::CONFISCATE, Some(confiscation())).await?;
+    let id = correct(&r, requester, catalog::CONFISCATE, Some(confiscation())).await?;
     f.approve(requester, approver, id).await?;
     let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
     assert_eq!(request.params["preview_digest"], "preview-digest");
@@ -515,20 +528,21 @@ async fn postgres_outfit_and_item_corrections_reach_a_signed_game_receipt() -> T
         "custody_revision": "5",
     });
     settles_only_with(
-        &f,
+        f,
         id,
         &[with(&result, "item_instance_id", json!("item-2"))],
         result,
     )
     .await?;
-    f.db.close().await;
+    r.f.db.close().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn postgres_outfit_and_item_corrections_refuse_and_audit() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let f = corrections().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
     let requester = f.staff(77).await?;
     let bad = [
         (catalog::OUTFIT, None),
@@ -572,7 +586,7 @@ async fn postgres_outfit_and_item_corrections_refuse_and_audit() -> TestResult {
     for (operation, params) in &bad {
         assert!(
             matches!(
-                correct(&f, requester, operation, params.clone()).await,
+                correct(&r, requester, operation, params.clone()).await,
                 Err(CommandError::Store(Error::InvalidInput))
             ),
             "{operation} {params:?}"
@@ -587,7 +601,7 @@ async fn postgres_outfit_and_item_corrections_refuse_and_audit() -> TestResult {
     );
 
     // Lapsed ownership evidence stops a prepared correction.
-    let id = correct(&f, requester, catalog::OUTFIT, Some(outfit())).await?;
+    let id = correct(&r, requester, catalog::OUTFIT, Some(outfit())).await?;
     sqlx::query(
         "UPDATE account_character_feed SET complete_through=complete_through-120 WHERE id=1",
     )
@@ -615,7 +629,7 @@ async fn postgres_outfit_and_item_corrections_refuse_and_audit() -> TestResult {
             confiscation(),
         ),
     ] {
-        correct(&f, requester, operation, Some(params.clone())).await?;
+        correct(&r, requester, operation, Some(params.clone())).await?;
         sqlx::query(
             "DELETE FROM role_permissions WHERE permission=$1
              AND role_id=(SELECT id FROM roles WHERE key='game_operator')",
@@ -625,22 +639,28 @@ async fn postgres_outfit_and_item_corrections_refuse_and_audit() -> TestResult {
         .await?;
         assert!(
             matches!(
-                correct(&f, requester, operation, Some(params)).await,
+                correct(&r, requester, operation, Some(params)).await,
                 Err(CommandError::Authorization(rbac::Error::Denied))
             ),
             "{operation}"
         );
     }
-    f.db.close().await;
+    r.f.db.close().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn postgres_outfit_and_item_corrections_refuse_the_character_owner() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let f = corrections().await?;
-    let (requester, owner, approver) = (f.staff(81).await?, f.staff(82).await?, f.staff(83).await?);
-    f.give_character(owner.account).await?;
+    let mut r = Published::open().await?;
+    let (requester, owner, approver) = (
+        r.f.staff(81).await?,
+        r.f.staff(82).await?,
+        r.f.staff(83).await?,
+    );
+    r.f.give_character(owner.account).await?;
+    r.owner = owner.account;
+    let f = &r.f;
     for (operation, params) in [
         (catalog::OUTFIT, outfit()),
         (catalog::COMPENSATE, compensation()),
@@ -648,7 +668,7 @@ async fn postgres_outfit_and_item_corrections_refuse_the_character_owner() -> Te
     ] {
         assert!(
             matches!(
-                correct(&f, owner, operation, Some(params)).await,
+                correct(&r, owner, operation, Some(params)).await,
                 Err(CommandError::Denied)
             ),
             "{operation}"
@@ -658,7 +678,7 @@ async fn postgres_outfit_and_item_corrections_refuse_the_character_owner() -> Te
         (catalog::COMPENSATE, compensation()),
         (catalog::CONFISCATE, confiscation()),
     ] {
-        let id = correct(&f, requester, operation, Some(params)).await?;
+        let id = correct(&r, requester, operation, Some(params)).await?;
         advance_test(&f.service, requester, id, staff_reason()).await?;
         let preview = f
             .service
@@ -681,6 +701,222 @@ async fn postgres_outfit_and_item_corrections_refuse_the_character_owner() -> Te
         assert!(f.store.get(id).await?.is_none());
         assert!(f.service.reviewable(&intent, op, approver.account).await?);
     }
-    f.db.close().await;
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// A character under deletion, in an unfinished owner service or without a
+/// current published state is corrected no sooner than it is renamed.
+#[tokio::test]
+async fn postgres_every_correction_waits_for_a_free_character() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(84).await?, f.staff(85).await?);
+    let corrections = [
+        (catalog::RENAME, rename("Aldric", 8).params()),
+        (catalog::OUTFIT, outfit()),
+        (catalog::COMPENSATE, compensation()),
+        (catalog::CONFISCATE, confiscation()),
+    ];
+    let refused = async |key: &str, state: &str| -> TestResult {
+        for (operation, params) in &corrections {
+            let refused = prepare(&r, requester, operation, Some(params.clone())).await;
+            assert!(
+                matches!(refused, Err(CommandError::Unavailable(found)) if found == key),
+                "{operation} {state}: {refused:?}"
+            );
+        }
+        Ok(())
+    };
+    f.refresh().await?;
+    refused("commands-character-state-unavailable", "unpublished").await?;
+
+    r.publish("Test Character", 8).await?;
+    let mut prepared = Vec::new();
+    for (operation, params) in &corrections {
+        prepared.push(prepare(&r, requester, operation, Some(params.clone())).await?);
+    }
+    let waiting = prepared[2];
+    advance_test(&f.service, requester, waiting, staff_reason()).await?;
+    r.game_preview(waiting).await?;
+
+    let service = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,
+             binding_json,intent_json)
+         VALUES($1,uuidv7(),'fixture:'||$1,'RenameCharacter',$2,$3,'{}')",
+    )
+    .bind(service)
+    .bind(f.owner)
+    .bind(json!({"character_id": f.character}).to_string())
+    .execute(&f.db.pool)
+    .await?;
+    refused("commands-character-busy", "owner service").await?;
+    // What was prepared before the service began stops as well.
+    for id in [prepared[0], prepared[1], prepared[3]] {
+        assert!(matches!(
+            advance_test(&f.service, requester, id, staff_reason()).await,
+            Err(CommandError::Unavailable("commands-character-busy"))
+        ));
+    }
+    assert!(matches!(
+        advance_test(&f.service, approver, waiting, Action::Approve).await,
+        Err(CommandError::Unavailable("commands-character-busy"))
+    ));
+    for id in prepared {
+        assert!(f.store.get(id).await?.is_none());
+    }
+    sqlx::query("DELETE FROM character_commands WHERE id=$1")
+        .bind(service)
+        .execute(&f.db.pool)
+        .await?;
+
+    r.publish_state("Test Character", 9, "DELETION_PENDING")
+        .await?;
+    refused("commands-character-state-unavailable", "deletion").await?;
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// One operator has ten staff actions a minute, whichever kind they are.
+#[tokio::test]
+async fn postgres_sanctions_and_corrections_share_one_limit() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, other) = (f.staff(86).await?, f.staff(87).await?);
+    let warning = StaffInput::default();
+    for _ in 0..5 {
+        f.preview(requester, "staff.warning", &warning).await?;
+        correct(&r, requester, catalog::OUTFIT, Some(outfit())).await?;
+    }
+    assert!(matches!(
+        f.preview(requester, "staff.warning", &warning).await,
+        Err(CommandError::RateLimited)
+    ));
+    assert!(matches!(
+        correct(&r, requester, catalog::OUTFIT, Some(outfit())).await,
+        Err(CommandError::RateLimited)
+    ));
+    let warned = f.preview(other, "staff.warning", &warning).await?;
+    let corrected = correct(&r, other, catalog::OUTFIT, Some(outfit())).await?;
+
+    // Dispatches are counted the same way.
+    for action in ["staff_dispatched", "correction_dispatched"] {
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             SELECT $1,'console.command.'||$2,'x','null','null',uuidv7()
+             FROM generate_series(1,5)",
+        )
+        .bind(other.account)
+        .bind(action)
+        .execute(&f.db.pool)
+        .await?;
+    }
+    for id in [warned, corrected] {
+        assert!(matches!(
+            advance_test(&f.service, other, id, staff_reason()).await,
+            Err(CommandError::RateLimited)
+        ));
+        assert!(f.store.get(id).await?.is_none());
+    }
+    r.f.db.close().await;
+    Ok(())
+}
+
+/// Game may answer an item dry run with the pinned preview body. It is taken
+/// only when it previews this request under the digest that gets approved.
+#[tokio::test]
+async fn postgres_item_previews_must_match_the_request() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let r = Published::open().await?;
+    let f = &r.f;
+    let (requester, approver) = (f.staff(88).await?, f.staff(89).await?);
+    let digest = json!({"digest": "preview-digest", "effects": []});
+    let compensated = json!({
+        "loss_id": "loss-1", "provenance_ref": "loss-log:9", "definition_key": "item:sword",
+        "definition_revision": "r1", "quantity": 2, "remaining_quantity": 0,
+        "inventory_revision": "11", "loss_revision": "3", "preview": digest,
+    });
+    let confiscated = json!({
+        "item_instance_id": "item-1", "item_definition_key": "item:sword",
+        "definition_revision": "r1", "quantity": 1, "provenance_ref": "trade-log:9",
+        "line_id": "line-1", "custody_location": "character_backpack",
+        "parent_item_instance_id": "backpack-1", "placement_ordinal": "0",
+        "inventory_revision": "11", "custody_revision": "4", "preview": digest,
+    });
+    let effect = json!({
+        "item_instance_id": "item-1", "quantity": 1, "inventory_revision": "12",
+        "custody_revision": "5",
+    });
+    // Game chooses these; the request does not name them.
+    let free = ["parent_item_instance_id", "placement_ordinal"];
+    for (operation, params, body) in [
+        (catalog::COMPENSATE, compensation(), compensated),
+        (catalog::CONFISCATE, confiscation(), confiscated),
+    ] {
+        let id = correct(&r, requester, operation, Some(params)).await?;
+        advance_test(&f.service, requester, id, staff_reason()).await?;
+        let preview = f
+            .service
+            .initial_preview_id(id, None)
+            .await?
+            .ok_or(Error::NotFound)?;
+        f.claim(preview).await?;
+        let mut wrong = vec![effect.clone(), json!({}), with(&body, "extra", json!("x"))];
+        for (key, value) in body.as_object().into_iter().flatten() {
+            if free.contains(&key.as_str()) {
+                continue;
+            }
+            wrong.push(with(
+                &body,
+                key,
+                match value {
+                    Value::Number(_) => json!(-1),
+                    Value::Object(_) => json!({"digest": "other-digest", "effects": []}),
+                    _ => json!("other"),
+                },
+            ));
+        }
+        wrong.push(with(&body, "quantity", json!(7)));
+        wrong.push(with(
+            &body,
+            "preview",
+            json!({"digest": "preview-digest", "effects": [{"aggregate": "inventory", "id": "x"}]}),
+        ));
+        for body in wrong {
+            assert_ne!(
+                f.post(preview, body.clone(), digest.clone()).await?,
+                200,
+                "{operation} {body}"
+            );
+        }
+        assert_eq!(f.post(preview, body, digest.clone()).await?, 200);
+        r.publish("Test Character", 8).await?;
+        advance_test(&f.service, approver, id, Action::Approve).await?;
+        let request = f.store.get(id).await?.ok_or(Error::NotFound)?;
+        assert_eq!(request.params["preview_digest"], "preview-digest");
+    }
+
+    // Every other dry run still answers with the preview alone.
+    let id = correct(
+        &r,
+        requester,
+        catalog::RENAME,
+        Some(rename("Aldric", 8).params()),
+    )
+    .await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    let preview = f
+        .service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    f.claim(preview).await?;
+    let body = json!({"preview": digest});
+    assert_ne!(f.post(preview, body, digest.clone()).await?, 200);
+    assert_eq!(f.post(preview, Value::Null, digest).await?, 200);
+    r.f.db.close().await;
     Ok(())
 }

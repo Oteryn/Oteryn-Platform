@@ -185,6 +185,10 @@ pub(super) fn valid_operation_receipt(
                 && result.progress.is_none()
                 && if request.dry_run {
                     result.result.0.is_null()
+                        || result
+                            .dry_run_preview
+                            .as_ref()
+                            .is_some_and(|preview| previewed(request, &preview.0, &result.result.0))
                 } else {
                     valid_operation_result(
                         &request.operation,
@@ -362,6 +366,47 @@ fn corrected(operation: &str, params: &Value, result: &Value) -> bool {
         }
         _ => true,
     }
+}
+
+/// An item correction's dry run may carry the pinned preview body. It has to
+/// preview this request, under the preview that the approver will accept.
+fn previewed(request: &store::Request, preview: &Value, body: &Value) -> bool {
+    use super::catalog::{COMPENSATE, CONFISCATE};
+    let echoes: &[(&str, &str)] = match request.operation.as_str() {
+        COMPENSATE => &[
+            ("loss_id", "loss_id"),
+            ("provenance_ref", "provenance_ref"),
+            ("item_definition_key", "definition_key"),
+            ("definition_revision", "definition_revision"),
+            ("quantity", "quantity"),
+            ("expected_inventory_revision", "inventory_revision"),
+            ("expected_loss_revision", "loss_revision"),
+        ],
+        CONFISCATE => &[
+            ("item_instance_id", "item_instance_id"),
+            ("item_definition_key", "item_definition_key"),
+            ("definition_revision", "definition_revision"),
+            ("quantity", "quantity"),
+            ("provenance_ref", "provenance_ref"),
+            ("line_id", "line_id"),
+            ("custody_location", "custody_location"),
+            ("expected_inventory_revision", "inventory_revision"),
+            ("expected_custody_revision", "custody_revision"),
+        ],
+        _ => return false,
+    };
+    // The schema also admits the executed effect, which has no `preview`.
+    body.get("preview") == Some(preview)
+        && valid_success(&request.operation, request.operation_version, body)
+        && body
+            .get("remaining_quantity")
+            .is_none_or(|left| left.as_i64().is_some_and(|left| left >= 0))
+        && echoes.iter().all(|(asked, answered)| {
+            request
+                .params
+                .get(asked)
+                .is_some_and(|value| body.get(answered) == Some(value))
+        })
 }
 
 /// Game returns the canonical spelling of the requested name at a later revision.

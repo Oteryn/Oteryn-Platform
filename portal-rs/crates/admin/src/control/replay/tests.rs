@@ -162,10 +162,16 @@ async fn gpo7_item_confiscation_replay_postgres() -> Result<(), Box<dyn std::err
     postgres_replay_fixture("confiscate").await
 }
 
+/// The first approval is still fresh here, so no new one is asked for.
+#[tokio::test]
+async fn gpo15_staff_replay_refuses_the_owner_postgres() -> Result<(), Box<dyn std::error::Error>> {
+    postgres_replay_fixture("staff-fresh").await
+}
+
 /// The world vector's delivery with a signed Agent result for one character.
 fn character_vector(vectors: &Value, name: &str) -> Value {
     let (operation, permission, risk, params, result) = match name {
-        "staff" => (
+        "staff" | "staff-fresh" => (
             "staff.ban",
             "game.sanction.ban",
             "R4",
@@ -329,7 +335,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .await?
         .replace_nanosecond(0)?;
     let issued = now
-        - if vector != "705" {
+        - if !matches!(vector, "705" | "staff-fresh") {
             Duration::hours(2)
         } else {
             Duration::seconds(12)
@@ -349,6 +355,10 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .to_owned();
     let approval_id = Uuid::now_v7();
     request["actor"]["admin_id"] = json!(actor.account);
+    let owner = staff(pool, 44, true).await?;
+    if vector == "staff-fresh" {
+        request["target"]["account_ref"] = json!(owner.account);
+    }
     request["issued_at"] = json!(signing_time(issued)?);
     request["expires_at"] = json!(signing_time(expiry)?);
     let approvals = if world.is_some() {
@@ -564,6 +574,14 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         }
     };
     confirm_history(&hash).await?;
+    if vector == "staff-fresh" {
+        assert!(matches!(
+            issue(pool, make(owner, &hash), signing, &keys, &phase2, None).await,
+            Err(Error::Forbidden)
+        ));
+        issue(pool, make(reader, &hash), signing, &keys, &phase2, None).await?;
+        return Ok(());
+    }
     if world.is_some() {
         let keys = std::sync::Arc::new(key_registry(now, false)?);
         let console = |phase2| {

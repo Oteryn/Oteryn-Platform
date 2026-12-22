@@ -1,19 +1,22 @@
 // Outfit and item corrections from the character page to a signed Game receipt (Game side: the signed fixture agent).
-import { adminAgent } from '../../admin-agent.mjs';
+import { adminAgent, characterName } from '../../admin-agent.mjs';
 import { expect } from '../../fixtures.mjs';
 import { submit } from '../../helpers.mjs';
 import { query } from '../../staff-rbac-helpers.mjs';
 import {
-  approve, audits, commandTest, confirm, execution, operator, ownedCharacter, proveIdentity, stored, withReviewer,
+  approve, audits, commandTest, confirm, execution, operator, ownedCharacter, projection, proveIdentity, publishedCharacter,
+  stored, withReviewer,
 } from './gm-command-helpers.mjs';
 
 const outfit = 'character.outfit.correct';
 const compensate = 'character.item.compensate';
 const confiscate = 'character.item.confiscate';
-const test = commandTest([outfit, compensate, confiscate]);
+const test = commandTest([outfit, compensate, confiscate], true, projection);
 const copy = {
-  en: { title: 'Outfit and item corrections', permission: 'Your role does not permit this operation.', invalid: 'Check the target and parameters', receipt: 'Game receipt' },
-  pl: { title: 'Korekty wyglądu i przedmiotów', permission: 'Twoja rola nie zezwala na tę operację.', invalid: 'Sprawdź cel i parametry', receipt: 'Odpowiedź serwera gry' },
+  en: { title: 'Outfit and item corrections', permission: 'Your role does not permit this operation.', invalid: 'Check the target and parameters',
+    unavailable: 'The current name and state of this character cannot be confirmed right now.', receipt: 'Game receipt' },
+  pl: { title: 'Korekty wyglądu i przedmiotów', permission: 'Twoja rola nie zezwala na tę operację.', invalid: 'Sprawdź cel i parametry',
+    unavailable: 'Nie można teraz potwierdzić obecnego imienia i stanu tej postaci.', receipt: 'Odpowiedź serwera gry' },
 };
 const outfitFields = {
   outfit_key: 'outfit.citizen', colour_1: '1', colour_2: '2', colour_3: '3', colour_4: '4', addons: '3', mount_key: 'mount.horse',
@@ -48,7 +51,7 @@ test('an outfit correction runs on the requester\'s own confirmation @i18n @layo
   const lang = info.project.metadata.locale;
   const game = adminAgent(settings);
   try {
-    const subject = await ownedCharacter(settings, lang);
+    const subject = await publishedCharacter(settings, lang, characterName);
     const actor = await operator(page, lang, 'game_master_senior');
     expect(await game.hello()).toEqual({ status: 'registered' });
     await open(page, subject, game);
@@ -82,7 +85,7 @@ test('item corrections need a second person @i18n', async ({ page, browser, comm
   const game = adminAgent(settings);
   try {
     await withReviewer(browser, settings, info, async reviewer => {
-      const subject = await ownedCharacter(settings, lang);
+      const subject = await publishedCharacter(settings, lang, characterName);
       const requester = await operator(page, lang, 'game_master_senior');
       const approver = await operator(reviewer, lang, 'game_master_senior');
       await game.hello();
@@ -119,7 +122,7 @@ test('refused corrections leave nothing in the Game queue @i18n', async ({
   const lang = info.project.metadata.locale;
   const game = adminAgent(settings);
   try {
-    const subject = await ownedCharacter(settings, lang);
+    const subject = await publishedCharacter(settings, lang, characterName);
     const actor = await operator(page, lang, 'game_master_senior');
     await game.hello();
     await open(page, subject, game);
@@ -143,6 +146,18 @@ test('refused corrections leave nothing in the Game queue @i18n', async ({
     expect(await query(
       "SELECT after->>'reason' AS reason FROM audit_log WHERE actor=$1 AND action='console.command.correction_refused'", [actor.id],
     )).toEqual(bad.map(() => ({ reason: 'invalid_input' })));
+
+    // Game publishes no state for this character, so nothing shows that it is free.
+    const unknown = await ownedCharacter(settings, lang);
+    await open(page, unknown, game);
+    for (const [operation, fields] of [[outfit, outfitFields], [compensate, compensateFields], [confiscate, confiscateFields]]) {
+      const response = await page.request.post(`${unknown.path}?operation=${operation}`, {
+        form: await filled(page, operation, fields), maxRedirects: 0, headers: { origin: settings.origin },
+      });
+      expect(response.status()).toBe(503);
+      expect(await response.text()).toContain(copy[lang].unavailable);
+    }
+    await open(page, subject, game);
 
     await withReviewer(browser, settings, info, async support => {
       await operator(support, lang, 'game_support');

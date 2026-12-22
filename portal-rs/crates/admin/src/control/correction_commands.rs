@@ -1,14 +1,15 @@
 //! Browser dispatch of the accepted staff corrections of one character.
 //!
-//! The server resolves the owner account. A rename also proves the character
-//! state the operator saw. Platform holds no appearance, inventory or loss
+//! The server resolves the owner account and proves that the character is live
+//! and free: no deletion, unfinished owner service or Bazaar custody. A rename
+//! also proves the character revision the operator saw. Platform holds no appearance, inventory or loss
 //! state: Game checks the revisions those corrections name. A correction
 //! carries no paid service: it never touches a wallet.
 use super::*;
 use oteryn_characters::services::{self, Services, StaffView};
 
-const ADMITTED: &str = "console.command.correction_admitted";
-const DISPATCHED: &str = "console.command.correction_dispatched";
+pub(super) const ADMITTED: &str = "console.command.correction_admitted";
+pub(super) const DISPATCHED: &str = "console.command.correction_dispatched";
 pub(super) const REFUSED: &str = "console.command.correction_refused";
 const STATE_UNAVAILABLE: CommandError =
     CommandError::Unavailable("commands-character-state-unavailable");
@@ -40,7 +41,7 @@ impl RenameInput {
             && self.namelock.is_none_or(|lock| lock.revision > 0)
     }
 
-    fn params(&self) -> Value {
+    pub(super) fn params(&self) -> Value {
         let mut params = json!({
             "expected_character_revision": self.expected_revision.to_string(),
             "requested_name": self.requested_name,
@@ -74,8 +75,8 @@ fn valid_text(op: &catalog::GameOperation, params: &Value) -> bool {
 
 /// What Platform can state about the target before the correction: the
 /// published character for a rename, else the revisions the operator named.
-fn before(view: Option<&StaffView>, params: &Value) -> Value {
-    if let Some(view) = view {
+fn before(op: &catalog::GameOperation, view: &StaffView, params: &Value) -> Value {
+    if op.name == catalog::RENAME {
         return json!({"name": view.name, "character_revision": view.character_revision.to_string()});
     }
     params
@@ -126,25 +127,23 @@ impl Commands {
         Ok(view)
     }
 
-    /// Prove the owner and, for a rename, the exact character revision it names.
+    /// Prove the owner, a free character and, for a rename, the exact revision it names.
     pub(super) async fn require_correction(
         &self,
         tx: &mut Tx<'_>,
         op: &catalog::GameOperation,
         target: &Target,
         params: &Value,
-    ) -> Result<Option<StaffView>, CommandError> {
+    ) -> Result<StaffView, CommandError> {
         staff::prove_owner(tx, target).await?;
-        if op.name != catalog::RENAME {
-            return Ok(None);
-        }
         let view = self.character_state(tx, target).await?;
-        if params["expected_character_revision"].as_str()
-            != Some(&view.character_revision.to_string())
+        if op.name == catalog::RENAME
+            && params["expected_character_revision"].as_str()
+                != Some(&view.character_revision.to_string())
         {
             return Err(Error::Conflict.into());
         }
-        Ok(Some(view))
+        Ok(view)
     }
 
     /// What the form shows. The caller has checked the operator's permission.
@@ -240,13 +239,10 @@ impl Commands {
         let view = self
             .require_correction(&mut tx, op, &target, &params)
             .await?;
-        if view
-            .as_ref()
-            .is_some_and(|view| Some(view.name.as_str()) == params["requested_name"].as_str())
-        {
+        if params["requested_name"].as_str() == Some(view.name.as_str()) {
             return Err(Error::InvalidInput.into());
         }
-        staff::within_limits(&mut tx, ADMITTED, context.account).await?;
+        staff::admission_limit(&mut tx, context.account).await?;
         self.check_live_agent(&mut tx, op, &target).await?;
         let id = self
             .insert_preview(&mut tx, context, op, &target, &params, None)
@@ -257,7 +253,7 @@ impl Commands {
             context.account,
             ADMITTED,
             &format!("{world}/{character}"),
-            before(view.as_ref(), &params),
+            before(op, &view, &params),
             json!({"operation": op.name, "risk": catalog::risk(op, &params), "params": params}),
         )
         .await?;
@@ -276,14 +272,14 @@ impl Commands {
         let view = self
             .require_correction(tx, op, &intent.target.0, &intent.params)
             .await?;
-        staff::within_limits(tx, DISPATCHED, intent.requester).await?;
+        staff::dispatch_limit(tx, intent.requester).await?;
         staff::staff_audit(
             tx,
             intent.id,
             intent.requester,
             DISPATCHED,
             &intent.id.to_string(),
-            before(view.as_ref(), &intent.params),
+            before(op, &view, &intent.params),
             json!({
                 "operation": op.name, "risk": catalog::risk(op, &intent.params),
                 "approver": approver, "params": intent.params,
