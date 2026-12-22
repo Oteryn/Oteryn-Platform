@@ -49,4 +49,5 @@ version = "0.7"
 
 [dev-dependencies]
 oteryn-db = { workspace = true, features = ["test-support"] }
+oteryn-characters.workspace = true
 oteryn-minigames.workspace = true
