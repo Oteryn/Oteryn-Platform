@@ -2860,12 +2860,13 @@ async fn r7_committed_transfer_denies_seller() {
 
 #[tokio::test]
 async fn refusal_pages_keep_the_specific_text() {
+    type Case = (fn() -> Error, StatusCode, &'static str);
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable").unwrap();
     let shell = oteryn_web::chrome::Shell {
         registry: Default::default(),
         sessions: oteryn_web::session::SessionLayer::new(pool),
     };
-    let cases: [(fn() -> Error, StatusCode, &str); 5] = [
+    let cases: [Case; 5] = [
         (|| Error::BadInput, StatusCode::BAD_REQUEST, "bad-input"),
         (
             || Error::NameNotAllowed,
