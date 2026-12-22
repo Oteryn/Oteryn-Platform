@@ -1339,6 +1339,83 @@ async fn coin_maturity_refuses_services_for_good() {
 }
 
 #[tokio::test]
+async fn coin_authorization_refuses_services_for_good() {
+    if !oteryn_wallet::op_auth::enabled() {
+        let name = concat!(
+            module_path!(),
+            "::coin_authorization_refuses_services_for_good"
+        );
+        let (_, name) = name.split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return;
+    }
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let raw = shop.request(BLESSING);
+    let answer = shop.service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "PURCHASE_DISABLED");
+    assert_eq!(shop.service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(shop.db.count("store_orders").await, 0);
+    assert_eq!(shop.db.count("wallet_operations").await, 1);
+    shop.db.finish().await;
+}
+
+#[tokio::test]
+async fn service_is_not_a_paid_purchase_for_referrals() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(shop) = Shop::open(services()).await else {
+        return;
+    };
+    let (buyer, inviter) = (uuid(ACCOUNT).unwrap(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'inviter@example.test',now(),'x','active','en')",
+    )
+    .bind(inviter)
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "UPDATE accounts SET email_verified_at=now();
+         UPDATE referral_campaign_settings SET enabled=true",
+    )
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind) VALUES($1,$2,'new')",
+    )
+    .bind(inviter)
+    .bind(buyer)
+    .execute(&shop.db.pool)
+    .await
+    .unwrap();
+    for (offer, counted) in [(BLESSING, false), ("item", true)] {
+        shop.buy(offer).await;
+        let paid: bool = sqlx::query_scalar(
+            "SELECT first_paid_at IS NOT NULL FROM referral_campaign_invitations WHERE invitee_id=$1",
+        )
+        .bind(buyer)
+        .fetch_one(&shop.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(paid, counted, "{offer}");
+    }
+    shop.db.finish().await;
+}
+
+#[tokio::test]
 async fn refunded_service_closes_its_open_refund_request() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(shop) = Shop::open(services()).await else {

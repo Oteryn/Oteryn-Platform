@@ -695,8 +695,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )
             .await;
         }
-        // Services have no route that proves matured coins to Game yet.
-        let unfunded = self.coin_maturity && offer.is_service();
+        // Services have no route yet that proves matured coins or a coin authorization to Game.
+        let unproven = matches!(channel, PurchaseChannel::Legacy) && op_auth::enabled();
+        let unfunded = offer.is_service() && (self.coin_maturity || unproven);
         // Require usable fulfilment for every unit and browser eligibility for browser orders.
         let eligible = match channel {
             PurchaseChannel::Browser { .. } => self.allows_browser_offer(&offer),
@@ -1117,7 +1118,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 }
             }
         }
-        if referrals {
+        // A service can still be refunded, so it does not count as a paid purchase.
+        if referrals && !service {
             let days: i32 = units
                 .iter()
                 .filter(|unit| unit.unit_kind == "PREMIUM_TIME")
