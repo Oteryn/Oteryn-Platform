@@ -2,7 +2,7 @@
 // docs/testing/PORTAL_LOGIN_BURST.md for what the numbers mean and what they leave out.
 import { test, expect } from '@playwright/test';
 import { SMTPServer } from 'smtp-server';
-import { fork } from 'node:child_process';
+import { execFileSync, fork, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -26,7 +26,7 @@ import { markdown, summarize, target } from './stats.mjs';
 // limits/run.mjs names the settings of one configuration and a directory for the counters.
 const limits = process.env.PORTAL_E2E_BURST_LIMITS ? JSON.parse(process.env.PORTAL_E2E_BURST_LIMITS) : undefined;
 const budgets = limits ? [{ limit: 2000, setting: '2000' }] : [{ limit: 120, setting: '120' }, { limit: 600, setting: undefined }];
-const paths = limits ? ['full', 'returning', 'device'] : ['full', 'returning'];
+const paths = limits ? ['full', 'returning'] : ['full', 'returning'];
 // The first account of each size: only the last burst repeats the accounts of the others.
 const sizes = limits?.sizes ?? [{ players: 50, first: 0 }, { players: 200, first: 50 }, { players: 500, first: 250 }, { players: 1000, first: 0 }];
 const accounts = Math.max(...sizes.map(size => size.first + size.players));
@@ -151,6 +151,14 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
   await database.query('DELETE FROM native_admission_budgets');
   await delay(2000);
   const countersBefore = await readCounters();
+  if (limits?.statements) {
+    await database.query('CREATE EXTENSION IF NOT EXISTS pg_stat_statements');
+    await database.query('SELECT pg_stat_statements_reset()');
+  }
+  const walBefore = limits?.statements && (await database.query('SELECT xact_commit::int, xact_rollback::int FROM pg_stat_database WHERE datname = current_database()')).rows[0];
+  const data = path.join(os.tmpdir(), 'perf.data');
+  const recorder = limits?.perf && spawn('sudo', ['perf', 'record', '-q', '-a', '-e', 'cpu-clock', '-F', '499', '-o', data], { stdio: 'ignore' });
+  if (recorder) await delay(1000);
   game.beats();
   const hostBefore = hostTicks();
   const stopDatabase = sampleDatabase(sampling);
@@ -164,6 +172,30 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
     hostAfter = hostTicks();
     samples = await stopDatabase();
   }
+  let perf;
+  if (recorder) {
+    execFileSync('sudo', ['pkill', '-INT', '-x', 'perf']);
+    if (recorder.exitCode === null) await once(recorder, 'exit');
+    const text = (sort, lines) => {
+      try {
+        return execFileSync('sudo', ['perf', 'report', '--stdio', '-i', data, '--sort', sort, '--percent-limit', '0.1'], { encoding: 'utf8', maxBuffer: 1e9, stdio: ['ignore', 'pipe', 'ignore'] })
+          .split('\n').filter(line => /^\s*\d/.test(line)).slice(0, lines).map(line => line.trimEnd().slice(0, 170)).join('\n');
+      } catch (error) {
+        return `no report: ${error.message.slice(0, 200)}`;
+      }
+    };
+    perf = `${text('comm', 25)}\n--\n${text('comm,dso', 40)}\n--\n${text('comm,dso,symbol', 160)}`;
+    execFileSync('sudo', ['rm', '-f', data]);
+  }
+  let statements;
+  if (limits?.statements) {
+    await delay(1200);
+    const { rows } = await database.query(`SELECT toplevel, calls::int, rows::int, round(total_exec_time::numeric, 2)::float AS exec_ms, round(total_plan_time::numeric, 2)::float AS plan_ms, plans::int, round(wal_bytes)::float AS wal, shared_blks_hit::int AS hits, left(regexp_replace(query, '\\s+', ' ', 'g'), 260) AS query
+      FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY total_exec_time + total_plan_time DESC`);
+    const { rows: [after] } = await database.query('SELECT xact_commit::int, xact_rollback::int FROM pg_stat_database WHERE datname = current_database()');
+    const sum = name => round(rows.filter(row => row.toplevel).reduce((total, row) => total + row[name], 0) / players.length);
+    statements = [{ total: { commitsPerLogin: round((after.xact_commit - walBefore.xact_commit) / players.length), calls: sum('calls'), execMs: sum('exec_ms'), planMs: sum('plan_ms'), plans: sum('plans'), wal: sum('wal') } }, ...rows.slice(0, 120)];
+  }
   const countersAfter = await readCounters();
   const results = done.flatMap(message => message.results);
   const { rows: [counter] } = await database.query('SELECT requests::int FROM native_admission_budgets');
@@ -176,7 +208,7 @@ async function measure({ budget, path: kind, players, fleet, database, sampling,
       limit: budget.limit, path: kind, players: players.length, results, admissions,
       counted: counter?.requests ?? 0, preparation: ready.flatMap(message => message.failures),
     }),
-    system, database: samples, heartbeats: game.beats(),
+    system, database: samples, heartbeats: game.beats(), statements, perf,
     ...limits && {
       counters: Object.fromEntries(Object.keys(countersAfter).map(role => [role, counterDelta(countersBefore[role], countersAfter[role])])),
       // Over the span of the burst, which starts a second after the first sample.

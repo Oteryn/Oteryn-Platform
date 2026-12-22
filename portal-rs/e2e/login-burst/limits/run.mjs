@@ -18,9 +18,10 @@ const configurations = {
   B: { name: 'B pool 48', pool: 48, slots: 64 },
   C: { name: 'C slots 512', pool: 16, slots: 512 },
   D: { name: 'D both', pool: 48, slots: 512 },
-  E: { name: 'E base, durable commits', pool: 16, slots: 64, durable: true },
+  S: { name: 'S statements', pool: 16, slots: 64, durable: true, statements: true },
+  P: { name: 'P statements and samples', pool: 16, slots: 64, durable: true, statements: true, perf: true },
 };
-const order = [['A', 'warmUp'], ...[...'ABCDDCBA'].map(name => [name, 'large']), ['E', 'small'], ['E', 'small'], ...[...'ABCDDCBA'].map(name => [name, 'small'])];
+const order = [['S', 'warmUp'], ['S', 'small'], ['P', 'small'], ['P', 'small'], ['S', 'small']];
 const e2e = path.resolve(import.meta.dirname, '../..');
 const cpus = os.cpus().length;
 const server = 'portal-rs-e2e-pg';
@@ -43,7 +44,7 @@ async function ready(name) {
 async function createDurable() {
   const { Config } = JSON.parse(docker(['inspect', server]))[0];
   const settings = Object.fromEntries(Config.Env.filter(value => value.startsWith('POSTGRES_')).map(value => [value.slice(0, value.indexOf('=')), value.slice(value.indexOf('=') + 1)]));
-  docker(['run', '-d', '--name', durable, '-p', '127.0.0.1:5433:5432', ...Object.keys(settings).flatMap(name => ['-e', name]), Config.Image, '-c', 'max_connections=200'],
+  docker(['run', '-d', '--name', durable, '-p', '127.0.0.1:5433:5432', ...Object.keys(settings).flatMap(name => ['-e', name]), Config.Image, '-c', 'max_connections=200', '-c', 'shared_preload_libraries=pg_stat_statements', '-c', 'pg_stat_statements.track_planning=on', '-c', 'pg_stat_statements.track=all', '-c', 'track_io_timing=on'],
     { env: { ...process.env, ...settings } });
   await ready(durable);
 }
@@ -78,7 +79,7 @@ async function runOnce(configuration, size) {
     env: {
       ...process.env, TMPDIR: scratch, PORTAL_E2E_CHROMIUM_HOME: scratch, PORTAL_E2E_KEEP_LOGS: '1', GITHUB_STEP_SUMMARY: '',
       PORTAL_E2E_ADMIN_DATABASE_URL: admin.href, PORTAL_E2E_BURST_BUILD: 'release settings, measurement counters',
-      PORTAL_E2E_BURST_LIMITS: JSON.stringify({ pool: configuration.pool, slots: configuration.slots, sizes: sizes[size], counters }),
+      PORTAL_E2E_BURST_LIMITS: JSON.stringify({ pool: configuration.pool, slots: configuration.slots, sizes: sizes[size], counters, statements: configuration.statements, perf: configuration.perf }),
     },
   });
   let output = '';
@@ -86,7 +87,7 @@ async function runOnce(configuration, size) {
   const code = await new Promise(resolve => child.once('close', resolve));
   const line = output.split('\n').find(text => text.startsWith('login-burst.json '));
   const result = line && JSON.parse(line.slice('login-burst.json '.length));
-  if (code !== 0 || result?.bursts.length !== sizes[size].length * 3) {
+  if (code !== 0 || result?.bursts.length !== sizes[size].length * 2) {
     console.log(redact(output.split('\n').filter(text => !text.startsWith('login-burst.json ')).slice(-60).join('\n')));
     for (const entry of readdirSync(scratch, { recursive: true, withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.log')) continue;
@@ -98,8 +99,10 @@ async function runOnce(configuration, size) {
 }
 
 console.log(`host: ${os.cpus()[0]?.model}, ${cpus} CPUs, ${Math.round(os.totalmem() / 1e6)} MB, node ${process.version}`);
+// The kernel lets every user sample on this machine for the length of the job.
+const perfReady = spawnSync('bash', ['-c', 'sudo apt-get update -qq && sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" >/dev/null; sudo perf version'], { encoding: 'utf8' });
+console.log(`perf: ${perfReady.stdout} ${perfReady.stderr.slice(-600)}`);
 await createDurable();
-for (const name of [server, durable]) rowRate(name);
 docker(['stop', durable]);
 
 const runs = [];
@@ -139,5 +142,7 @@ for (const [index, [name, size]] of order.entries()) {
   runs.push(run);
   // Every run is complete in the log at once; a stopped job keeps what it has.
   console.log(`limits-run ${redact(JSON.stringify(run))}`);
+  for (const burst of result.bursts) for (const row of burst.statements ?? []) console.log(`statement ${index} ${burst.path} ${burst.players} ${redact(JSON.stringify(row))}`);
+  for (const burst of result.bursts) if (burst.perf) console.log(`perf ${index} ${burst.path} ${burst.players}\n${redact(burst.perf)}\nperf-end`);
 }
 console.log(markdown(runs));
