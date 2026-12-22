@@ -1,0 +1,156 @@
+# Oteryn-v2 Store service kind amendment (2026-12-22)
+
+## Status
+
+`PROPOSED — AWAITING OTERYN-GAME AGREEMENT — DEFAULT-OFF`
+
+Amends the [Store wire contract](OTERYN_V2_STORE_WIRE_CONTRACT.md) §2.2, §5.5, §5.6, §6 and §7, and the [Store purchase delivery contract](OTERYN_V2_STORE_PURCHASE_DELIVERY_CONTRACT.md) §3 and §8.2, for one new unit kind. Everything not named here stays as it is, byte for byte.
+
+Owner decision 2026-12-22 ("Tak, dodajcie usługi"): the Store gets a service kind, sellable first. Outfits and mounts stay `COSMETIC` and refused until the entitlement read, the revocation in Game and the refund scenario work. Enabling them needs a separate owner decision.
+
+This amendment authorizes no deployment, production sale or production mutation. The environment limit of wire contract §11 applies.
+
+Fixtures: [`fixtures/store-service-v1/`](fixtures/store-service-v1/). The `store-wire-v1` and `store-price-list-v1` fixtures do not change.
+
+## 1. The kind
+
+`unit_kind` gains the value `SERVICE`: one effect that Game applies once to the buying character, or to the account and world that Game derives from that character. It is not an item in the inbox, so it has no `CLAIM`, and its use does not depend on a Platform entitlement read, so it has no Profile-B fence.
+
+`contract_version` stays `1` and the routes stay the same. A peer that does not know `SERVICE` never sees one, because the kind is sold only after both peers support it (§8).
+
+| Offers | Count | `grant_key` |
+|---|---:|---|
+| `store:blessing:*` | 8 | `store-blessing:oteryn:blessing.*` |
+| `store:hireling:1001`–`1004`, `2001`–`2009` (unlocks), `25437` (sex change), `25438` (rename) | 15 | equal to `offer_key` |
+| `store:xp-boost-1` … `-5` | 5 | equal to `offer_key` |
+| `store:prey-wildcards-5`, `store:prey-wildcards-20` | 2 | equal to `offer_key` |
+| `store:permanent-prey-slot` | 1 | `permanent-prey-slot` |
+| `store:charm-expansion` | 1 | `charm-expansion` |
+| `store:character-name-change`, `store:character-sex-change` | 2 | equal to `offer_key` |
+
+Source: Game `425bbdb2882628f84c53a7109f04181a4996cc50`, `rulesets/economy/store/platform-catalogue.json`, where these 34 units are `COSMETIC`.
+
+Rules for every `SERVICE` unit:
+
+- `product_id` is `oteryn.store.character_service`, `product_version` and `grant_revision` are `"1"`.
+- `quantity` is `1` and the offer's `max_quantity` is `1`. A pack size (20 wildcards) is part of the grant, never a quantity.
+- The offer has exactly one unit.
+- `store:hireling:25440` stays `ITEM`: it delivers a real item.
+- `prey-list-expansion` is `SERVICE` wherever a catalogue lists it. Platform's runtime-catalogue import maps it, `charm-expansion` and the hireling unlock, rename and sex change to `SERVICE` instead of `ITEM`.
+
+The kind is part of the catalogue bytes, so the change gives a new `catalog_revision`. Orders and intents already written keep the kind they were sold under. Neither side rewrites them.
+
+## 2. Purchase
+
+`PurchaseStoreOfferV1` and its answer keep their members. In the answer, `units[].unit_kind` may be `SERVICE`.
+
+- Only Game starts a `SERVICE` purchase. The portal's own checkout refuses the kind, because only Game can check the character and hold the player's choice, for example the new name.
+- Before the first attempt Game checks that the service can be applied, reserves it where a limit or a name is involved, and stores that choice with the `purchase_request_id`. A failed check costs nothing: no request is sent.
+- Platform refuses with `PURCHASE_DISABLED` unless `SERVICE` is in `enabled_unit_kinds`.
+- Funding uses the rule of `ITEM` units.
+
+The check before purchase does not replace the decision at delivery. The state can change between the two (§4).
+
+## 3. Delivery intent
+
+A `SERVICE` DELIVER intent carries three members that the other kinds do not have. They let Game find the purchase and the character from the intent alone, also after a lost answer. Its members in order:
+
+`contract_version`, `operation_kind`, `issuer_authority`, `source_revision`, `operation_id`, `order_id`, **`purchase_request_id`**, `entitlement_id`, `account_id`, **`character_id`**, **`world_id`**, `product_id`, `product_version`, `unit_kind`, `catalog_revision`, `offer_key`, `grant_key`, `grant_revision`, `quantity`, `issued_at_source`, `audience`
+
+The three values equal those of the purchase request. They are Game's own statement returned to it, not Platform evidence of who owns the character. DELIVER intents of `ITEM`, `COSMETIC` and `PREMIUM_TIME` keep their current members.
+
+The chosen name is not on the wire. Game reads it from its own purchase record. If that record is missing, Game rejects the delivery (§4, `STORE_SERVICE_TARGET_INELIGIBLE`), and the player gets the coins back.
+
+## 4. Decision and receipt
+
+Game decides each `operation_id` once. The effect, the receipt and the receipt outbox row commit in one Game transaction. The receipt keeps the members of wire §5.6, with `delivered_quantity` = `1` when `COMMITTED`.
+
+| Outcome | Code | When |
+|---|---|---|
+| `COMMITTED` | `STORE_OK` | the effect is applied |
+| `REJECTED` | `STORE_SERVICE_NAME_UNAVAILABLE` | the name is taken, reserved or no longer allowed |
+| `REJECTED` | `STORE_SERVICE_ALREADY_OWNED` | a one-time unlock, blessing or active effect that cannot be added again is already there |
+| `REJECTED` | `STORE_SERVICE_LIMIT_REACHED` | the whole unit does not fit under a limit; Game never applies a part |
+| `REJECTED` | `STORE_SERVICE_TARGET_INELIGIBLE` | the character is deleted, no longer on this account or world, or cannot receive the service; or Game has no record of the player's choice |
+| `REJECTED` | `STORE_LINE_REVOKED` | a refund request won (§5) |
+| `REJECTED` | `STORE_ACCOUNT_NOT_FOUND`, `STORE_GRANT_UNKNOWN`, `STORE_INTENT_INVALID`, `STORE_UNSUPPORTED`, `STORE_OPERATION_CONFLICT` | as in wire §5.6 |
+
+- The four `STORE_SERVICE_*` codes are valid only for a `SERVICE` DELIVER. `STORE_LINE_REVOKED` becomes valid for a `SERVICE` DELIVER in addition to CLAIM.
+- **A rejection is final.** Game stores it like a commit, so that operation can never apply later. Returning an error to the player without a stored receipt is not enough: Platform would hold the money forever.
+- **A temporary problem is not a rejection.** Character offline or in a state that will pass, a dependency down, an uncertain commit: Game writes nothing and the intent stays pending.
+- **Retry.** Reading an operation that has a receipt republishes the same bytes and applies nothing. The same `operation_id` with other intent bytes applies nothing and alarms.
+
+## 5. Refund
+
+The service is refundable only while Game has not applied it. After `COMMITTED` there is no automatic refund and no reclaim. The effect stays, used or not.
+
+**Refusal by Game.** When Platform stores a `REJECTED` receipt for a `SERVICE` DELIVER, it does all of this in the same transaction:
+
+1. credits the full price paid for the unit to the same Wallet, with operation type `store_reversal` and idempotency key `store-service-refund:` + `entitlement_id`;
+2. returns the coins to the funding lots they came from, with their original maturity;
+3. revokes the entitlement and marks the unit `REFUNDED`.
+
+The player's history shows the credit as `STORE_REVERSAL`. The one exception is `STORE_OPERATION_CONFLICT`: it does not prove that nothing was applied, so the unit goes to manual review and no coins move.
+
+If the credit cannot commit, neither does the receipt. Platform answers `503` and Game republishes.
+
+This replaces, for `SERVICE` only, the discretionary support refund of S-6.
+
+**Refund before delivery.** While the DELIVER has no receipt, support may ask for a refund. Platform writes one `REVOKE_UNCLAIMED` intent with `unit_kind` = `SERVICE`; the other members are as in wire §5.5. For this kind it is allowed before a DELIVER receipt exists. Game takes the lock of the DELIVER operation and decides both in one transaction:
+
+| State in Game | REVOKE_UNCLAIMED | DELIVER |
+|---|---|---|
+| not decided | `COMMITTED` / `STORE_OK`, `revoked_quantity` = `1` | `REJECTED` / `STORE_LINE_REVOKED` |
+| applied | `REJECTED` / `STORE_LINE_ALREADY_CLAIMED` | the stored receipt, unchanged |
+| already rejected | `COMMITTED` / `STORE_OK`, `revoked_quantity` = `1` | the stored receipt, unchanged |
+
+Only the DELIVER receipt moves money. The REVOKE_UNCLAIMED receipt never credits, so the two receipts can arrive in any order and the player is credited once.
+
+`RECLAIM`, `FLAG` and `CLAIM` are never issued for `SERVICE`. A chargeback of the coins behind an applied service follows S-4: account lock and manual review, no change in Game.
+
+## 6. What the player sees
+
+| Situation | Player sees | Coins |
+|---|---|---|
+| check fails before purchase | the reason, nothing sold | not charged |
+| Game refuses after payment | the reason, "coins returned" once Platform accepted the receipt | returned in full |
+| answer lost, or character offline | "being processed" | charged, delivered or returned later |
+| applied | the effect | charged |
+
+## 7. Restore
+
+Wire §7 applies, with one addition: a refunded unit must never be delivered.
+
+- The restore notice does not reopen the DELIVER of a `REFUNDED` unit. The unit, its receipt and the refund stay as they are, and it does not count as outstanding.
+- `ReadStoreOperationIntentV1` answers `409`, empty, for the DELIVER of a `REFUNDED` unit. Game must read the intent in the current recovery generation before it applies a service. On `409` it stores a local `STORE_LINE_REVOKED` decision for that `operation_id`, publishes nothing, and releases the reservation.
+- A `COMMITTED` service whose effect the restore lost is reopened and decided again once. If Game now rejects it, §5 refunds it. The effect and its receipt share one transaction, so a missing receipt in the restored store proves a missing effect.
+- In the reconcile listing a refunded DELIVER is `REJECTED`. If Game has no receipt for it, that is the local decision above, not an alarm.
+
+A Platform restore stays covered by the open fence (Q6). Purchases stay off on any stack where Platform can be restored without it.
+
+## 8. Relation to the Prey amendment
+
+The [Prey Store amendment](OTERYN_V2_PREY_STORE_ENTITLEMENT_AMENDMENT_2026-11-29.md) defines `PREY_PERMANENT_SLOT` and `PREY_WILDCARD` on separate `v2` routes with other offer keys. Its ownership rules stay in force for Game: wildcards and the permanent slot belong to the account and world. For one world, the `oteryn.store.prey.v2` capability and `SERVICE` offers for Prey must not be on sale together, because both would sell the same slot. Platform treats that configuration as invalid and answers `503` on the purchase routes.
+
+## 9. Rollout
+
+1. Agreement of Oteryn-Game on this text and the fixtures.
+2. Platform and Game each merge support with `SERVICE` absent from `enabled_unit_kinds`.
+3. Game publishes the catalogue with the 34 units as `SERVICE`; Platform imports and activates that revision.
+4. `SERVICE` is enabled on the shared test stack only, after the scenarios of §10 pass.
+
+Rollback: remove `SERVICE` from `enabled_unit_kinds`. Paid operations keep being delivered or refunded.
+
+## 10. Scenarios to prove
+
+1. Buy and apply one offer of each group in §1; one debit, one effect, one receipt.
+2. Lose the purchase answer, then the receipt acknowledgement; retry both; still one debit and one effect.
+3. Name taken between purchase and delivery: rejected, full refund, history shows it, retried receipt credits nothing more.
+4. Wildcards over the limit: rejected as a whole, full refund.
+5. Refund request against a pending delivery, raced with the delivery: exactly one of applied or refunded.
+6. Refund request after the service was applied: refused, no coins move.
+7. Restore Game to before a rejection that was refunded: the service is not applied.
+8. Restore Game to before an applied service: applied once more or refunded, never both.
+9. `STORE_OPERATION_CONFLICT`: manual review, no credit.
+10. `SERVICE` not enabled: `PURCHASE_DISABLED`, no debit. Outfits and mounts: `PURCHASE_DISABLED` also when `COSMETIC` is listed.
+11. A `SERVICE` offer in the portal checkout is refused.

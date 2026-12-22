@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oteryn.invalid/schemas/oteryn.store_service.intent.v1.json",
+  "title": "oteryn.store_service.intent.v1",
+  "description": "SERVICE forms of the Store operation intent. Immutable; at most 4096 bytes; no backslash.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "operation_kind",
+        "issuer_authority",
+        "source_revision",
+        "operation_id",
+        "order_id",
+        "purchase_request_id",
+        "entitlement_id",
+        "account_id",
+        "character_id",
+        "world_id",
+        "product_id",
+        "product_version",
+        "unit_kind",
+        "catalog_revision",
+        "offer_key",
+        "grant_key",
+        "grant_revision",
+        "quantity",
+        "issued_at_source",
+        "audience"
+      ],
+      "properties": {
+        "contract_version": {
+          "const": 1
+        },
+        "operation_kind": {
+          "const": "DELIVER"
+        },
+        "issuer_authority": {
+          "const": "OTERYN_PLATFORM_STORE_AUTHORITY"
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
+        },
+        "operation_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "order_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "purchase_request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "entitlement_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "account_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "character_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "world_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "product_id": {
+          "const": "oteryn.store.character_service"
+        },
+        "product_version": {
+          "const": "1"
+        },
+        "unit_kind": {
+          "const": "SERVICE"
+        },
+        "catalog_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "offer_key": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.:-]{0,127}$"
+        },
+        "grant_key": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._:-]{0,63}$"
+        },
+        "grant_revision": {
+          "const": "1"
+        },
+        "quantity": {
+          "const": 1
+        },
+        "issued_at_source": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
+        },
+        "audience": {
+          "const": "OTERYN_GAME_STORE"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contract_version",
+        "operation_kind",
+        "issuer_authority",
+        "source_revision",
+        "operation_id",
+        "delivery_operation_id",
+        "entitlement_id",
+        "account_id",
+        "product_id",
+        "product_version",
+        "unit_kind",
+        "reversal_reason",
+        "issued_at_source",
+        "audience"
+      ],
+      "properties": {
+        "contract_version": {
+          "const": 1
+        },
+        "operation_kind": {
+          "const": "REVOKE_UNCLAIMED"
+        },
+        "issuer_authority": {
+          "const": "OTERYN_PLATFORM_STORE_AUTHORITY"
+        },
+        "source_revision": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
+        },
+        "operation_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "delivery_operation_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "entitlement_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "account_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "product_id": {
+          "const": "oteryn.store.character_service"
+        },
+        "product_version": {
+          "const": "1"
+        },
+        "unit_kind": {
+          "const": "SERVICE"
+        },
+        "reversal_reason": {
+          "enum": [
+            "REFUND",
+            "CHARGEBACK",
+            "SUPPORT_CORRECTION"
+          ]
+        },
+        "issued_at_source": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
+        },
+        "audience": {
+          "const": "OTERYN_GAME_STORE"
+        }
+      }
+    }
+  ]
+}
