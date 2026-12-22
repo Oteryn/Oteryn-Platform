@@ -112,6 +112,7 @@ status-reopened = Awaiting a new Game receipt after restore
 status-store-committed = Game receipt accepted
 status-store-rejected = Game recorded a rejection
 status-unit-state = Fulfilment unit state
+status-refund-owed = Refund owed to the player (coins)
 status-order = Store order
 status-revision = Source revision
 status-binding = Intent digest
@@ -136,6 +137,14 @@ status-filled = Filled
 status-released = Released
 status-remaining = Coins still reserved
 status-gold-state = Game gold settlement
+
+service-refund = Ask Game to refund this service
+service-refund-note = This moves no coins. Game decides the result: if it has not applied the service, the player gets the full price back; if it has, the service stays delivered.
+service-refund-payout = Pay out the owed refund
+service-refund-payout-note = The recorded amount goes to the player's coin balance once, except coins from a purchase whose payment was reversed and not yet recovered. Open coin debt is settled from it first. The result records the coins credited before that debt. The account must be open and have room for the coins.
+service-refund-unit = Store unit identifier
+service-refund-asked = A refund was already requested. The result comes from Game.
+service-refund-proposed = A request for this unit is already waiting for approval.
 
 freeze-outgoing = Freeze outgoing coins
 unfreeze-outgoing = Unfreeze outgoing coins
@@ -173,6 +182,7 @@ refund-coin-quantity = Unspent coins to refund
 refund-spent = The refund exceeds the unspent coins from this purchase.
 refund-already-requested = A refund has already been requested for this purchase.
 refund-unavailable = This purchase is unavailable for refund.
+service-refund-unavailable = The Store exchange with Game is not available, so this request cannot be approved now. You can still cancel it.
 refund-provider-unavailable = No compatible refund provider is configured.
 refund-below-minor-unit = The refund is below one currency minor unit.
 

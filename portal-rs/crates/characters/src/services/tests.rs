@@ -1052,6 +1052,31 @@ async fn postgres_owner_stale_unknown_flags_and_bad_input_deny() {
         s.request_rename_fixture(a, req).await,
         Err(Error::BadInput)
     ));
+    let before = balance(&s, a).await;
+    let orders = "SELECT count(*) FROM character_service_orders";
+    let placed: i64 = sqlx::query_scalar(orders)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    for name in ["Stara Kurwa", "Fu Ck", "Admin", "Game Master"] {
+        let mut request = rename(c);
+        request.action = Action::Rename {
+            requested_name: name.into(),
+        };
+        assert!(
+            matches!(
+                s.request_rename_fixture(a, request).await,
+                Err(Error::NameNotAllowed)
+            ),
+            "{name}"
+        );
+    }
+    assert_eq!(balance(&s, a).await, before, "a refused name costs nothing");
+    let after: i64 = sqlx::query_scalar(orders)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, placed);
     let mut off = s.clone();
     off.settings.rename = false;
     assert!(matches!(
@@ -6775,5 +6800,165 @@ async fn postgres_v2_restore_retry_requires_the_services_exchange() {
     assert_eq!(completed.0, StatusCode::OK);
     assert!(completed.1.contains("ACKNOWLEDGED"));
     assert_eq!(balance(&service, account).await, (30, 0));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_view_needs_a_live_active_and_free_character() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let service = Services::new(db.pool.clone(), settings());
+    let view = async |account: Uuid, character: Uuid| {
+        let mut tx = db.pool.begin().await.unwrap();
+        let view = service.staff_view(&mut tx, account, character).await;
+        tx.rollback().await.unwrap();
+        view
+    };
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, account, character, 100).await;
+    let seen = view(account, character).await.unwrap();
+    assert_eq!((seen.name.as_str(), seen.character_revision), ("Aldric", 8));
+    assert_eq!(
+        seen.world_id.to_string(),
+        "01934f10-7c02-7001-805b-3b1122334401"
+    );
+    assert!(view(Uuid::now_v7(), character).await.is_err());
+
+    // An owner's rename in progress.
+    service
+        .request_rename_fixture(account, rename(character))
+        .await
+        .unwrap();
+    assert!(matches!(
+        view(account, character).await,
+        Err(Error::Conflict)
+    ));
+
+    // A Bazaar listing.
+    let (seller, listed) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, seller, listed, 0).await;
+    assert!(view(seller, listed).await.is_ok());
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE bazaar_game_issuer SET source_revision=1, projection_epoch=1, recovery_generation=1 WHERE singleton")
+        .execute(&mut *tx).await.unwrap();
+    let world = Uuid::now_v7();
+    let listing = bazaar_character_listing(&mut tx, seller, listed, world).await;
+    let (operation, decision) = (Uuid::now_v7(), Uuid::now_v7());
+    let issued = current(&db.pool).await;
+    let expires = issued + 300;
+    let intent = format!(
+        r#"{{"contract_version":2,"command":"LockBazaarCharacter","variant":"PLATFORM_BAZAAR","issuer_authority":"OTERYN_PLATFORM_BAZAAR_AUTHORITY","issuer_decision_id":"{decision}","source_revision":"1","operation_id":"{operation}","listing_id":"{listing}","seller_account_id":"{seller}","world_id":"{world}","character_id":"{listed}","expected_character_revision":"8","eligibility_revision":"1","snapshot_schema_version":1,"issued_at_source":"{issued}","expires_at_source":"{expires}","audience":"OTERYN_GAME_BAZAAR_AUTHORITY"}}"#
+    );
+    bazaar_intent(&mut tx, seller, listing, &intent).await;
+    tx.commit().await.unwrap();
+    assert!(matches!(view(seller, listed).await, Err(Error::Conflict)));
+
+    // A scheduled deletion, then a state older than 30 seconds.
+    let (leaving, deleted) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, leaving, deleted, 0).await;
+    let at = current(&db.pool).await;
+    let deletion = Some((Uuid::now_v7(), at, at + 100));
+    service
+        .ingest(
+            snapshot(leaving, deleted, 2, 9, "DELETION_PENDING", deletion, at).as_bytes(),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(view(leaving, deleted).await, Err(Error::Denied)));
+    let (idle, stale) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, idle, stale, 0).await;
+    assert!(view(idle, stale).await.is_ok());
+    sqlx::query("UPDATE character_service_feed SET complete_through=complete_through-120,observed_at=observed_at-120")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(view(idle, stale).await, Err(Error::Unavailable)));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_sex_change_waits_for_a_paid_store_change() {
+    use crate::commands::{Error as CommandError, services as wire};
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    let character = Uuid::now_v7();
+    let paid = Uuid::now_v7();
+    let mut tx = db.pool.begin().await.unwrap();
+    // Only the rows that the check reads: catalogue and wallet parents stay out.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for insert in [
+        "INSERT INTO store_orders(order_id,purchase_request_id,account_id,character_id,world_id,
+             wallet_operation_id,wallet_idempotency_key,currency,total_price)
+         VALUES ($1,$1,$1,$2,$1,$1,'paid','COINS',250)",
+        "INSERT INTO store_order_lines(line_id,order_id,catalog_revision,offer_key,quantity,unit_price)
+         SELECT $1,$1,'revision','offer',1,250 WHERE $2::uuid IS NOT NULL",
+        "INSERT INTO store_fulfilment_units(entitlement_id,line_id,unit_index,account_id,product_id,
+             product_version,unit_kind,grant_key,grant_revision,quantity)
+         SELECT $1,$1,0,$1,'service','1','SERVICE','store:character-name-change','1',1
+         WHERE $2::uuid IS NOT NULL",
+        "INSERT INTO store_operations(operation_id,issuer_authority,operation_kind,entitlement_id,
+             intent_bytes,binding_digest)
+         SELECT $1,'OTERYN_PLATFORM_STORE_AUTHORITY','DELIVER',$1,'x',repeat('a',64)
+         WHERE $2::uuid IS NOT NULL",
+    ] {
+        sqlx::query(insert)
+            .bind(paid)
+            .bind(character)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SET LOCAL session_replication_role=origin")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 300;
+    for (subject, state, free) in [
+        (character, "PENDING", false),
+        (character, "REOPENED", false),
+        (Uuid::now_v7(), "PENDING", true),
+        (character, "COMMITTED", true),
+    ] {
+        sqlx::query("UPDATE store_operations SET state=$1")
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let intent = wire::Intent {
+            character_id: subject,
+            account_id: Uuid::now_v7(),
+            expected_character_revision: 1,
+            action: wire::OptionalAction::SexChange {
+                requested_sex: crate::commands::Sex::Female,
+            },
+        };
+        let sent = wire::enqueue_optional_in(
+            &mut tx,
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            expires,
+            &intent,
+            wire::OptionalCapabilities::from_configured(&[wire::SEX_CHANGE_CAPABILITY]),
+        )
+        .await;
+        if free {
+            sent.unwrap();
+        } else {
+            assert!(matches!(sent, Err(CommandError::Conflict)), "{state}");
+        }
+    }
+    tx.rollback().await.unwrap();
     db.close().await;
 }

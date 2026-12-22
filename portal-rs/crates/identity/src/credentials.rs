@@ -110,13 +110,16 @@ impl Credentials {
         // The key comparison is Argon2 work, so it runs before the transaction;
         // `step_up::verify` rechecks the stored key under the account lock.
         let prepared = self.prepare_step_up(session_hash, &input.step_up).await?;
+        // Password hashing may queue, so it also ends before the transaction starts.
+        // Every refusal costs the same work, whichever proof was wrong.
+        let current = prove_password(&self.pool, session_hash, input.current_password).await?;
+        let replacement = password::hash_blocking(input.password).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let Some((account, hash)) = authenticated(&mut tx, session_hash).await? else {
             return Ok(Outcome::Refused);
         };
-        let verified = verify(input.current_password, hash).await?;
-        if !verified {
+        if !current.proves(&hash) {
             return Ok(Outcome::Refused);
         }
         // The change revokes the recovery key, so while one is confirmed the
@@ -134,10 +137,6 @@ impl Credentials {
         {
             return Ok(Outcome::Refused);
         }
-        let hash = tokio::task::spawn_blocking(move || password::hash(&input.password))
-            .await
-            .map_err(|_| sqlx::Error::Protocol("password hashing unavailable".into()))?
-            .map_err(sqlx::Error::Protocol)?;
         // Revocation and the witness must succeed before any credential update commits.
         self.revoker.revoke(&mut tx, account).await?;
         crate::recovery_key::revoke_password_replacement_credentials(&mut tx, account).await?;
@@ -164,7 +163,7 @@ impl Credentials {
             return Ok(Outcome::Refused);
         };
         sqlx::query("UPDATE accounts SET password_hash=$2,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
-            .bind(account).bind(hash).execute(&mut *tx).await?;
+            .bind(account).bind(replacement).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
             .bind(account)
             .execute(&mut *tx)
@@ -218,6 +217,52 @@ pub enum SudoProof {
     PasswordAndTotp,
 }
 
+/// Proof that a password matched one exact stored hash. Hashing runs before the
+/// caller's transaction, because it may queue; [`PasswordProof::proves`] then
+/// refuses it if the credential changed before the account was locked.
+#[derive(Default)]
+pub struct PasswordProof(Option<String>);
+impl PasswordProof {
+    /// `current` must be the hash read under the account lock.
+    pub fn proves(&self, current: &str) -> bool {
+        self.0.as_deref() == Some(current)
+    }
+}
+impl std::fmt::Debug for PasswordProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasswordProof([redacted])")
+    }
+}
+
+/// Verify the password of the live session's account. Call without a transaction
+/// or lock; a missing session or a wrong password gives a proof of nothing.
+pub async fn prove_password(
+    pool: &PgPool,
+    session_hash: &[u8],
+    secret: String,
+) -> Result<PasswordProof, sqlx::Error> {
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT a.password_hash FROM accounts a JOIN web_sessions s ON s.account_id=a.id
+         WHERE s.id_hash=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
+         AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()",
+    )
+    .bind(session_hash)
+    .fetch_optional(pool)
+    .await?;
+    prove(stored, secret).await
+}
+
+pub(crate) async fn prove(
+    stored: Option<String>,
+    secret: String,
+) -> Result<PasswordProof, sqlx::Error> {
+    let Some(stored) = stored.filter(|_| !secret.is_empty() && secret.len() <= 1024) else {
+        return Ok(PasswordProof::default());
+    };
+    let verified = password::verify_blocking(secret, stored.clone()).await?;
+    Ok(PasswordProof(verified.then_some(stored)))
+}
+
 /// Verify sudo factors under the account lock held by `authenticated`.
 /// Require TOTP for enrolled accounts and for operations that mandate it.
 /// The caller commits TOTP consumption together with session rotation.
@@ -225,12 +270,12 @@ pub async fn verify_sudo(
     pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,
-    current_password: String,
-    password_hash: String,
+    password: &PasswordProof,
+    password_hash: &str,
     totp: Option<&str>,
     require_totp: bool,
 ) -> Result<Option<SudoProof>, sqlx::Error> {
-    if !verify(current_password, password_hash).await? {
+    if !password.proves(password_hash) {
         return Ok(None);
     }
     if !require_totp && !mfa::confirmed(&mut **tx, account).await? {
@@ -285,14 +330,6 @@ pub async fn authenticated(
     let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp())")
         .bind(session_hash).bind(id).fetch_one(&mut **tx).await?;
     Ok(live.then_some((id, hash)))
-}
-pub async fn verify(secret: String, hash: String) -> Result<bool, sqlx::Error> {
-    if secret.is_empty() || secret.len() > 1024 {
-        return Ok(false);
-    }
-    tokio::task::spawn_blocking(move || password::verify(&secret, &hash))
-        .await
-        .map_err(|_| sqlx::Error::Protocol("password verification unavailable".into()))
 }
 #[cfg(test)]
 #[path = "credentials_tests.rs"]

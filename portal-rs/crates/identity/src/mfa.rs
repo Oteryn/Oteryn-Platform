@@ -153,8 +153,8 @@ impl Mfa {
         &self,
         input: Credentials,
     ) -> Result<Option<SessionAuthorization>, sqlx::Error> {
-        let password = input.password.clone();
-        let Some(proof) = crate::login::authenticate_authorized(&self.pool, input).await? else {
+        let Some((proof, proven)) = crate::login::authenticate_with_hash(&self.pool, input).await?
+        else {
             return Ok(None);
         };
         let id = proof.account;
@@ -173,14 +173,13 @@ impl Mfa {
         .fetch_one(&mut *transaction)
         .await?
             || required
-            || current.is_none()
-            || !Self::password(&password, current.as_deref().unwrap_or("")).await?
+            // The hash that proved the password must still be the stored one.
+            || current.as_ref() != Some(&proven)
         {
             Self::refuse(transaction, Some(id)).await?;
             return Ok(None);
         }
         Self::audit(&mut transaction, Some(id), "mfa.password_login").await?;
-        let password_hash = current.ok_or_else(error)?;
         let security_generation =
             sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
                 .bind(id)
@@ -190,7 +189,7 @@ impl Mfa {
         Ok(Some(SessionAuthorization {
             security_generation,
             account: id,
-            password_hash,
+            password_hash: proven,
             grant: None,
         }))
     }
@@ -284,11 +283,23 @@ impl Mfa {
         if plain.len() > 1024 {
             return Ok(false);
         }
-        let plain = plain.to_owned();
-        let hash = hash.to_owned();
-        tokio::task::spawn_blocking(move || password::verify(&plain, &hash))
-            .await
-            .map_err(|_| error())
+        Ok(password::verify_blocking(plain.to_owned(), hash.to_owned()).await?)
+    }
+    /// Password hashing may queue, so callers run this before their transaction
+    /// and compare the proof with the hash they then lock.
+    async fn prove(
+        &self,
+        id: AccountId,
+        password: &str,
+    ) -> Result<crate::credentials::PasswordProof, sqlx::Error> {
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT password_hash FROM accounts
+             WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        crate::credentials::prove(stored, password.to_owned()).await
     }
     /// Starts enrollment only for active verified accounts after current-password confirmation.
     pub async fn enroll(
@@ -311,6 +322,7 @@ impl Mfa {
     ) -> Result<Option<Enrollment>, sqlx::Error> {
         let actor = id.into();
         let id = actor.account;
+        let proof = self.prove(id, password).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         let hash = Self::lock(&mut tx, id).await?;
         if !actor.live(&mut tx).await? {
@@ -320,7 +332,7 @@ impl Mfa {
         let state = Self::state(&mut tx, id).await?;
         if hash.is_none()
             || state.is_some_and(|s| s.confirmed)
-            || !Self::password(password, hash.as_deref().unwrap_or("")).await?
+            || hash.as_deref().is_none_or(|hash| !proof.proves(hash))
         {
             Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
@@ -406,6 +418,7 @@ impl Mfa {
                 .await
                 .map_err(unavailable)?
         };
+        let proof = self.prove(id, password).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let hash = Self::lock(&mut tx, id).await?;
@@ -429,7 +442,7 @@ impl Mfa {
                 step_up,
             )
             .await?
-            || !Self::password(password, hash.as_deref().unwrap_or("")).await?
+            || hash.as_deref().is_none_or(|hash| !proof.proves(hash))
         {
             Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
@@ -519,6 +532,7 @@ impl Mfa {
         action: ManagementAction,
     ) -> Result<Option<ManagementResult>, sqlx::Error> {
         let id = actor.account;
+        let proof = self.prove(id, password).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         if !matches!(action, ManagementAction::Replace) {
             oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
@@ -528,12 +542,12 @@ impl Mfa {
             return Ok(None);
         }
         let Some(hash) = hash else { return Ok(None) };
-        if !Self::password(password, &hash).await? {
+        if !proof.proves(&hash) {
             Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
         }
         // Logout does not take the account lock. Recheck and lock the browser
-        // row after password verification, before consuming any proof.
+        // row before consuming any proof.
         let Some(binding) = Self::replacement_binding(&mut tx, &actor).await? else {
             return Ok(None);
         };
@@ -610,6 +624,7 @@ impl Mfa {
         code: &str,
     ) -> Result<Option<Vec<String>>, sqlx::Error> {
         let id = actor.account;
+        let proof = self.prove(id, password).await?;
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         let hash = Self::lock(&mut tx, id).await?;
@@ -628,7 +643,7 @@ impl Mfa {
         let step = self.step(id, &replacement, code, now()?)?;
         if hash.is_none()
             || step.is_none()
-            || !Self::password(password, hash.as_deref().unwrap_or("")).await?
+            || hash.as_deref().is_none_or(|hash| !proof.proves(hash))
         {
             Self::refuse_browser(tx, &actor).await?;
             return Ok(None);
@@ -702,35 +717,53 @@ impl Mfa {
             return Ok(false);
         }
         let permit = RECOVERY_HASH_SLOTS.acquire().await.map_err(|_| error())?;
-        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
-        let account: Option<AccountId> = sqlx::query_scalar(
-            "SELECT id FROM accounts WHERE lower(email)=$1 AND status='active'
-             AND email_verified_at IS NOT NULL AND login_mfa_required FOR UPDATE",
+        let stored: Option<(AccountId, String)> = sqlx::query_as(
+            "SELECT a.id,k.key_hash FROM accounts a
+             JOIN account_recovery_keys k ON k.account_id=a.id
+             WHERE lower(a.email)=$1 AND a.status='active'
+             AND a.email_verified_at IS NOT NULL AND a.login_mfa_required
+             AND k.confirmed_at IS NOT NULL AND k.used_at IS NULL AND k.revoked_at IS NULL",
         )
-        .bind(email)
-        .fetch_optional(&mut *tx)
+        .bind(&email)
+        .fetch_optional(&self.pool)
         .await?;
-        let stored: Option<String> = sqlx::query_scalar(
-            "SELECT key_hash FROM account_recovery_keys WHERE account_id=$1
-             AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL",
-        )
-        .bind(account)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let has_proof = stored.is_some();
-        let hash = stored.unwrap_or_else(|| DUMMY_PASSWORD_HASH.to_owned());
+        // Every other account does the same work before the same refusal.
+        let hash = stored
+            .as_ref()
+            .map_or(DUMMY_PASSWORD_HASH, |(_, hash)| hash.as_str())
+            .to_owned();
         let raw = crate::recovery_key::normalize(recovery_key);
-        let verified = tokio::task::spawn_blocking(move || {
+        let verified = password::run_blocking(move || {
             // Cancellation must not free an Argon2 slot before its work ends.
             let _permit = permit;
             password::verify(&raw, &hash)
         })
-        .await
-        .map_err(|_| error())?;
-        let Some(id) = account.filter(|_| has_proof && verified) else {
+        .await?;
+        let Some((id, key_hash)) = stored.filter(|_| verified) else {
             return Ok(false);
         };
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        // Hashing ran without a lock: recheck the account, then the exact key.
+        let account: Option<AccountId> = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE id=$1 AND lower(email)=$2 AND status='active'
+             AND email_verified_at IS NOT NULL AND login_mfa_required FOR UPDATE",
+        )
+        .bind(id)
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM account_recovery_keys WHERE account_id=$1 AND key_hash=$2
+             AND confirmed_at IS NOT NULL AND used_at IS NULL AND revoked_at IS NULL)",
+        )
+        .bind(id)
+        .bind(&key_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        if account.is_none() || !current {
+            return Ok(false);
+        }
 
         // Account triggers revoke web sessions and fence native credentials.
         for statement in [

@@ -53,6 +53,18 @@
   {% if let Some(staff) = staff %}
   {% include "admin/character_sanctions.html" %}
   {% endif %}
+  {% if let Some(rename) = rename %}
+  {% include "admin/character_rename.html" %}
+  {% endif %}
+  {% if !corrections.is_empty() %}
+  {% include "admin/character_corrections.html" %}
+  {% endif %}
+  {% if let Some(placement) = placement %}
+  {% include "admin/character_placement.html" %}
+  {% endif %}
+  {% if let Some(deletion) = deletion %}
+  {% include "admin/character_deletion.html" %}
+  {% endif %}
 </main>
 </body>
 </html>

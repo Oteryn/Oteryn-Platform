@@ -24,10 +24,13 @@ const child = spawn(binary, ['serve'], {
   env: {
     ...process.env, ...env,
     OTERYN_INTERNAL_TLS_BIND: `127.0.0.1:${port}`,
+    // The environment file has only portal keys. Keep the client addresses that the probes send.
+    TRUSTED_PROXIES: '127.0.0.1',
     OTERYN_NATIVE_TLS_BIND: `127.0.0.1:${nativePort}`,
     OTERYN_NATIVE_TLS_CERT_FILE: env.OTERYN_INTERNAL_TLS_CERT_FILE,
     OTERYN_NATIVE_TLS_KEY_FILE: env.OTERYN_INTERNAL_TLS_KEY_FILE,
     OTERYN_ATLAS_BESTIARY_ENABLED: 'true',
+    OTERYN_CHARACTER_SERVICES_ENABLED: 'true',
     OTERYN_DOWNLOADS_ENABLED: 'true',
     PORTAL_GROWTH_RANKINGS_ENABLED: 'true',
     PORTAL_PAYMENTS_PROVIDER_WEBHOOK_ENABLED: 'true',

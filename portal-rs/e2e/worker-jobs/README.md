@@ -37,7 +37,7 @@ temporary harness directory.
 | `identity.account-closure-audit`, `stats.death-retention` | Retention removes aged audit payloads and copied death details while preserving durable closure receipts and recent data. |
 
 The automatic schedule test starts both workers against an empty isolated queue
-and checks that all 24 locally configured recurring kinds complete there.
+and checks that every locally configured recurring kind completes there.
 It also checks that workers create no new `cleanup.support` slots. Workers
 retire claimable legacy entries as dead letters with a retirement reason.
 

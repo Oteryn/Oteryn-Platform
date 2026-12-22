@@ -111,55 +111,55 @@
     "method": "POST",
     "path": "/internal/v1/bazaar/commands/pending",
     "peer": "bootstrap-intents",
-    "status": 404,
+    "status": 503,
     "source": "crates/bazaar/src/game/authority_http.rs:53",
     "localLimit": "The standard private harness has no Bazaar Game trust. The browser-backed private listener exercises the Game peer policy.",
-    "limitSource": "bin/oteryn-portal/src/game_ingress.rs:73"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:721"
   },
   {
     "method": "POST",
     "path": "/internal/v1/bazaar/commands/read",
     "peer": "bootstrap-intents",
-    "status": 404,
+    "status": 503,
     "source": "crates/bazaar/src/game/authority_http.rs:53",
     "localLimit": "The standard private harness has no Bazaar Game trust. The browser-backed private listener exercises the Game peer policy.",
-    "limitSource": "bin/oteryn-portal/src/game_ingress.rs:73"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:721"
   },
   {
     "method": "POST",
     "path": "/internal/v1/bazaar/commands/reconcile",
     "peer": "bootstrap-intents",
-    "status": 404,
+    "status": 503,
     "source": "crates/bazaar/src/game/authority_http.rs:53",
     "localLimit": "The standard private harness has no Bazaar Game trust. The browser-backed private listener exercises the Game peer policy.",
-    "limitSource": "bin/oteryn-portal/src/game_ingress.rs:73"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:721"
   },
   {
     "method": "POST",
     "path": "/internal/v1/bazaar/status",
     "peer": "bootstrap-intents",
-    "status": 404,
+    "status": 503,
     "source": "crates/bazaar/src/game/authority_http.rs:53",
     "localLimit": "The standard private harness has no Bazaar Game trust. The browser-backed private listener exercises the Game peer policy.",
-    "limitSource": "bin/oteryn-portal/src/game_ingress.rs:73"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:721"
   },
   {
     "method": "POST",
     "path": "/internal/v1/bazaar/transferability",
     "peer": "bootstrap-intents",
-    "status": 404,
+    "status": 503,
     "source": "crates/bazaar/src/game/authority_http.rs:53",
     "localLimit": "The standard private harness has no Bazaar Game trust. The browser-backed private listener exercises the Game peer policy.",
-    "limitSource": "bin/oteryn-portal/src/game_ingress.rs:73"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:721"
   },
   {
     "method": "POST",
     "path": "/internal/v1/bazaar/watermark",
     "peer": "bootstrap-intents",
-    "status": 404,
+    "status": 503,
     "source": "crates/bazaar/src/game/authority_http.rs:53",
     "localLimit": "The standard private harness has no Bazaar Game trust. The browser-backed private listener exercises the Game peer policy.",
-    "limitSource": "bin/oteryn-portal/src/game_ingress.rs:73"
+    "limitSource": "bin/oteryn-portal/src/game_routes.rs:721"
   },
   {
     "method": "GET",
@@ -525,10 +525,10 @@
     "method": "POST",
     "path": "/internal/v1/products-entitlements/loyalty-snapshots/read",
     "peer": "bootstrap-intents",
-    "status": 503,
+    "status": 401,
     "source": "crates/store/src/loyalty_http.rs:117",
-    "localLimit": "The standard private profile cannot qualify the loyalty snapshot settings for admission.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:318"
+    "authorizedPeer": "loyalty-snapshot",
+    "authorizedInvalidBodyStatus": 400
   },
   {
     "method": "POST",
@@ -543,10 +543,10 @@
     "method": "POST",
     "path": "/internal/v1/products-entitlements/premium-snapshots/read",
     "peer": "bootstrap-intents",
-    "status": 503,
+    "status": 401,
     "source": "crates/store/src/premium_http.rs:112",
-    "localLimit": "The standard private profile cannot qualify the premium snapshot settings for admission.",
-    "limitSource": "bin/oteryn-portal/src/game_routes.rs:290"
+    "authorizedPeer": "premium",
+    "authorizedInvalidBodyStatus": 400
   },
   {
     "method": "POST",

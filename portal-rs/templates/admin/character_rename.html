@@ -1,0 +1,31 @@
+<section class="op-stack" aria-labelledby="staff-rename">
+  <h2 id="staff-rename">{{ self.label("character-rename-title") }}</h2>
+  <p>{{ self.label("character-rename-scope") }}</p>
+  {% match rename %}
+  {% when RenameForm::Disabled with (reason) %}
+  <p>{{ self.label(reason) }}</p>
+  {% when RenameForm::Open with (subject) %}
+  <p>{{ self.label("character-rename-current") }}: <strong>{{ subject.name }}</strong></p>
+  <form method="post" action="/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.rename.staff" class="op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="expected_revision" value="{{ subject.character_revision }}">
+    <label class="op-field">{{ self.label("character-rename-requested") }}
+      <input class="op-input" name="requested_name" minlength="2" maxlength="29" pattern="[A-Za-z]+( [A-Za-z]+)*" autocomplete="off" aria-describedby="staff-rename-hint" required>
+    </label>
+    <p id="staff-rename-hint">{{ self.label("character-rename-name-hint") }}</p>
+    <label class="op-field">{{ self.label("character-rename-evidence") }}
+      <input class="op-input" name="evidence_ref" maxlength="128" pattern="[A-Za-z0-9._:\-]+" autocomplete="off" required>
+    </label>
+    <fieldset class="op-stack">
+      <legend>{{ self.label("character-rename-namelock") }}</legend>
+      <label class="op-field">{{ self.label("character-rename-namelock-stream") }}
+        <input class="op-input" name="namelock_stream" maxlength="36" autocomplete="off">
+      </label>
+      <label class="op-field">{{ self.label("character-rename-namelock-revision") }}
+        <input class="op-input" type="number" name="namelock_revision" min="1" step="1">
+      </label>
+    </fieldset>
+    <button class="op-button" type="submit">{{ self.label("commands-preview") }}</button>
+  </form>
+  {% endmatch %}
+</section>

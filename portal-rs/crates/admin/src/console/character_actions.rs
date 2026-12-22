@@ -17,6 +17,18 @@ use serde_json::{Map, Value};
 #[path = "character_sanctions.rs"]
 mod staff_forms;
 use staff_forms::StaffForms;
+#[path = "character_rename.rs"]
+mod rename_form;
+use rename_form::RenameForm;
+#[path = "character_corrections.rs"]
+mod correction_forms;
+use correction_forms::Correction;
+#[path = "character_deletion.rs"]
+mod deletion_form;
+use deletion_form::DeletionForm;
+#[path = "character_placement.rs"]
+mod placement_form;
+use placement_form::PlacementForm;
 
 const PATH: &str = "/{lang}/admin/console/characters/{world_id}/{character_id}";
 
@@ -86,6 +98,10 @@ struct Page<'a> {
     enforcement: Option<String>,
     support_sanctions: bool,
     staff: Option<StaffForms>,
+    rename: Option<RenameForm>,
+    corrections: Vec<Correction>,
+    deletion: Option<DeletionForm>,
+    placement: Option<PlacementForm>,
 }
 
 impl Page<'_> {
@@ -246,7 +262,7 @@ fn disabled(
     owner: Option<&control::Agent>,
     op: &GameOperation,
 ) -> Option<&'static str> {
-    if state.operation(op.name).is_err() {
+    if state.command(op.name).is_err() {
         Some("character-actions-not-allowed")
     } else if !owner.is_some_and(|agent| offers_character_action(agent, op)) {
         Some("character-actions-agent-unavailable")
@@ -261,6 +277,8 @@ fn disabled(
 struct View {
     /// Show bans older than this command in the lift form.
     bans_before: Option<Uuid>,
+    /// Show the answer to this deletion status query.
+    deletion: Option<Uuid>,
 }
 
 async fn page(
@@ -268,6 +286,7 @@ async fn page(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     enforcement: Option<Extension<super::enforcement::BrowserEnabled>>,
+    channel: Option<Extension<StoredChannel>>,
     Path(path): Path<CharacterPath>,
     Query(view): Query<View>,
 ) -> Result<Response, StatusCode> {
@@ -318,6 +337,18 @@ async fn page(
         view.bans_before,
     )
     .await?;
+    let rename = rename_form::form(&state, actor, owner.as_ref(), (world, character)).await?;
+    let corrections = correction_forms::forms(&state, actor, lang, owner.as_ref()).await;
+    let deletion = deletion_form::form(
+        channel.as_deref(),
+        &state,
+        actor,
+        lang,
+        &target,
+        view.deletion,
+    )
+    .await?;
+    let placement = placement_form::form(&state, actor, owner.as_ref(), (world, character)).await?;
     let query =
         serde_urlencoded::to_string([("lang", lang), ("world", world), ("character", character)])
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -354,6 +385,10 @@ async fn page(
         sanctions: sanction_read,
         enforcement,
         staff,
+        rename,
+        corrections,
+        deletion,
+        placement,
         csrf: commands::csrf(&session).await?,
         support_sanctions: std::env::var("PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED").as_deref()
             == Ok("true")
@@ -382,8 +417,9 @@ async fn preview(
     State(state): State<Commands>,
     Extension(actor): Extension<CheckContext>,
     Extension(_csrf): Extension<oteryn_web::csrf::Verified>,
-    Path(path): Path<CharacterPath>,
-    Query(selection): Query<Selection>,
+    session: Option<Extension<BrowserSession>>,
+    channel: Option<Extension<StoredChannel>>,
+    (Path(path), Query(selection)): (Path<CharacterPath>, Query<Selection>),
     Form(form): Form<Vec<(String, String)>>,
 ) -> Result<Response, StatusCode> {
     let (lang, target) = target(path)?;
@@ -392,6 +428,27 @@ async fn preview(
         .find(|op| op.name == selection.operation)
     {
         return staff_forms::preview(&state, actor, lang, op, &target, form).await;
+    }
+    if selection.operation == control::catalog::RENAME {
+        return rename_form::preview(&state, actor, lang, &target, form).await;
+    }
+    if selection.operation == control::catalog::PLACEMENT {
+        return placement_form::preview(&state, actor, lang, &target, form).await;
+    }
+    if selection.operation == control::catalog::DELETION_STATUS {
+        return deletion_form::submit(
+            channel.as_deref(),
+            &state,
+            session.as_deref(),
+            actor,
+            lang,
+            target,
+            form,
+        )
+        .await;
+    }
+    if let Some(correction) = correction_forms::lookup(&selection.operation) {
+        return correction_forms::preview(&state, actor, lang, correction, &target, form).await;
     }
     let op = operations()
         .find(|op| op.name == selection.operation)

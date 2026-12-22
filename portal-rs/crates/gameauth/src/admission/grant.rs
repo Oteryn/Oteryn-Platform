@@ -4,7 +4,7 @@
 //! through the §9 key custody. Testing and preproduction only, default off;
 //! production issuance stays refused (U8).
 use super::{AdmissionRequest, AuthorizedAccount, Endpoint, Error, Future};
-use crate::keys::{self, KeyStorage, Keyring, PublicTrustRegistry, TrustSnapshot};
+use crate::keys::{self, KeyStorage, Keyring, LiveKeys, PublicTrustRegistry, TrustSnapshot};
 use crate::runtime::{self, EvidenceState};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use oteryn_internal_api::canonical::{self, Value};
@@ -50,6 +50,12 @@ const PURPOSE: &str = "fresh_entry";
 const ROUTE_PAGE_SIZE: i64 = 64;
 /// The §9.2 self-check result is cached for less than its 5 s bound.
 const TRUST_REFRESH: Duration = Duration::from_secs(2);
+/// How far past a needed expiry one custody write reserves. A key's retirement
+/// waits this much longer at most (contract §9.3 step 5 sets the minimum).
+const RESERVE_SECONDS: u64 = 60;
+/// Renew in the background once less than this is left past a signed expiry: one
+/// full grant life (§8.2), so a busy issuer keeps signing while the disk works.
+const RENEW_BELOW_SECONDS: u64 = keys::MAX_GRANT_SECONDS;
 
 /// Issuance policy. `signer` is composed by the binary only when the policy
 /// permits issuance, so production never loads the private key.
@@ -119,7 +125,8 @@ pub trait GrantSigner: Send + Sync + fmt::Debug {
     /// Sign `base64url(header) "." base64url(payload)` with the current key and
     /// return the compact token.
     fn sign(&self, payload: &[u8], expires_at: u64, now: u64) -> Result<String, Error>;
-    /// Async request boundary; storage-backed signers override this to offload I/O.
+    /// Async request boundary; storage-backed signers override this so that no
+    /// custody I/O runs on the async worker.
     fn sign_async<'a>(
         &'a self,
         payload: &'a [u8],
@@ -132,17 +139,22 @@ pub trait GrantSigner: Send + Sync + fmt::Debug {
         Box::pin(async move { self.resign(input, expires_at, now) })
     }
     /// Re-sign a committed signing input with the key its header names (§6.2).
+    /// Must not perform I/O: `resign_async` runs it on the async worker.
     fn resign(&self, input: &str, expires_at: u64, now: u64) -> Result<String, Error>;
 }
 
 /// Key custody (`keys::Keyring`) with the public trust registry as self-check.
 pub struct KeyringSigner<S> {
+    /// Every durable state change. Held during custody I/O, never for a signature.
     ring: Arc<Mutex<Keyring<S>>>,
+    /// The last durable state of `ring`; signatures read it in parallel.
+    live: LiveKeys,
     /// The header `typ` of the ring's scope (§8.1, §19.4 step 6).
     header_type: &'static str,
     registry: PublicTrustRegistry,
-    trust: Arc<Mutex<Option<(Instant, TrustSnapshot)>>>,
+    trust: Mutex<Option<(Instant, TrustSnapshot)>>,
     refresh: tokio::sync::Mutex<()>,
+    /// One custody write at a time. Callers that need one queue here and share it.
     storage_gate: Arc<tokio::sync::Semaphore>,
 }
 impl<S> fmt::Debug for KeyringSigner<S> {
@@ -161,42 +173,111 @@ impl<S: KeyStorage> KeyringSigner<S> {
     }
     fn typed(ring: Keyring<S>, registry: PublicTrustRegistry, header_type: &'static str) -> Self {
         Self {
+            live: ring.live_keys(),
             ring: Arc::new(Mutex::new(ring)),
             header_type,
             registry,
-            trust: Arc::new(Mutex::new(None)),
+            trust: Mutex::new(None),
             refresh: tokio::sync::Mutex::new(()),
             storage_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
-    fn shared(&self) -> Self {
-        Self {
-            ring: self.ring.clone(),
-            trust: self.trust.clone(),
-            registry: self.registry.clone(),
-            header_type: self.header_type,
-            refresh: tokio::sync::Mutex::new(()),
-            storage_gate: self.storage_gate.clone(),
+    /// The cached §9.2 self-check, while it is inside its bound.
+    fn trusted(&self, failure: Error) -> Result<TrustSnapshot, Error> {
+        let trust = self.trust.lock().map_err(|_| failure)?;
+        let (at, snapshot) = trust.as_ref().ok_or(failure)?;
+        if at.elapsed() > TRUST_REFRESH * 2 {
+            return Err(failure);
+        }
+        Ok(snapshot.clone())
+    }
+    /// Signs from the last durable state, without I/O and next to any other
+    /// signature. `None` when the expiry must be reserved first. The flag tells
+    /// that the reserved range runs out soon. `waited` is the time since the
+    /// signer was called, when the call waited for a write in between.
+    fn sign_live(
+        &self,
+        payload: &[u8],
+        expires_at: u64,
+        now: u64,
+        waited: Option<Duration>,
+    ) -> Result<Option<(String, bool)>, Error> {
+        let refused = |error: keys::KeyError| signing_refusal(error, Error::Unavailable);
+        let trust = self.trusted(Error::Unavailable)?;
+        // Another request may have refreshed the trust during the wait. Its check
+        // then follows that snapshot, by no more than the measured wait: both are whole
+        // seconds, so one more second can lie between them.
+        let checked_at = waited.map_or(now, |waited| {
+            let latest = now.saturating_add(waited.as_secs()).saturating_add(1);
+            now.max(trust.observed_at().min(latest))
+        });
+        self.live
+            .with(|live| -> Result<Option<(String, bool)>, Error> {
+                let kid = live.active_key_id().ok_or(Error::Unavailable)?;
+                let input = signing_input(&typed_header(kid, self.header_type)?, payload)?;
+                let Some(signed) = live
+                    .sign(input.as_bytes(), expires_at, now, checked_at, &trust)
+                    .map_err(refused)?
+                else {
+                    return Ok(None);
+                };
+                let low = !live
+                    .covers(expires_at.saturating_add(RENEW_BELOW_SECONDS))
+                    .map_err(refused)?;
+                let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signed.signature()));
+                Ok(Some((token, low)))
+            })
+            .map_err(refused)?
+    }
+}
+impl<S: KeyStorage + Send + 'static> KeyringSigner<S> {
+    /// Waits until `expires_at` is durable. All callers waiting here share one
+    /// write; a failed one refuses them all, because it poisons the keyring.
+    async fn reserve(&self, expires_at: u64) -> Result<(), Error> {
+        let permit = crate::blocking::serial(self.storage_gate.clone())
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let refused = |error: keys::KeyError| signing_refusal(error, Error::Unavailable);
+        let covered = self
+            .live
+            .with(|live| live.covers(expires_at))
+            .map_err(refused)?
+            .map_err(refused)?;
+        if covered {
+            return Ok(());
+        }
+        write_reservation(self.ring.clone(), permit, expires_at).await
+    }
+    /// Starts a write ahead of need. Nothing waits for it, and a write already in
+    /// progress is enough. A failure poisons the keyring like any other write.
+    fn renew(&self, expires_at: u64) {
+        let Ok(permit) = self.storage_gate.clone().try_acquire_owned() else {
+            return;
+        };
+        // The write that just released the gate may have moved the range already.
+        let low = self
+            .live
+            .with(|live| live.covers(expires_at.saturating_add(RENEW_BELOW_SECONDS)));
+        if matches!(low, Ok(Ok(false))) {
+            tokio::spawn(write_reservation(self.ring.clone(), permit, expires_at));
         }
     }
-    fn with_trust<T>(
-        &self,
-        failure: Error,
-        f: impl FnOnce(&mut Keyring<S>, &TrustSnapshot) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        // Never retain the cache mutex during durable custody I/O: prepare_on
-        // reads this cache on async workers while a previous save may be stalled.
-        let snapshot = {
-            let trust = self.trust.lock().map_err(|_| failure)?;
-            let (at, snapshot) = trust.as_ref().ok_or(failure)?;
-            if at.elapsed() > TRUST_REFRESH * 2 {
-                return Err(failure);
-            }
-            snapshot.clone()
-        };
-        let mut ring = self.ring.lock().map_err(|_| failure)?;
-        f(&mut ring, &snapshot)
-    }
+}
+/// The permit stays with the write when the request that started it is cancelled.
+async fn write_reservation<S: KeyStorage + Send + 'static>(
+    ring: Arc<Mutex<Keyring<S>>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    expires_at: u64,
+) -> Result<(), Error> {
+    crate::blocking::run(move || {
+        let _permit = permit;
+        ring.lock()
+            .map_err(|_| Error::Unavailable)?
+            .reserve(expires_at.saturating_add(RESERVE_SECONDS))
+            .map_err(|error| signing_refusal(error, Error::Unavailable))
+    })
+    .await
+    .map_err(|_| Error::Unavailable)?
 }
 impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
     fn release_ready(&self) -> Future<'_, ()> {
@@ -222,6 +303,9 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
         })
     }
 
+    /// Signs on the async worker: two fixed-base Ed25519 multiplications take
+    /// tens of microseconds, less than a trip through the blocking pool, and the
+    /// bounded blocking slots stay free for file work.
     fn sign_async<'a>(
         &'a self,
         payload: &'a [u8],
@@ -229,32 +313,21 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
         now: u64,
     ) -> Future<'a, String> {
         Box::pin(async move {
-            let permit = crate::blocking::serial(self.storage_gate.clone())
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            let signer = self.shared();
-            let payload = payload.to_vec();
-            crate::blocking::run(move || {
-                let _permit = permit;
-                signer.sign(&payload, expires_at, now)
-            })
-            .await
-            .map_err(|_| Error::Unavailable)?
-        })
-    }
-    fn resign_async<'a>(&'a self, input: &'a str, expires_at: u64, now: u64) -> Future<'a, String> {
-        Box::pin(async move {
-            let permit = crate::blocking::serial(self.storage_gate.clone())
-                .await
-                .map_err(|_| Error::ReconciliationRequired)?;
-            let signer = self.shared();
-            let input = input.to_owned();
-            crate::blocking::run(move || {
-                let _permit = permit;
-                signer.resign(&input, expires_at, now)
-            })
-            .await
-            .map_err(|_| Error::ReconciliationRequired)?
+            let asked = Instant::now();
+            let signed = match self.sign_live(payload, expires_at, now, None)? {
+                Some(signed) => signed,
+                None => {
+                    self.reserve(expires_at).await?;
+                    // Trust and key state are checked again after the wait.
+                    self.sign_live(payload, expires_at, now, Some(asked.elapsed()))?
+                        .ok_or(Error::Unavailable)?
+                }
+            };
+            let (token, low) = signed;
+            if low {
+                self.renew(expires_at);
+            }
+            Ok(token)
         })
     }
     fn prepare(&self) -> Future<'_, ()> {
@@ -299,30 +372,38 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
             Ok(())
         })
     }
+    /// Blocks on custody I/O when the expiry must be reserved first.
     fn sign(&self, payload: &[u8], expires_at: u64, now: u64) -> Result<String, Error> {
-        self.with_trust(Error::Unavailable, |ring, trust| {
-            let kid = ring.active_key_id().ok_or(Error::Unavailable)?.to_owned();
-            let input = signing_input(&typed_header(&kid, self.header_type)?, payload)?;
-            let signed = ring
-                .sign(input.as_bytes(), expires_at, now, trust)
-                .map_err(|error| signing_refusal(error, Error::Unavailable))?;
-            if signed.key_id() != kid {
-                return Err(Error::Unavailable);
-            }
-            Ok(format!(
-                "{input}.{}",
-                URL_SAFE_NO_PAD.encode(signed.signature())
-            ))
-        })
+        let asked = Instant::now();
+        if let Some((token, _)) = self.sign_live(payload, expires_at, now, None)? {
+            return Ok(token);
+        }
+        self.ring
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .reserve(expires_at.saturating_add(RESERVE_SECONDS))
+            .map_err(|error| signing_refusal(error, Error::Unavailable))?;
+        self.sign_live(payload, expires_at, now, Some(asked.elapsed()))?
+            .map(|(token, _)| token)
+            .ok_or(Error::Unavailable)
     }
     fn resign(&self, input: &str, expires_at: u64, now: u64) -> Result<String, Error> {
+        let refused = |error: keys::KeyError| signing_refusal(error, Error::ReconciliationRequired);
         let kid = typed_key_id(input, self.header_type).ok_or(Error::ReconciliationRequired)?;
-        self.with_trust(Error::ReconciliationRequired, |ring, trust| {
-            let signature = ring
-                .resign(&kid, input.as_bytes(), expires_at, now, trust)
-                .map_err(|error| signing_refusal(error, Error::ReconciliationRequired))?;
-            Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
-        })
+        // The reserved `last_expiry` no longer tells which expiry was signed. The
+        // signed bytes do: check their own `exp`, and never honour a longer one.
+        // A stored attempt may expire earlier than its grant, never later.
+        let exp = expiry(input)
+            .filter(|exp| expires_at > now && expires_at <= *exp)
+            .ok_or(keys::KeyError::InvalidState)
+            .map_err(refused)?;
+        let trust = self.trusted(Error::ReconciliationRequired)?;
+        let signature = self
+            .live
+            .with(|live| live.resign(&kid, input.as_bytes(), exp, now, &trust))
+            .map_err(refused)?
+            .map_err(refused)?;
+        Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
     }
 }
 
@@ -470,12 +551,22 @@ pub(super) fn typed_key_id(input: &str, header_type: &str) -> Option<String> {
 }
 /// A claim of a stored signing input, for replay revalidation.
 pub(super) fn claim(input: &str, name: &str) -> Option<String> {
-    let encoded = input.split('.').nth(1)?;
-    let raw = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    match canonical::decode(&raw, 3072, 2).ok()?.get(name) {
+    match claims(input)?.get(name) {
         Some(Value::String(value)) => Some(value.clone()),
         _ => None,
     }
+}
+/// The `exp` claim of a stored signing input.
+fn expiry(input: &str) -> Option<u64> {
+    match claims(input)?.get("exp") {
+        Some(Value::Unsigned(value)) => Some(*value),
+        _ => None,
+    }
+}
+fn claims(input: &str) -> Option<Value> {
+    let encoded = input.split('.').nth(1)?;
+    let raw = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    canonical::decode(&raw, 3072, 2).ok()
 }
 
 /// §7.3: `rt.<version>.<first 32 hex of SHA-256(JCS(route descriptor))>`.
@@ -743,22 +834,41 @@ pub(super) async fn candidates(
     }
     Ok(found)
 }
-/// Revalidate the selected report after trust refresh and immediately before signing.
+/// Revalidate the selected report after trust refresh and again after signing.
+/// Returns the database clock of this check, in seconds.
+///
+/// Call it only after `select`, `select3` or `candidates` with `current` chose
+/// `route` in the same transaction. They hold the epoch, assignment and channel
+/// row locks until commit, so nothing here can wait and one statement can check
+/// everything again: route record, native login switch, report and its age.
 pub(super) async fn revalidate(
     db: &mut PgConnection,
     settings: &runtime::Settings,
     world: Uuid,
     route: &Route,
     report: &Value,
-    at: i64,
-) -> Result<(), Error> {
-    let observation = runtime::read_in(db, settings, world, route.channel, at)
+) -> Result<i64, Error> {
+    if !settings.enabled || !settings.valid() {
+        return Err(Error::RouteUnavailable);
+    }
+    let row = sqlx::query("SELECT c.channel_id, c.native_route_host, c.native_route_port, c.native_route_tls_server_name, c.native_route_version, c.native_route_revision, r.content_json, r.observed_at, r.invalid, r.node_identity, a.assignment_epoch::text AS owner_epoch, a.ownership_generation::text AS owner_generation, a.node_identity AS owner_identity, (SELECT assignment_epoch::numeric::text FROM native_scope_assignments ORDER BY assignment_epoch::numeric DESC LIMIT 1) AS highest_epoch, floor(extract(epoch FROM clock_timestamp()))::bigint AS clock FROM game_channels c JOIN native_runtime_status_reports r ON r.world_id=c.world_id AND r.channel_id=c.channel_id LEFT JOIN native_scope_assignments a ON a.world_id=c.world_id AND a.channel_id=c.channel_id WHERE c.world_id=$1 AND c.channel_id=$2 AND c.native_login_enabled")
+        .bind(world)
+        .bind(route.channel)
+        .fetch_optional(db)
         .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::RouteUnavailable)?;
+    let observation = runtime::observe(settings, world, route.channel, 0, &row)
         .map_err(|_| Error::Unavailable)?;
     if observation.state != EvidenceState::Fresh || observation.content.as_ref() != Some(report) {
         return Err(Error::RouteUnavailable);
     }
-    current(db, world, route.channel, &route.endpoint, &route.revision).await
+    match record(world, &row)? {
+        Some(stored) if stored.revision == route.revision && stored.endpoint == route.endpoint => {
+            row.try_get("clock").map_err(|_| Error::Unavailable)
+        }
+        _ => Err(Error::RouteUnavailable),
+    }
 }
 /// §19.2.3 M1 at signing: no other valid route record of the World may have
 /// taken the selected endpoint. The World fence holds route publications until
@@ -952,6 +1062,9 @@ pub(super) fn jti() -> Result<String, Error> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
+#[cfg(test)]
+#[path = "grant_signing_tests.rs"]
+mod signing_tests;
 #[cfg(test)]
 #[path = "grant_tests.rs"]
 mod tests;

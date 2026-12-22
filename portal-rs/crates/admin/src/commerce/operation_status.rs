@@ -8,6 +8,7 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
+use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use std::{fmt::Display, sync::Arc};
@@ -34,11 +35,24 @@ struct Fact {
     value: String,
 }
 
+/// The one refund step that a Store service allows now.
+struct ServiceRefund {
+    unit: Uuid,
+    /// Pay what is owed; otherwise ask Game for the refund.
+    payout: bool,
+    coins: i64,
+    /// Why no form is shown.
+    waiting: Option<&'static str>,
+}
+
 #[derive(Default)]
-struct Evidence(Vec<Fact>);
+struct Evidence {
+    facts: Vec<Fact>,
+    refund: Option<ServiceRefund>,
+}
 impl Evidence {
     fn add(&mut self, label: &'static str, value: impl Display) {
-        self.0.push(Fact {
+        self.facts.push(Fact {
             label,
             value: value.to_string(),
         });
@@ -54,13 +68,28 @@ impl Evidence {
 async fn store(pool: &PgPool, id: Uuid, locale: Locale) -> Result<Option<Evidence>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT o.operation_kind, o.state, o.binding_digest, o.source_revision,
-                u.state AS unit_state, l.order_id, r.receipt_digest, r.outcome, r.result_code,
+                u.state AS unit_state, u.refund_owed, u.entitlement_id, l.order_id, s.total_price,
+                u.unit_kind = 'SERVICE' AND EXISTS (
+                    SELECT FROM store_operations d
+                    WHERE d.entitlement_id = u.entitlement_id AND d.operation_kind = 'DELIVER'
+                      AND d.state IN ('PENDING', 'REOPENED')) AS refundable,
+                EXISTS (
+                    SELECT FROM store_operations a
+                    WHERE a.entitlement_id = u.entitlement_id
+                      AND a.operation_kind = 'REVOKE_UNCLAIMED') AS asked,
+                EXISTS (
+                    SELECT FROM commerce_operations c
+                    WHERE c.target_id = u.entitlement_id AND c.result IS NULL
+                      AND c.command->>'kind' = CASE WHEN u.refund_owed IS NULL
+                          THEN 'request_service_refund' ELSE 'pay_service_refund' END) AS proposed,
+                r.receipt_digest, r.outcome, r.result_code,
                 r.recovery_generation::text AS receipt_generation,
                 fence.new_recovery_generation::text AS fence_generation,
                 restore.restore_event_id
          FROM store_operations o
          JOIN store_fulfilment_units u USING (entitlement_id)
          JOIN store_order_lines l USING (line_id)
+         JOIN store_orders s USING (order_id)
          LEFT JOIN store_receipts r
            ON r.issuer_authority = o.issuer_authority AND r.operation_id = o.operation_id
            AND r.superseded_by_restore_event_id IS NULL
@@ -70,7 +99,9 @@ async fn store(pool: &PgPool, id: Uuid, locale: Locale) -> Result<Option<Evidenc
              WHERE operation_id = o.operation_id
              ORDER BY new_recovery_generation DESC LIMIT 1
          ) restore ON true
-         WHERE o.operation_id = $1",
+         -- The owed-refund alarm names the unit, so its ID finds the delivery too.
+         WHERE o.operation_id = $1
+            OR (o.entitlement_id = $1 AND o.operation_kind = 'DELIVER')",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -92,6 +123,24 @@ async fn store(pool: &PgPool, id: Uuid, locale: Locale) -> Result<Option<Evidenc
         },
     );
     evidence.add("status-unit-state", row.try_get::<&str, _>("unit_state")?);
+    let owed: Option<i64> = row.try_get("refund_owed")?;
+    evidence.optional("status-refund-owed", owed);
+    let unit: Uuid = row.try_get("entitlement_id")?;
+    evidence.add("service-refund-unit", unit);
+    if owed.is_some() || row.try_get::<bool, _>("refundable")? {
+        evidence.refund = Some(ServiceRefund {
+            unit,
+            payout: owed.is_some(),
+            coins: owed.map_or_else(|| row.try_get("total_price"), Ok)?,
+            waiting: if row.try_get::<bool, _>("proposed")? {
+                Some("service-refund-proposed")
+            } else if owed.is_none() && row.try_get::<bool, _>("asked")? {
+                Some("service-refund-asked")
+            } else {
+                None
+            },
+        });
+    }
     evidence.add("status-order", row.try_get::<Uuid, _>("order_id")?);
     evidence.add("status-revision", row.try_get::<i64, _>("source_revision")?);
     evidence.add("status-binding", row.try_get::<&str, _>("binding_digest")?);
@@ -186,6 +235,8 @@ struct Page {
     locale: Locale,
     lookup: Option<(Source, Uuid)>,
     evidence: Option<Evidence>,
+    csrf: String,
+    request: Uuid,
 }
 
 impl Page {
@@ -197,6 +248,7 @@ impl Page {
 pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
     State(service): State<Arc<Commerce<A, E>>>,
     Extension(context): Extension<rbac::CheckContext>,
+    Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
     filter: Result<Query<Filter>, QueryRejection>,
 ) -> Response {
@@ -228,12 +280,25 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
         Some((Source::Wallet, id)) => wallet(&service.pool, id, locale).await,
         None => Ok(None),
     };
-    match evidence {
-        Ok(evidence) => oteryn_web::render(&Page {
-            locale,
-            lookup,
-            evidence,
-        }),
-        Err(error) => failure(locale, error.into()),
+    let mut evidence = match evidence {
+        Ok(evidence) => evidence,
+        Err(error) => return failure(locale, error.into()),
+    };
+    if let Some(evidence) = &mut evidence
+        && service
+            .validate_submission(&super::Command::PayServiceRefund)
+            .is_err()
+    {
+        evidence.refund = None;
     }
+    let Ok(csrf) = session.csrf_token().await else {
+        return failure(locale, Error::Unavailable);
+    };
+    oteryn_web::render(&Page {
+        locale,
+        lookup,
+        evidence,
+        csrf,
+        request: Uuid::now_v7(),
+    })
 }

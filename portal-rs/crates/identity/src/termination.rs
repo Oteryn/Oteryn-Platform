@@ -247,6 +247,17 @@ pub async fn pending_closure<'e>(
     .await
 }
 
+/// End a sweep transaction before the worker continues. A dropped transaction
+/// rolls back later, and until then the sweep would skip its own account.
+async fn settle(tx: Transaction<'_, Postgres>, outcome: Result<bool>) -> Result<bool> {
+    if matches!(outcome, Ok(true)) {
+        tx.commit().await?;
+    } else if let Err(error) = tx.rollback().await {
+        tracing::warn!(%error, "account closure rollback failed");
+    }
+    outcome
+}
+
 impl Terminations {
     pub fn new(pool: PgPool, config: Config, boundary: Arc<dyn Boundary>) -> Result<Self> {
         Ok(Self {
@@ -385,33 +396,45 @@ impl Terminations {
     async fn finalize(&self, account: AccountId) -> Result<bool> {
         // Persist the immutable close intent independently of proof availability. Network
         // delivery is an outbox concern outside both account-lock transactions.
-        {
-            let mut tx = crate::account_sweep::begin(&self.pool).await?;
-            let Some(locked) = lock_lifecycle_for_sweep(&mut tx, account).await? else {
-                return Ok(false);
-            };
-            if let Some(termination) = pending(&mut tx, account).await? {
-                // Status refusals and closed no-ops stay owned by the finalizing transaction.
-                let eligible = matches!(locked.status.as_str(), "active" | "suspended");
-                let due: bool = sqlx::query_scalar("SELECT $1::timestamptz <= now()")
-                    .bind(termination.scheduled_for)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                if eligible && due {
-                    self.boundary.check_blockers(&mut tx, account).await?;
-                    if crate::email_change::has_pending(&mut tx, account).await? {
-                        return Err(Error::UnknownState);
-                    }
-                    check_role_survivors(&mut tx, account).await?;
-                    require_entitlement_closure_proof(&mut tx, account).await?;
-                    self.boundary.prepare(&mut tx, &termination).await?;
-                }
-            }
-            tx.commit().await?;
+        let mut tx = crate::account_sweep::begin(&self.pool).await?;
+        let prepared = self.prepare_close(&mut tx, account).await;
+        if !settle(tx, prepared).await? {
+            return Ok(false);
         }
         let mut tx = crate::account_sweep::begin(&self.pool).await?;
-        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
-        let Some(locked) = lock_lifecycle_for_sweep(&mut tx, account).await? else {
+        let closed = self.close(&mut tx, account).await;
+        settle(tx, closed).await
+    }
+    async fn prepare_close(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: AccountId,
+    ) -> Result<bool> {
+        let Some(locked) = lock_lifecycle_for_sweep(tx, account).await? else {
+            return Ok(false);
+        };
+        if let Some(termination) = pending(tx, account).await? {
+            // Status refusals and closed no-ops stay owned by the finalizing transaction.
+            let eligible = matches!(locked.status.as_str(), "active" | "suspended");
+            let due: bool = sqlx::query_scalar("SELECT $1::timestamptz <= now()")
+                .bind(termination.scheduled_for)
+                .fetch_one(&mut **tx)
+                .await?;
+            if eligible && due {
+                self.boundary.check_blockers(tx, account).await?;
+                if crate::email_change::has_pending(tx, account).await? {
+                    return Err(Error::UnknownState);
+                }
+                check_role_survivors(tx, account).await?;
+                require_entitlement_closure_proof(tx, account).await?;
+                self.boundary.prepare(tx, &termination).await?;
+            }
+        }
+        Ok(true)
+    }
+    async fn close(&self, tx: &mut Transaction<'_, Postgres>, account: AccountId) -> Result<bool> {
+        oteryn_db::admin_delivery::lock_authority_writer(tx).await?;
+        let Some(locked) = lock_lifecycle_for_sweep(tx, account).await? else {
             return Ok(false);
         };
         if locked.status == "closed" {
@@ -420,20 +443,20 @@ impl Terminations {
         if !matches!(locked.status.as_str(), "active" | "suspended") {
             return Err(Error::Unavailable);
         }
-        let Some(termination) = pending(&mut tx, account).await? else {
+        let Some(termination) = pending(tx, account).await? else {
             return Ok(false);
         };
         let due: bool = sqlx::query_scalar("SELECT $1::timestamptz <= now()")
             .bind(termination.scheduled_for)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if !due {
             return Ok(false);
         }
-        self.boundary.check_blockers(&mut tx, account).await?;
-        check_role_survivors(&mut tx, account).await?;
-        require_entitlement_closure_proof(&mut tx, account).await?;
-        self.boundary.revoke(&mut tx, account, true).await?;
+        self.boundary.check_blockers(tx, account).await?;
+        check_role_survivors(tx, account).await?;
+        require_entitlement_closure_proof(tx, account).await?;
+        self.boundary.revoke(tx, account, true).await?;
         // Retain only the verified address digests needed to dispose of
         // invitations whose recipient is an address rather than an account ID.
         sqlx::query(
@@ -446,27 +469,26 @@ impl Terminations {
         )
         .bind(termination.id)
         .bind(account)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1")
             .bind(account)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("UPDATE tickets SET status='closed',closed_at=now(),updated_at=now(),lock_version=lock_version+1 WHERE account_id=$1 AND status IN ('open','waiting_staff','waiting_user')")
-            .bind(account).execute(&mut *tx).await?;
+            .bind(account).execute(&mut **tx).await?;
         // Closed status and a non-PHC password prevent credential use even after a retry.
         sqlx::query("UPDATE accounts SET email=$2,password_hash='!closed',status='closed',email_verified_at=NULL,display_name='',profile_display_name='',public_account_association=false,public_status_visible=false,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
-            .bind(account).bind(format!("terminated+{account}")).execute(&mut *tx).await?;
+            .bind(account).bind(format!("terminated+{account}")).execute(&mut **tx).await?;
         // Disposal uses this cutoff to attribute address-only invitations.
         // Sample it after acquiring the RBAC fence shared with their issuers.
         sqlx::query(
             "UPDATE account_terminations SET finalized_at=statement_timestamp(),updated_at=statement_timestamp() WHERE id=$1",
         )
         .bind(termination.id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        event(&mut tx, termination.id, "finalized").await?;
-        tx.commit().await?;
+        event(tx, termination.id, "finalized").await?;
         Ok(true)
     }
     /// Bounded sweep. Blocked rows stay pending and are retried by the next schedule.
@@ -565,8 +587,7 @@ async fn verify_password(candidate: &str, hash: String) -> Result<()> {
     if candidate.is_empty() || candidate.len() > 1024 {
         return Err(Error::InvalidInput);
     }
-    let candidate = candidate.to_owned();
-    if !tokio::task::spawn_blocking(move || password::verify(&candidate, &hash))
+    if !password::verify_blocking(candidate.to_owned(), hash)
         .await
         .map_err(|_| Error::Unavailable)?
     {

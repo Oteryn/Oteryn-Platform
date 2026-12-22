@@ -15,6 +15,7 @@ use crate::{
 pub use browser::{SudoProof, show, submit};
 pub use operator::{operator_status, operator_status_available};
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck, WalletFlags};
+pub use projection::StaffView;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 pub use transport::PROJECTION_GROUP;
@@ -345,6 +346,13 @@ impl Services {
             if row.try_get::<Uuid,_>("account_id")?!=actor || row.try_get::<Uuid,_>("character_id")?!=request.character_id || row.try_get::<String,_>("action_json")?!=binding { return Err(Error::Conflict); }
             if let Some(proof) = proof { proof.revalidate(&mut tx).await?; }
             return Ok(commands::CommandStatus{operation_id:row.try_get("id")?,command:row.try_get("command")?,intent_json:row.try_get("intent_json")?,receipt_json:row.try_get("receipt_json")?});
+        }
+        // After the replay lookup, so an order accepted earlier still answers, and
+        // before the wallet, so a refused name costs nothing.
+        if let Action::Rename { requested_name } = &request.action
+            && crate::name_policy::check(requested_name).is_err()
+        {
+            return Err(Error::NameNotAllowed);
         }
         if matches!(request.action, Action::Schedule) && deletion_restore_hold(&mut tx).await? {
             return Err(Error::Unavailable);
@@ -933,6 +941,13 @@ fn source(v: &oteryn_internal_api::canonical::Value, expected: &str) -> Result<(
     }
     Ok(())
 }
+/// Platform's syntax check only. Game decides uniqueness and policy.
+pub fn valid_requested_name(name: &str) -> bool {
+    (2..=29).contains(&name.len())
+        && name
+            .split(' ')
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic()))
+}
 fn action_json(action: &Action) -> Result<String, Error> {
     let v = match action {
         Action::Schedule => serde_json::json!({"action":"schedule"}),
@@ -943,11 +958,7 @@ fn action_json(action: &Action) -> Result<String, Error> {
             serde_json::json!({"action":"cancel","deletion_operation_id":deletion_operation_id.to_string()})
         }
         Action::Rename { requested_name } => {
-            if !(2..=29).contains(&requested_name.len())
-                || requested_name
-                    .split(' ')
-                    .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphabetic()))
-            {
+            if !valid_requested_name(requested_name) {
                 return Err(Error::BadInput);
             }
             serde_json::json!({"action":"rename","requested_name":requested_name})

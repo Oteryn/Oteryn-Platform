@@ -53,3 +53,31 @@ export function importGameCatalog(account, offer, price) {
     rmSync(directory, {recursive: true});
   }
 }
+
+/** Fixture season pass rows. A published season is immutable, so its guards are
+ * off inside this transaction only; the Portal never sees them disabled. */
+export async function seasonPassFixture(db, edit) {
+  const guards = {
+    pass_seasons: ['pass_seasons_immutable'],
+    pass_challenges: ['pass_challenges_immutable', 'pass_challenges_published'],
+    pass_rewards: ['pass_rewards_immutable', 'pass_rewards_published'],
+  };
+  const switchGuards = async (client, state) => {
+    for (const [table, triggers] of Object.entries(guards)) {
+      for (const trigger of triggers) await client.query(`ALTER TABLE ${table} ${state} TRIGGER ${trigger}`);
+    }
+  };
+  const client = await db.connect();
+  let committed = false;
+  try {
+    await client.query('BEGIN');
+    await switchGuards(client, 'DISABLE');
+    await edit(client);
+    await switchGuards(client, 'ENABLE');
+    await client.query('COMMIT');
+    committed = true;
+  } finally {
+    // A connection with an open transaction is closed, which rolls it back.
+    client.release(!committed);
+  }
+}

@@ -33,6 +33,8 @@ pub(super) struct Unit {
 
 fn delivery_label(unit: &str, operation: Option<&str>, has_receipt: bool) -> (&'static str, bool) {
     match (unit, operation) {
+        // The coins are back, whatever became of an open refund request.
+        ("REFUNDED", _) => ("delivery-refunded", false),
         (_, Some("REOPENED")) => ("delivery-reopened", true),
         (_, None) => ("unavailable", false),
         ("DELIVERY_PENDING", _) => ("delivery-pending", true),
@@ -110,6 +112,7 @@ pub(super) async fn entries(
         .map(|wallet| {
             let key = match wallet.kind.as_str() {
                 "store_purchase" => "history-store-purchase",
+                "store_reversal" => "history-store-reversal",
                 "transfer" => "history-transfer",
                 "reserve" => "history-reserve",
                 "settlement" => "history-settlement",
@@ -166,6 +169,12 @@ fn delivery_evidence_states() {
             Some("REOPENED"),
             false,
             ("delivery-reopened", true),
+        ),
+        (
+            "REFUNDED",
+            Some("REOPENED"),
+            false,
+            ("delivery-refunded", false),
         ),
         ("DELIVERED", None, false, ("unavailable", false)),
         (

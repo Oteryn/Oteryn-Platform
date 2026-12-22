@@ -1,6 +1,9 @@
 use super::super::staff::{Expiry, StaffInput};
 use super::*;
 
+#[path = "correction_commands_tests.rs"]
+mod correction;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 struct Fixture {
@@ -10,6 +13,8 @@ struct Fixture {
     owner: Uuid,
     world: Uuid,
     character: Uuid,
+    /// Whether the agent names the ledger entry of a placement.
+    ledger: std::sync::atomic::AtomicBool,
 }
 
 fn staff_reason() -> Action {
@@ -54,6 +59,10 @@ fn ban(expiry: Expiry) -> StaffInput {
 
 impl Fixture {
     async fn open() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with(names()).await
+    }
+
+    async fn open_with(operations: Vec<String>) -> Result<Self, Box<dyn std::error::Error>> {
         let db = crate::control::tests::Database::open()
             .await
             .ok_or("PostgreSQL required")?;
@@ -97,7 +106,7 @@ impl Fixture {
             validity(),
         )?)?;
         let store = Store::new(pool.clone(), Config { enabled: true })
-            .with_phase2_allowlist(Phase2Allowlist::new(names())?);
+            .with_phase2_allowlist(Phase2Allowlist::new(operations.clone())?);
         let service = Commands::new(
             pool.clone(),
             store.clone(),
@@ -110,7 +119,7 @@ impl Fixture {
                 agent_id: "agent-a".into(),
                 build: "phase2".into(),
                 catalog_digest: vec![1; 32],
-                advertised_operations: names()
+                advertised_operations: operations
                     .into_iter()
                     .map(|operation| AdvertisedOperation {
                         operation,
@@ -130,6 +139,7 @@ impl Fixture {
             owner,
             world,
             character,
+            ledger: true.into(),
         };
         fixture.refresh().await?;
         Ok(fixture)
@@ -195,15 +205,46 @@ impl Fixture {
         result: Value,
         preview: Value,
     ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+        self.post_as(id, "succeeded", Value::Null, result, preview)
+            .await
+    }
+
+    /// The agent posts a signed Game refusal.
+    async fn refuse(
+        &self,
+        id: Uuid,
+        code: &str,
+    ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+        let error = json!({"code": code, "message": "refused", "retryable": false});
+        self.post_as(id, "rejected", error, Value::Null, Value::Null)
+            .await
+    }
+
+    async fn post_as(
+        &self,
+        id: Uuid,
+        status: &str,
+        error: Value,
+        result: Value,
+        preview: Value,
+    ) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
         let request = self.store.get(id).await?.ok_or(Error::NotFound)?;
         // A dry run states the Game revision it was computed on.
-        let revision = request.dry_run.then_some("rev-1");
+        let revision = (request.dry_run && error.is_null()).then_some("rev-1");
+        // Game worked inside the execution window, however late the receipt is.
+        let completed =
+            OffsetDateTime::now_utc().min(request.expires_at - Duration::milliseconds(1));
+        // Only a placement has to name the Game ledger.
+        let ledger = (request.operation == catalog::PLACEMENT && error.is_null())
+            .then(|| self.ledger.load(std::sync::atomic::Ordering::SeqCst))
+            .filter(|named| *named)
+            .map(|_| "ledger-1");
         let receipt = crate::control_http::tests::sign_envelope(json!({
             "request_id": id, "admin_operation_id": request.admin_operation_id,
-            "status": "succeeded", "error": null, "result": result,
-            "dry_run_preview": preview, "game_ledger_id": null, "audit_event_ids": [],
+            "status": status, "error": error, "result": result,
+            "dry_run_preview": preview, "game_ledger_id": ledger, "audit_event_ids": [],
             "effective_revision": revision, "progress": null,
-            "completed_at": stamp(OffsetDateTime::now_utc())?,
+            "completed_at": stamp(completed)?,
             "agent_id": "agent-a", "agent_build": "phase2", "signature": "",
         }));
         let app = crate::control_http::router_with_phase2(
@@ -805,7 +846,7 @@ async fn postgres_staff_limit_reads_only_recent_audit_rows() -> TestResult {
     sqlx::query("ANALYZE audit_log").execute(&f.db.pool).await?;
     let explain = format!("EXPLAIN {}", staff::RECENT);
     let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
-        .bind(staff::ADMITTED)
+        .bind([staff::ADMITTED])
         .bind(Uuid::now_v7())
         .fetch_all(&f.db.pool)
         .await?;
@@ -944,6 +985,61 @@ async fn postgres_unban_reaches_a_ban_behind_many_newer_ones() -> TestResult {
     ));
     f.preview(requester, "staff.warning", &StaffInput::default())
         .await?;
+    f.db.close().await;
+    Ok(())
+}
+
+/// "Termination unconfirmed" says that the effect is unknown. It settles
+/// nothing: the kick ages into an unknown outcome and a later success counts.
+#[tokio::test]
+async fn postgres_unconfirmed_termination_never_settles_a_kick() -> TestResult {
+    const UNCONFIRMED: &str = "SESSION_TERMINATION_UNCONFIRMED";
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open_with(vec!["player.kick".into()]).await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+         SELECT id,p FROM roles, unnest(ARRAY['game.player.read','game.player.moderate']) p
+         WHERE key='game_operator' ON CONFLICT DO NOTHING",
+    )
+    .execute(&f.db.pool)
+    .await?;
+    let requester = f.staff(94).await?;
+    let target = Target {
+        world_id: Some(f.world.to_string()),
+        character_id: Some(f.character.to_string()),
+        ..Target::default()
+    };
+    let params = json!({"expected_session_generation": "7"}).to_string();
+    let id = f
+        .service
+        .preview(requester, "player.kick", target, &params)
+        .await?;
+    advance_test(&f.service, requester, id, staff_reason()).await?;
+    f.claim(id).await?;
+    assert_eq!(f.refuse(id, UNCONFIRMED).await?, 400);
+    assert_eq!(f.status(id).await?, Status::Delivered);
+
+    sqlx::query(
+        "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '61 seconds',
+         expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+    )
+    .bind(id)
+    .execute(&f.db.pool)
+    .await?;
+    assert_eq!(f.store.expire_due().await?, 1);
+    assert_eq!(f.refuse(id, UNCONFIRMED).await?, 400);
+    assert_eq!(f.status(id).await?, Status::Expired);
+    assert!(f.store.results(id, 1).await?.is_empty());
+    // The page reports a broken result only from this audit entry.
+    assert!(
+        f.audits("console.command.result_refused", Some(id))
+            .await?
+            .is_empty()
+    );
+
+    let done = json!({"fenced_session_generation": "7"});
+    assert_eq!(f.post(id, done, Value::Null).await?, 200);
+    assert_eq!(f.status(id).await?, Status::Succeeded);
     f.db.close().await;
     Ok(())
 }

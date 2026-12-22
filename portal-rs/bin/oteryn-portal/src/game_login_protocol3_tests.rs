@@ -152,6 +152,29 @@ async fn pg_protocol3_lists_selects_and_refuses_channels() -> TestResult {
         body,
         refusal("NATIVE_LOGIN_ATTEMPT_CONFLICT", "RETRY_LOGIN", attempt)
     );
+    // §10: the exact retry also passes a spent budget. The other version does
+    // not, and its refusal does not tell that the attempt exists.
+    db.execute("UPDATE native_admission_budgets SET window_start=clock_timestamp(), requests=120")
+        .await?;
+    let (status, spent) = admit(app.clone(), SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(success3(&spent, &raw)?.grant.token, success.grant.token);
+    let (status, body) = admit(
+        app.clone(),
+        SERVICE,
+        login_body(&native, attempt, CHARACTER),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body,
+        refusal(
+            "NATIVE_LOGIN_RATE_LIMITED",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt
+        )
+    );
+    db.execute("DELETE FROM native_admission_budgets").await?;
 
     // Requested.
     let native = db.native_ticket(account).await?;

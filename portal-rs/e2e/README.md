@@ -8,11 +8,31 @@ Node 22+, Python 3 (pinned negative fixture generation), OpenSSL, the repository
 | --- | --- | --- |
 | PR smoke | PR to `main` without `heavy-tests` that changes no `portal-rs/` file (or is a draft), on open, reopen, synchronize, or ready for review | `en-390`, one shard, existing `@layout` cases |
 | Heavy PR and main push | Ready PR that changes `portal-rs/` or carries `heavy-tests`, or any push to `main` | `en-1440` full corpus across six shards, plus one `en-390` layout shard and one `pl-1440` i18n shard |
-| Nightly full | Existing `Portal RS E2E` schedule at 02:23 UTC on `main` | Full corpus in `en-1440`, `en-390`, `pl-1440`, and `pl-390`, six shards each |
+| Nightly full | Existing `Portal RS E2E` schedule at 02:23 UTC on `main` | Full corpus in `en-1440`, `en-390`, `pl-1440`, and `pl-390`, six shards each, plus every suite in `ci-suites.mjs` |
 
-Manual dispatch also accepts project and shard overrides. A failing
-browser shard fails its workflow and uploads any Playwright evidence in
-`e2e-<project>-<job-index>` for seven days.
+Manual dispatch runs the nightly set and accepts project and shard overrides
+for the full corpus. A failing browser shard fails its workflow and uploads any
+Playwright evidence in `e2e-<project>-<job-index>` for seven days. A failing
+suite leg uploads its evidence in `suites-<leg>`.
+
+[`ci-suites.mjs`](ci-suites.mjs) lists the suites that need their own stack or
+configuration, how each one starts, and the legs that group them into jobs. Run
+a suite as CI does with a throwaway PostgreSQL administrator URL in
+`PORTAL_E2E_ADMIN_DATABASE_URL` and an absolute `PORTAL_E2E_BINARY`:
+
+```sh
+node ci-suites-run.mjs account-flows
+node ci-suites-run.mjs --leg <leg>
+```
+
+The runner lists the tests first and fails when a listed test is missing,
+skipped or not green. It keeps the private logs of a failed suite and prints
+their path. `node --test ci-suites.test.mjs`, which the build job runs, fails
+when no CI job starts a `*.spec.mjs` file. Add a new spec file to a profile, or
+to `notInCi` with the reason.
+
+The `login burst` suite measures many game logins that start at the same moment;
+see [Portal login burst](../../docs/testing/PORTAL_LOGIN_BURST.md).
 
 The launchers install the default legal pages after migrations in `local` and
 `testing`. With `OTERYN_ENV=preprod`, the cross-repository harness instead
@@ -127,8 +147,9 @@ and runs in all four projects. It uses the seed CLI for a verified player
 and the sandbox checkout to fund the real Wallet. Run
 `node run.mjs /absolute/scratch/env.json test specs/season-pass.spec.mjs`
 with `PORTAL_E2E_BINARY` set if the launcher used a prebuilt binary.
-The browser launcher enables the two default-off pass flags. An empty
-season catalog still gives a private 503, and cosmetic claims stay closed.
+The browser launcher enables the three default-off pass flags. The spec claims
+one Premium-day reward and checks that a season with a cosmetic reward is not
+sold. An empty season catalog still gives a private 503.
 
 The suite includes public navigation/accessibility checks, identity lifecycle, account surface reads/CSRF, ticket creation/reply/foreign-owner refusal, character requests, recovery-key management, player reports, party refusal and staff bootstrap/MFA/navigation. The report distinguishes the completed composition flows from broader product workflows outside this task. Tests retain strict success assertions for required portal flows. A game-dependent refusal must be explicitly documented and asserted before it can count as qualified.
 

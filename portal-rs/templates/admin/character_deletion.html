@@ -1,0 +1,32 @@
+<section class="op-stack" aria-labelledby="deletion-status">
+  <h2 id="deletion-status">{{ self.label("character-deletion-title") }}</h2>
+  <p>{{ self.label("character-deletion-scope-note") }}</p>
+  {% if let Some(answer) = deletion.answer %}
+  <div class="op-card op-stack" id="deletion-answer">
+    <p role="status">{{ self.label(answer.state) }}</p>
+    {% if !answer.facts.is_empty() %}
+    <dl>
+      {% for (label, at) in answer.facts %}
+      <dt>{{ self.label(label) }}</dt>
+      <dd><time datetime="{{ at }}">{{ at }}</time></dd>
+      {% endfor %}
+    </dl>
+    {% endif %}
+    {% if let Some(url) = answer.poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.label("poll") }}</a>{% endif %}
+  </div>
+  {% endif %}
+  {% if let Some(reason) = deletion.disabled %}
+  <p>{{ self.label(reason) }}</p>
+  {% else %}
+  <form method="post" action="/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation=character.deletion.status.get" class="op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <label class="op-field">{{ self.label("character-deletion-schedule") }}
+      <input class="op-input" name="schedule_operation_id" value="{{ deletion.schedule }}" minlength="36" maxlength="36" pattern="[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}" autocomplete="off" required>
+    </label>
+    <label class="op-field">{{ self.label("character-deletion-case") }}
+      <input class="op-input" name="case_ref" maxlength="128" pattern="[A-Za-z0-9._:\-]+" autocomplete="off" required>
+    </label>
+    <button class="op-button" type="submit">{{ self.label("character-deletion-check") }}</button>
+  </form>
+  {% endif %}
+</section>

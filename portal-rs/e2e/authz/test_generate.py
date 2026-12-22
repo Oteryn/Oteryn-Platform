@@ -1,10 +1,12 @@
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
 
 from generate import (
-    METHODS, REDIRECTS, SITE, TEST_ITEM, covers, handlers, inventory, module_files, page_aliases, role_catalog, sources,
+    METHODS, REDIRECTS, SITE, TEST_ITEM, covers, handlers, inventory, module_files, page_aliases, player_guard,
+    role_catalog, sources,
 )
 from matrix_cases import EXPECTATIONS, catalogue_reads, cells, existing_cells, expectation_rows, generate_cases
 
@@ -86,6 +88,8 @@ class AuthorizationInventory(unittest.TestCase):
         rows = inventory(files, permissions)
         routes = {(row["listener"], row["method"], row["path"]) for row in rows}
         self.assertNotIn(("public", "GET", "/bootstrap"), routes)
+        # A test function outside a test module registers no route either.
+        self.assertFalse([path for listener, _, path in routes if listener == "gateway" and path == "/"])
         self.assertIn(("public", "GET", "/en/account/privacy/export"), routes)
         # A nested constant path keeps the prefix of its nest call.
         self.assertIn(("internal", "POST", "/internal/v1/admin-control/delivery-dispositions"), routes)
@@ -194,6 +198,13 @@ class AuthorizationInventory(unittest.TestCase):
         )
         approval = routes["POST", "/admin/commerce/approvals/{id}"]["actions"]
         self.assertEqual(approval["refund-coins"], permissions["ReconcilePayments"])
+        world = routes["POST", "/admin/world"]["actions"]
+        self.assertEqual(world["publish"], permissions["ActivateGameCatalogSnapshots"])
+        self.assertEqual(world["rollback"], permissions["ActivateGameCatalogSnapshots"])
+        season_pass = routes["POST", "/{lang}/admin/pass/operator"]
+        self.assertEqual(season_pass["all"], ["admin.access", "events.publish"])
+        self.assertEqual(season_pass["actions"], {"publish-premium": permissions["ManagePremiumTime"]})
+        self.assertNotIn("actions", routes["GET", "/{lang}/admin/pass/operator"])
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 
@@ -225,6 +236,34 @@ class AuthorizationInventory(unittest.TestCase):
             registrations["/console/monitoring/alerts/ack", "POST"]["guard"],
             {"kind": "staff", "all": ["admin.access", "game.ops.read", "game.ops.write"]},
         )
+
+    def test_player_commands_follow_the_permission_each_service_checks(self):
+        files = dict(sources())
+        _, permissions = role_catalog()
+        module = "crates/admin/src/players"
+        guards = {
+            row["method"]: item["guard"] for row in inventory(files, permissions) for item in row["registrations"]
+            if row["path"] == "/admin/players/{id}" and item["source"].startswith(f"{module}/http.rs")
+        }
+        self.assertEqual(guards["GET"]["any"], ["support.tickets.manage", "account.security.kick"])
+        actions = guards["POST"]["actions"]
+        self.assertEqual(actions["kick"], "account.security.kick")
+        self.assertEqual(actions["note"], "support.tickets.manage")
+        self.assertEqual(guards["POST"]["actionAll"]["edit-email"], ["support.tickets.manage"])
+        # Every command that the page posts is in the inventory.
+        posted = set()
+        for file, source in files.items():
+            if file.startswith(f"{module}/"):
+                posted |= set(re.findall(r'form\.action == "([a-z-]+)"', source))
+        self.assertLessEqual(posted, actions.keys())
+
+        # The guard follows the code, also through a helper that does the check.
+        body = files[f"{module}/mod.rs"]
+        changed = body.replace("Permission::KickAccountSessions", "Permission::Access")
+        self.assertTrue(changed != body)
+        files[f"{module}/mod.rs"] = changed
+        self.assertEqual(
+            player_guard(files, f"{module}/http.rs", "post", permissions)["actions"]["kick"], "admin.access")
 
     def test_economy_reads_require_platform_analytics(self):
         _, permissions = role_catalog()

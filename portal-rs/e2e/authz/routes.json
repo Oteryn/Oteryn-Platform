@@ -201,6 +201,12 @@
       "game.sanction.enforce",
       "game.player.manage",
       "game.player.value.write",
+      "game.player.rename.staff",
+      "game.player.outfit.correct",
+      "game.player.item.compensate",
+      "game.player.item.confiscate",
+      "game.player.deletion.status.read",
+      "game.player.transfer.placement",
       "game.sanction.ban",
       "game.world.events",
       "game.economy.moderate"
@@ -280,7 +286,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_login.rs:286",
+          "source": "bin/oteryn-portal/src/game_login.rs:295",
           "guard": {
             "kind": "anonymous"
           }
@@ -293,7 +299,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_login.rs:286",
+          "source": "bin/oteryn-portal/src/game_login.rs:295",
           "guard": {
             "kind": "anonymous"
           },
@@ -307,13 +313,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:164",
+          "source": "crates/gameauth/src/admission/http.rs:177",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:215"
+            "source": "crates/gameauth/src/admission/http.rs:228"
           }
         }
       ]
@@ -324,13 +330,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:165",
+          "source": "crates/gameauth/src/admission/http.rs:178",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:215"
+            "source": "crates/gameauth/src/admission/http.rs:228"
           }
         }
       ]
@@ -341,13 +347,13 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/admission/http.rs:166",
+          "source": "crates/gameauth/src/admission/http.rs:179",
           "guard": {
             "kind": "service-token"
           },
           "refusal": {
             "status": 401,
-            "source": "crates/gameauth/src/admission/http.rs:215"
+            "source": "crates/gameauth/src/admission/http.rs:228"
           }
         }
       ]
@@ -503,7 +509,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/runtime.rs:483",
+          "source": "crates/gameauth/src/runtime.rs:511",
           "guard": {
             "kind": "mtls"
           }
@@ -525,33 +531,6 @@
           "guard": {
             "kind": "mtls"
           }
-        }
-      ]
-    },
-    {
-      "listener": "gateway",
-      "path": "/",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/gateway/src/lib.rs:1430",
-          "guard": {
-            "kind": "anonymous"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "gateway",
-      "path": "/",
-      "method": "HEAD",
-      "registrations": [
-        {
-          "source": "crates/gateway/src/lib.rs:1430",
-          "guard": {
-            "kind": "anonymous"
-          },
-          "implicitFrom": "GET"
         }
       ]
     },
@@ -1452,7 +1431,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/gameauth/src/runtime.rs:548",
+          "source": "crates/gameauth/src/runtime.rs:576",
           "guard": {
             "kind": "mtls"
           },
@@ -1698,7 +1677,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:659",
+          "source": "bin/oteryn-portal/src/game_routes.rs:677",
           "guard": {
             "kind": "mtls"
           },
@@ -1725,7 +1704,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:659",
+          "source": "bin/oteryn-portal/src/game_routes.rs:677",
           "guard": {
             "kind": "mtls"
           },
@@ -1752,7 +1731,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:659",
+          "source": "bin/oteryn-portal/src/game_routes.rs:677",
           "guard": {
             "kind": "mtls"
           },
@@ -2441,7 +2420,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:684",
+          "source": "bin/oteryn-portal/src/game_routes.rs:702",
           "guard": {
             "kind": "mtls"
           },
@@ -2485,7 +2464,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:684",
+          "source": "bin/oteryn-portal/src/game_routes.rs:702",
           "guard": {
             "kind": "mtls"
           },
@@ -2512,7 +2491,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:710",
+          "source": "bin/oteryn-portal/src/game_routes.rs:728",
           "guard": {
             "kind": "mtls"
           },
@@ -2539,7 +2518,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:684",
+          "source": "bin/oteryn-portal/src/game_routes.rs:702",
           "guard": {
             "kind": "mtls"
           },
@@ -2566,7 +2545,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:684",
+          "source": "bin/oteryn-portal/src/game_routes.rs:702",
           "guard": {
             "kind": "mtls"
           },
@@ -2721,7 +2700,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "bin/oteryn-portal/src/game_routes.rs:711",
+          "source": "bin/oteryn-portal/src/game_routes.rs:729",
           "guard": {
             "kind": "mtls"
           },
@@ -4708,7 +4687,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:102",
+          "source": "crates/admin/src/commerce/http.rs:103",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4729,7 +4708,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:102",
+          "source": "crates/admin/src/commerce/http.rs:103",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4748,39 +4727,6 @@
     {
       "listener": "public",
       "path": "/admin/commerce/approvals/{id}",
-      "method": "POST",
-      "registrations": [
-        {
-          "source": "crates/admin/src/commerce/http.rs:109",
-          "guard": {
-            "kind": "staff",
-            "all": [
-              "admin.access"
-            ],
-            "any": [
-              "products.premium.manage",
-              "marketplace.manage",
-              "payments.reconcile"
-            ],
-            "actions": {
-              "grant": "products.premium.manage",
-              "revoke": "products.premium.manage",
-              "adjust": "marketplace.manage",
-              "reconcile": "payments.reconcile",
-              "refund": "payments.reconcile",
-              "refund-coins": "payments.reconcile",
-              "freeze-outgoing": "marketplace.manage",
-              "unfreeze-outgoing": "marketplace.manage",
-              "lift-recovery-hold": "marketplace.manage",
-              "reverse-transfer": "marketplace.manage"
-            }
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/admin/commerce/cancellations/{id}",
       "method": "POST",
       "registrations": [
         {
@@ -4805,7 +4751,44 @@
               "freeze-outgoing": "marketplace.manage",
               "unfreeze-outgoing": "marketplace.manage",
               "lift-recovery-hold": "marketplace.manage",
-              "reverse-transfer": "marketplace.manage"
+              "reverse-transfer": "marketplace.manage",
+              "service-refund": "payments.reconcile",
+              "service-refund-payout": "payments.reconcile"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/admin/commerce/cancellations/{id}",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:111",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access"
+            ],
+            "any": [
+              "products.premium.manage",
+              "marketplace.manage",
+              "payments.reconcile"
+            ],
+            "actions": {
+              "grant": "products.premium.manage",
+              "revoke": "products.premium.manage",
+              "adjust": "marketplace.manage",
+              "reconcile": "payments.reconcile",
+              "refund": "payments.reconcile",
+              "refund-coins": "payments.reconcile",
+              "freeze-outgoing": "marketplace.manage",
+              "unfreeze-outgoing": "marketplace.manage",
+              "lift-recovery-hold": "marketplace.manage",
+              "reverse-transfer": "marketplace.manage",
+              "service-refund": "payments.reconcile",
+              "service-refund-payout": "payments.reconcile"
             }
           }
         }
@@ -4817,7 +4800,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:105",
+          "source": "crates/admin/src/commerce/http.rs:106",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4838,7 +4821,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:105",
+          "source": "crates/admin/src/commerce/http.rs:106",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4860,7 +4843,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:71",
+          "source": "crates/admin/src/commerce/http.rs:72",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4877,7 +4860,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:71",
+          "source": "crates/admin/src/commerce/http.rs:72",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4895,7 +4878,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:71",
+          "source": "crates/admin/src/commerce/http.rs:72",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4912,7 +4895,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:86",
+          "source": "crates/admin/src/commerce/http.rs:87",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4933,7 +4916,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:86",
+          "source": "crates/admin/src/commerce/http.rs:87",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4955,7 +4938,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:90",
+          "source": "crates/admin/src/commerce/http.rs:91",
           "guard": {
             "kind": "staff",
             "all": [
@@ -4976,7 +4959,9 @@
               "freeze-outgoing": "marketplace.manage",
               "unfreeze-outgoing": "marketplace.manage",
               "lift-recovery-hold": "marketplace.manage",
-              "reverse-transfer": "marketplace.manage"
+              "reverse-transfer": "marketplace.manage",
+              "service-refund": "payments.reconcile",
+              "service-refund-payout": "payments.reconcile"
             }
           }
         }
@@ -4988,7 +4973,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:96",
+          "source": "crates/admin/src/commerce/http.rs:97",
           "guard": {
             "kind": "staff",
             "all": [
@@ -5009,7 +4994,9 @@
               "freeze-outgoing": "marketplace.manage",
               "unfreeze-outgoing": "marketplace.manage",
               "lift-recovery-hold": "marketplace.manage",
-              "reverse-transfer": "marketplace.manage"
+              "reverse-transfer": "marketplace.manage",
+              "service-refund": "payments.reconcile",
+              "service-refund-payout": "payments.reconcile"
             }
           }
         }
@@ -5021,7 +5008,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:104",
+          "source": "crates/admin/src/commerce/http.rs:105",
           "guard": {
             "kind": "staff",
             "all": [
@@ -5042,7 +5029,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:104",
+          "source": "crates/admin/src/commerce/http.rs:105",
           "guard": {
             "kind": "staff",
             "all": [
@@ -5064,7 +5051,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/commerce/http.rs:103",
+          "source": "crates/admin/src/commerce/http.rs:104",
           "guard": {
             "kind": "staff",
             "all": [
@@ -5085,7 +5072,9 @@
               "freeze-outgoing": "marketplace.manage",
               "unfreeze-outgoing": "marketplace.manage",
               "lift-recovery-hold": "marketplace.manage",
-              "reverse-transfer": "marketplace.manage"
+              "reverse-transfer": "marketplace.manage",
+              "service-refund": "payments.reconcile",
+              "service-refund-payout": "payments.reconcile"
             }
           }
         }
@@ -8343,7 +8332,7 @@
             ],
             "any": [
               "support.tickets.manage",
-              "support.tickets.manage"
+              "account.security.kick"
             ]
           }
         }
@@ -8363,7 +8352,7 @@
             ],
             "any": [
               "support.tickets.manage",
-              "support.tickets.manage"
+              "account.security.kick"
             ]
           },
           "implicitFrom": "GET"
@@ -8384,16 +8373,56 @@
             ],
             "actions": {
               "logout": "support.tickets.manage",
-              "kick": "payments.coin_hold.release",
+              "kick": "account.security.kick",
               "release-coin-hold": "payments.coin_hold.release",
               "verify-identity": "support.tickets.manage",
               "request-reset": "support.tickets.manage",
-              "approve-reset": "admin.roles.manage"
+              "approve-reset": "admin.roles.manage",
+              "note": "support.tickets.manage",
+              "review-flag": "account.flags.edit",
+              "account-status": "account.status.edit",
+              "account-email": "account.email.edit",
+              "edit-email": "players.account.edit.email",
+              "edit-display-name": "players.account.edit.display-name",
+              "edit-locale": "players.account.edit.locale",
+              "edit-public-account-association": "players.account.edit.public-account-association",
+              "edit-public-status-visible": "players.account.edit.public-status-visible",
+              "edit-character-profiles-hidden": "players.account.edit.character-profiles-hidden"
             },
             "actionAll": {
               "approve-reset": [
                 "admin.access",
                 "admin.roles.manage",
+                "support.tickets.manage"
+              ],
+              "note": [
+                "support.tickets.manage"
+              ],
+              "review-flag": [
+                "support.tickets.manage"
+              ],
+              "account-status": [
+                "support.tickets.manage"
+              ],
+              "account-email": [
+                "support.tickets.manage"
+              ],
+              "edit-email": [
+                "support.tickets.manage"
+              ],
+              "edit-display-name": [
+                "support.tickets.manage"
+              ],
+              "edit-locale": [
+                "support.tickets.manage"
+              ],
+              "edit-public-account-association": [
+                "support.tickets.manage"
+              ],
+              "edit-public-status-visible": [
+                "support.tickets.manage"
+              ],
+              "edit-character-profiles-hidden": [
                 "support.tickets.manage"
               ]
             }
@@ -9553,6 +9582,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9743,6 +9773,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9766,6 +9797,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -9826,6 +9858,7 @@
               "game_catalog.snapshots.view"
             ],
             "actions": {
+              "publish": "game_catalog.snapshots.activate",
               "rollback": "game_catalog.snapshots.activate",
               "visibility": "game_catalog.profiles.manage",
               "names": "game_catalog.translations.manage"
@@ -11008,7 +11041,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "guard": {
             "kind": "unresolved"
           }
@@ -11021,7 +11054,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:29",
           "guard": {
             "kind": "unresolved"
           },
@@ -11035,6 +11068,19 @@
       "method": "POST",
       "registrations": [
         {
+          "source": "crates/admin/src/console/commands.rs:29",
+          "guard": {
+            "kind": "unresolved"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/commands/history",
+      "method": "GET",
+      "registrations": [
+        {
           "source": "crates/admin/src/console/commands.rs:28",
           "guard": {
             "kind": "unresolved"
@@ -11045,23 +11091,10 @@
     {
       "listener": "public",
       "path": "/console/commands/history",
-      "method": "GET",
-      "registrations": [
-        {
-          "source": "crates/admin/src/console/commands.rs:27",
-          "guard": {
-            "kind": "unresolved"
-          }
-        }
-      ]
-    },
-    {
-      "listener": "public",
-      "path": "/console/commands/history",
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:27",
+          "source": "crates/admin/src/console/commands.rs:28",
           "guard": {
             "kind": "unresolved"
           },
@@ -11164,7 +11197,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "guard": {
             "kind": "unresolved"
           }
@@ -11177,7 +11210,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "guard": {
             "kind": "unresolved"
           },
@@ -11191,7 +11224,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:34",
           "guard": {
             "kind": "unresolved"
           }
@@ -11204,7 +11237,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:34",
+          "source": "crates/admin/src/console/commands.rs:35",
           "guard": {
             "kind": "unresolved"
           }
@@ -11494,7 +11527,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "guard": {
             "kind": "unresolved"
           }
@@ -11507,7 +11540,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "guard": {
             "kind": "unresolved"
           },
@@ -11521,7 +11554,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:30",
           "guard": {
             "kind": "unresolved"
           }
@@ -13428,7 +13461,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/approvals.rs:113",
+          "source": "crates/admin/src/console/approvals.rs:112",
           "guard": {
             "kind": "unresolved"
           }
@@ -13441,7 +13474,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/approvals.rs:113",
+          "source": "crates/admin/src/console/approvals.rs:112",
           "guard": {
             "kind": "unresolved"
           },
@@ -16477,7 +16510,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/web/src/observability.rs:206",
+          "source": "crates/web/src/observability.rs:220",
           "guard": {
             "kind": "bearer"
           },
@@ -16491,7 +16524,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/web/src/observability.rs:206",
+          "source": "crates/web/src/observability.rs:220",
           "guard": {
             "kind": "bearer"
           },
@@ -17917,7 +17950,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/approvals.rs:114",
+          "source": "crates/admin/src/console/approvals.rs:113",
           "guard": {
             "kind": "unresolved"
           }
@@ -17930,7 +17963,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/approvals.rs:114",
+          "source": "crates/admin/src/console/approvals.rs:113",
           "guard": {
             "kind": "unresolved"
           },
@@ -23294,7 +23327,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:24",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
           }
@@ -23307,7 +23340,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:24",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
           },
@@ -23321,7 +23354,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/admin/src/console/character_actions.rs:24",
+          "source": "crates/admin/src/console/character_actions.rs:40",
           "guard": {
             "kind": "unresolved"
           }
@@ -23427,7 +23460,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23444,7 +23477,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "guard": {
             "kind": "staff",
             "all": [
@@ -23462,13 +23495,16 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/operator.rs:50",
+          "source": "crates/minigames/src/pass/operator.rs:53",
           "guard": {
             "kind": "staff",
             "all": [
               "admin.access",
               "events.publish"
-            ]
+            ],
+            "actions": {
+              "publish-premium": "products.premium.manage"
+            }
           }
         }
       ]
@@ -25208,7 +25244,7 @@
       "method": "GET",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:131",
+          "source": "crates/minigames/src/pass/web.rs:133",
           "guard": {
             "kind": "logged-in"
           }
@@ -25221,7 +25257,7 @@
       "method": "HEAD",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:131",
+          "source": "crates/minigames/src/pass/web.rs:133",
           "guard": {
             "kind": "logged-in"
           },
@@ -25235,7 +25271,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:140",
+          "source": "crates/minigames/src/pass/web.rs:142",
           "guard": {
             "kind": "logged-in"
           }
@@ -25248,7 +25284,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:144",
+          "source": "crates/minigames/src/pass/web.rs:146",
           "guard": {
             "kind": "logged-in"
           }
@@ -25261,7 +25297,7 @@
       "method": "POST",
       "registrations": [
         {
-          "source": "crates/minigames/src/pass/web.rs:148",
+          "source": "crates/minigames/src/pass/web.rs:150",
           "guard": {
             "kind": "logged-in"
           }

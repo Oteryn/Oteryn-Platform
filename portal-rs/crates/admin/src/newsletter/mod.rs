@@ -322,6 +322,14 @@ impl Newsletters {
     }
 
     async fn authorize_send(&self, staff: &Staff, password: String) -> Result<SendApproval, Error> {
+        // Password hashing may queue, so it ends before the transaction starts. A
+        // missing session is still refused only after the permission check.
+        let password = match &staff.context.session_proof {
+            Some(proof) => {
+                credentials::prove_password(&self.pool, &proof.session_hash, password).await?
+            }
+            None => credentials::PasswordProof::default(),
+        };
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         staff.check(&mut tx, Permission::NewsletterSend).await?;
@@ -330,7 +338,7 @@ impl Newsletters {
         else {
             return Err(Error::RecentAuth);
         };
-        if actor != staff.context.account || !credentials::verify(password, hash).await? {
+        if actor != staff.context.account || !password.proves(&hash) {
             return Err(Error::RecentAuth);
         }
         staff.recheck(&mut tx, Permission::NewsletterSend).await?;

@@ -26,9 +26,12 @@
       <input type="hidden" name="operation" value="{{ operation }}">
       <button class="op-button" type="submit">{{ buy_label }}</button>
     </form>
+    {% else if !view.deliverable %}
+    <p>{{ self.t("rewards-unavailable") }}</p>
     {% else %}
     <p>{{ self.t("data-unavailable") }}</p>
     {% endif %}
+    <p>{{ self.t("rewards-note") }}</p>
   </section>
   <section class="op-stack">
     <h2>{{ challenges_label }}</h2>
@@ -64,17 +67,17 @@
     <h2>{{ rewards_label }}</h2>
     {% for reward in view.rewards %}
     <article class="op-card op-stack">
-      <h3>{{ reward.definition.grant_key }}</h3>
+      <h3>{% if let Some(days) = reward.premium_days() %}{{ self.t("premium-days") }}: {{ days }}{% else %}{{ reward.definition.grant_key }}{% endif %}</h3>
       <p>{% if reward.definition.paid %}{{ paid_label }}{% else %}{{ free_label }}{% endif %} · {{ xp_label }}: {{ reward.definition.xp }}</p>
       {% if let Some(claim) = reward.claim %}
-      <p>{{ claimed_label }}</p>
+      <p>{% if reward.premium_days().is_some() %}{{ self.t("premium-added") }}{% else %}{{ claimed_label }}{% endif %}</p>
       <p>{{ self.t("claim-reference") }}: {{ claim.operation }}</p>
       {% else if reward.eligible %}
       <form method="post" action="/{{ lang }}/pass/{{ view.season }}/claim">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="operation" value="{{ reward.operation }}">
         <input type="hidden" name="reward" value="{{ reward.definition.id }}">
-        <button class="op-button" type="submit">{{ claim_label }}: {{ reward.definition.grant_key }}</button>
+        <button class="op-button" type="submit">{{ claim_label }}: {% if let Some(days) = reward.premium_days() %}{{ self.t("premium-days") }}: {{ days }}{% else %}{{ reward.definition.grant_key }}{% endif %}</button>
       </form>
       {% else if reward.definition.paid && !view.progress.paid %}
       <p>{{ self.t("paid-required") }}</p>
@@ -82,8 +85,11 @@
       <p>{{ self.t("points-required") }}</p>
       {% else %}
       <p>{{ self.t("reward-earned") }}</p>
+      {% if reward.premium_days().is_some() %}<p>{{ self.t("reward-kept") }}</p>{% endif %}
       {% endif %}
+      {% if reward.premium_days().is_none() %}
       <p>{{ self.t("game-delivery") }}: {{ self.t("data-unavailable") }}</p>
+      {% endif %}
     </article>
     {% endfor %}
   </section>
@@ -91,6 +97,31 @@
   <p role="status">{{ unavailable }}</p>
   {% if let Some(label) = check_purchase %}<p><a href="/{{ lang }}/pass">{{ label }}</a></p>{% endif %}
   {% endmatch %}
+  {% if !past.is_empty() %}
+  <section class="op-stack">
+    <h2>{{ self.t("past-rewards") }}</h2>
+    {% for item in past %}
+    <article class="op-card op-stack">
+      <h3>{{ self.t("premium-days") }}: {{ item.reward.definition.premium_days.unwrap_or_default() }}</h3>
+      <p>{% if item.reward.definition.paid %}{{ paid_label }}{% else %}{{ free_label }}{% endif %} · {{ xp_label }}: {{ item.reward.definition.xp }}</p>
+      {% if let Some(claim) = item.reward.claim %}
+      <p>{{ self.t("premium-added") }}</p>
+      <p>{{ self.t("claim-reference") }}: {{ claim.operation }}</p>
+      {% else if item.reward.eligible %}
+      <form method="post" action="/{{ lang }}/pass/{{ item.season }}/claim">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="operation" value="{{ item.reward.operation }}">
+        <input type="hidden" name="reward" value="{{ item.reward.definition.id }}">
+        <button class="op-button" type="submit">{{ claim_label }}: {{ self.t("premium-days") }}: {{ item.reward.definition.premium_days.unwrap_or_default() }}</button>
+      </form>
+      {% else %}
+      <p>{{ self.t("reward-earned") }}</p>
+      <p>{{ self.t("reward-kept") }}</p>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </section>
+  {% endif %}
 </main>
 </body>
 </html>

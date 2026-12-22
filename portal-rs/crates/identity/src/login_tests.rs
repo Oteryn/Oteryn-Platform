@@ -143,3 +143,91 @@ async fn postgres_login_rehash_refusals_and_bad_input() -> Result<(), Box<dyn st
     database.close().await?;
     Ok(())
 }
+
+/// Known and unknown accounts wait in the same queue and hold no connection there.
+#[tokio::test]
+async fn postgres_login_waits_for_one_shared_hashing_permit()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::password::{
+        HashGate,
+        gate_tests::{held, until},
+    };
+    use std::sync::Arc;
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = database.pool.clone();
+    let id: AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('queued@example.test',$1,'active','en',now()) RETURNING id")
+        .bind(password::hash("test password")?)
+        .fetch_one(&pool)
+        .await?;
+    let gate = Arc::new(HashGate::new(1));
+    let (mut busy, work) = held();
+    let blocker = tokio::spawn({
+        let gate = Arc::clone(&gate);
+        async move { gate.run(work).await }
+    });
+    busy.started.recv().await.ok_or("work did not start")?;
+
+    let login = |email: &str| {
+        let (pool, gate) = (pool.clone(), Arc::clone(&gate));
+        let input = Credentials {
+            email: email.into(),
+            password: "test password".into(),
+        };
+        tokio::spawn(async move { verify_authorized(&pool, &gate, input, true).await })
+    };
+    let known = login("queued@example.test");
+    let unknown = login("absent@example.test");
+    until(&gate, |stats| stats.waiting == 2).await?;
+    // A released connection returns to the pool on its own task.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while pool.num_idle() != pool.size() as usize {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    assert!(!known.is_finished() && !unknown.is_finished());
+    assert_eq!(gate.stats().started, 1);
+
+    busy.release.send(())?;
+    blocker.await??;
+    let (proof, hash) = known.await??.ok_or("known account refused")?;
+    assert_eq!(proof.account, id);
+    assert!(password::verify("test password", &hash));
+    assert!(unknown.await??.is_none());
+    let stats = gate.stats();
+    assert_eq!((stats.started, stats.in_use, stats.waiting), (3, 0, 0));
+    database.close().await
+}
+
+#[tokio::test]
+async fn postgres_login_upgrade_returns_the_replacement_hash()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let old = password::PasswordConfig {
+        memory_kib: 8192,
+        iterations: 1,
+        parallelism: 1,
+    }
+    .hash("test password")?;
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('upgrade@example.test',$1,'active','en',now())")
+        .bind(&old)
+        .execute(&database.pool)
+        .await?;
+    let input = Credentials {
+        email: "upgrade@example.test".into(),
+        password: "test password".into(),
+    };
+    let (_, proven) = authenticate_with_hash(&database.pool, input)
+        .await?
+        .ok_or("upgrade refused")?;
+    let stored: String = sqlx::query_scalar("SELECT password_hash FROM accounts")
+        .fetch_one(&database.pool)
+        .await?;
+    assert_eq!(proven, stored);
+    assert_ne!(proven, old);
+    database.close().await
+}

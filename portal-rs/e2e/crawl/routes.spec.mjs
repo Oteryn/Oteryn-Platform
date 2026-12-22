@@ -4,7 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { test as base, expect } from '@playwright/test';
 import { disposableDatabaseUrl, isolatedClientSourceHeaders, login, password, seedPasswordRange, waitForWikiBudget } from '../helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
-import { localeOf, projectionPaths, redirectDestination, routeOf, staffDenied, unavailableView } from './contracts.mjs';
+import {
+  distantPeriod, documentLocale, documentType, mountedByGame, projectionPaths, redirectDestination, refusedInPlace, routeOf, staffDenied, unavailableView,
+} from './contracts.mjs';
 
 const test = base.extend({
   extraHTTPHeaders: async ({}, use) => use(isolatedClientSourceHeaders()),
@@ -29,13 +31,6 @@ const staffPages = expectations.filter(row => row.actor === 'staff' && row.metho
 const label = url => url.pathname.replace(/(\/(?:reset-password|email-change\/(?:confirm|revert))\/)[^/]+$/, '$1[token]')
   + (url.search ? '?' + [...url.searchParams.keys()].sort().join('&') : '');
 const staffLocaleQuery = pathname => catalogPaths.includes(pathname) || /^\/admin\/(?:console|news|media)(?:\/|$)/.test(pathname);
-
-function documentLocale(url, browserLocale) {
-  const localizedStaff = url.pathname.match(/^\/admin\/(pl|en)\//)?.[1]
-    ?? url.pathname.match(/^\/admin\/pages\/[^/]+\/(pl|en)$/)?.[1];
-  const fallback = url.pathname === '/' || staffLocaleQuery(url.pathname) ? 'pl' : browserLocale;
-  return localizedStaff ?? localeOf(url, url.searchParams.get('lang') ?? fallback);
-}
 
 function localURL(href, base, origin) {
   const url = new URL(href, base);
@@ -99,6 +94,8 @@ test.beforeAll(async () => {
   const [fixture] = await query('SELECT session_user = current_database() AS scoped_login');
   expect(fixture.scoped_login, 'runner uses the fixture database role').toBe(true);
   seed('world', { worldId: '019a0000-0000-7000-8000-00000000e001', name: 'Crawl World', region: 'local' });
+  // The referral campaign is closed in a new database.
+  await query('UPDATE referral_campaign_settings SET enabled=true WHERE singleton');
   await seedPasswordRange();
 });
 
@@ -167,7 +164,7 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
     let current = `/${locale}/`;
     function enqueue(input, from, document = true) {
       const url = localURL(input, origin, origin);
-      if (!url) return;
+      if (!url || (document && distantPeriod(url))) return;
       const key = JSON.stringify([url.href, document]);
       if (queue.has(key)) return;
       if (queue.size >= 1500) throw new Error('Crawl exceeded its 1500 URL budget');
@@ -184,19 +181,21 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
     enqueue('/admin', 'staff panel');
     enqueue('/account/game-logins', 'game login history alias');
     enqueue(`/${locale}/account/passkeys`, 'passkey access');
+    enqueue(`/${locale}/atlas/places`, 'hunting places');
     enqueue(`/${locale}/shop/history/redemptions`, 'shop history');
     for (const path of catalogPaths) enqueue(`${path}?lang=${locale}`, 'Game catalog');
     for (const { route } of staffPages) {
       const target = new URL(route.replaceAll('{lang}', locale).replace('{slug}', 'rules'), origin);
       if (target.pathname.endsWith('/data')) {
         const allowed = actor === 'platform_admin';
-        const expected = allowed ? 200 : 403;
+        const signIn = redirectDestination(target, actor, locale);
+        const expected = allowed ? 200 : signIn ? 303 : 403;
         const response = await page.request.get(target.href, {
           maxRedirects: 0, headers: { accept: 'application/json' },
         });
         try {
           const headers = response.headers();
-          if (response.status() !== expected || headers.location
+          if (response.status() !== expected || headers.location !== signIn
             || (allowed && !headers['content-type']?.startsWith('application/json'))) {
             defects.add(`staff routes → ${label(target)} expected HTTP ${expected}${allowed ? ' with JSON' : ''}, got HTTP ${response.status()}`);
           } else {
@@ -209,6 +208,8 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
       }
       // These staff pages select language through their documented query parameter.
       if (staffLocaleQuery(target.pathname)) target.searchParams.set('lang', locale);
+      // The step-up form names the control request that it confirms.
+      if (target.pathname === '/admin/control/step-up') target.searchParams.set('request_id', '019b0760-3bc0-7000-8000-000000000001');
       enqueue(target.href, 'staff routes');
     }
 
@@ -250,7 +251,7 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
     });
     page.on('console', message => {
       if (message.type() !== 'error') return;
-      const notice = message.text().match(/^Failed to load resource: the server responded with a status of (403|503) \([^)]+\)$/);
+      const notice = message.text().match(/^Failed to load resource: the server responded with a status of (403|404|503) \([^)]+\)$/);
       if (notice) httpNotices.push({ source: current, url: message.location().url, status: Number(notice[1]) });
       else defects.add(`${current} logged a browser console error`);
     });
@@ -269,11 +270,21 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
 
         const route = routeOf(url);
         const view = unavailableView(url, actor, locale);
-        const forbidden = staffDenied(route, actor)
+        const forbidden = staffDenied(route, actor) || refusedInPlace(route, actor)
           || (actor === 'platform_admin' && (catalogPaths.includes(url.pathname)
             || ['account/passkeys', 'account/passkeys/manage'].includes(route)));
         const redirectPath = redirectDestination(url, actor, locale);
-        const expectedStatus = forbidden && !redirectPath ? 403 : view ? 503 : 200;
+        const expectedType = documentType(route);
+        if (expectedType && !forbidden && !redirectPath) {
+          const response = await page.request.get(url.href, { maxRedirects: 0 });
+          const type = response.headers()['content-type'] ?? '';
+          await response.dispose();
+          if (response.status() !== 200 || !type.startsWith(expectedType)) {
+            defects.add(`${from} → ${current} expected HTTP 200 with ${expectedType}, got HTTP ${response.status()} with ${type}`);
+          } else covered.push({ path: current, status: 200 });
+          continue;
+        }
+        const expectedStatus = mountedByGame(route, actor) ? 404 : forbidden && !redirectPath ? 403 : view ? 503 : 200;
         const target = redirectPath ? new URL(redirectPath, origin) : url;
         const expectedLang = documentLocale(target, locale);
         const isAlternateLocale = expectedLang !== locale
@@ -282,7 +293,7 @@ for (const actor of ['anonymous', 'player', 'platform_admin']) {
         const inspection = { view, privateValues };
 
         if (redirectPath) {
-          const redirectStatus = actor === 'anonymous' && route === 'password/change' ? 302 : 303;
+          const redirectStatus = ['password/change', 'mfa', 'login'].includes(route) ? 302 : 303;
           const redirect = await page.request.get(url.href, { maxRedirects: 0, headers });
           try {
             const location = redirect.headers().location;
@@ -365,7 +376,7 @@ test('Game Masters can open the Game catalog pages without a producer', async ({
   for (const path of catalogPaths) {
     const response = await page.request.get(`${path}?lang=${locale}`, { maxRedirects: 0 });
     expect(response.status(), path).toBe(303);
-    expect(response.headers().location, path).toBe('/login?next=%2Fadmin');
+    expect(response.headers().location, path).toBe(`/login?${new URLSearchParams({ next: `${path}?lang=${locale}` })}`);
     await response.dispose();
   }
   const { account } = await seedPrivateAccount(locale);
@@ -430,8 +441,13 @@ test('sitemap publishes localized editorial editions and the article alias redir
       INSERT INTO pages(id,slug) VALUES(uuidv7(),$1) RETURNING id
     )
     INSERT INTO editorial_pages(page_id,locale,title,body,published_at)
-    SELECT id, locale, 'Crawl guide', 'Crawl guide text', now()
-    FROM page CROSS JOIN (VALUES ('en'), ('pl')) AS locales(locale)
+    SELECT id, 'en', 'Crawl guide', 'Crawl guide text', now() FROM page
+  `, [fixture]);
+  // A translation is public only for the English revision that it was made from.
+  await query(`
+    INSERT INTO editorial_pages(page_id,locale,title,body,published_at,source_revision)
+    SELECT page_id, 'pl', title, body, published_at, revision
+    FROM editorial_pages WHERE page_id=(SELECT id FROM pages WHERE slug=$1) AND locale='en'
   `, [fixture]);
   await query(`
     INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,

@@ -111,7 +111,18 @@ pub async fn authenticate_authorized(
     pool: &PgPool,
     input: Credentials,
 ) -> Result<Option<Authorization>, sqlx::Error> {
-    verify_authorized(pool, input, true).await
+    Ok(authenticate_with_hash(pool, input)
+        .await?
+        .map(|(proof, _)| proof))
+}
+
+/// [`authenticate_authorized`] with the stored hash that proved the password (or
+/// its upgrade). A caller compares it with the locked row instead of hashing again.
+pub(crate) async fn authenticate_with_hash(
+    pool: &PgPool,
+    input: Credentials,
+) -> Result<Option<(Authorization, String)>, sqlx::Error> {
+    verify_authorized(pool, password::gate(), input, true).await
 }
 
 /// Confirm an existing session owner's password without changing account credentials.
@@ -119,14 +130,17 @@ pub(crate) async fn confirm_authorized(
     pool: &PgPool,
     input: Credentials,
 ) -> Result<Option<Authorization>, sqlx::Error> {
-    verify_authorized(pool, input, false).await
+    Ok(verify_authorized(pool, password::gate(), input, false)
+        .await?
+        .map(|(proof, _)| proof))
 }
 
 async fn verify_authorized(
     pool: &PgPool,
+    gate: &password::HashGate,
     input: Credentials,
     upgrade_hash: bool,
-) -> Result<Option<Authorization>, sqlx::Error> {
+) -> Result<Option<(Authorization, String)>, sqlx::Error> {
     if !input.valid() {
         return Ok(None);
     }
@@ -139,22 +153,24 @@ async fn verify_authorized(
         .to_owned();
     let original = hash.clone();
     // The password verifier compares derived hashes in constant time. Missing accounts
-    // perform the same policy-cost verification; CPU work never blocks the async executor.
-    let (verified, replacement) = tokio::task::spawn_blocking(move || {
-        let verified = password::verify(&input.password, &hash);
-        let replacement = if upgrade_hash && verified && password::needs_rehash(&hash) {
-            Some(password::hash(&input.password))
-        } else {
-            None
-        };
-        (verified, replacement)
-    })
-    .await
-    .map_err(|_| sqlx::Error::Protocol("password verification unavailable".into()))?;
+    // perform the same policy-cost verification in the same queue; CPU work never blocks
+    // the async executor.
+    let (verified, replacement) = gate
+        .run(move || {
+            let verified = password::verify(&input.password, &hash);
+            let replacement = if upgrade_hash && verified && password::needs_rehash(&hash) {
+                Some(password::hash(&input.password))
+            } else {
+                None
+            };
+            (verified, replacement)
+        })
+        .await?;
     let Some(account) = account.filter(|_| verified) else {
         return Ok(None);
     };
     let replacement = replacement.transpose().map_err(sqlx::Error::Protocol)?;
+    let current_hash = replacement.clone().unwrap_or_else(|| original.clone());
     // Compare-and-swap prevents a concurrent password change from being overwritten.
     // Recheck authorization after hashing, including the explicit MFA import guard.
     let row: Option<(AccountId, i64)> = if upgrade_hash {
@@ -170,9 +186,14 @@ async fn verify_authorized(
         sqlx::query_as("SELECT id,native_security_generation FROM accounts WHERE id=$1 AND password_hash=$2 AND native_security_generation=$3 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false")
             .bind(account.id).bind(original).bind(account.native_security_generation).fetch_optional(pool).await?
     };
-    Ok(row.map(|(account, generation)| Authorization {
-        account,
-        generation,
+    Ok(row.map(|(account, generation)| {
+        (
+            Authorization {
+                account,
+                generation,
+            },
+            current_hash,
+        )
     }))
 }
 

@@ -18,6 +18,11 @@ import { staffDatabaseURL } from './local-database.mjs';
 
 export const agentId = 'staff-console-e2e';
 export const worldId = '019b0760-0000-7000-8000-000000000001';
+/** A placement dry run states one effect and names the Game ledger. */
+const placementEffect = ({ params }) => ({
+  aggregate: 'character_placement', id: params.character_id,
+  before_revision: params.expected_character_revision, after_revision: String(Number(params.expected_character_revision) + 1),
+});
 export const dailyWorldId = '01934f10-7c02-7001-805b-3b1122334401';
 export const dailyAuthority = 'oteryn:game:primary';
 export const nodeId = 'e2e-console-node';
@@ -57,6 +62,32 @@ const results = {
   'staff.namelock': staffSanction,
   'staff.ban': staffSanction,
   'staff.unban': staffSanction,
+  'character.rename.staff': ({ params }) => ({
+    previous_name: characterName, name: params.requested_name,
+    character_revision: String(Number(params.expected_character_revision) + 1),
+    projection_epoch: '1', projection_revision: '2',
+  }),
+  'character.outfit.correct': ({ params }) => ({
+    display_look: {
+      outfit_key: params.outfit_key, colours: params.colours, addons: params.addons,
+      ...params.mount_key && { mount_key: params.mount_key },
+    },
+    appearance_revision: 'appearance-2', character_revision: '9', projection_revision: '2',
+  }),
+  'character.item.compensate': ({ params }) => ({
+    item_instance_id: 'e2e-granted-item', quantity: params.quantity, inventory_revision: 'inventory-2',
+    custody_revision: 'custody-1', loss_revision: 'loss-2', remaining_quantity: 0,
+  }),
+  'character.item.confiscate': ({ params }) => ({
+    item_instance_id: params.item_instance_id, quantity: params.quantity, inventory_revision: 'inventory-2',
+    custody_revision: 'custody-2',
+  }),
+  'player.kick': ({ params }) => ({ fenced_session_generation: params.expected_session_generation }),
+  'player.teleport': ({ params }) => ({
+    from_position: { x: 42, y: 27, z: 7 }, to_position: params.destination.position ?? { x: 100, y: 200, z: 7 },
+  }),
+  'world.broadcast': () => ({ recipients: 41 }),
+  'node.drain': () => ({ admission_closed: true, gameplay_sealed: true, sessions_remaining: 0 }),
   'world.restart': request => ({
     restarted_node_ids: [nodeId],
     save_receipt: { save_receipt_id: restartSaveReceipt, saved_at: request.issued_at },
@@ -105,8 +136,19 @@ const results = {
       && (!params.target || Object.values(entry.target).includes(params.target))),
   }),
 };
-const operations = Object.keys(results).map(operation => ({ operation, version: 1 }));
-const catalogDigest = createHash('sha256').update(JSON.stringify(operations)).digest('base64url');
+// Platform refuses a hello that names these reads until its catalog-read flag is on.
+export const catalogReads = {
+  'admin.agent.list': () => ({
+    agents: [{
+      agent_id: 'game-reported-agent', build: 'game-reported-build', catalog_digest: 'game-reported-digest',
+      last_heartbeat: '2026-11-15T00:00:00Z', connected: true,
+    }],
+    next_cursor: null,
+  }),
+  'analytics.catalog': () => ({
+    metrics: [{ query_id: 'e2e-players-online', metric_revision: 'e2e-metric-revision', watermark: null }],
+  }),
+};
 
 // ADM-X1 signs RFC 8785 canonical JSON with the signature member omitted.
 function canonical(value) {
@@ -346,7 +388,8 @@ export async function prepareAdminAgent({ out, dirs, openssl, server, caKey, caF
       smtp.close();
       reject(signal.reason);
     }, { once: true });
-    smtp.once('error', reject);
+    // Stays attached: a client that drops during TLS must not end the harness.
+    smtp.on('error', reject);
     smtp.listen(0, '127.0.0.1', resolve);
   });
   signal.throwIfAborted();
@@ -424,7 +467,10 @@ export async function publishStaffPortfolio({ internalPort, caFile, lcfaClient, 
   }
 }
 
-export function adminAgent({ internalPort, caFile, client, resultKey, signerKey }) {
+export function adminAgent({ internalPort, caFile, client, resultKey, signerKey }, extraResults = {}) {
+  const answers = { ...results, ...extraResults };
+  const operations = Object.keys(answers).map(operation => ({ operation, version: 1 }));
+  const catalogDigest = createHash('sha256').update(JSON.stringify(operations)).digest('base64url');
   const tls = new https.Agent({
     ca: fs.readFileSync(caFile), cert: fs.readFileSync(client.cert), key: fs.readFileSync(client.key),
     servername: 'localhost', minVersion: 'TLSv1.3',
@@ -472,14 +518,17 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
       for (const request of requests) {
         assert(verify(null, signingBytes(request), platformKey, Buffer.from(request.signature, 'base64url')),
           'Platform request has a valid ADM-X1 signature');
-        assert(Object.hasOwn(results, request.operation), 'Platform requested an advertised operation');
+        assert(Object.hasOwn(answers, request.operation), 'Platform requested an advertised operation');
       }
       return requests;
     },
-    async answer(request, outcome, accountRef, sanctionCharacter) {
+    /** A refusal may name its code: 'refusal:CHAR_CMD_NAME_UNAVAILABLE'. */
+    async answer(request, answered, accountRef, sanctionCharacter) {
+      const [outcome, code = 'ADM_FORBIDDEN'] = answered.split(':');
       assert(['success', 'refusal', 'timeout'].includes(outcome));
       if (outcome === 'timeout') return; // A delivered request expires without an agent result.
       const success = outcome === 'success';
+      const placing = success && request.operation === 'character.transfer.placement';
       const clock = new Date().toISOString();
       const completed = Date.parse(clock) > Date.parse(request.issued_at) ? clock : request.issued_at;
       const entry = {
@@ -491,14 +540,15 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
       const envelope = {
         request_id: request.request_id, admin_operation_id: request.admin_operation_id,
         status: entry.status,
-        error: success ? null : { code: 'ADM_FORBIDDEN', message: 'AdmForbidden', retryable: false },
+        error: success ? null : { code, message: 'AdmForbidden', retryable: false },
         result: success && !request.dry_run ? (
           request.operation === 'admin.ledger.query'
-            ? results[request.operation](request, ledger)
-            : results[request.operation](request, accountRef, sanctionCharacter)
+            ? answers[request.operation](request, ledger)
+            : answers[request.operation](request, accountRef, sanctionCharacter)
         ) : null,
-        dry_run_preview: success && request.dry_run ? { digest: 'e2e-restart-preview', effects: [] } : null,
-        game_ledger_id: request.dry_run ? null : entry.ledger_id, audit_event_ids: [],
+        dry_run_preview: success && request.dry_run
+          ? { digest: 'e2e-restart-preview', effects: placing ? [placementEffect(request)] : [] } : null,
+        game_ledger_id: request.dry_run && !placing ? null : entry.ledger_id, audit_event_ids: [],
         effective_revision: success ? resultRevision : null, progress: null,
         completed_at: completed, agent_id: agentId, agent_build: build,
       };

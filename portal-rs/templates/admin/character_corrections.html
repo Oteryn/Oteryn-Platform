@@ -1,0 +1,31 @@
+<section class="op-stack" aria-labelledby="character-corrections">
+  <h2 id="character-corrections">{{ self.label("character-corrections-title") }}</h2>
+  <p>{{ self.label("character-corrections-scope") }}</p>
+  {% for correction in corrections %}
+  <section class="op-panel op-stack">
+    <h3>{{ correction.label }}</h3>
+    {% if let Some(reason) = correction.disabled %}
+    <p>{{ self.label(reason) }}</p>
+    {% else %}
+    <form method="post" action="/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ correction.op }}" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      {% for field in correction.fields %}
+      <label class="op-field">{{ self.label(&field.label()) }}
+        {% match field.input %}
+        {% when correction_forms::Control::Text with { required } %}
+        <input class="op-input" name="{{ field.name }}" maxlength="128" pattern="[A-Za-z0-9._:\/\-]+" autocomplete="off"{% if *required %} required{% endif %}>
+        {% when correction_forms::Control::Number with { min, max } %}
+        <input class="op-input" type="number" name="{{ field.name }}" min="{{ min }}" max="{{ max }}" step="1" required>
+        {% when correction_forms::Control::Fixed with (value) %}
+        <select class="op-input" name="{{ field.name }}">
+          <option value="{{ value }}">{{ self.label("character-corrections-character-backpack") }}</option>
+        </select>
+        {% endmatch %}
+      </label>
+      {% endfor %}
+      <button class="op-button" type="submit">{{ self.label("commands-preview") }}</button>
+    </form>
+    {% endif %}
+  </section>
+  {% endfor %}
+</section>

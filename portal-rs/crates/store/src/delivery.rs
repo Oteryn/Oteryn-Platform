@@ -3,6 +3,7 @@
 pub use crate::purchase::Error;
 use crate::purchase::{Settings, encode, number, object, text};
 use oteryn_internal_api::canonical::{self, Value};
+use oteryn_wallet::Refusal;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
@@ -12,6 +13,9 @@ pub mod http;
 #[path = "delivery_wire.rs"]
 mod wire;
 use wire::*;
+#[path = "delivery_staff.rs"]
+mod staff;
+pub use staff::{ServiceRefundError, ServiceRefundPaid, ServiceRefundRefusal};
 
 #[derive(Clone, Copy)]
 enum Profile<'a> {
@@ -35,6 +39,13 @@ impl<'a> Profile<'a> {
     }
 }
 
+/// Why a paid service is given up before Game decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceReversal {
+    Refund,
+    /// The payment behind the coins was reversed.
+    Chargeback,
+}
 #[derive(Debug, Clone)]
 pub struct Delivery {
     pool: PgPool,
@@ -108,6 +119,8 @@ impl Delivery {
     pub async fn reconcile(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
         self.page(raw, true, Profile::V1).await
     }
+    /// The DELIVER receipt that refunds a service also closes its open
+    /// REVOKE_UNCLAIMED, so nothing of a refunded unit is pending any more.
     async fn page(
         &self,
         raw: &[u8],
@@ -140,7 +153,10 @@ impl Delivery {
                     JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
                     WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$6 AND l.catalog_revision=$7
                 ))
-                AND (o.source_revision,o.operation_id)>($1,$2) AND ($4 OR r.receipt_id IS NULL)
+                AND (o.source_revision,o.operation_id)>($1,$2) AND ($4 OR (r.receipt_id IS NULL AND NOT EXISTS (
+                    SELECT FROM store_fulfilment_units refunded
+                    WHERE refunded.entitlement_id=o.entitlement_id AND refunded.state='REFUNDED'
+                )))
                 ORDER BY o.source_revision,o.operation_id LIMIT $3")
                 .bind(revision).bind(id).bind(limit).bind(reconcile).bind(profile.version() as i16).bind(world).bind(catalog).fetch_all(&mut *tx).await?;
             for row in rows {
@@ -206,14 +222,22 @@ impl Delivery {
         )?;
         let (kind, id) = key(&v)?;
         let (world, catalog) = profile.scope();
-        sqlx::query_scalar("SELECT intent_bytes FROM store_operations o
+        let (intent, refunded): (Vec<u8>, bool) = sqlx::query_as("SELECT intent_bytes,EXISTS (
+                  SELECT FROM store_fulfilment_units refunded
+                  WHERE refunded.entitlement_id=o.entitlement_id AND refunded.state='REFUNDED'
+              ) FROM store_operations o
             WHERE issuer_authority=$1 AND operation_kind=$2 AND operation_id=$3
               AND wire_version=$4 AND ($5::uuid IS NULL OR EXISTS (
                   SELECT FROM store_fulfilment_units u
                   JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
                   WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$5 AND l.catalog_revision=$6
               ))")
-            .bind(ISSUER).bind(kind).bind(id).bind(profile.version() as i16).bind(world).bind(catalog).fetch_optional(&self.pool).await?.ok_or(Error::UnknownAccount)
+            .bind(ISSUER).bind(kind).bind(id).bind(profile.version() as i16).bind(world).bind(catalog).fetch_optional(&self.pool).await?.ok_or(Error::UnknownAccount)?;
+        // The only 409 of this route: the coins are returned, never deliver it.
+        if refunded {
+            return Err(Error::Conflict);
+        }
+        Ok(intent)
     }
     pub async fn receipt(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
         self.receipt_profile(raw, Profile::V1).await
@@ -222,8 +246,22 @@ impl Delivery {
         let v = self.request(raw, 1024, "PublishStoreDeliveryReceipt", profile)?;
         receipt(&v)?;
         let (kind, id) = key(&v)?;
+        let (outcome, code) = (get(&v, "outcome")?, get(&v, "result_code")?);
         let mut tx = self.begin().await?;
+        // Unit kind and account never change, so this read needs no lock.
+        let service = if kind == "DELIVER" {
+            service_account(&mut tx, id).await?
+        } else {
+            None
+        };
+        if kind == "DELIVER" && service.is_none() && service_only(code) {
+            return Err(Error::Invalid);
+        }
         lock_restore(&mut tx, false).await?;
+        // Purchases and closure lock the account before the issuer and the Wallet.
+        if let Some(account) = service {
+            oteryn_wallet::safe_return_in(&mut tx, account).await?;
+        }
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
             .await?;
@@ -238,7 +276,15 @@ impl Delivery {
             FOR UPDATE")
             .bind(ISSUER).bind(kind).bind(id).bind(profile.version() as i16).bind(world).bind(catalog).fetch_optional(&mut *tx).await?.ok_or_else(|| { tracing::warn!("products_entitlements.store_receipt_without_intent"); Error::UnknownAccount })?;
         if let Some(current) = sqlx::query_scalar::<_,Vec<u8>>("SELECT receipt_bytes FROM store_receipts WHERE issuer_authority=$1 AND operation_id=$2 AND superseded_by_restore_event_id IS NULL").bind(ISSUER).bind(id).fetch_optional(&mut *tx).await? {
-            if current != raw { tracing::warn!("products_entitlements.store_receipt_conflict"); return Err(Error::Conflict); }
+            if current != raw {
+                tracing::warn!("products_entitlements.store_receipt_conflict");
+                if service.is_some() && outcome == "COMMITTED" {
+                    // Applied after the coins went back: only a person can settle it.
+                    let refunded: bool = sqlx::query_scalar("SELECT state='REFUNDED' FROM store_fulfilment_units WHERE entitlement_id=$1").bind(op.try_get::<Uuid,_>("entitlement_id")?).fetch_one(&mut *tx).await?;
+                    if refunded { tracing::error!(operation_id=%id, "products_entitlements.store_refunded_service_delivered"); }
+                }
+                return Err(Error::Conflict);
+            }
             tx.commit().await?;
             return accepted(profile);
         }
@@ -286,9 +332,100 @@ impl Delivery {
             claim(&mut tx, &intent, id, unit, profile.version()).await?;
         }
         refresh_units(&mut tx, &[unit]).await?;
+        if let Some(account) = service {
+            if outcome == "COMMITTED" {
+                oteryn_wallet::release_store_service_in(&mut tx, unit, account).await?;
+            } else if code != "STORE_OPERATION_CONFLICT" {
+                refund(&mut tx, unit, account, receipt_id).await?;
+            }
+        }
         sqlx::query("UPDATE store_reconcile_state SET resolved_receipt_id=$2,updated_at=clock_timestamp() WHERE operation_id=$1 AND resolved_receipt_id IS NULL").bind(id).bind(receipt_id).execute(&mut *tx).await?;
         tx.commit().await?;
         accepted(profile)
+    }
+    /// Ask Game to give up a paid service it has not decided yet. Returns the one
+    /// REVOKE_UNCLAIMED of the unit. The DELIVER receipt alone returns the coins.
+    /// The caller authorizes and audits the request. A second request returns the
+    /// first operation, whatever its reason.
+    pub async fn request_service_refund(
+        &self,
+        entitlement: Uuid,
+        reason: ServiceReversal,
+    ) -> Result<Uuid, Error> {
+        self.check()?;
+        let mut tx = self.begin().await?;
+        let id = self
+            .request_service_refund_in(&mut tx, entitlement, reason)
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+    /// The same request inside the caller's transaction. A caller that also locks
+    /// the account does so first.
+    pub async fn request_service_refund_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        entitlement: Uuid,
+        reason: ServiceReversal,
+    ) -> Result<Uuid, Error> {
+        self.check()?;
+        // Receipts, purchases and restore notices decide under the same lock.
+        sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
+            .execute(&mut **tx)
+            .await?;
+        let row = sqlx::query(
+            "SELECT o.operation_id,o.intent_bytes,o.wire_version,
+                    u.unit_kind='SERVICE' AND o.state IN ('PENDING','REOPENED') AS open
+             FROM store_operations o JOIN store_fulfilment_units u USING(entitlement_id)
+             WHERE o.entitlement_id=$1 AND o.issuer_authority=$2 AND o.operation_kind='DELIVER'
+             FOR UPDATE OF o",
+        )
+        .bind(entitlement)
+        .bind(ISSUER)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::Invalid)?;
+        if !row.try_get::<bool, _>("open")? {
+            return Err(Error::Conflict);
+        }
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT operation_id FROM store_operations
+             WHERE entitlement_id=$1 AND operation_kind='REVOKE_UNCLAIMED'",
+        )
+        .bind(entitlement)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        let intent = decode(&row.try_get::<Vec<u8>, _>("intent_bytes")?, 4096)
+            .map_err(|_| Error::Unavailable)?;
+        let version = u64::try_from(row.try_get::<i16, _>("wire_version")?)
+            .map_err(|_| Error::Unavailable)?;
+        let mut members = Vec::new();
+        for field in [
+            "entitlement_id",
+            "account_id",
+            "product_id",
+            "product_version",
+            "unit_kind",
+        ] {
+            members.push((field, intent.get(field).cloned().ok_or(Error::Unavailable)?));
+        }
+        let reason = match reason {
+            ServiceReversal::Refund => "REFUND",
+            ServiceReversal::Chargeback => "CHARGEBACK",
+        };
+        members.push(("reversal_reason", text(reason)));
+        issue(
+            tx,
+            "REVOKE_UNCLAIMED",
+            row.try_get("operation_id")?,
+            entitlement,
+            version,
+            members,
+        )
+        .await
     }
     /// Called by the restore-notice owner inside its notice transaction, before
     /// locking any intent. The caller must validate and persist the notice and
@@ -334,6 +471,8 @@ impl Delivery {
                 WHERE (o.state IN ('COMMITTED','REJECTED')) IS DISTINCT FROM (r.receipt_id IS NOT NULL)
                    OR (r.receipt_id IS NOT NULL AND o.state<>r.outcome)
                    OR ((r.recovery_generation >= $1::text::numeric OR o.state='REOPENED')
+                       AND NOT EXISTS (SELECT FROM store_fulfilment_units refunded
+                           WHERE refunded.entitlement_id=o.entitlement_id AND refunded.state='REFUNDED')
                        AND (o.issuer_authority<>$2 OR NOT (
                            o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
                                SELECT FROM store_fulfilment_units u
@@ -363,6 +502,8 @@ impl Delivery {
                     AND r.superseded_by_restore_event_id IS NULL
                  WHERE ($2::bigint IS NULL OR o.source_revision > $2)
                    AND (r.recovery_generation >= $1::text::numeric OR o.state='REOPENED')
+                   AND NOT EXISTS (SELECT FROM store_fulfilment_units refunded
+                       WHERE refunded.entitlement_id=o.entitlement_id AND refunded.state='REFUNDED')
                  ORDER BY o.source_revision,o.operation_id LIMIT 128 FOR UPDATE OF o",
             )
             .bind(&restored)
@@ -403,6 +544,7 @@ impl Delivery {
             let units: Vec<_> = rows.iter().map(|row| row.1).collect();
             refresh_units(tx, &units).await?;
         }
+        reserve_reopened(tx, event).await?;
         sqlx::query("UPDATE store_delivery_fence SET new_recovery_generation=$1::text::numeric,updated_at=clock_timestamp() WHERE id=1")
             .bind(generation).execute(&mut **tx).await?;
         Ok(reopened)
@@ -458,9 +600,10 @@ async fn lock_restore(tx: &mut Transaction<'_, Postgres>, exclusive: bool) -> Re
 async fn refresh_units(tx: &mut Transaction<'_, Postgres>, units: &[Uuid]) -> Result<(), Error> {
     // Derive presentation from all current evidence, so a surviving claim or
     // reversal cannot be downgraded by a re-decided delivery after restore.
-    let current: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT o.entitlement_id,r.operation_kind,r.outcome,r.result_code
+    let current: Vec<(Uuid, String, String, String, bool)> = sqlx::query_as(
+        "SELECT o.entitlement_id,r.operation_kind,r.outcome,r.result_code,u.unit_kind='SERVICE'
          FROM store_receipts r JOIN store_operations o USING(operation_id)
+         JOIN store_fulfilment_units u USING(entitlement_id)
          WHERE o.entitlement_id=ANY($1) AND r.superseded_by_restore_event_id IS NULL",
     )
     .bind(units)
@@ -470,8 +613,18 @@ async fn refresh_units(tx: &mut Transaction<'_, Postgres>, units: &[Uuid]) -> Re
         .iter()
         .map(|&id| (id, (0, "DELIVERY_PENDING")))
         .collect();
-    for (unit, kind, outcome, code) in current {
+    let mut given_up = Vec::new();
+    for (unit, kind, outcome, code, service) in current {
         let (rank, next) = match (kind.as_str(), outcome.as_str(), code.as_str()) {
+            ("DELIVER", "REJECTED", "STORE_OPERATION_CONFLICT") => (6, "MANUAL_REVIEW"),
+            ("DELIVER", "REJECTED", _) if service => (8, "REFUNDED"),
+            // Only the DELIVER receipt decides a service. Losing the race to it is
+            // the ordinary end of a refund request.
+            ("REVOKE_UNCLAIMED", "REJECTED", "STORE_LINE_ALREADY_CLAIMED") if service => continue,
+            ("REVOKE_UNCLAIMED", "COMMITTED", _) if service => {
+                given_up.push(unit);
+                continue;
+            }
             ("RECLAIM", "COMMITTED", "STORE_RECLAIM_SHORTFALL") => (7, "REVERSAL_PARTIAL"),
             (_, "REJECTED", "STORE_LINE_REVOKED") => (4, "REVOKED"),
             (_, "REJECTED", _) => (6, "MANUAL_REVIEW"),
@@ -485,6 +638,13 @@ async fn refresh_units(tx: &mut Transaction<'_, Postgres>, units: &[Uuid]) -> Re
         let state = states.get_mut(&unit).ok_or(Error::Unavailable)?;
         if rank > state.0 {
             *state = (rank, next);
+        }
+    }
+    // Game cannot both give up a service and apply it.
+    for unit in given_up {
+        let state = states.get_mut(&unit).ok_or(Error::Unavailable)?;
+        if state.1 == "DELIVERED" {
+            *state = (6, "MANUAL_REVIEW");
         }
     }
     let (ids, labels): (Vec<_>, Vec<_>) = states
@@ -542,20 +702,7 @@ async fn claim(
     if exists {
         return Ok(());
     }
-    let id = Uuid::now_v7();
-    let revision: i64 = sqlx::query_scalar(
-        "SELECT nextval(pg_get_serial_sequence('store_operations','source_revision'))",
-    )
-    .fetch_one(&mut **tx)
-    .await?;
-    let mut fields = vec![
-        ("contract_version", number(version)),
-        ("operation_kind", text("CLAIM")),
-        ("issuer_authority", text(ISSUER)),
-        ("source_revision", text(revision)),
-        ("operation_id", text(id)),
-        ("delivery_operation_id", text(delivery)),
-    ];
+    let mut members = Vec::new();
     for field in [
         "entitlement_id",
         "account_id",
@@ -566,8 +713,35 @@ async fn claim(
         "grant_revision",
         "quantity",
     ] {
-        fields.push((field, intent.get(field).cloned().ok_or(Error::Unavailable)?));
+        members.push((field, intent.get(field).cloned().ok_or(Error::Unavailable)?));
     }
+    issue(tx, "CLAIM", delivery, unit, version, members).await?;
+    Ok(())
+}
+/// Store one intent that follows a DELIVER. The caller holds the issuer lock.
+async fn issue(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    delivery: Uuid,
+    unit: Uuid,
+    version: u64,
+    members: Vec<(&'static str, Value)>,
+) -> Result<Uuid, Error> {
+    let id = Uuid::now_v7();
+    let revision: i64 = sqlx::query_scalar(
+        "SELECT nextval(pg_get_serial_sequence('store_operations','source_revision'))",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let mut fields = vec![
+        ("contract_version", number(version)),
+        ("operation_kind", text(kind)),
+        ("issuer_authority", text(ISSUER)),
+        ("source_revision", text(revision)),
+        ("operation_id", text(id)),
+        ("delivery_operation_id", text(delivery)),
+    ];
+    fields.extend(members);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     if now <= 0 {
         return Err(Error::Unavailable);
@@ -577,8 +751,109 @@ async fn claim(
         ("audience", text("OTERYN_GAME_STORE")),
     ]);
     let bytes = encode(&object(fields), 4096)?;
-    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,$3,'CLAIM',$4,$5,$6,$7)").bind(revision).bind(id).bind(ISSUER).bind(unit).bind(&bytes).bind(hex::encode(Sha256::digest(&bytes))).bind(version as i16).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO store_operations(source_revision,operation_id,issuer_authority,operation_kind,entitlement_id,intent_bytes,binding_digest,wire_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(revision).bind(id).bind(ISSUER).bind(kind).bind(unit).bind(&bytes).bind(hex::encode(Sha256::digest(&bytes))).bind(version as i16).execute(&mut **tx).await?;
+    Ok(id)
+}
+async fn service_account(
+    tx: &mut Transaction<'_, Postgres>,
+    delivery: Uuid,
+) -> Result<Option<Uuid>, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT u.account_id FROM store_operations o JOIN store_fulfilment_units u USING(entitlement_id)
+         WHERE o.issuer_authority=$1 AND o.operation_id=$2 AND o.operation_kind='DELIVER'
+           AND u.unit_kind='SERVICE'",
+    )
+    .bind(ISSUER)
+    .bind(delivery)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+/// Return the price of a service that Game refused for good. The receipt, the
+/// REFUNDED unit and the credit commit together. A credit that the Wallet can
+/// never take stays recorded as owed, so it blocks neither Game nor a restore.
+async fn refund(
+    tx: &mut Transaction<'_, Postgres>,
+    unit: Uuid,
+    account: Uuid,
+    receipt: Uuid,
+) -> Result<(), Error> {
+    use sqlx::Acquire;
+    let (purchase, price): (Uuid, i64) = sqlx::query_as(
+        "SELECT s.wallet_operation_id,s.total_price FROM store_fulfilment_units u
+         JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+         WHERE u.entitlement_id=$1 AND s.account_id=$2",
+    )
+    .bind(unit)
+    .bind(account)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Unavailable)?;
+    let mut credit = tx.begin().await?;
+    match oteryn_wallet::refund_store_service_in(&mut credit, unit, account, purchase, price).await
+    {
+        Ok(_) => credit.commit().await?,
+        // These refusals stay the same on every retry.
+        Err(oteryn_wallet::Error::Refused(
+            Refusal::AccountDenied
+            | Refusal::Overflow
+            | Refusal::InsufficientFunds
+            | Refusal::IdempotencyConflict,
+        )) => {
+            credit.rollback().await?;
+            oteryn_wallet::release_store_service_in(tx, unit, account).await?;
+            sqlx::query("UPDATE store_fulfilment_units SET refund_owed=$2 WHERE entitlement_id=$1")
+                .bind(unit)
+                .bind(price)
+                .execute(&mut **tx)
+                .await?;
+            tracing::error!(entitlement_id=%unit, "products_entitlements.store_service_refund_owed");
+        }
+        Err(_) => return Err(Error::Unavailable),
+    }
+    // Game publishes nothing more for a refunded unit, so its reopened
+    // REVOKE_UNCLAIMED is decided by this receipt.
+    sqlx::query(
+        "UPDATE store_reconcile_state r SET resolved_receipt_id=$2,updated_at=clock_timestamp()
+         FROM store_operations o WHERE o.operation_id=r.operation_id AND o.entitlement_id=$1
+           AND r.resolved_receipt_id IS NULL",
+    )
+    .bind(unit)
+    .bind(receipt)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
+}
+/// A delivered service gave its refund room back. Hold it again while the
+/// restored Game decides, where the balance still has room. One Wallet order.
+async fn reserve_reopened(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<(), Error> {
+    let mut cursor = (Uuid::nil(), Uuid::nil());
+    loop {
+        let rows: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(
+            "SELECT u.account_id,u.entitlement_id,s.total_price
+             FROM store_reconcile_state r JOIN store_operations o USING(operation_id)
+             JOIN store_fulfilment_units u USING(entitlement_id)
+             JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+             JOIN accounts a ON a.id=u.account_id AND a.status<>'closed'
+             WHERE r.restore_event_id=$1 AND o.operation_kind='DELIVER' AND u.unit_kind='SERVICE'
+               AND (u.account_id,u.entitlement_id)>($2,$3)
+               AND NOT EXISTS (SELECT FROM wallet_incoming_capacity c WHERE c.id=u.entitlement_id)
+             ORDER BY u.account_id,u.entitlement_id LIMIT 128",
+        )
+        .bind(event)
+        .bind(cursor.0)
+        .bind(cursor.1)
+        .fetch_all(&mut **tx)
+        .await?;
+        let Some(&(account, unit, _)) = rows.last() else {
+            return Ok(());
+        };
+        cursor = (account, unit);
+        for (account, unit, price) in rows {
+            if !oteryn_wallet::reserve_store_service_in(tx, unit, account, price).await? {
+                tracing::warn!(entitlement_id=%unit, "products_entitlements.store_service_refund_room_missing");
+            }
+        }
+    }
 }
 fn accepted(profile: Profile<'_>) -> Result<Vec<u8>, Error> {
     match profile {

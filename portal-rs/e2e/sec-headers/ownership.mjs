@@ -42,7 +42,7 @@ async function publish(endpoint, fields) {
   expect(status, fields.operation + ' accepted by the portfolio publisher').toBe(200);
 }
 
-export async function publishProfileWatermark() {
+async function publishProfileWatermark() {
   const at = sourceTime();
   await publish('/watermark', {
     operation: 'PublishProjectionWatermarkV1', complete_through: at, observed_at: at,

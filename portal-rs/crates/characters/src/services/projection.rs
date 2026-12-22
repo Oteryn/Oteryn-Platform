@@ -11,6 +11,13 @@ pub(super) struct State {
     pub lifecycle: String,
     pub deletion: Option<(Uuid, u64, u64)>,
 }
+/// The current name, revision and world of an active character.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaffView {
+    pub name: String,
+    pub character_revision: u64,
+    pub world_id: Uuid,
+}
 impl State {
     pub fn permits(&self, action: &Action, now: u64) -> Result<(), Error> {
         match action {
@@ -256,6 +263,41 @@ impl Services {
             return Err(Error::Unavailable);
         }
         Ok(parsed)
+    }
+
+    /// The live facts a staff correction is bound to. A deletion, an unfinished
+    /// owner service or a Bazaar listing refuses it, as it refuses the owner.
+    pub async fn staff_view(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        character: Uuid,
+    ) -> Result<StaffView, Error> {
+        let state = self.owner_state(tx, account, character).await?;
+        if state.lifecycle != "ACTIVE" {
+            return Err(Error::Denied);
+        }
+        if awaiting_projection(tx, character, state.character_revision).await? {
+            return Err(Error::Unavailable);
+        }
+        let clearance = self
+            .placement_clearance(tx, account, character, &state)
+            .await?;
+        let generation: String = sqlx::query_scalar(
+            "SELECT recovery_generation::text FROM bazaar_game_issuer WHERE singleton",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_conflict_after_placement(tx, character, Some(account), clearance).await?
+            || has_bazaar_custody(tx, character, &generation).await?
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(StaffView {
+            name: state.name,
+            character_revision: state.character_revision,
+            world_id: state.world_id,
+        })
     }
 
     pub(super) async fn projected_state(

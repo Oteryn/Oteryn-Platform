@@ -28,9 +28,16 @@ impl StaffSession for Staff {
     }
 }
 
-fn fixture_columns(table: &str, column: &str) -> bool {
-    table.starts_with("browser_")
-        && ["id", "shard", "note", "quantity", "api_token"].contains(&column)
+fn fixture_columns(table: &str, column: &str) -> catalog::Access {
+    if !["id", "shard", "note", "quantity", "api_token"].contains(&column) {
+        catalog::Access::Masked
+    } else if table.starts_with("browser_") {
+        catalog::Access::Editable
+    } else if table.starts_with("readonly_") {
+        catalog::Access::ReadOnly
+    } else {
+        catalog::Access::Masked
+    }
 }
 
 struct Fixture {
@@ -470,10 +477,19 @@ async fn exercise_added_column(db: &Fixture) -> TestResult {
 
 #[tokio::test]
 async fn a_table_without_listed_columns_takes_no_change() -> TestResult {
+    refuses_changes("unlisted", false).await
+}
+
+#[tokio::test]
+async fn a_read_only_table_shows_values_and_takes_no_change() -> TestResult {
+    refuses_changes("readonly", true).await
+}
+
+async fn refuses_changes(prefix: &str, shown: bool) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Fixture::open().await?;
-    let name = format!("unlisted_{}", db.name);
-    let result = exercise_unlisted_table(&db, &name).await;
+    let name = format!("{prefix}_{}", db.name);
+    let result = exercise_unchangeable_table(&db, &name, shown).await;
     sqlx::query(AssertSqlSafe(format!("DROP TABLE IF EXISTS public.{name}")))
         .execute(&db.root)
         .await?;
@@ -481,7 +497,7 @@ async fn a_table_without_listed_columns_takes_no_change() -> TestResult {
     result
 }
 
-async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
+async fn exercise_unchangeable_table(db: &Fixture, name: &str, shown: bool) -> TestResult {
     let listed = format!("/admin/data/{}/row?lang=en&pk.id=1&pk.shard=north", db.name);
     let browser = confirmed(db, &listed).await?;
     sqlx::query(AssertSqlSafe(format!(
@@ -496,9 +512,22 @@ async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
     .await?;
     let table = format!("/admin/data/{name}");
     let listing = html(browser.get(&format!("{table}?lang=en")).await?).await?;
-    assert!(!listing.contains("kept-fixture"));
+    assert_eq!(listing.contains("kept-fixture"), shown);
     assert!(!listing.contains(&format!("{table}/insert")));
-    // The key is masked, so the row link carries a session-bound locator.
+    for control in ["sort=note", "filter=note&op=contains&value=kept"] {
+        let response = browser.get(&format!("{table}?lang=en&{control}")).await?;
+        if shown {
+            assert_eq!(response.status(), StatusCode::OK, "{control}");
+            assert!(html(response).await?.contains("kept-fixture"), "{control}");
+        } else {
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{control}"
+            );
+        }
+    }
+    // A masked key makes the row link carry a session-bound locator.
     let link = listing
         .split("href=\"")
         .filter_map(|part| part.split('"').next())
@@ -507,8 +536,10 @@ async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
         .replace("&amp;", "&")
         .replace("&#38;", "&");
     let record = html(browser.get(&link).await?).await?;
-    assert!(!record.contains("kept-fixture"));
-    assert!(!record.contains("confirm-table"));
+    assert_eq!(record.contains("kept-fixture"), shown);
+    for control in ["confirm-table", "name=\"value.note\"", "value=\"edit\""] {
+        assert!(!record.contains(control), "{control}");
+    }
     let version: String = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT xmin::text FROM public.{name}"
     )))
@@ -520,10 +551,18 @@ async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
         ("reason", "testing"),
         ("confirm-table", name),
     ];
-    assert_eq!(
-        browser.post(&link, &delete).await?.status(),
-        StatusCode::FORBIDDEN
-    );
+    let edit = [
+        ("action", "edit"),
+        ("version", version.as_str()),
+        ("reason", "testing"),
+        ("value.note", "changed"),
+    ];
+    for change in [&edit, &delete] {
+        assert_eq!(
+            browser.post(&link, change).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     let insert = format!("{table}/insert?lang=en");
     assert_eq!(browser.get(&insert).await?.status(), StatusCode::FORBIDDEN);
     sqlx::query(AssertSqlSafe(format!(
@@ -533,15 +572,16 @@ async fn exercise_unlisted_table(db: &Fixture, name: &str) -> TestResult {
     .await?;
     assert_eq!(
         browser
-            .post(&insert, &[("reason", "testing")])
+            .post(&insert, &[("reason", "testing"), ("value.note", "added")])
             .await?
             .status(),
         StatusCode::FORBIDDEN
     );
-    let ids: Vec<i32> = sqlx::query_scalar(AssertSqlSafe(format!("SELECT id FROM public.{name}")))
-        .fetch_all(&db.root)
-        .await?;
-    assert_eq!(ids, [5]);
+    let rows: Vec<(i32, String)> =
+        sqlx::query_as(AssertSqlSafe(format!("SELECT id,note FROM public.{name}")))
+            .fetch_all(&db.root)
+            .await?;
+    assert_eq!(rows, [(5, "kept-fixture".to_owned())]);
     Ok(())
 }
 

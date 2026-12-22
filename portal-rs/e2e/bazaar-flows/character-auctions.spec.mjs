@@ -26,7 +26,7 @@ async function chargedListing(seller, buyer) {
 
 async function expectPrice(actor, lot, price) {
   await expect(card(actor, lot).locator(':scope > p').first()).toHaveText(
-    new RegExp(` · ${price} Coins$`),
+    new RegExp(` · ${price} ${copy[actor.lang].coins}$`),
   );
 }
 
@@ -137,8 +137,8 @@ test('the winner pays within 72 hours and the seller sees the charged commission
   const pending = await waitForState(buyer, lot, 'awaiting_payment');
   const due = startPrice - firstReserve;
   await expect(pending.getByRole('status')).toHaveText(copy[lang].awaiting);
-  await expect(value(pending, copy[lang].applied)).toHaveText(`${firstReserve} Coins`);
-  await expect(value(pending, copy[lang].due)).toHaveText(`${due} Coins`);
+  await expect(value(pending, copy[lang].applied)).toHaveText(`${firstReserve} ${copy[lang].coins}`);
+  await expect(value(pending, copy[lang].due)).toHaveText(`${due} ${copy[lang].coins}`);
   const time = value(pending, copy[lang].deadline).locator('time');
   await expect(time).toBeVisible();
   expect(new Date(await time.getAttribute('datetime'))).toEqual(deadline);
@@ -174,7 +174,7 @@ test('the winner pays within 72 hours and the seller sees the charged commission
   await depositLedger(seller, lot, [-deposit, deposit]);
   await seller.page.goto(lot.url);
   await expect(card(seller, lot).getByText(copy[lang].commission)).toBeVisible();
-  await expect(card(seller, lot).getByText(lang === 'pl' ? 'Wpływy netto: 90 Coins' : 'Net proceeds: 90 Coins')).toBeVisible();
+  await expect(card(seller, lot).getByText(`${copy[lang].proceeds}: 90 ${copy[lang].coins}`)).toBeVisible();
 });
 
 test('cancelling before any bid returns the character and retains the charged deposit', async ({ market }) => {
@@ -268,8 +268,8 @@ test('automatic payment shows the seller the 10% commission on a 150-coin sale',
   await seller.page.goto(lot.url);
   const sold = card(seller, lot);
   const commission = lang === 'pl' ? 'Prowizja' : 'Commission';
-  await expect(sold.getByText(new RegExp(`${commission}.*15 Coins`))).toBeVisible();
-  await expect(sold.getByText(lang === 'pl' ? 'Wpływy netto: 135 Coins' : 'Net proceeds: 135 Coins')).toBeVisible();
+  await expect(sold.getByText(new RegExp(`${commission}.*15 ${copy[lang].coins}`))).toBeVisible();
+  await expect(sold.getByText(`${copy[lang].proceeds}: 135 ${copy[lang].coins}`)).toBeVisible();
   await expect(sold.getByText(new RegExp(`${commission}.*10\\s*%`)),
     'the seller can see the commission rate alongside the charge',
   ).toBeVisible();

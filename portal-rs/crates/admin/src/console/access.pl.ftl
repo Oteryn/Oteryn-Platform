@@ -112,7 +112,7 @@ result-key-current = Klucz aktywny
 game-effects = Operacje zmieniające stan gry
 
 remediation = Działania naprawcze dla postaci
-remediation-blocked = Te działania czekają na uzgodnienie kontraktu z grą. Wybierz działanie, aby sprawdzić wymagane dowody i zasady.
+remediation-blocked = Te działania czekają na uzgodnienie kontraktu z grą. Wybierz działanie, aby sprawdzić wymagane dowody i zasady. Gdy korekta jest włączona na tym serwerze, jej formularz jest na stronie postaci.
 remediation-target = Uprawniony cel i aktualne wersje danych
 remediation-preview = Zweryfikowany podgląd próby
 remediation-approval = Niezależna zgoda powiązana z podglądem

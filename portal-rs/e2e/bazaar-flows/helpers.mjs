@@ -12,6 +12,8 @@ export const house = '00000000-0000-0000-0000-000000000000';
 
 export const copy = {
   en: {
+    coins: 'Coins',
+    mail: { operation: 'Operation', code: 'Code' },
     available: 'Available coins',
     reserved: 'Reserved coins',
     discovery: 'Find auctions',
@@ -23,11 +25,14 @@ export const copy = {
     annulled: 'Annulled for nonpayment',
     completed: 'Sale completed. The buyer received the asset and the seller was credited.',
     commission: /Commission\s*:?\s*10 Coins/i,
+    proceeds: 'Net proceeds',
     outbid: 'Your bid has been outbid',
     paid: 'Paid',
     immature: date => `You have \u20680\u2069 transferable now. The requested amount will be transferable on \u2068${date}\u2069 if your balance and holds stay the same.`,
   },
   pl: {
+    coins: 'Coiny',
+    mail: { operation: 'Operacja', code: 'Kod' },
     available: 'Dostępne coiny',
     reserved: 'Zarezerwowane coiny',
     discovery: 'Znajdź aukcje',
@@ -38,7 +43,8 @@ export const copy = {
     cancelled: 'Anulowano po potwierdzonym bezpiecznym zwrocie',
     annulled: 'Unieważniona z powodu braku płatności',
     completed: 'Sprzedaż zakończona. Kupujący otrzymał obiekt, a sprzedający otrzymał środki.',
-    commission: /Prowizja\s*:?\s*10 (Coins|coinów)/i,
+    commission: /Prowizja\s*:?\s*10 Coiny/i,
+    proceeds: 'Wpływy netto',
     outbid: 'Twoja oferta została przebita',
     paid: 'Opłacona',
     immature: date => `Obecnie możesz przekazać \u20680\u2069. Jeśli saldo i rezerwacje się nie zmienią, żądaną kwotę będzie można przekazać od \u2068${date}\u2069.`,
@@ -116,10 +122,11 @@ export async function prepareAuthorization(actor, lot, operation, fields = {}) {
   await expect(page.locator('main input[name=proof]')).toBeVisible();
 
   // Correlate the delivered one-time code with this exact form submission.
+  const { mail } = copy[lang];
   const message = await mailLink(page, email, new RegExp(
-    `Operation: ${request}[\\s\\S]*?Code: [0-9a-f-]{36}`,
+    `${mail.operation}: ${request}[\\s\\S]*?${mail.code}: [0-9a-f-]{36}`,
   ));
-  const proof = message.match(/Code: ([0-9a-f-]{36})$/)[1];
+  const proof = message.slice(-36);
   await submit(page, form, { proof });
   const control = operation === 'bid' ? 'bids' : 'control';
   const next = `main form[action="/${lang}/account/bazaar/${lot.id}/${control}"]`;

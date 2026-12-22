@@ -1080,14 +1080,16 @@ async fn wave2_05_stalled_custody_preserves_timer_and_request_deadline() -> Test
             .prepare()
             .await
             .map_err(|error| error.to_string())?;
+        // Valid now, so only its undurable expiry can hold this request back.
+        let now = runtime::now().map_err(|error| format!("{error:?}"))? as u64;
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(250),
-                concurrent.sign_async(b"{}", 20, 0)
+                concurrent.sign_async(b"{}", now + 20, now)
             )
             .await
             .is_err(),
-            "concurrent signing must await the custody permit"
+            "signing past the durable expiry must await the custody write"
         );
         Ok::<_, String>(entered.elapsed())
     });
@@ -1829,4 +1831,136 @@ async fn recovery_http_refuses_handle_or_device_expiring_during_signing_and_repl
         f.close().await?;
     }
     Ok(())
+}
+
+/// The text of every statement sqlx logged. `BEGIN` is not logged.
+#[derive(Clone, Default)]
+struct StatementLog(Arc<std::sync::Mutex<Vec<String>>>);
+#[derive(Default)]
+struct StatementText {
+    summary: String,
+    statement: String,
+}
+impl tracing::field::Visit for StatementText {
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "summary" => value.clone_into(&mut self.summary),
+            "db.statement" => value.trim().clone_into(&mut self.statement),
+            _ => {}
+        }
+    }
+}
+impl tracing_subscriber::Layer<tracing_subscriber::Registry> for StatementLog {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut text = StatementText::default();
+        event.record(&mut text);
+        // sqlx leaves the full text empty when the summary already is the text.
+        let sql = if text.statement.is_empty() {
+            text.summary
+        } else {
+            text.statement
+        };
+        // The pool may open a connection and select the test schema on it.
+        if !sql.contains("set_config('search_path'")
+            && let Ok(mut log) = self.0.lock()
+        {
+            log.push(sql);
+        }
+    }
+}
+/// Its trust snapshot was refreshed before the admission, as in a busy issuer,
+/// so the count does not depend on the snapshot's age.
+#[derive(Debug)]
+struct WarmSigner(Arc<dyn GrantSigner>);
+impl GrantSigner for WarmSigner {
+    fn prepare(&self) -> Future<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn sign(&self, payload: &[u8], expires: u64, now: u64) -> Result<String, Error> {
+        self.0.sign(payload, expires, now)
+    }
+    fn resign(&self, input: &str, expires: u64, now: u64) -> Result<String, Error> {
+        self.0.resign(input, expires, now)
+    }
+}
+/// Every statement of one successful protocol 2 admission in a World with one
+/// channel, in order. Each entry is one round trip while the transaction holds
+/// a pool connection and the account lock. Extend it only with a reason, and
+/// update `docs/gaps/LOGIN_ROUND_TRIPS.md` with it.
+const ADMISSION_STATEMENTS: &[&str] = &[
+    "pg_advisory_xact_lock($1)",
+    "EXISTS(SELECT 1 FROM native_recoveries WHERE attempt_ref=$1)",
+    "pg_advisory_xact_lock($1)",
+    "FROM native_admissions WHERE ticket_hash = $1",
+    "SELECT account_id FROM game_login_tickets",
+    "FROM accounts WHERE id=$1 FOR UPDATE",
+    "FROM game_login_tickets WHERE ticket_hash=$1 FOR UPDATE",
+    "UPDATE game_login_tickets",
+    "pg_advisory_xact_lock($1)",
+    "SELECT status FROM accounts",
+    "SELECT count(*) FROM native_admissions",
+    "FROM account_character_feed WHERE id=1 FOR SHARE",
+    "FROM account_character_snapshots",
+    "pg_advisory_xact_lock_shared",
+    "FROM game_channels WHERE world_id=$1",
+    "FROM native_assignment_epoch_locks WHERE id=1 FOR SHARE",
+    "FROM native_scope_assignments WHERE world_id=$1 AND channel_id=$2 FOR SHARE",
+    "FROM native_runtime_status_reports",
+    "FROM game_channels WHERE world_id=$1 AND channel_id=$2 AND native_login_enabled FOR SHARE",
+    "FROM game_channels c JOIN native_runtime_status_reports",
+    "FROM account_character_feed WHERE id=1 FOR SHARE",
+    "FROM game_channels c JOIN native_runtime_status_reports",
+    "FROM account_character_feed WHERE id=1 FOR SHARE",
+    "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)",
+    "INSERT INTO native_play_generations",
+    "UPDATE native_recovery_handles",
+    "INSERT INTO native_admissions",
+    "SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)",
+    "COMMIT",
+];
+#[tokio::test]
+async fn admission_keeps_its_statement_sequence() -> TestResult {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    let mut f = Fixture::new().await?;
+    f.signer.prepare().await?;
+    f.signer = Arc::new(WarmSigner(f.signer.clone()));
+    f.authority.issuance.signer = Some(f.signer.clone());
+    let log = StatementLog::default();
+    // With one dispatcher alive, a test in another thread can decide for the whole
+    // process that nobody reads the statement events. A second one prevents that.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let result = store::admit(
+        &f.db.pool,
+        &f.request,
+        &Accounts,
+        &f.authority,
+        Some(f.signer.as_ref()),
+        None,
+    )
+    .with_subscriber(tracing_subscriber::registry().with(log.clone()))
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    let statements = log.0.lock().map_err(|_| "statement log")?.clone();
+    let same = statements.len() == ADMISSION_STATEMENTS.len()
+        && statements
+            .iter()
+            .zip(ADMISSION_STATEMENTS)
+            .all(|(sql, part)| sql.contains(part));
+    assert!(
+        same,
+        "expected {} statements, ran {}:\n{}",
+        ADMISSION_STATEMENTS.len(),
+        statements.len(),
+        statements.join("\n")
+    );
+    f.close().await
 }

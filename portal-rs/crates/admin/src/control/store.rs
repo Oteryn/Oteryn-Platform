@@ -83,8 +83,8 @@ impl Config {
 }
 
 /// Explicit opt-in for pinned phase-2 and phase-3 operation names. A phase-3
-/// entry only lets hello register the agent's advertisement; `operation`
-/// returns phase-2 operations alone, so no phase-3 operation executes.
+/// entry lets hello register the agent's advertisement; `operation` returns
+/// phase-2 operations alone, and `dispatched` adds the typed corrections.
 #[derive(Debug, Clone, Default)]
 pub struct Phase2Allowlist(Vec<String>);
 
@@ -118,6 +118,18 @@ impl Phase2Allowlist {
         } else {
             None
         }
+    }
+
+    /// What may be signed and sent: phase 2 and the typed corrections.
+    pub(crate) fn dispatched(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static super::catalog::GameOperation> {
+        self.operation(name, version).or_else(|| {
+            self.phase3_operation(name, version)
+                .filter(|op| super::catalog::correction_operation(op.name).is_some())
+        })
     }
 
     pub(crate) fn phase3_operation(
@@ -524,7 +536,7 @@ impl Store {
         let version = i32::try_from(envelope.operation_version).map_err(|_| Error::InvalidInput)?;
         let operation = self
             .phase2
-            .operation(&envelope.operation, version)
+            .dispatched(&envelope.operation, version)
             .ok_or(Error::Disabled)?;
         let form = result_schema::query_form(operation.name, &envelope.params.0);
         let minimum = catalog::ECONOMY_QUERIES
@@ -958,7 +970,8 @@ impl Store {
         };
         if scope.is_some()
             && self.phase2.0.iter().any(|name| {
-                catalog::phase2_operation(name).is_some_and(|op| op.kind == signer::Kind::Command)
+                catalog::dispatched_operation(name)
+                    .is_some_and(|op| op.kind == signer::Kind::Command)
             })
         {
             // Keep scheduled grant rechecks serialized with delivery.
@@ -1404,6 +1417,14 @@ impl Store {
         input: &NewResult,
         epoch: i64,
     ) -> Result<ResultRow, Error> {
+        // A replayed historical receipt comes here without `validate_result`.
+        if input
+            .error_code
+            .as_ref()
+            .is_some_and(|code| !valid_error(code))
+        {
+            return Err(Error::InvalidInput);
+        }
         let result = sqlx::query_as("INSERT INTO admin_control_results
             (request_id,agent_id,game_ledger_id,error_code,status,payload,received_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()) RETURNING *")
             .bind(input.request_id).bind(&input.agent_id).bind(&input.game_ledger_id)
@@ -1627,14 +1648,18 @@ async fn scheduled_delivery_authorized(
 fn bounded(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
 }
+/// Game ended nothing yet and reconciles later: this never settles a request.
+const TERMINATION_UNCONFIRMED: &str = "SESSION_TERMINATION_UNCONFIRMED";
+/// A transport code, or a domain refusal that the pinned result contract names.
 fn valid_error(s: &str) -> bool {
-    s.strip_prefix("ADM_").is_some_and(|tail| {
-        !tail.is_empty()
-            && tail.len() <= 100
-            && tail
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    })
+    (s != TERMINATION_UNCONFIRMED && result_schema::known_error(s))
+        || s.strip_prefix("ADM_").is_some_and(|tail| {
+            !tail.is_empty()
+                && tail.len() <= 100
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
 }
 fn normalized_reason(reason: &Value) -> Value {
     let mut normalized = reason.clone();

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -11,7 +12,7 @@ import { trustHarnessCa } from '../trust.mjs';
 localPostgresUrl(process.env.PORTAL_E2E_ADMIN_DATABASE_URL);
 
 const e2e = fileURLToPath(new URL('..', import.meta.url));
-const parent = path.join(e2e, '.harness');
+const parent = process.env.PORTAL_E2E_KEEP_LOGS === '1' ? os.tmpdir() : path.join(e2e, '.harness');
 fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
 const scratch = fs.mkdtempSync(path.join(parent, 'crawl-'));
 const out = path.join(scratch, 'portal');
@@ -52,7 +53,7 @@ try {
   // The runner and its workers need the fixture login, never the admin DSN
   // or other credentials inherited by the launcher.
   const runnerEnvironment = {};
-  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'CHROMIUM_PATH', 'PORTAL_E2E_CHROMIUM_HOME', 'CI', 'TERM']) {
+  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'CHROMIUM_PATH', 'PORTAL_E2E_CHROMIUM_HOME', 'CI', 'TERM', 'PLAYWRIGHT_JSON_OUTPUT_FILE']) {
     if (process.env[key] !== undefined) runnerEnvironment[key] = process.env[key];
   }
   runner = spawn(process.execPath, [

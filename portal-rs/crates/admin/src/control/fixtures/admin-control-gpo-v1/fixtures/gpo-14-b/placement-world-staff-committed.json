@@ -1,0 +1,28 @@
+{
+  "admin_operation_id": "019a0ea7-0000-7000-8000-000000000028",
+  "agent_build": "gpo-14b-fixture",
+  "agent_id": "game-agent-staging",
+  "audit_event_ids": [],
+  "completed_at": "2026-11-28T00:01:01Z",
+  "dry_run_preview": null,
+  "effective_revision": null,
+  "error": null,
+  "game_ledger_id": "019a0ea7-0000-7000-8000-000000000030",
+  "progress": null,
+  "request_id": "019a0ea7-0000-7000-8000-00000000002e",
+  "result": {
+    "account_id": "019a0ea7-0000-7000-8000-000000000021",
+    "character_id": "019a0ea7-0000-7000-8000-000000000022",
+    "character_revision": "5",
+    "placement": {
+      "command": "TransferCharacterWorld",
+      "from_world_id": "019a0ea7-0000-7000-8000-000000000023",
+      "world_id": "019a0ea7-0000-7000-8000-000000000026"
+    },
+    "projection_epoch": "7",
+    "projection_revision": "11",
+    "recovery_generation": "7"
+  },
+  "signature": "3a1RTXGIs0IW1_zfEupbEPCcJMU7xnBh1B5bBWpH-85aC2JU0hvVlMy-Ysaoxw-D7gfQDapawgctOZJAIXUgCQ",
+  "status": "succeeded"
+}

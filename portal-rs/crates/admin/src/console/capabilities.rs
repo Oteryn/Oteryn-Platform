@@ -1,5 +1,5 @@
 //! Read-only view of configured phase-2 policy and live agent registrations.
-//! Pinned phase-3 operations are listed as unavailable: none executes yet.
+//! Pinned phase-3 operations the browser cannot dispatch are listed as unavailable.
 use super::*;
 use crate::control::{self, catalog};
 
@@ -84,12 +84,13 @@ fn rows(commands: &control::commands::Commands, agents: &[control::Agent], now: 
         .iter()
         .chain(catalog::STAFF_OPERATIONS)
         .filter(|op| matches!(op.phase, 2 | 3))
+        .chain(catalog::GPO_OPERATIONS)
         .map(|op| {
-            let supported = op.phase == 2;
-            let version = if supported {
-                catalog::PHASE2_VERSION
-            } else {
+            let supported = op.phase != 3 || catalog::correction_operation(op.name).is_some();
+            let version = if op.phase == 3 {
                 catalog::PHASE3_VERSION
+            } else {
+                catalog::PHASE2_VERSION
             };
             let registered = agents
                 .iter()
@@ -115,7 +116,7 @@ fn rows(commands: &control::commands::Commands, agents: &[control::Agent], now: 
                 allowed: if !supported {
                     phase2.phase3_operation(op.name, version).is_some()
                 } else if command {
-                    commands.operation(op.name).is_ok()
+                    commands.command(op.name).is_ok()
                 } else {
                     phase2.operation(op.name, version).is_some()
                 },
@@ -168,12 +169,17 @@ mod tests {
             .connect_lazy("postgres://unused@localhost/unused")?;
         let phase_3: Vec<_> = catalog::GAME_OPERATIONS
             .iter()
-            .filter(|op| op.phase == 3)
+            .filter(|op| op.phase == 3 && catalog::correction_operation(op.name).is_none())
             .map(|op| op.name)
             .collect();
         assert!(!phase_3.is_empty());
-        let allowlist =
-            control::Phase2Allowlist::new(phase_3.iter().map(|name| (*name).to_owned()).collect())?;
+        let allowlist = control::Phase2Allowlist::new(
+            phase_3
+                .iter()
+                .chain(&catalog::CORRECTIONS)
+                .map(|name| (*name).to_owned())
+                .collect(),
+        )?;
         let commands = control::commands::Commands::new(
             pool.clone(),
             Store::new(pool, control::Config { enabled: true }).with_phase2_allowlist(allowlist),
@@ -188,6 +194,14 @@ mod tests {
                 .ok_or(*name)?;
             assert!(row.allowed, "{name}");
             assert_eq!(row.state(), "unavailable", "{name}");
+        }
+        // Corrections have a browser path: allowlisted, they wait for an agent.
+        for name in catalog::CORRECTIONS {
+            let row = listed
+                .iter()
+                .find(|row| row.operation == name)
+                .ok_or(name)?;
+            assert_eq!(row.state(), "capabilities-not-offered", "{name}");
         }
         for row in listed
             .iter()

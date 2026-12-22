@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mirrorHead } from './head.mjs';
 import { expect, test } from '@playwright/test';
 import { query } from '../staff-rbac-helpers.mjs';
@@ -6,19 +7,20 @@ import { pool } from '../helpers.mjs';
 const fixture = '019a541b-a000-7000-8000-000000000001';
 const cases = [
   { method: 'POST', path: '/{lang}/pass/{season}/buy', anonymous: 401, signed: 403,
-    source: 'crates/minigames/src/pass/repository.rs:235', form: { operation: fixture } },
-  { method: 'POST', path: '/{lang}/pass/{season}/claim', anonymous: 401, signed: 404,
-    source: 'crates/minigames/src/pass/web.rs:136', form: { operation: fixture, reward: fixture } },
-  { method: 'POST', path: '/{lang}/collection-pvp', anonymous: 403, signed: 503,
-    source: 'crates/minigames/src/collection_pvp/mod.rs:127', form: { op: 'create', capacity: '2' } },
+    source: 'crates/minigames/src/pass/repository.rs:75', form: { operation: fixture } },
+  { method: 'POST', path: '/{lang}/pass/{season}/claim', anonymous: 401, signed: 403,
+    source: 'crates/minigames/src/pass/repository.rs:75', form: { operation: fixture, reward: fixture } },
+  { method: 'POST', path: '/{lang}/collection-pvp', anonymous: 403, signed: 503, restricted: 403,
+    source: 'crates/minigames/src/collection_pvp/mod.rs:127', form: { op: 'create', capacity: '2' },
+    charge: 'collection-pvp-action' },
   { method: 'GET', path: '/{lang}/bazaar/sellers/{seller}', anonymous: 404, signed: 404,
     source: 'crates/bazaar/src/moderation_web.rs:60' },
   { method: 'GET', path: '/{lang}/account/bazaar/{listing}/promote', anonymous: 303, signed: 403,
     source: 'crates/bazaar/src/moderation_web.rs:215' },
   { method: 'POST', path: '/{lang}/account/bazaar/{listing}/promote', anonymous: 403, signed: 403,
-    source: 'crates/bazaar/src/moderation_web.rs:60', promotion: true },
-  { method: 'POST', path: '/{lang}/account/bazaar/{listing}/report', anonymous: 403, signed: 403,
-    source: 'crates/bazaar/src/moderation_web.rs:60',
+    source: 'crates/bazaar/src/moderation.rs:267', promotion: true },
+  { method: 'POST', path: '/{lang}/account/bazaar/{listing}/report', anonymous: 403, signed: 404, restricted: 403,
+    source: 'crates/bazaar/src/moderation.rs:235',
     form: { id: fixture, category: 'other', detail: 'Local authorization fixture' } },
   { method: 'GET', path: '/{lang}/puzzles/{id}/image', anonymous: 303, signed: 200,
     source: 'crates/minigames/src/puzzles/store.rs:152', puzzleImage: true },
@@ -29,6 +31,7 @@ const cases = [
   { method: 'GET', path: '/{lang}/account/characters/requests/{operation}', anonymous: 303, signed: 200,
     source: 'crates/characters/src/create_web/service.rs:269' },
 ];
+const accountKey = id => createHash('sha256').update(Buffer.from(id.replaceAll('-', ''), 'hex')).digest('hex');
 export const featureGateRoutes = cases.map(({ method, path }) => [method, path]);
 
 const puzzleImage = Buffer.from('UklGRiIAAABXRUJQVlA4TAYAAAAvAAAAAAfQ//73v/+BiOh/AAA=', 'base64');
@@ -156,7 +159,7 @@ export async function withPublishedPuzzle(run) {
   }
 }
 
-export async function exerciseFeatureGates(request, locale, token, accountId, routes, snapshot, verifyRefusal) {
+export async function exerciseFeatureGates(request, locale, token, accountId, restricted, routes, snapshot, verifyRefusal) {
   const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
   const [{ id: seller }] = await query("SELECT id FROM accounts WHERE email='bazaar-escrow@local.test'");
   const [fee] = await query(`
@@ -172,7 +175,7 @@ export async function exerciseFeatureGates(request, locale, token, accountId, ro
       const { method, path } = row;
       const { guard } = routes.find(r => r.listener === 'public' && r.method === method && r.path === path)
         .registrations[0];
-      const status = accountId ? row.signed : row.anonymous;
+      const status = accountId ? (restricted && row.restricted) || row.signed : row.anonymous;
       const form = row.characterCreation
         ? { submission, world, name: 'Aldric Stone', sex: 'Female', vocation: 'Druid' }
         : row.promotion ? { id: fixture, fee_revision: fee.id, amount: '1' } : row.form;
@@ -181,7 +184,9 @@ export async function exerciseFeatureGates(request, locale, token, accountId, ro
       expect(guard.kind, path).toBe(path.includes('/sellers/') ? 'anonymous' : 'logged-in');
       await test.step(`${method} ${path}`, async () => {
         const refused = !accountId || status >= 400;
-        const before = method === 'POST' && refused ? await snapshot() : null;
+        // An authenticated action charges its account budget before the feature refuses it.
+        const charge = row.charge && accountId ? { policy: row.charge, key: accountKey(accountId) } : undefined;
+        const before = method === 'POST' && refused ? await snapshot(charge) : null;
         const response = await request.fetch(target, {
           method, headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,
           ...(form && { form: { ...form, _csrf: token } }),
@@ -208,7 +213,7 @@ export async function exerciseFeatureGates(request, locale, token, accountId, ro
             operation = created.id;
             expect(response.headers().location).toBe(`/${locale}/account/characters/requests/${operation}`);
           }
-          if (before) await verifyRefusal(before);
+          if (before) await verifyRefusal(before, [], response.status());
         } finally {
           await response.dispose();
         }

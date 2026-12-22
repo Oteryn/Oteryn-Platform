@@ -4,6 +4,7 @@ import { expect, test } from '../fixtures.mjs';
 import { isolatedClientSourceHeaders, mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
+import { escapeRegex } from '../regex.mjs';
 import { heading, openPage, quality, refusal, ui } from './checks.mjs';
 
 const draftDirectory = new URL('../../crates/content/src/pages/legal/drafts/', import.meta.url);
@@ -187,7 +188,7 @@ test('signup fails with draft terms and records only the restored published edit
   await quality(page, lang);
   const origin = new URL(page.url()).origin;
   const verify = await mailLink(page, email,
-    new RegExp(`${RegExp.escape(origin)}/${lang}/verify-email\\?token=[a-f0-9]+`));
+    new RegExp(`${escapeRegex(origin)}/${lang}/verify-email\\?token=[a-f0-9]+`));
   expect(new URL(verify).pathname).toBe(`/${lang}/verify-email`);
   await openPage(page, lang, verify);
   await heading(page, words['verify-title']);

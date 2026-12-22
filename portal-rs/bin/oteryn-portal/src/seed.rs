@@ -45,8 +45,8 @@
 //! Run each operation as the custody owner while the issuer is stopped so it
 //! can acquire the custody lock. Restart the issuer between steps to continue
 //! serving. Stage publishes Next. Activate refuses until the publication overlap
-//! elapses. Retire takes the old key id once the last grant expiry plus ten
-//! seconds has passed. Revoke immediately removes the target key from public
+//! elapses. Retire takes the old key id once the last reserved grant expiry plus
+//! ten seconds has passed, up to 70 seconds after the last grant ended. Revoke immediately removes the target key from public
 //! trust. Retry an interrupted command with the same action and id. A retained
 //! witness ahead of the registry requires owner reconciliation.
 //!
@@ -497,7 +497,8 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         (row.try_get("id")?, Some(row))
     } else {
         let id = requested.unwrap_or_else(Uuid::now_v7);
-        let hash = oteryn_identity::password::hash(password)
+        let hash = oteryn_identity::password::hash_blocking(password.to_owned())
+            .await
             .map_err(|_| SeedError::Unavailable("password hashing"))?;
         let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, CASE WHEN $5 THEN now() END, $3, 'active', $4, 1) ON CONFLICT DO NOTHING")
             .bind(id)
@@ -534,7 +535,10 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
             return Err(SeedError::Conflict("account verification differs".into()));
         }
         let hash: String = row.try_get("password_hash")?;
-        if !oteryn_identity::password::verify(password, &hash) {
+        if !oteryn_identity::password::verify_blocking(password.to_owned(), hash)
+            .await
+            .map_err(|_| SeedError::Unavailable("password hashing"))?
+        {
             return Err(SeedError::Conflict(
                 "account exists with a different password".into(),
             ));

@@ -151,6 +151,9 @@ async fn insert_intent_in(
     if storage::pending_count(tx).await? >= 40 {
         return Err(Error::BacklogFull);
     }
+    if matches!(command, RENAME | SEX_CHANGE) && store_change_open(tx, &binding).await? {
+        return Err(Error::Conflict);
+    }
     let revision: i64 = sqlx::query_scalar(
         "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
          VALUES ($1,$2,$3,$4,$5,$6,'') RETURNING source_revision",
@@ -167,6 +170,34 @@ async fn insert_intent_in(
         return Err(Error::Unavailable);
     }
     u64::try_from(revision).map_err(|_| Error::Unavailable)
+}
+
+/// A paid Store name or sex change of the same character is undecided. The Store
+/// purchase makes the opposite check under the shared publication lock.
+async fn store_change_open(
+    tx: &mut Transaction<'_, Postgres>,
+    binding: &str,
+) -> Result<bool, Error> {
+    let store: bool =
+        sqlx::query_scalar("SELECT to_regclass('store_fulfilment_units') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !store {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT FROM store_fulfilment_units u
+             JOIN store_operations o USING(entitlement_id)
+             JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+             WHERE u.unit_kind='SERVICE'
+               AND u.grant_key IN ('store:character-name-change','store:character-sex-change')
+               AND o.operation_kind='DELIVER' AND o.state IN ('PENDING','REOPENED')
+               AND s.character_id=($1::jsonb->>'character_id')::uuid)",
+    )
+    .bind(binding)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 async fn save_intent_in(

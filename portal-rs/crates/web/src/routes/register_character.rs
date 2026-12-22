@@ -86,10 +86,9 @@ pub(super) async fn register(
                 "registration protection refused".into(),
             )),
         })?;
-    let hash = tokio::task::spawn_blocking(move || password::hash(&input.password))
+    let hash = password::hash_blocking(input.password)
         .await
-        .map_err(|_| sqlx::Error::Protocol("password hashing unavailable".into()))?
-        .map_err(sqlx::Error::Protocol)?;
+        .map_err(sqlx::Error::from)?;
 
     let mut tx = pool.begin().await?;
     let open: bool = sqlx::query_scalar(

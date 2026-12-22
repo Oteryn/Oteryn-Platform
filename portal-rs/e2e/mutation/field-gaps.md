@@ -8,14 +8,14 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 
 | Crate | Before generated cases | Still uncovered |
 | --- | ---: | ---: |
-| admin | 638 | 625 |
+| admin | 666 | 653 |
 | content | 149 | 149 |
 | identity | 137 | 137 |
 | forum | 91 | 91 |
 | web | 91 | 91 |
 | bazaar | 90 | 90 |
 | wiki | 68 | 68 |
-| minigames | 52 | 52 |
+| minigames | 59 | 59 |
 | community | 47 | 47 |
 | world | 34 | 34 |
 | support | 32 | 32 |
@@ -31,6 +31,8 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 ## admin
 
 - `crates/admin/src/commerce/operation_status.html:14` · `GET /admin/commerce/operation-status` · `id`, `source`
+- `crates/admin/src/commerce/operation_status.html:50` · `POST /admin/commerce/service-refund` · `reason`, `request_id`, `target`
+- `crates/admin/src/commerce/operation_status.html:50` · `POST /admin/commerce/service-refund-payout` · `reason`, `request_id`, `target`
 - `crates/admin/src/commerce/page.html:8` · `GET /admin/commerce/wallet` · `account`
 - `crates/admin/src/commerce/page.html:17` · `GET /admin/commerce` · `lang`, `premium_account`
 - `crates/admin/src/commerce/page.html:38` · `POST /admin/commerce/adjust` · `amount`, `days`, `reason`, `reason_code`, `request_id`, `target`
@@ -100,14 +102,19 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/admin/character_cases.html:26` · `GET /admin/character-cases` · `operation`, `ticket`
 - `templates/admin/character_cases.html:59` · `POST /admin/character-cases` · `character`, `destination`, `evidence`, `expected_revision`, `id`, `name`, `operation`, `reviewer`, `schedule`, `sex`, `ticket`, `vocation`, `world`
 - `templates/admin/character_cases.html:161` · `POST /admin/character-cases/review` · `decision`, `note`, `revision`
+- `templates/admin/character_corrections.html:10` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `{{ field.name }}`
+- `templates/admin/character_deletion.html:21` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `case_ref`, `schedule_operation_id`
+- `templates/admin/character_placement.html:13` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `capacity_reservation_ref`, `expected_revision`, `from_channel_id`, `kind`, `repair_decision_ref`, `target_id`, `transfer_operation_id`, `transfer_policy_revision`
+- `templates/admin/character_rename.html:9` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `evidence_ref`, `expected_revision`, `namelock_revision`, `namelock_stream`, `requested_name`
 - `templates/admin/character_sanctions.html:11` · `POST /{lang}/admin/console/characters/{world_id}/{character_id}` · `evidence_refs`, `kind`, `minutes`, `sanction_id`
 - `templates/admin/charts/index.html:19` · `GET /admin/charts` · `from`, `lang`, `range`, `to`, `world`
 - `templates/admin/client_build.html:61` · `GET /admin/client-build` · `channel`, `lang`, `minimum`, `mode`, `release`, `sequence`, `unknown`
 - `templates/admin/command_history.html:12` · `GET /console/commands/history` · `actor`, `lang`, `operation`, `state`, `target`
-- `templates/admin/command_receipt.html:50` · `POST /console/commands/{id}/sudo` · `password`, `totp`
-- `templates/admin/command_receipt.html:57` · `POST /console/commands/{id}` · `acknowledge`, `action`, `binding`, `code`, `confirmation`, `reason`, `receipt`, `review_digest`, `ticket_ref`
-- `templates/admin/command_receipt.html:78` · `POST /console/commands/{id}` · `acknowledge`, `action`, `approve_binding`, `confirmation`, `receipt`, `reject_binding`, `review_digest`, `reviewed_intent`, `reviewed_preview`
-- `templates/admin/command_receipt.html:99` · `POST /console/commands/{id}` · `action`
+- `templates/admin/command_receipt.html:51` · `POST /console/commands/{id}/sudo` · `password`, `totp`
+- `templates/admin/command_receipt.html:58` · `POST /console/commands/{id}` · `acknowledge`, `action`, `binding`, `code`, `confirmation`, `reason`, `receipt`, `review_digest`, `ticket_ref`
+- `templates/admin/command_receipt.html:79` · `POST /console/commands/{id}` · `acknowledge`, `action`, `approve_binding`, `confirmation`, `receipt`, `reject_binding`, `review_digest`, `reviewed_intent`, `reviewed_preview`
+- `templates/admin/command_receipt.html:99` · `POST /console/commands/{id}` · `acknowledge`, `action`, `binding`, `confirmation`, `receipt`, `review_digest`
+- `templates/admin/command_receipt.html:114` · `POST /console/commands/{id}` · `action`
 - `templates/admin/commands.html:37` · `POST /console/commands` · `account_ref`, `character_id`, `due_at`, `node_id`, `null.{{ field.name }}`, `operation`, `param.{{ field.name }}`, `params`, `world_id`
 - `templates/admin/commands.html:37` · `POST /console/integrity/commands` · `account_ref`, `character_id`, `due_at`, `node_id`, `null.{{ field.name }}`, `operation`, `param.{{ field.name }}`, `params`, `world_id`
 - `templates/admin/commands_typed.html:17` · `POST /console/commands/typed` · `account_ref`, `character_id`, `node_id`, `operation`, `param.{{ field.path }}`, `world_id`
@@ -385,10 +392,11 @@ The report credits generated cases and explicitly mapped existing matrix cases.
 - `templates/collection/pvp.html:161` · `POST /{lang}/collection-pvp` · `id`, `op`
 - `templates/collection/pvp.html:205` · `POST /{lang}/collection-pvp` · `id`, `op`, `price`, `request`, `version`
 - `templates/minigames/league.html:38` · `POST /{lang}/league/prediction` · `choice`, `epoch`, `event`, `generation`, `revision`, `world`
-- `templates/pass/operator.html:43` · `POST /{lang}/admin/pass/operator` · `definition`
+- `templates/pass/operator.html:45` · `POST /{lang}/admin/pass/operator` · `action`, `definition`, `reward_days`, `reward_kind`, `reward_points`, `reward_track`
 - `templates/pass/page.html:24` · `POST /{lang}/pass/{season}/buy` · `operation`
-- `templates/pass/page.html:43` · `POST /{lang}/pass/{season}/progress` · `challenge`
-- `templates/pass/page.html:73` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`
+- `templates/pass/page.html:46` · `POST /{lang}/pass/{season}/progress` · `challenge`
+- `templates/pass/page.html:76` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`
+- `templates/pass/page.html:111` · `POST /{lang}/pass/{season}/claim` · `operation`, `reward`
 
 ## community
 

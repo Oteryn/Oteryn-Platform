@@ -49,8 +49,12 @@ It has two narrowly scoped bookkeeping exclusions.
   in the business-state comparison.
 - Enabled gateway refusals and idempotent revocations verify the one shared
   admission service bucket in `public.native_admission_budgets`. The counter
-  advances once or starts at one on window rollover.
-  [Admission budget](../../crates/gameauth/src/admission/store.rs#L408)
+  advances once or starts at one on window rollover. The default
+  is 600 a minute. A deployment may set `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE`
+  up to 2000: install the new binary first, then raise the setting; lower the
+  setting before going back to an older binary, because an older one refuses
+  every login above 600.
+  [Admission budget](../../crates/gameauth/src/admission/store.rs#L435)
 
 Run the browser and private harnesses on separate disposable local databases
 with distinct listener ports. Once the browser launcher reports readiness,
@@ -76,6 +80,15 @@ by default. Pass a third argument to use a different native port and set
 Suspend the private harness's `worker` child with SIGSTOP after the harness
 reports ready. The gateway checks compare its database across requests.
 Resume the child with SIGCONT before stopping the private harness.
+
+Two fixtures stand in for the stopped processes. `email-change-worker.mjs` holds
+the worker's presence lock while a test requests an email change, and `hunts.mjs`
+publishes a character feed while a test reads hunt sessions, then restores it.
+
+A database snapshot locks every table and index in one transaction. Use a
+PostgreSQL cluster that no other suite uses at the same time. With the default
+`max_locks_per_transaction`, parallel suites can exhaust the lock table, and the
+snapshot then fails with `out of shared memory`.
 
 ## Run
 

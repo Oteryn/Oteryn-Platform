@@ -228,6 +228,10 @@ fn adm2_character_actions_localized_navigation_and_schema_controls() -> TestResu
             enforcement: None,
             support_sanctions: false,
             staff: None,
+            rename: None,
+            corrections: vec![],
+            deletion: None,
+            placement: None,
         }
         .render()?;
         for field in [

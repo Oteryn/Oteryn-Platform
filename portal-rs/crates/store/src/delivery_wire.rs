@@ -110,6 +110,16 @@ pub(super) fn page(v: &Value) -> Result<(u64, Uuid, i64), Error> {
     }
     Ok((revision, id, integer(v, "max_entries", 1, 32)? as i64))
 }
+const SERVICE_CODES: [&str; 4] = [
+    "STORE_SERVICE_NAME_UNAVAILABLE",
+    "STORE_SERVICE_ALREADY_OWNED",
+    "STORE_SERVICE_LIMIT_REACHED",
+    "STORE_SERVICE_TARGET_INELIGIBLE",
+];
+/// These codes refuse a DELIVER only for a SERVICE unit.
+pub(super) fn service_only(code: &str) -> bool {
+    code == "STORE_LINE_REVOKED" || SERVICE_CODES.contains(&code)
+}
 pub(super) fn receipt(v: &Value) -> Result<(), Error> {
     let (kind, _) = key(v)?;
     let outcome = get(v, "outcome")?;
@@ -146,7 +156,8 @@ pub(super) fn receipt(v: &Value) -> Result<(), Error> {
             "STORE_INTENT_INVALID" | "STORE_OPERATION_CONFLICT" | "STORE_UNSUPPORTED" => true,
             "STORE_ACCOUNT_NOT_FOUND" => kind == "DELIVER",
             "STORE_GRANT_UNKNOWN" => matches!(kind, "DELIVER" | "CLAIM"),
-            "STORE_LINE_REVOKED" => kind == "CLAIM",
+            "STORE_LINE_REVOKED" => matches!(kind, "DELIVER" | "CLAIM"),
+            code if SERVICE_CODES.contains(&code) => kind == "DELIVER",
             "STORE_LINE_ALREADY_CLAIMED" => kind == "REVOKE_UNCLAIMED",
             "STORE_LINE_NOT_FOUND" => kind != "DELIVER",
             _ => false,

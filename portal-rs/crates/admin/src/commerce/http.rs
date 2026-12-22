@@ -19,6 +19,7 @@ use axum::{
     routing::{get, post},
 };
 use oteryn_payments::Amount;
+use oteryn_store::delivery::ServiceRefundRefusal;
 use oteryn_ui::Chrome;
 use oteryn_web::csrf::Verified;
 use oteryn_web::session::BrowserSession;
@@ -148,7 +149,10 @@ async fn authorize_panel<A: rbac::AccountStateReader, E: Effects>(
     }
     failure(locale, Error::Denied)
 }
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
+pub fn configured_router(
+    pool: PgPool,
+    store: oteryn_store::purchase::Settings,
+) -> Result<Router, Box<dyn std::error::Error>> {
     let flags = Flags {
         enabled: enabled("OTERYN_ADMIN_COMMERCE"),
         premium: enabled("OTERYN_PREMIUM_ENABLED"),
@@ -164,6 +168,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
             pool.clone(),
             flags,
             configured_payment_adapter(pool.clone())?,
+            store,
         ),
         pool,
         rbac::Permission::Access,
@@ -173,8 +178,9 @@ pub(super) fn configured_routes(
     pool: PgPool,
     flags: Flags,
     payments: Option<TestPaymentAdapter>,
+    store: oteryn_store::purchase::Settings,
 ) -> Router {
-    let effects = domain_effects(pool.clone(), flags, payments);
+    let effects = domain_effects(pool.clone(), flags, payments, store);
     let native_refunds = effects.payments.coin_refunds.clone();
     let service = Arc::new(Commerce::new(
         pool.clone(),
@@ -259,7 +265,10 @@ type DecisionReasons = (&'static [&'static str; 1], &'static [&'static str; 1]);
 
 fn decision_reasons(command: &Command) -> Option<DecisionReasons> {
     match command {
-        Command::Refund | Command::RefundCoins { .. } => Some(REFUND_REASONS),
+        Command::Refund
+        | Command::RefundCoins { .. }
+        | Command::RequestServiceRefund
+        | Command::PayServiceRefund => Some(REFUND_REASONS),
         Command::Grant { .. } | Command::Adjust { .. } | Command::ReverseTransfer => {
             Some(VALUE_REASONS)
         }
@@ -277,7 +286,7 @@ struct Pending {
     can_approve: bool,
     can_cancel: bool,
     approval_notice: Option<&'static str>,
-    transfer_target: bool,
+    target_label: &'static str,
     verify_reason: &'static str,
     withdraw_reason: &'static str,
 }
@@ -485,6 +494,8 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
+    let service_queue = Command::PayServiceRefund.validate(s.flags).is_ok()
+        && granted.contains(&Command::PayServiceRefund.permission());
     let operation_status = qualification.as_ref().map(|_| locale.text("status-title"));
     // Apply permission predicates in SQL before exposing any queue entries.
     // Native refunds show their amount at the order's stored currency exponent.
@@ -498,13 +509,15 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                SELECT created_at,id FROM commerce_operations WHERE id=$3))
            AND ((op.command->>'kind' IN ('adjust','reverse_transfer') AND $1)
                 OR (op.command->>'kind' IN ('refund','refund_coins') AND $2)
-                OR (op.command->>'kind'='grant' AND $4))
+                OR (op.command->>'kind'='grant' AND $4)
+                OR (op.command->>'kind' IN ('request_service_refund','pay_service_refund') AND $5))
          ORDER BY op.created_at,op.id LIMIT 101",
     )
     .bind(actions.iter().any(|a| a.key == "adjust"))
     .bind(refund_queue)
     .bind(filter.after)
     .bind(actions.iter().any(|a| a.key == "grant"))
+    .bind(service_queue)
     .fetch_all(&s.pool)
     .await;
     let mut pending = match rows.and_then(|rows| {
@@ -518,12 +531,18 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 let label_key = match kind {
                     "refund_coins" => "refund-coins",
                     "reverse_transfer" => "reverse-transfer",
+                    "request_service_refund" => "service-refund",
+                    "pay_service_refund" => "service-refund-payout",
                     _ => kind,
                 };
+                let review: Value = r.try_get("review")?;
+                let service_target =
+                    matches!(kind, "request_service_refund" | "pay_service_refund");
                 let label = if let Some(amount) = command
                     .get("amount")
                     .or_else(|| command.get("days"))
                     .or_else(|| command.get("coins"))
+                    .or_else(|| review.get("coins").filter(|_| service_target))
                     .and_then(Value::as_i64)
                 {
                     format!("{}: {amount}", locale.text(label_key))
@@ -534,7 +553,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
                 let (&[verify_reason], &[withdraw_reason]) = decision_reasons(&parsed)
                     .ok_or_else(|| sqlx::Error::Protocol("unexpected approval command".into()))?;
-                let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
                 let currency = review.get("currency").and_then(Value::as_str);
                 let exponent = r
@@ -543,8 +561,13 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .transpose()
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
                 let can_cancel = r.try_get::<Uuid, _>("actor_id")? != context.account;
-                let approval_notice = (!refund_providers.can_submit(&parsed))
-                    .then_some("refund-provider-unavailable");
+                let approval_notice = if !refund_providers.can_submit(&parsed) {
+                    Some("refund-provider-unavailable")
+                } else if parsed.service_refund() && !s.effects.supports_service_refunds() {
+                    Some("service-refund-unavailable")
+                } else {
+                    None
+                };
                 Ok(Pending {
                     id: r.try_get("id")?,
                     target: r.try_get("target_id")?,
@@ -553,7 +576,13 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     can_approve: can_cancel && approval_notice.is_none(),
                     can_cancel,
                     approval_notice,
-                    transfer_target: kind == "reverse_transfer",
+                    target_label: if service_target {
+                        "service-refund-unit"
+                    } else if kind == "reverse_transfer" {
+                        "transfer-operation"
+                    } else {
+                        "account"
+                    },
                     verify_reason,
                     withdraw_reason,
 
@@ -657,6 +686,8 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         ("unfreeze-outgoing", None, None, None) => Command::UnfreezeOutgoing,
         ("lift-recovery-hold", None, None, None) => Command::LiftRecoveryHold,
         ("reverse-transfer", None, None, None) => Command::ReverseTransfer,
+        ("service-refund", None, None, None) => Command::RequestServiceRefund,
+        ("service-refund-payout", None, None, None) => Command::PayServiceRefund,
         _ => return failure(locale, Error::Invalid),
     };
     if let Some(account) = form.wallet_account
@@ -671,8 +702,8 @@ async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         reason: form.reason,
         command,
     };
-    if request.command == Command::Refund {
-        if let Err(error) = request.command.validate(s.flags) {
+    if request.command == Command::Refund || request.command.service_refund() {
+        if let Err(error) = s.validate_submission(&request.command) {
             return failure(locale, error);
         }
         let chrome = decision_chrome(chrome, locale);
@@ -765,14 +796,9 @@ async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'sta
                         .map_err(approval_error)?;
                     let audit = match submission {
                         Submission::Replay { .. } => None,
-                        Submission::Created { review, .. } => Some(
-                            CommerceAudit::RefundRequest {
-                                id: request.request_id,
-                                intent: request.target,
-                                amount: refund_amount(&review)?,
-                            }
-                            .into(),
-                        ),
+                        Submission::Created { review, .. } => {
+                            Some(request_audit(&request, &review)?.into())
+                        }
                     };
                     tx.commit().await?;
                     Ok(audit)
@@ -781,6 +807,35 @@ async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'sta
         },
     )
     .await
+}
+
+fn request_audit(request: &Request, review: &Value) -> Result<CommerceAudit, staff_actions::Error> {
+    let (id, target) = (request.request_id, request.target);
+    Ok(match service_command(&request.command) {
+        Some(command) => CommerceAudit::ServiceRefundRequest {
+            id,
+            unit: target,
+            command,
+            coins: review
+                .get("coins")
+                .and_then(Value::as_i64)
+                .ok_or(staff_actions::Error::Unavailable)?,
+        },
+        None => CommerceAudit::RefundRequest {
+            id,
+            intent: target,
+            amount: refund_amount(review)?,
+        },
+    })
+}
+
+/// The recorded name of a Store service refund step.
+fn service_command(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::RequestServiceRefund => Some("request_service_refund"),
+        Command::PayServiceRefund => Some("pay_service_refund"),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -975,6 +1030,22 @@ fn approval_audit(
                 .and_then(Value::as_i64)
                 .ok_or(staff_actions::Error::Unavailable)?,
         },
+        Command::RequestServiceRefund => ValueDecision::ServiceRefundRequested {
+            operation: read_id("operation")?,
+        },
+        Command::PayServiceRefund => {
+            let coins = |key: &str| {
+                result
+                    .get(key)
+                    .and_then(Value::as_i64)
+                    .ok_or(staff_actions::Error::Unavailable)
+            };
+            ValueDecision::ServiceRefundPaid {
+                owed: coins("coins")?,
+                credited: coins("credited")?,
+                ledger: read_id("operation")?,
+            }
+        }
         _ => return Err(staff_actions::Error::Forbidden),
     };
     Ok(CommerceAudit::ValueDecision {
@@ -1010,7 +1081,10 @@ fn cancellation_audit(
         Command::ReverseTransfer => ValueDecision::TransferReversalCancelled,
         Command::Adjust { amount } => ValueDecision::WalletCancelled { coins: amount },
         Command::Grant { days } => ValueDecision::PremiumCancelled { days },
-        _ => return Err(staff_actions::Error::Forbidden),
+        _ => match service_command(&command) {
+            Some(command) => ValueDecision::ServiceRefundCancelled { command },
+            None => return Err(staff_actions::Error::Forbidden),
+        },
     };
     Ok(CommerceAudit::ValueDecision {
         id,
@@ -1025,6 +1099,13 @@ fn approval_error(error: Error) -> staff_actions::Error {
         Error::Denied => staff_actions::Error::Forbidden,
         Error::Invalid => staff_actions::Error::Invalid,
         Error::Conflict | Error::Cancelled => staff_actions::Error::Conflict,
+        Error::ServiceRefund(refusal) => staff_actions::Error::Refused(match refusal {
+            ServiceRefundRefusal::NotOpen => "staff-service-refund-not-open",
+            ServiceRefundRefusal::NothingOwed => "staff-service-refund-nothing-owed",
+            ServiceRefundRefusal::AccountClosed => "staff-service-refund-account-closed",
+            ServiceRefundRefusal::BalanceFull => "staff-service-refund-balance-full",
+            ServiceRefundRefusal::WalletRefused => "staff-service-refund-wallet-refused",
+        }),
         Error::RefundPolicy(_) | Error::Disabled | Error::Unavailable | Error::Storage(_) => {
             staff_actions::Error::Unavailable
         }
@@ -1099,7 +1180,7 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
-        Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+        Error::Conflict | Error::ServiceRefund(_) => (StatusCode::CONFLICT, "conflict"),
         Error::Cancelled => (StatusCode::CONFLICT, "request-cancelled"),
         Error::Disabled => (StatusCode::NOT_FOUND, "unavailable"),
         Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::ExceedsUnspent { .. }) => {

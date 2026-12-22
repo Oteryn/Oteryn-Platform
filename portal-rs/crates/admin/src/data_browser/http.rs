@@ -618,6 +618,7 @@ pub(super) async fn confirm<A: AccountStateReader + 'static>(
         .remove("current_password")
         .ok_or(Error::Invalid("confirmation-refused"))?;
     let proof = context.session_proof.ok_or(Error::Denied)?;
+    let password = credentials::prove_password(&panel.pool, &proof.session_hash, password).await?;
     let mut tx = panel.pool.begin().await?;
     rbac::mutation_budget(&mut tx).await?;
     oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
@@ -632,8 +633,8 @@ pub(super) async fn confirm<A: AccountStateReader + 'static>(
         &panel.pool,
         &mut tx,
         actor,
-        password,
-        hash,
+        &password,
+        &hash,
         form.get("totp").map(String::as_str),
         false,
     )

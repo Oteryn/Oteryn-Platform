@@ -8,7 +8,7 @@ mod names;
 mod page;
 mod service;
 pub use http::{BrowserContext, LOGIN_CONTINUATION, configured_router, router};
-pub use names::{NameError, canonicalize};
+pub use names::{NameError, canonicalize, normalize};
 pub(crate) use service::recent_requests;
 pub use service::{Creation, Error, Outcome, Settings, Submission, World};
 
