@@ -193,8 +193,8 @@ impl<S: KeyStorage> KeyringSigner<S> {
     }
     /// Signs from the last durable state, without I/O and next to any other
     /// signature. `None` when the expiry must be reserved first. The flag tells
-    /// that the reserved range runs out soon. `waited` is the time since `now` was
-    /// read, when the caller waited for a write in between.
+    /// that the reserved range runs out soon. `waited` is the time since the
+    /// signer was called, when the call waited for a write in between.
     fn sign_live(
         &self,
         payload: &[u8],
@@ -204,10 +204,10 @@ impl<S: KeyStorage> KeyringSigner<S> {
     ) -> Result<Option<(String, bool)>, Error> {
         let refused = |error: keys::KeyError| signing_refusal(error, Error::Unavailable);
         let trust = self.trusted(Error::Unavailable)?;
-        // Another request may have refreshed the trust during the wait. `now` then
-        // follows that snapshot, by no more than the measured wait: both are whole
+        // Another request may have refreshed the trust during the wait. Its check
+        // then follows that snapshot, by no more than the measured wait: both are whole
         // seconds, so one more second can lie between them.
-        let now = waited.map_or(now, |waited| {
+        let checked_at = waited.map_or(now, |waited| {
             let latest = now.saturating_add(waited.as_secs()).saturating_add(1);
             now.max(trust.observed_at().min(latest))
         });
@@ -216,7 +216,7 @@ impl<S: KeyStorage> KeyringSigner<S> {
                 let kid = live.active_key_id().ok_or(Error::Unavailable)?;
                 let input = signing_input(&typed_header(kid, self.header_type)?, payload)?;
                 let Some(signed) = live
-                    .sign(input.as_bytes(), expires_at, now, &trust)
+                    .sign(input.as_bytes(), expires_at, now, checked_at, &trust)
                     .map_err(refused)?
                 else {
                     return Ok(None);

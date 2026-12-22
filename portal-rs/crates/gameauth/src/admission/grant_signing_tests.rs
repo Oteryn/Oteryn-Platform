@@ -227,6 +227,18 @@ async fn a_trust_refresh_during_the_write_does_not_refuse_the_waiting_request() 
     let token = requests.join_next().await.ok_or("request")???;
     input(&key, &token)?;
 
+    // The shortest grant life is counted from the request, not from the refresh.
+    let (disk, key, signer) = provision()?;
+    disk.stall();
+    let waiting = {
+        let signer = signer.clone();
+        tokio::spawn(async move { sign(&signer, 0, NOW, 5).await })
+    };
+    disk.started(SETUP_WRITES + 1).await?;
+    observe(&signer, trust(NOW + 1, &[&key])?)?;
+    disk.resume();
+    input(&key, &waiting.await??)?;
+
     // A snapshot from further ahead than the wait explains is refused as before.
     let (disk, key, signer) = provision()?;
     disk.stall();

@@ -606,7 +606,8 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
     drop(signer);
 
     // A reopened signer must write before its first grant. That grant must retain
-    // its newer expiry across either ordering of the two custody writes.
+    // its newer expiry, with the 60 seconds reserved ahead, across either ordering
+    // of the two custody writes.
     let signer = open_signer()?;
     let readiness: &dyn GrantSigner = &signer;
     signer.prepare().await?;
@@ -622,7 +623,7 @@ async fn release_readiness_requires_writable_custody(scope: Scope) -> TestResult
     drop(signer);
     let ring = Keyring::open_scoped(settings.clone(), scope, storage()?)?;
     assert!(
-        ring.record(&key.key_id)?.last_expiry > issued + 30,
+        ring.record(&key.key_id)?.last_expiry >= issued + 90,
         "the reservation is durable"
     );
     drop(ring);

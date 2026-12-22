@@ -75,8 +75,9 @@ time then comes from one of these:
   one absolute "not before" time, taken from the database clock, and retirement
   compares the database clock with it. A restart of the custody command must not
   move that time earlier. If the clock steps back after the switch, the wait gets
-  longer. A clock that was ahead at the switch and is then corrected is covered
-  only up to the clock uncertainty; a larger step needs an operator's decision.
+  longer. A clock that was behind at the switch and then jumps forward ends the
+  wait too early. That is covered only up to the clock uncertainty; a larger step
+  needs an operator's decision.
 - **B2, reservations in the database.** Each issuer keeps its reserved bound in a
   row of its own. This is more precise than needed and adds state to clean up.
 

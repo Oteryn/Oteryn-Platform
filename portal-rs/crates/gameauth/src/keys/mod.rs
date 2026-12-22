@@ -355,24 +355,29 @@ impl Live {
         Ok(self.confirmed && record.last_expiry >= expires_at)
     }
     /// See `Keyring::sign`. `None` means that the request is valid but its expiry
-    /// is not durable yet; nothing was signed.
+    /// is not durable yet; nothing was signed. The grant life runs from `now`. The
+    /// trust and the remaining life are checked at `checked_at`, which is later
+    /// than `now` when the request waited for a write.
     pub(crate) fn sign(
         &self,
         input: &[u8],
         expires_at: u64,
         now: u64,
+        checked_at: u64,
         trust: &dyn SigningTrust,
     ) -> Result<Option<SignedInput>, KeyError> {
         self.enabled()?;
         let ttl = expires_at.checked_sub(now).ok_or(KeyError::BadInput)?;
         if !(5..=MAX_GRANT_SECONDS).contains(&ttl)
+            || checked_at < now
+            || expires_at <= checked_at
             || input.is_empty()
             || input.len() + 87 > 4096
             || !input.is_ascii()
         {
             return Err(KeyError::BadInput);
         }
-        let record = self.trusted_active(now, trust)?;
+        let record = self.trusted_active(checked_at, trust)?;
         // Durable expiry tracking is required before returning a usable signature.
         if !self.covers(expires_at)? {
             return Ok(None);
@@ -639,12 +644,12 @@ impl<S: KeyStorage> Keyring<S> {
         trust: &dyn SigningTrust,
     ) -> Result<SignedInput, KeyError> {
         // Refusals come before the write, so a refused request moves no expiry.
-        if let Some(signed) = self.live.sign(input, expires_at, now, trust)? {
+        if let Some(signed) = self.live.sign(input, expires_at, now, now, trust)? {
             return Ok(signed);
         }
         self.reserve(expires_at)?;
         self.live
-            .sign(input, expires_at, now, trust)?
+            .sign(input, expires_at, now, now, trust)?
             .ok_or(KeyError::InvalidState)
     }
     /// Makes `until` durable as the active key's `last_expiry`, in one write or
