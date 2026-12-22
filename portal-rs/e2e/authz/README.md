@@ -49,8 +49,8 @@ It has two narrowly scoped bookkeeping exclusions.
   in the business-state comparison.
 - Enabled gateway refusals and idempotent revocations verify the one shared
   admission service bucket in `public.native_admission_budgets`. The counter
-  advances once or starts at one on window rollover. The harness sets the
-  budget itself. A deployment may set `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE`
+  advances once or starts at one on window rollover. The default
+  is 600 a minute. A deployment may set `PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE`
   up to 2000: install the new binary first, then raise the setting; lower the
   setting before going back to an older binary, because an older one refuses
   every login above 600.
