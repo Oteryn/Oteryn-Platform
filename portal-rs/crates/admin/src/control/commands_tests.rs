@@ -456,7 +456,7 @@ async fn advance_test(
             digest: Some(intent.confirmation_digest()?),
             ..Review::default()
         },
-        Action::Approve | Action::Reject => {
+        Action::Approve | Action::Execute | Action::Reject => {
             let schedule = service.schedule(id).await?;
             let digest = service
                 .approval_preview(&intent, schedule.as_ref())
@@ -803,6 +803,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             .bind("world-a")
             .bind("timed-out")
             .bind(None::<Uuid>)
+            .bind(catalog::RENAME)
             .fetch_all(pool)
             .await?;
     assert_eq!(history.len(), 1);
@@ -822,6 +823,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     .bind("")
     .bind("timed-out")
     .bind(None::<Uuid>)
+    .bind(catalog::RENAME)
     .fetch_all(pool)
     .await?
     .into_iter()
@@ -844,6 +846,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             .bind("world-a")
             .bind("timed-out")
             .bind(None::<Uuid>)
+            .bind(catalog::RENAME)
             .fetch_all(pool)
             .await?;
     assert_eq!(after_acceptance.len(), 1);
@@ -868,6 +871,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
                 .bind("world-a")
                 .bind("timed-out")
                 .bind(None::<Uuid>)
+                .bind(catalog::RENAME)
                 .fetch_all(pool)
                 .await?;
         assert_eq!(history.len(), 1);
@@ -1720,6 +1724,7 @@ fn adm2_ops_inbox_requires_a_distinct_viewer_and_live_undecided_confirmation() -
         approved_by: None,
         dispatched: None,
         rejected_by: None,
+        cancelled: false,
     };
     let risk = signer::RiskClass::R3;
     assert!(intent.pending_for(reviewer, risk, now));
@@ -1996,6 +2001,7 @@ fn adm2_command_acknowledgement_binds_intent_target_and_preview() -> Result<(), 
         approved_by: None,
         dispatched: None,
         rejected_by: None,
+        cancelled: false,
     };
     let preview = Uuid::now_v7();
     let review_ack = intent.acknowledgement(Some(preview), true)?;
@@ -2318,7 +2324,7 @@ async fn adm2_drain_shared_policy_requires_read_four_eyes_and_trusted_owner()
         .find(|op| op.name == "node.drain")
         .ok_or(Error::Disabled)?;
     assert_eq!(op.minimum, signer::RiskClass::R2);
-    assert!(requires_approval(op));
+    assert!(requires_preview(op) && requires_second_person(op));
     assert!(required_permissions(op)?.contains(&Permission::GameNodeRead));
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let store = Store::new(pool.clone(), Config { enabled: true })
@@ -2459,6 +2465,7 @@ pub(super) fn scheduled_player_intent(now: OffsetDateTime) -> Result<(Intent, Ap
             approved_by: None,
             dispatched: None,
             rejected_by: None,
+            cancelled: false,
         },
         Approval {
             approval_id: Uuid::now_v7(),
